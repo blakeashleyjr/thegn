@@ -662,14 +662,7 @@ const STREAM_ENDED_PREFIX: &str = "stream ended without an exit status";
 /// The classified restart warning for a stream that ended without an exit
 /// status, when one fresh probe shows the sandbox rebooted (THE-2712).
 async fn explain_stream_end(provider: &Provider, env: &str, id: &str) -> Option<String> {
-    crate::remote_health_sampler::explain_lost_stream(
-        provider,
-        "sprites",
-        env,
-        id,
-        thegn_core::util::now_ms(),
-    )
-    .await
+    crate::remote_health_sampler::explain_lost_stream(provider, "sprites", env, id).await
 }
 
 /// How one exec stream ended.

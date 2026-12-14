@@ -360,9 +360,6 @@ fn apply_mode_status(
     };
 }
 
-/// Toggles the Asciinema cast recorder. When turned on, a new `.cast` file
-/// is created in `~/.local/state/thegn/recordings/` and every frame pushed
-/// to the terminal is appended to it.
 /// Yank `text` into register `name` (in memory) and, when `persist` is set
 /// (`[clipboard] persist_registers`, default off), persist the affected
 /// registers to the DB so they survive a restart. `name` defaults to `"`; the
@@ -433,25 +430,47 @@ fn spawn_paste_image(
     None
 }
 
+/// Toggles the Asciinema cast recorder. When turned on, a writer thread
+/// creates a new `.cast` file in `$XDG_STATE_HOME/thegn/recordings/` and
+/// appends every frame pushed to the terminal; the loop only queues frames.
 fn toggle_recorder(
     recorder: &mut Option<Recorder>,
     rows: usize,
     cols: usize,
     toasts: &mut crate::toast::Toasts,
+    refresh_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
 ) {
     if let Some(r) = recorder.take() {
-        let now = std::time::Instant::now();
-        let path = r.path().display().to_string();
-        match r.finish() {
-            Ok(_) => toasts.success(format!("Recording saved to {path}"), now),
-            Err(error) => toasts.info_ttl(
-                format!("Failed to finalize recording at {path}: {error}"),
-                now,
-                std::time::Duration::from_secs(5),
-            ),
-        }
+        // The writer flushes off the loop and reports the saved path.
+        r.finish();
+        toasts.info_ttl(
+            "Stopping recording...".to_string(),
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(2),
+        );
     } else {
-        match Recorder::new(cols, rows) {
+        let tx = refresh_tx.clone();
+        let wake = waker.clone();
+        let report = move |outcome: crate::recorder::Outcome| {
+            let (message, priority) = match outcome {
+                crate::recorder::Outcome::Saved(path) => (
+                    format!("Recording saved to {}", path.display()),
+                    thegn_core::notification::Priority::Info,
+                ),
+                crate::recorder::Outcome::Failed(error) => (
+                    format!("Recording failed: {error}"),
+                    thegn_core::notification::Priority::Alert,
+                ),
+            };
+            if let Err(error) = tx.send(RefreshKind::Toast { message, priority }) {
+                tracing::debug!(target: "thegn::lifecycle", %error, "recording result toast receiver is gone");
+            }
+            if let Err(error) = wake.wake() {
+                tracing::debug!(target: "thegn::lifecycle", %error, "recording result toast wake failed");
+            }
+        };
+        match Recorder::start(cols, rows, report) {
             Ok(r) => {
                 toasts.success(
                     "Recording started...".to_string(),
@@ -18679,17 +18698,19 @@ async fn event_loop<T: Terminal>(
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
                 let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
-                if let Some((path, error)) = recorder.as_mut().and_then(|rec| {
-                    rec.write_frame(recorded)
-                        .err()
-                        .map(|error| (rec.path().display().to_string(), error))
-                }) {
+                if let Some(error) = recorder
+                    .as_mut()
+                    .and_then(|rec| rec.write_frame(recorded).err())
+                {
+                    // Dropping the recorder lets the writer finalize and report.
                     recorder.take();
-                    toasts.info_ttl(
-                        format!("Recording at {path} stopped after write failure: {error}"),
-                        std::time::Instant::now(),
-                        std::time::Duration::from_secs(5),
-                    );
+                    if error == crate::recorder::FrameError::FellBehind {
+                        toasts.info_ttl(
+                            "Recording stopped: the disk could not keep up".to_string(),
+                            std::time::Instant::now(),
+                            std::time::Duration::from_secs(5),
+                        );
+                    }
                 }
                 if !writer.submit_frame(
                     bytes,
@@ -31876,7 +31897,14 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::ToggleRecorder => {
-                                toggle_recorder(&mut recorder, rows, cols, &mut toasts);
+                                toggle_recorder(
+                                    &mut recorder,
+                                    rows,
+                                    cols,
+                                    &mut toasts,
+                                    &refresh_tx,
+                                    &waker,
+                                );
                             }
                             Action::EnterReplay => {
                                 // Open time-travel replay for the focused pane, if

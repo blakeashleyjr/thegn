@@ -180,7 +180,12 @@ The native `toggle-recorder` action SHALL report when a whole-session
 asciicast recording starts and when it has been flushed and finalized. A
 recording write or finalization failure SHALL stop the recorder and be shown
 to the user in a transient status message. Each start SHALL create a fresh
-recording file.
+recording file. The recording directory, file and every frame write SHALL be
+handled on a writer thread; the host event loop only queues frames on a bounded
+queue without blocking, and a writer that falls a full queue behind SHALL stop
+the recording and say so. Recordings go under `$XDG_STATE_HOME/thegn/recordings`,
+where an empty or relative `XDG_STATE_HOME` is ignored in favour of
+`~/.local/state`.
 
 #### Scenario: Start and stop produce a playable recording
 
@@ -200,3 +205,15 @@ recording file.
 
 - **WHEN** writing or finalizing a cast fails
 - **THEN** the recorder stops and the UI reports the failure
+
+#### Scenario: A slow disk never stalls rendering
+
+- **WHEN** the recordings directory is on a slow or networked disk
+- **THEN** the event loop never creates, opens or writes the cast itself, and
+  a writer that cannot keep up stops the recording with a visible message
+
+#### Scenario: A relative state home is ignored
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative
+- **THEN** the recording is written under `~/.local/state/thegn/recordings`,
+  never under the current directory
