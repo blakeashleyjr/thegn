@@ -343,6 +343,43 @@ jobs:
           TARGET: ${{ matrix.target }}
           FLOOR: ${{ matrix.glibc_floor }}
         run: scripts/check-glibc-floor.sh "target/$TARGET/release/thegn" "$FLOOR"
+      - name: Build network-isolated first-run smoke image
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: docker build --file scripts/first-run-smoke.Containerfile --tag thegn-first-run-smoke scripts
+      - name: Run first-run smoke without network or tools
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >-
+          docker run --rm --network none --read-only
+          --tmpfs /run/thegn:rw,nosuid,nodev,size=64m
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn
+          --volume "$GITHUB_WORKSPACE:/src:ro"
+          --workdir /src
+          thegn-first-run-smoke
+          "target/$TARGET/release/thegn"
+      - name: Check first-run smoke harness regressions on Linux
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: >-
+          docker run --rm --network none --read-only
+          --tmpfs /run/thegn:rw,nosuid,nodev,size=64m
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn
+          --volume "$GITHUB_WORKSPACE:/src:ro"
+          --workdir /src --entrypoint bash
+          thegn-first-run-smoke test/first-run-smoke-test.sh
+      - name: Install GNU timeout for the native macOS smoke
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: brew install coreutils
+      - name: Run native macOS first-run smoke
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/first-run-smoke.sh "target/$TARGET/release/thegn"
+      - name: Check first-run smoke harness regressions on macOS
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: bash test/first-run-smoke-test.sh
       - name: Stage archive and verified checksum
         env:
           TAG: ${{ needs.admit.outputs.tag }}

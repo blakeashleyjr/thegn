@@ -32,3 +32,18 @@ CI workflow-dispatch gate builds this output and `.#default`.
 - **WHEN** a maintainer verifies release readiness before creating a tag
 - **THEN** the x86_64-linux-capable builder builds `packages.x86_64-linux.thegn-musl`
   and fails if the Nix bridge derivation does not link
+
+### Requirement: Release validation covers first-run startup
+
+Release validation SHALL launch the native release binary on Linux and macOS
+with an empty HOME, no Git identity, no network access, and an empty tool PATH.
+The smoke SHALL observe the welcome tour, complete the normal quit confirmation,
+and verify that application writes stay within the isolated XDG directories and
+that no process created by the run survives quit. This gate is tracked by
+THE-3011.
+
+#### Scenario: first-run startup escapes its fixture
+
+- **WHEN** the release binary cannot complete the welcome and normal quit flow,
+  writes outside its XDG directories, or leaves a run-owned process alive
+- **THEN** release validation fails
