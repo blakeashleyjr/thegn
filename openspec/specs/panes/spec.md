@@ -384,7 +384,9 @@ visible across phase changes. Reattached sessions and program (non-shell)
 panes MUST NOT show the shell-prompt card; pre-fork state MUST be keyed by
 group, tab and leaf so a card never appears on another tab. Sampled argv
 MUST be redacted (URL userinfo, query tokens, sensitive flag values) before
-it is drawn.
+it is drawn. Publishing a sample MUST require that the pane remains a target
+with the same pid that was sampled, so a retired pane or replaced process
+cannot receive stale progress.
 
 #### Scenario: An instant spawn never flashes the card
 
@@ -418,6 +420,13 @@ it is drawn.
 
 - **WHEN** no pane is between its spawn and its first output
 - **THEN** no sampler thread exists and no descendant sampling occurs
+
+#### Scenario: A retired pane does not regain a sampler slot
+
+- **WHEN** a pane is removed or its pid changes while its descendants are being
+  sampled
+- **THEN** the completed sample is discarded and cannot recreate the retired
+  slot or overwrite progress for the replacement process
 
 ### Requirement: Tabs reorder and panes move between tabs
 

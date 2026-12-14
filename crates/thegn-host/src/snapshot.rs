@@ -78,10 +78,22 @@ fn capture_pane_cwds(session: &mut Session, panes: &Panes) {
                 if let Some(p) = panes.table.get(&id)
                     && let Some(cwd) = p.cwd()
                 {
-                    tab.pane_cwds.insert(id, cwd.to_string_lossy().into_owned());
+                    store_cwd_hint(&mut tab.pane_cwds, id, &cwd);
                 }
             }
         }
+    }
+}
+
+fn store_cwd_hint(
+    pane_cwds: &mut std::collections::BTreeMap<u32, String>,
+    id: u32,
+    cwd: &std::path::Path,
+) {
+    if let Some(cwd) = cwd.to_str() {
+        pane_cwds.insert(id, cwd.to_owned());
+    } else {
+        pane_cwds.remove(&id);
     }
 }
 
@@ -197,5 +209,20 @@ mod tests {
             Some("session-live")
         );
         assert!(!capture_pane_session(&mut session, &panes, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_cwd_is_not_saved_as_a_lossy_hint() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff,
+        ]));
+        let mut pane_cwds = std::collections::BTreeMap::from([(7, "/old/path".to_owned())]);
+
+        store_cwd_hint(&mut pane_cwds, 7, &cwd);
+
+        assert!(!pane_cwds.contains_key(&7), "stale cwd hint is removed");
     }
 }

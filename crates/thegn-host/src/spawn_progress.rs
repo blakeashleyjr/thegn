@@ -458,18 +458,18 @@ impl SpawnSamplerHub {
         if targets.is_empty() {
             return;
         }
-        let mut sampled: HashMap<u32, Option<Vec<ProcSample>>> = HashMap::new();
+        let mut sampled = Vec::new();
         for (pane_id, pid) in targets {
             if let Some(pid) = pid {
-                sampled.insert(pane_id, descendants_under(pid));
+                sampled.push((pane_id, pid, descendants_under(pid)));
             }
         }
         let mut guard = self
             .targets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for (pane_id, payload) in sampled {
-            guard.entry(pane_id).or_default().latest = Some(payload);
+        for (pane_id, pid, payload) in sampled {
+            publish_sampled(&mut guard, pane_id, pid, payload);
         }
     }
 
@@ -483,6 +483,19 @@ impl SpawnSamplerHub {
             .iter_mut()
             .filter_map(|(&pane_id, slot)| slot.latest.take().map(|latest| (pane_id, latest)))
             .collect()
+    }
+}
+
+fn publish_sampled(
+    targets: &mut HashMap<u32, TargetSlot>,
+    pane_id: u32,
+    sampled_pid: u32,
+    payload: Option<Vec<ProcSample>>,
+) {
+    if let Some(slot) = targets.get_mut(&pane_id)
+        && slot.pid == Some(sampled_pid)
+    {
+        slot.latest = Some(payload);
     }
 }
 

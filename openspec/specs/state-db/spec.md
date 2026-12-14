@@ -108,6 +108,12 @@ The database SHALL function as a cache and resurrection layer, and git MUST rema
 - **THEN** it restores the prior workspace/worktree/tab/pane context (including
   pane working directories) from the DB, reconciled against git's actual state
 
+#### Scenario: A non-UTF-8 pane cwd is omitted from the snapshot
+
+- **WHEN** a live pane's working directory cannot be represented as UTF-8
+- **THEN** its cwd hint is removed from the snapshot instead of saving a lossy
+  path that cannot be opened on resurrection
+
 ### Requirement: Unchanged glyph cache rows do not write
 
 The warm-start glyph cache SHALL skip an upsert when a worktree's serialized
