@@ -1146,6 +1146,17 @@ enum CreateReply {
     BadRequest,
     /// Close the connection without answering (an ambiguous outcome).
     Drop,
+    DropThenBadRequestAbsent,
+    DropThenBadRequestPartialInventory,
+    DropThenBadRequestInventoryUnknown,
+    DropThenConflictListed,
+    DropThenBadRequestListed,
+    DropThenConflictAbsent,
+    DropThenUnauthorizedAbsent,
+    DropThenUnauthorizedInventoryUnknown,
+    DropThenMismatchedEchoListed,
+    ForeignConflict,
+    DropBodyThenCreated,
 }
 
 /// What the scripted create mock saw: POSTs, and the ledger state of the
@@ -1154,6 +1165,9 @@ enum CreateReply {
 struct CreateSeen {
     posts: usize,
     states_at_post: Vec<Option<String>>,
+    methods: Vec<String>,
+    paths: Vec<String>,
+    inventory_responses: Vec<String>,
 }
 
 /// A create mock that, on each `POST /sprites`, reads `ledger/<name>.json`
@@ -1168,10 +1182,15 @@ fn start_ledger_create_mock(
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(CreateSeen::default()));
     let shared = seen.clone();
+    let sprite_exists = Arc::new(Mutex::new(matches!(reply, CreateReply::ForeignConflict)));
+    let exists_for_server = sprite_exists.clone();
+    let marker_bytes = thegn_svc::sprites::marker::encode(&scope(), name, thegn_core::util::now());
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
             let ledger = ledger.clone();
+            let sprite_exists = exists_for_server.clone();
+            let marker_bytes = marker_bytes.clone();
             thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 let mut reader = stream;
@@ -1180,6 +1199,12 @@ fn start_ledger_create_mock(
                     return;
                 }
                 let method = line.split_whitespace().next().unwrap_or("").to_string();
+                let request_path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                {
+                    let mut seen = shared.lock().unwrap();
+                    seen.methods.push(method.clone());
+                    seen.paths.push(request_path.clone());
+                }
                 let mut content_length = 0usize;
                 loop {
                     let mut h = String::new();
@@ -1208,6 +1233,7 @@ fn start_ledger_create_mock(
                         seen.posts += 1;
                         seen.states_at_post.push(state);
                     }
+                    let attempt = shared.lock().unwrap().posts;
                     match reply {
                         CreateReply::Created => (
                             "200 OK",
@@ -1217,21 +1243,137 @@ fn start_ledger_create_mock(
                             ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
                         }
                         CreateReply::Drop => return, // close without a response
+                        CreateReply::DropThenBadRequestAbsent
+                        | CreateReply::DropThenBadRequestPartialInventory
+                        | CreateReply::DropThenBadRequestInventoryUnknown
+                            if attempt == 1 =>
+                        {
+                            if matches!(reply, CreateReply::DropThenBadRequestPartialInventory) {
+                                *sprite_exists.lock().unwrap() = true;
+                            }
+                            return;
+                        }
+                        CreateReply::DropThenBadRequestAbsent
+                        | CreateReply::DropThenBadRequestPartialInventory
+                        | CreateReply::DropThenBadRequestInventoryUnknown => {
+                            ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
+                        }
+                        CreateReply::DropThenConflictListed if attempt == 1 => {
+                            *sprite_exists.lock().unwrap() = true;
+                            return;
+                        }
+                        CreateReply::DropThenConflictListed => {
+                            ("409 Conflict", br#"{}"#.to_vec())
+                        }
+                        CreateReply::DropThenBadRequestListed if attempt == 1 => {
+                            *sprite_exists.lock().unwrap() = true;
+                            return;
+                        }
+                        CreateReply::DropThenBadRequestListed => {
+                            ("400 Bad Request", br#"{"error":"bad name"}"#.to_vec())
+                        }
+                        CreateReply::DropThenConflictAbsent if attempt == 1 => return,
+                        CreateReply::DropThenConflictAbsent => ("409 Conflict", br#"{}"#.to_vec()),
+                        CreateReply::DropThenUnauthorizedAbsent if attempt == 1 => return,
+                        CreateReply::DropThenUnauthorizedAbsent => {
+                            ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
+                        }
+                        CreateReply::DropThenUnauthorizedInventoryUnknown if attempt == 1 => return,
+                        CreateReply::DropThenUnauthorizedInventoryUnknown => {
+                            ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
+                        }
+                        CreateReply::DropThenMismatchedEchoListed if attempt == 1 => {
+                            *sprite_exists.lock().unwrap() = true;
+                            return;
+                        }
+                        CreateReply::DropThenMismatchedEchoListed => (
+                            "200 OK",
+                            br#"{"name":"sx-other"}"#.to_vec(),
+                        ),
+                        CreateReply::ForeignConflict => ("409 Conflict", br#"{}"#.to_vec()),
+                        CreateReply::DropBodyThenCreated => (
+                            "200 OK",
+                            format!(r#"{{"id":"x","name":"{name}","status":"cold"}}"#)
+                                .into_bytes(),
+                        ),
+                    }
+                } else if method == "GET" && path_has_sprites_inventory(&request_path) {
+                    match reply {
+                        CreateReply::DropThenBadRequestAbsent => ("200 OK", b"[]".to_vec()),
+                        CreateReply::DropThenBadRequestPartialInventory => (
+                            "200 OK",
+                            format!(r#"[{{"name":"{name}"}},{{"name":"{name}"}}]"#)
+                                .into_bytes(),
+                        ),
+                        CreateReply::DropThenBadRequestInventoryUnknown => {
+                            ("503 Service Unavailable", b"{}".to_vec())
+                        }
+                        CreateReply::DropThenConflictListed => (
+                            "200 OK",
+                            format!(r#"[{{"name":"{name}"}}]"#).into_bytes(),
+                        ),
+                        CreateReply::DropThenBadRequestListed
+                        | CreateReply::DropThenMismatchedEchoListed => (
+                            "200 OK",
+                            format!(r#"[{{"name":"{name}"}}]"#).into_bytes(),
+                        ),
+                        CreateReply::DropThenConflictAbsent
+                        | CreateReply::DropThenUnauthorizedAbsent => ("200 OK", b"[]".to_vec()),
+                        CreateReply::DropThenUnauthorizedInventoryUnknown => {
+                            ("503 Service Unavailable", b"{}".to_vec())
+                        }
+                        _ => ("404 Not Found", b"no route".to_vec()),
+                    }
+                } else if method == "GET" && request_path.contains("/fs/read") {
+                    if matches!(reply, CreateReply::DropThenBadRequestListed | CreateReply::DropThenMismatchedEchoListed) {
+                        ("200 OK", marker_bytes)
+                    } else {
+                        ("404 Not Found", b"{}".to_vec())
+                    }
+                } else if method == "GET" && request_path == format!("/v1/sprites/{name}") {
+                    if *sprite_exists.lock().unwrap() {
+                        ("200 OK", format!(r#"{{"name":"{name}"}}"#).into_bytes())
+                    } else {
+                        ("404 Not Found", b"{}".to_vec())
                     }
                 } else {
                     ("404 Not Found", b"no route".to_vec())
                 };
+                let truncated_body = method == "POST"
+                    && matches!(reply, CreateReply::DropBodyThenCreated)
+                    && shared.lock().unwrap().posts == 1;
+                let content_length = if truncated_body {
+                    resp.len() + 8
+                } else {
+                    resp.len()
+                };
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    resp.len()
+                    content_length
                 );
+                if method == "GET" && path_has_sprites_inventory(&request_path) {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .inventory_responses
+                        .push(String::from_utf8_lossy(&resp).into_owned());
+                }
                 let _ = writer.write_all(head.as_bytes()); // best-effort: client may have disconnected
+                if truncated_body {
+                    let _ = writer.write_all(&resp[..resp.len().min(8)]);
+                    let _ = writer.flush();
+                    return;
+                }
                 let _ = writer.write_all(&resp); // best-effort: client may have disconnected
                 let _ = writer.flush(); // best-effort: client may have disconnected
             });
         }
     });
     (format!("http://127.0.0.1:{port}/v1"), seen)
+}
+
+fn path_has_sprites_inventory(request_path: &str) -> bool {
+    request_path == "/v1/sprites"
 }
 
 fn ledger_state(ledger: &tempfile::TempDir, name: &str) -> Option<String> {
@@ -1304,6 +1446,194 @@ fn create_with_a_dropped_connection_keeps_the_creating_record() {
         Some("creating"),
         "an ambiguous create keeps its intent for the reaper"
     );
+}
+
+#[test]
+fn create_retries_interrupted_success_body_within_the_post_budget() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) = start_ledger_create_mock(
+        ledger.path().to_path_buf(),
+        "sx-new",
+        CreateReply::DropBodyThenCreated,
+    );
+    let p = SpritesProvider::new(&base, "tok", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    assert_eq!(rt().block_on(p.create()).unwrap().id, "sx-new");
+    assert_eq!(seen.lock().unwrap().posts, 2);
+    assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), Some("ready"));
+}
+
+#[test]
+fn create_builder_failure_is_not_retried_or_retained() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) =
+        start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", CreateReply::Created);
+    let p = SpritesProvider::new(&base, "bad\ntoken", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    rt().block_on(p.create()).unwrap_err();
+    assert_eq!(seen.lock().unwrap().posts, 0);
+    assert_eq!(ledger_state(&ledger, "sx-new"), None);
+}
+
+#[test]
+fn sprites_create_connection_reset_rolls_back() {
+    for (reply, expected_posts, expected_gets, expected_record) in [
+        (CreateReply::DropThenBadRequestAbsent, 2, 1, None),
+        (CreateReply::BadRequest, 1, 0, None),
+        (
+            CreateReply::DropThenBadRequestInventoryUnknown,
+            2,
+            3,
+            Some("creating"),
+        ),
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, seen) =
+            start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", reply);
+        let p = SpritesProvider::new(&base, "tok", "sx-new")
+            .with_scope(scope())
+            .with_ledger_dir(ledger.path().to_path_buf());
+        rt().block_on(p.create()).unwrap_err();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.posts, expected_posts);
+        assert_eq!(
+            seen.methods.iter().filter(|method| *method == "GET").count(),
+            expected_gets
+        );
+        if matches!(reply, CreateReply::DropThenBadRequestAbsent) {
+            assert_eq!(
+                seen.inventory_responses,
+                vec!["[]".to_string()],
+                "complete empty inventory proves the reset attempt absent"
+            );
+        }
+        drop(seen);
+        assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), expected_record);
+    }
+}
+
+#[test]
+fn sprites_partial_create_marked_for_reap() {
+    for reply in [
+        CreateReply::DropThenBadRequestPartialInventory,
+        CreateReply::DropThenBadRequestInventoryUnknown,
+        CreateReply::DropThenConflictListed,
+        CreateReply::DropThenBadRequestListed,
+        CreateReply::DropThenConflictAbsent,
+        CreateReply::DropThenUnauthorizedAbsent,
+        CreateReply::DropThenUnauthorizedInventoryUnknown,
+        CreateReply::DropThenMismatchedEchoListed,
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, seen) =
+            start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", reply);
+        let p = SpritesProvider::new(&base, "tok", "sx-new")
+            .with_scope(scope())
+            .with_ledger_dir(ledger.path().to_path_buf());
+        let error = rt().block_on(p.create()).unwrap_err();
+        assert!(error.to_string().contains("sx-new"), "{error:#}");
+        if matches!(reply, CreateReply::DropThenUnauthorizedAbsent) {
+            assert!(error.to_string().contains("401"), "typed auth refusal: {error:#}");
+            assert_eq!(seen.lock().unwrap().posts, 2);
+            assert_eq!(
+                seen.lock().unwrap().inventory_responses,
+                vec!["[]".to_string()]
+            );
+            assert!(ledger_state(&ledger, "sx-new").is_none());
+            continue;
+        }
+        assert_eq!(seen.lock().unwrap().posts, 2);
+        assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), Some("creating"));
+        if matches!(reply, CreateReply::DropThenUnauthorizedInventoryUnknown) {
+            assert!(error.to_string().contains("401"), "typed auth refusal: {error:#}");
+            assert!(error.to_string().contains("fleet list"), "{error:#}");
+            assert_eq!(seen.lock().unwrap().inventory_responses.len(), 3);
+            continue;
+        }
+        if matches!(reply, CreateReply::DropThenConflictAbsent) {
+            assert!(error.to_string().contains("fleet list"), "{error:#}");
+            assert_eq!(
+                seen.lock().unwrap().inventory_responses,
+                vec!["[]".to_string()],
+                "conflicting evidence keeps the intent despite empty complete inventory"
+            );
+        }
+        assert!(seen
+            .lock()
+            .unwrap()
+            .methods
+            .iter()
+            .all(|method| method == "POST" || method == "GET"));
+        // An unresolved intent cannot authorize a retry or be overwritten.
+        rt().block_on(p.create()).unwrap_err();
+        assert_eq!(seen.lock().unwrap().posts, 2);
+        if matches!(
+            reply,
+            CreateReply::DropThenBadRequestListed | CreateReply::DropThenMismatchedEchoListed
+        ) {
+            let provider = Provider::Sprites(p);
+            rt().block_on(provider.ensure_exists("sx-new")).unwrap_err();
+            rt().block_on(provider.destroy("sx-new")).unwrap_err();
+            let seen = seen.lock().unwrap();
+            assert!(seen.paths.iter().any(|path| path.contains("/fs/read")));
+            assert!(
+                seen.paths.iter().all(|path| !path.contains("/fs/write")),
+                "no marker write: {:?}",
+                seen.paths
+            );
+            assert!(
+                seen.methods.iter().all(|method| method != "DELETE"),
+                "no DELETE: {:?}",
+                seen.methods
+            );
+            assert!(
+                seen.paths.iter().any(|path| path == "/v1/sprites/sx-new"),
+                "destroy performs the read-only existence probe"
+            );
+            assert_eq!(ledger_state(&ledger, "sx-new").as_deref(), Some("creating"));
+        }
+    }
+}
+
+#[test]
+fn create_refusal_preserves_an_existing_ready_record() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) =
+        start_ledger_create_mock(ledger.path().to_path_buf(), "sx-new", CreateReply::BadRequest);
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "sx-new", 0)
+        .unwrap()
+        .preserve();
+    thegn_svc::sprites::ledger::commit_at(ledger.path(), &scope(), "sx-new").unwrap();
+    let p = SpritesProvider::new(&base, "tok", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    let before = ledger_state(&ledger, "sx-new");
+    rt().block_on(p.create()).unwrap_err();
+    assert_eq!(seen.lock().unwrap().posts, 1);
+    assert_eq!(ledger_state(&ledger, "sx-new"), before);
+}
+
+#[test]
+fn create_foreign_name_conflict_does_not_mutate_or_adopt() {
+    let ledger = tempfile::tempdir().unwrap();
+    let (base, seen) = start_ledger_create_mock(
+        ledger.path().to_path_buf(),
+        "sx-new",
+        CreateReply::ForeignConflict,
+    );
+    let p = SpritesProvider::new(&base, "tok", "sx-new")
+        .with_scope(scope())
+        .with_ledger_dir(ledger.path().to_path_buf());
+    let error = rt().block_on(p.create()).unwrap_err();
+    assert!(error.to_string().contains("not recorded"), "{error:#}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.posts, 1);
+    assert_eq!(seen.methods, vec!["POST".to_string()]);
+    assert!(!seen.methods.iter().any(|method| method == "DELETE"));
+    assert!(!seen.paths.iter().any(|path| path.contains("/fs/write")));
+    assert_eq!(ledger_state(&ledger, "sx-new"), None);
 }
 
 #[test]
