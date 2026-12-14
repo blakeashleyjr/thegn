@@ -377,6 +377,8 @@ mod wire;
 mod wizard;
 mod worker_failure;
 mod worker_reaper;
+#[allow(dead_code)] // Consumed by the cloud-worker sidebar/fleet/inbox wiring follow-up (THE-2880).
+mod worker_ui;
 mod workspace_create;
 mod workspace_identity;
 mod workspace_picker;

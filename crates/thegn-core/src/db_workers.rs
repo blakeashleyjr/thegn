@@ -234,6 +234,14 @@ impl Db {
         Ok(())
     }
 
+    pub fn cloud_worker_clear_note(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE cloud_workers SET note=NULL, updated_ms=?2 WHERE id=?1",
+            params![id, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Apply an observed state. Same-state is a no-op success; an illegal
     /// transition is refused (`Ok(false)`) and nothing changes. The roster row
     /// follows in the same transaction.

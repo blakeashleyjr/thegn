@@ -197,11 +197,15 @@
           "project": "Thegn hosted execution — pools and recovery"
         },
         {
+          "issue": "THE-2880",
+          "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
           "issue": "THE-2881",
           "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free worker contract, routing and placement with THE-2876 security boundaries; THE-2877 adds the runtime ledger, event log, roster, production driver and startup reattach; THE-2881 adds observability, doctor, reaping, and the shared status report. Acceptance gaps remain open."
+      "summary": "Substrate-free worker contract, routing and placement with THE-2876 security boundaries; THE-2877 adds the runtime ledger, event log, roster, production driver and startup reattach; THE-2880 adds bounded/redacted UI building blocks, exact approval commands and provider budget raises; THE-2881 adds observability, doctor, reaping, and the shared status report. Live sidebar/fleet/inbox/keymap wiring and other acceptance gaps remain open."
     },
     {
       "change": "add-command-authority",

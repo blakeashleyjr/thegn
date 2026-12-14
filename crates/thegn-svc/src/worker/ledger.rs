@@ -111,6 +111,11 @@ impl WorkerLedger {
             .await
     }
 
+    pub async fn clear_note(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.with(move |db| db.cloud_worker_clear_note(&id)).await
+    }
+
     pub async fn apply_state(
         &self,
         id: &str,

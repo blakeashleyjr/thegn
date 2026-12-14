@@ -119,6 +119,7 @@ impl CpuFreqProbe {
         {
             // Without an online list (non-hotplug kernels, fixtures) the file
             // set stays as discovered.
+            // best-effort: kernels without an online list keep the discovered set.
             let online = match std::fs::File::open(root.join("online")) {
                 Ok(file) => Some(file),
                 Err(_) => None,

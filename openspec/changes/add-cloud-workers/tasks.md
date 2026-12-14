@@ -46,3 +46,12 @@
   `[workers] idle_archive_after_secs`; and shared `WorkerStatusReport` output.
   The CLI status command is wired; `workers.status` and the remaining reviewed
   archive, timeout, inventory, and doctor acceptance gaps remain open.
+
+- [ ] 11. THE-2880: worker UI. The host contains pure row/pane/approval/notice
+  models, a bounded event relay, provider-text redaction/display escaping,
+  runtime approval validation, and a provider-neutral budget-raise operation
+  with fake-provider coverage. The 80x24/120x40 tests still inject ledger rows
+  and events directly; they have not been run in this no-build lane. Open:
+  live sidebar/fleet/inbox/keymap/notification wiring, persisted production
+  model/budget/provider-URL/retry data, and end-to-end snapshots driven through
+  the attached host surface and fake provider.

@@ -15,7 +15,9 @@ use super::ProviderEvent;
 pub enum EventKind {
     State(WorkerState),
     Output(String),
-    ApprovalRequested { request_id: String, summary: String },
+    /// Exact command requiring operator approval; providers must not replace
+    /// it with a prose summary.
+    ApprovalRequested { request_id: String, command: String },
     ApprovalResolved { request_id: String },
     Artifact(ResultArtifact),
     Cost(f64),
@@ -27,12 +29,12 @@ pub fn encode(event: &ProviderEvent) -> NewWorkerEvent {
         EventKind::Output(text) => ("output", text.clone(), None, None),
         EventKind::ApprovalRequested {
             request_id,
-            summary,
+            command,
         } => (
             "approval_requested",
             String::new(),
             Some(request_id.clone()),
-            Some(summary.clone()),
+            Some(command.clone()),
         ),
         EventKind::ApprovalResolved { request_id } => (
             "approval_resolved",
