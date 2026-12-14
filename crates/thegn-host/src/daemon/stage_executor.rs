@@ -1283,27 +1283,48 @@ mod tests {
 
     #[test]
     fn validation_environment_drops_a_sensitive_parent_token() {
-        let mut command = std::process::Command::new("true");
-        command
-            .env("FOO_API_TOKEN", "sentinel")
-            .env("PATH", "/bin")
-            .env("GIT_DIR", "/tmp/other-repo");
-        scrub_validation_env(&mut command, &[]);
-        let envs: Vec<(String, Option<String>)> = command
-            .get_envs()
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.map(|value| value.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "daemon::stage_executor::tests::validation_environment_child_probe",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("THE3649_ENV_PROBE", "run")
+                .env("FOO_API_TOKEN", "sentinel")
+                .env("PATH", "/bin:/usr/bin")
+                .output()
+                .expect("start isolated validation probe");
         assert!(
-            envs.iter().all(|(key, _)| key != "FOO_API_TOKEN"),
-            "sensitive parent token reached validation: {envs:?}"
+            output.status.success(),
+            "isolated validation probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
-        assert!(envs.iter().all(|(key, _)| key != "GIT_DIR"));
-        assert!(envs.iter().any(|(key, value)| key == "PATH" && value.as_deref() == Some("/bin")));
+    }
+
+    #[test]
+    fn validation_environment_child_probe() {
+        if std::env::var_os("THE3649_ENV_PROBE").is_none() {
+            return;
+        }
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'FOO_API_TOKEN=%s\\nPATH=%s\\n' \"${FOO_API_TOKEN-unset}\" \"$PATH\"",
+        ]);
+        scrub_validation_env(&mut command, &[]);
+        let run =
+            crate::platform::bounded_validation::run(&mut command, 10, &AtomicBool::new(false));
+        assert!(
+            matches!(
+                run.end,
+                crate::platform::bounded_validation::ValidationEnd::Exited(Some(0))
+            ),
+            "validation launch failed: {}",
+            run.text
+        );
+        assert_eq!(run.text, "FOO_API_TOKEN=unset\nPATH=/bin:/usr/bin\n");
     }
 
     #[test]

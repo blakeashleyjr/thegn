@@ -424,7 +424,13 @@ fn build_capped_command(argv: &[String], worktree: &Path, limits: &LimitsConfig)
 /// the control transport (`GitLoc::sh_command`, which `cd`s into the worktree) —
 /// the host cap wrapper and host cargo-target don't apply across the transport,
 /// and the env enforces its own limits; stdio + process group are applied here.
-fn task_command(loc: &GitLoc, inner: &[String], worktree: &Path, limits: &LimitsConfig) -> Command {
+fn task_command(
+    loc: &GitLoc,
+    inner: &[String],
+    worktree: &Path,
+    limits: &LimitsConfig,
+    scrubbed_validation: bool,
+) -> Command {
     if loc.is_remote() {
         let mut cmd = loc.sh_command(&thegn_core::util::sh_join(inner));
         cmd.stdin(Stdio::null())
@@ -432,11 +438,52 @@ fn task_command(loc: &GitLoc, inner: &[String], worktree: &Path, limits: &Limits
             .stderr(Stdio::piped());
         return cmd;
     }
-    build_capped_command(
-        &wrap_capped(inner, limits, detect_cap_backend()),
-        worktree,
-        limits,
-    )
+    let mut argv = wrap_capped(inner, limits, detect_cap_backend());
+    if scrubbed_validation {
+        argv = wrap_scope_bus_for_task(
+            argv,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        );
+    }
+    build_capped_command(&argv, worktree, limits)
+}
+
+/// Keep the session bus available to `systemd-run` while removing it from the
+/// service environment, which contains the worker-written validation payload.
+fn wrap_scope_bus_for_task(
+    argv: Vec<String>,
+    runtime_dir: Option<&str>,
+    bus_address: Option<&str>,
+) -> Vec<String> {
+    if argv.first().map(String::as_str) != Some("systemd-run") {
+        return argv;
+    }
+    let Some(separator) = argv.iter().position(|word| word == "--") else {
+        return argv;
+    };
+    if runtime_dir.is_none() && bus_address.is_none() {
+        return argv;
+    }
+
+    let mut wrapped = vec!["env".to_string()];
+    if let Some(runtime_dir) = runtime_dir {
+        wrapped.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+    }
+    if let Some(bus_address) = bus_address {
+        wrapped.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+    }
+    wrapped.extend(argv[..separator].iter().cloned());
+    wrapped.push("--expand-environment=no".into());
+    if runtime_dir.is_some() {
+        wrapped.push("--unsetenv=XDG_RUNTIME_DIR".into());
+    }
+    if bus_address.is_some() {
+        wrapped.push("--unsetenv=DBUS_SESSION_BUS_ADDRESS".into());
+    }
+    wrapped.push("--".into());
+    wrapped.extend(argv[separator + 1..].iter().cloned());
+    wrapped
 }
 
 /// Stand-in for "no timeout": `thegn_proc` needs a finite deadline, and a week
@@ -549,12 +596,11 @@ fn run_capped_argv(
     let live = run.live.is_some();
     let with_tail = live || keep_end;
 
-    let mut cmd = task_command(loc, inner, worktree, limits);
-    // Executor-driven validation runs worker-written code unattended: it
-    // gets the same credential scrub as the executor's drain (agent and
-    // keyring sockets, forge/tracker tokens, model keys). Local runs only: a
-    // remote run's environment is the remote side's, and its transport (ssh)
-    // needs the agent socket.
+    let scrubbed_validation = scrubs_credentials(&run.label.1) && !loc.is_remote();
+    let mut cmd = task_command(loc, inner, worktree, limits, scrubbed_validation);
+    // Executor-driven validation runs worker-written code unattended, so local
+    // runs get the sealed allowlist. Remote runs keep their transport env
+    // because ssh may need its agent socket.
     scrub_credentials(&mut cmd, &run.label.1, loc.is_remote());
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = registry().lock() {
@@ -1850,22 +1896,71 @@ mod tests {
         let mut validation = Command::new("true");
         validation.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut validation, "validate:test", false);
-        assert!(validation
-            .get_envs()
-            .all(|(key, _)| key != std::ffi::OsStr::new("FOO_API_TOKEN")));
+        assert!(
+            validation
+                .get_envs()
+                .all(|(key, _)| { key != std::ffi::OsStr::new("FOO_API_TOKEN") })
+        );
         let mut user_job = Command::new("true");
         user_job.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut user_job, "test", false);
-        assert!(user_job
-            .get_envs()
-            .any(|(key, value)| key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()));
+        assert!(user_job.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()
+        }));
         let mut remote = Command::new("true");
         remote.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut remote, "validate:test", true);
-        assert!(remote
-            .get_envs()
-            .any(|(key, value)| key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()),
-            "remote transport keeps its env");
+        assert!(
+            remote.get_envs().any(|(key, value)| {
+                key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()
+            }),
+            "remote transport keeps its env"
+        );
+    }
+
+    #[test]
+    fn capped_validation_scope_keeps_bus_for_client_and_unsets_payload() {
+        let inner = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf payload".to_string(),
+        ];
+        let limits = LimitsConfig {
+            test_cpu_quota: "150%".into(),
+            test_mem_max: "4G".into(),
+            ..uncapped()
+        };
+        let argv = wrap_capped(&inner, &limits, CapBackend::Systemd);
+        let argv = wrap_scope_bus_for_task(
+            argv,
+            Some("/runtime/test"),
+            Some("unix:path=/runtime/test/bus"),
+        );
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        scrub_credentials(&mut command, "validate:test", false);
+
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(command.get_program(), "env");
+        assert_eq!(
+            &args[..3],
+            [
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run"
+            ]
+        );
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(args[..separator].contains(&"--unsetenv=XDG_RUNTIME_DIR".into()));
+        assert!(args[..separator].contains(&"--unsetenv=DBUS_SESSION_BUS_ADDRESS".into()));
+        assert_eq!(&args[separator + 1..], &inner);
+        assert!(command.get_envs().all(|(key, _)| {
+            key != std::ffi::OsStr::new("XDG_RUNTIME_DIR")
+                && key != std::ffi::OsStr::new("DBUS_SESSION_BUS_ADDRESS")
+        }));
     }
 
     #[test]
@@ -1916,7 +2011,13 @@ mod tests {
             vec!["sprite".into(), "exec".into(), "--".into()],
             "/workspace",
         );
-        let cmd = task_command(&prov, &inner, std::path::Path::new("/ignored"), &uncapped());
+        let cmd = task_command(
+            &prov,
+            &inner,
+            std::path::Path::new("/ignored"),
+            &uncapped(),
+            false,
+        );
         assert_eq!(cmd.get_program().to_string_lossy(), "sprite");
         let joined: String = cmd
             .get_args()
@@ -1936,7 +2037,7 @@ mod tests {
         // the program is the inner argv[0], not a transport).
         let wt = temp_dir("task-cmd-local");
         let local = GitLoc::Local(wt.clone());
-        let cmd = task_command(&local, &inner, &wt, &uncapped());
+        let cmd = task_command(&local, &inner, &wt, &uncapped(), false);
         assert_eq!(cmd.get_program().to_string_lossy(), "sh");
         let _ = std::fs::remove_dir_all(&wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
