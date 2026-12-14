@@ -10,7 +10,7 @@ const OCI_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 const OCI_PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 const OCI_INSPECT_BATCH_SIZE: usize = 16;
 const OCI_INSPECT_FORMAT: &str =
-    r#"{{range .Mounts}}{{printf "mount:%s\n" .Source}}{{end}}{{printf "end\n"}}"#;
+    r#"{{range .Mounts}}{{printf "mounthex:%x\n" .Source}}{{end}}{{printf "end\n"}}"#;
 
 /// Settled admission for the only automatic teardown currently supported:
 /// local worktrees with no observed resource attachment and no queried OCI
@@ -187,9 +187,20 @@ fn find_runtime(paths: &[PathBuf], binary: &str) -> Result<Option<PathBuf>, Stri
 }
 
 fn query_oci_runtime(binary: &Path, name: &str, target: &Path) -> Result<(), String> {
+    query_oci_runtime_with_budget(binary, name, target, OCI_PROBE_TIMEOUT)
+}
+
+fn query_oci_runtime_with_budget(
+    binary: &Path,
+    name: &str,
+    target: &Path,
+    budget: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + budget;
     let mut ps = std::process::Command::new(binary);
     ps.args(["ps", "-a", "-q"]);
-    let output = run_oci_command(ps, name, "ps")?;
+    let output = run_oci_command(ps, name, "ps", deadline)
+        .map_err(|error| oci_probe_refusal(name, "ps", error))?;
     if !output.status.success() {
         return Err(oci_command_refusal(name, "ps", &output));
     }
@@ -201,24 +212,49 @@ fn query_oci_runtime(binary: &Path, name: &str, target: &Path) -> Result<(), Str
     }
 
     for batch in ids.chunks(OCI_INSPECT_BATCH_SIZE) {
-        let mut inspect = std::process::Command::new(binary);
-        inspect
-            .arg("inspect")
-            .args(["--format", OCI_INSPECT_FORMAT])
-            .args(batch);
-        let output = run_oci_command(inspect, name, "inspect")?;
-        if !output.status.success() {
-            return Err(oci_command_refusal(name, "inspect", &output));
-        }
-        let sources = parse_mount_sources(&output.stdout, batch.len()).map_err(|reason| {
-            format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
-        })?;
-        for source in sources {
-            if mount_source_may_own(&source, target) {
+        inspect_batch(binary, name, target, batch, deadline)?;
+    }
+    Ok(())
+}
+
+fn inspect_batch(
+    binary: &Path,
+    name: &str,
+    target: &Path,
+    batch: &[String],
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let mut inspect = std::process::Command::new(binary);
+    inspect
+        .arg("inspect")
+        .args(["--format", OCI_INSPECT_FORMAT])
+        .args(batch);
+    let output = match run_oci_command(inspect, name, "inspect", deadline) {
+        Ok(output) => output,
+        Err(error) if error.kind() == crate::bounded_git_probe::ProbeErrorKind::OutputLimit => {
+            if batch.len() == 1 {
                 return Err(format!(
-                    "OCI runtime '{name}' reports a mount source that may own the worktree"
+                    "OCI runtime '{name}' could not be queried: single-container inspect exceeds the capture limit"
                 ));
             }
+            let middle = batch.len() / 2;
+            inspect_batch(binary, name, target, &batch[..middle], deadline)?;
+            inspect_batch(binary, name, target, &batch[middle..], deadline)?;
+            return Ok(());
+        }
+        Err(error) => return Err(oci_probe_refusal(name, "inspect", error)),
+    };
+    if !output.status.success() {
+        return Err(oci_command_refusal(name, "inspect", &output));
+    }
+    let sources = parse_mount_sources(&output.stdout, batch.len()).map_err(|reason| {
+        format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
+    })?;
+    for source in sources {
+        if mount_source_may_own(&source, target) {
+            return Err(format!(
+                "OCI runtime '{name}' reports a mount source that may own the worktree"
+            ));
         }
     }
     Ok(())
@@ -247,19 +283,34 @@ fn run_oci_command(
     command: std::process::Command,
     name: &str,
     operation: &str,
-) -> Result<std::process::Output, String> {
-    crate::bounded_git_probe::capture_capability(command, OCI_PROBE_TIMEOUT, OCI_PROBE_OUTPUT_LIMIT)
-        .map_err(|error| {
-            let detail = error.to_string();
-            if error.kind() == crate::bounded_git_probe::ProbeErrorKind::Timeout {
-                format!(
-                    "OCI runtime '{name}' could not be queried: {operation} timed out after {} seconds",
-                    OCI_PROBE_TIMEOUT.as_secs()
-                )
-            } else {
-                format!("OCI runtime '{name}' could not be queried: {operation} failed: {detail}")
-            }
-        })
+    deadline: std::time::Instant,
+) -> Result<std::process::Output, crate::bounded_git_probe::ProbeError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(crate::bounded_git_probe::timeout_error(format!(
+            "OCI runtime '{name}' scan budget expired during {operation}"
+        )));
+    }
+    crate::bounded_git_probe::capture_capability(
+        command,
+        remaining.min(OCI_PROBE_TIMEOUT),
+        OCI_PROBE_OUTPUT_LIMIT,
+    )
+}
+
+fn oci_probe_refusal(
+    name: &str,
+    operation: &str,
+    error: crate::bounded_git_probe::ProbeError,
+) -> String {
+    let detail = error.to_string();
+    if error.kind() == crate::bounded_git_probe::ProbeErrorKind::Timeout {
+        format!(
+            "OCI runtime '{name}' could not be queried: scan budget expired during {operation}: {detail}"
+        )
+    } else {
+        format!("OCI runtime '{name}' could not be queried: {operation} failed: {detail}")
+    }
 }
 
 fn oci_command_refusal(name: &str, operation: &str, output: &std::process::Output) -> String {
@@ -341,7 +392,6 @@ fn parse_mount_sources(
     let mut after_end = false;
     // The element after the final `\n` is always empty and is not a record.
     for record in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
-        let record = record.strip_suffix(b"\r").unwrap_or(record);
         if record.is_empty() {
             if !after_end {
                 return Err("output contained a blank record");
@@ -354,15 +404,24 @@ fn parse_mount_sources(
             continue;
         }
         after_end = false;
-        let Some(source) = record.strip_prefix(b"mount:") else {
+        let Some(encoded_source) = record.strip_prefix(b"mounthex:") else {
             return Err("missing mount record prefix");
         };
-        if source.is_empty() {
+        if encoded_source.is_empty() {
             // An anonymous volume has no host path, so it cannot hold the
             // worktree. Recorded explicitly rather than silently skipped.
             continue;
         }
-        let source = std::str::from_utf8(source).map_err(|_| "mount source was not UTF-8")?;
+        if encoded_source.len() % 2 != 0 {
+            return Err("mount source had incomplete hex encoding");
+        }
+        let mut decoded = Vec::with_capacity(encoded_source.len() / 2);
+        for pair in encoded_source.chunks_exact(2) {
+            let high = hex_value(pair[0]).ok_or("mount source had invalid hex encoding")?;
+            let low = hex_value(pair[1]).ok_or("mount source had invalid hex encoding")?;
+            decoded.push((high << 4) | low);
+        }
+        let source = std::str::from_utf8(&decoded).map_err(|_| "mount source was not UTF-8")?;
         sources.push(PathBuf::from(source));
     }
     if containers != expected_containers {
@@ -373,6 +432,15 @@ fn parse_mount_sources(
         return Err("data followed the final end marker");
     }
     Ok(sources)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
