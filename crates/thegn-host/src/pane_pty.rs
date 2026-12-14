@@ -555,6 +555,7 @@ pub(crate) fn open_pty(
         let tx_panic = tx.clone();
         let waker_panic = waker.clone();
         let mut feed = feed;
+        let mut secret_env_file = secret_env_file;
         let body = std::panic::AssertUnwindSafe(move || {
             // 64KB per read: at full flood this is 8× fewer channel sends +
             // waker pulses than an 8KB buffer at identical throughput (chunk
@@ -606,6 +607,9 @@ pub(crate) fn open_pty(
             // status can't be retrieved). u32 → i32 keeps the conventional
             // exit-code range; 0 == success.
             let code = process_reader.terminate_and_reap();
+            // The backend has finished consuming the launch input. Release it
+            // before the potentially blocking event send below.
+            drop(secret_env_file.take());
             let _ = tx.blocking_send(PaneEvent::Exit(id, code)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             if let Some(w) = &waker {
                 let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path

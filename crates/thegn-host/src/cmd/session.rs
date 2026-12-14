@@ -1371,6 +1371,7 @@ pub(crate) async fn open_plain(
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
     let spec = OpenSpec {
         automation_origin: None,
+        secret_env_file_path: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -2079,6 +2080,7 @@ pub(crate) async fn open_stage_dispatch(
             }),
             adopt: d.adopt,
             already_capped: false,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2566,6 +2568,7 @@ async fn resume_work(
             }),
             adopt,
             already_capped: false,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;

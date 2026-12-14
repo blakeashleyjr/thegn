@@ -718,6 +718,7 @@ fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) 
         }),
         adopt: false,
         already_capped: false,
+        secret_env_file_path: None,
     }
 }
 

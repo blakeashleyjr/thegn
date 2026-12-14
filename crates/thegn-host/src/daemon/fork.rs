@@ -37,12 +37,20 @@ pub(crate) struct SpawnRequest {
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
     pub handoff: Option<PathBuf>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 }
 
 pub(crate) async fn spawn_session(
     service: &DaemonService,
     request: SpawnRequest,
 ) -> ControlResult<SessionInfo> {
+    let secret_env_file = request.secret_env_file.or_else(|| {
+        request.argv.iter().find_map(|arg| {
+            arg.strip_prefix("EnvironmentFile=").and_then(|path| {
+                thegn_core::sandbox::SecretEnvFile::adopt_private_path(PathBuf::from(path))
+            })
+        })
+    });
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         cleanup_handoff(request.handoff.as_deref());
         return Err(ControlError::Conflict("daemon is shutting down".into()));
@@ -63,7 +71,7 @@ pub(crate) async fn spawn_session(
         pane_tx,
         None,
         None,
-        None,
+        secret_env_file,
     )
     .map_err(|error| {
         cleanup_handoff(request.handoff.as_deref());
@@ -238,7 +246,7 @@ pub(crate) fn run<'a>(
             None
         };
         let child_id = super::service::fresh_id();
-        let (argv, cwd, env, worktree, program, recipe) = match &plan {
+        let (argv, cwd, env, worktree, program, recipe, resolved_secret_env_file) = match &plan {
             thegn_core::session_fork::ForkPlan::Raw {
                 argv,
                 cwd,
@@ -257,6 +265,7 @@ pub(crate) fn run<'a>(
                     env: env.clone(),
                     worktree: worktree.clone(),
                 }),
+                None,
             ),
             thegn_core::session_fork::ForkPlan::Harness {
                 harness,
@@ -292,6 +301,7 @@ pub(crate) fn run<'a>(
                     adopt: false,
                     already_capped: false,
                     automation_origin: None,
+                    secret_env_file_path: None,
                 };
                 let snapshot = service.config.clone();
                 let launch = open.agent.as_ref().expect("fork agent").clone();
@@ -333,6 +343,7 @@ pub(crate) fn run<'a>(
                         cwd: cwd.clone(),
                         worktree: worktree.clone(),
                     },
+                    resolved.secret_env_file,
                 )
             }
         };
@@ -353,6 +364,13 @@ pub(crate) fn run<'a>(
             plan.lineage(),
             handoff_s.as_deref(),
         );
+        let secret_env_file = resolved_secret_env_file.or_else(|| {
+            argv.iter().find_map(|arg| {
+                arg.strip_prefix("EnvironmentFile=").and_then(|path| {
+                    thegn_core::sandbox::SecretEnvFile::adopt_private_path(PathBuf::from(path))
+                })
+            })
+        });
         let info = spawn_session(
             service,
             SpawnRequest {
@@ -367,6 +385,7 @@ pub(crate) fn run<'a>(
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
                 handoff,
+                secret_env_file,
             },
         )
         .await?;

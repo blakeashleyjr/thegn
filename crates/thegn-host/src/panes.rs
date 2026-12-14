@@ -557,6 +557,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                     "host".to_string(),
                     warnings,
                     true,
+                    None,
                 ));
             }
         };
@@ -585,6 +586,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                 truth.label,
                 warnings,
                 degraded,
+                wrapped.secret_env_file,
             ));
         }
         // THE-215: a sealed terminal that came back uncontained is refused, not
@@ -617,6 +619,7 @@ pub(crate) fn terminal_launch_spec_for_group(
             "host".to_string(),
             warnings,
             true,
+            None,
         ));
     }
     Ok(crate::agent::LaunchSpec {
@@ -646,6 +649,7 @@ fn admitted_terminal_spec(
     backend: String,
     warnings: Vec<String>,
     degraded: bool,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 ) -> crate::agent::LaunchSpec {
     tracing::debug!(
         target: "thegn::sandbox",
@@ -657,7 +661,7 @@ fn admitted_terminal_spec(
         argv,
         cwd: None,
         env: vec![],
-        secret_env_file: None,
+        secret_env_file,
         backend,
         warnings,
         degraded,
@@ -710,6 +714,7 @@ fn cap_local_shell(connection: &str, argv: Vec<String>) -> Vec<String> {
 #[derive(Debug)]
 struct WrappedShell {
     argv: Vec<String>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     isolation: thegn_core::capabilities::IsolationClass,
     network_note: Option<String>,
 }
@@ -824,11 +829,15 @@ fn wrap_prepared_shell(
     // `enter_argv` execs `inner` as the pane's foreground program; the shell
     // argv (path + login flags) is the interactive shell that owns the pane.
     let inner = shell_words_join(shell_argv);
-    Ok(WrappedShell {
-        argv: thegn_core::sandbox::enter_argv(&prepared.spec, &inner).map_err(|error| {
+    let entered =
+        thegn_core::sandbox::enter_argv_guarded(&prepared.spec, &inner).map_err(|error| {
             let hint = error.remediation_hint();
             anyhow::Error::new(error).context(hint)
-        })?,
+        })?;
+    let (argv, secret_env_file) = entered.into_parts();
+    Ok(WrappedShell {
+        argv,
+        secret_env_file,
         isolation: prepared.isolation,
         network_note: prepared.network_note,
     })
@@ -1298,6 +1307,7 @@ impl Panes {
         self.spawn_daemon_backed_with_secret(argv, cwd, env, center, attach, label, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_daemon_backed_with_secret(
         &mut self,
         argv: &[String],
@@ -1369,6 +1379,10 @@ impl Panes {
             cfg: dcfg,
             control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
+            secret_env_file_path: secret_env_file
+                .as_ref()
+                .map(|owner| owner.path().to_string_lossy().into_owned()),
+            secret_env_file: secret_env_file.clone(),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
@@ -3695,6 +3709,7 @@ mod tests {
     fn wrapped_terminal_carries_dns_only_note_without_degrading() {
         let wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: Some("network_allow/network_block are advisory".into()),
         };
@@ -3724,6 +3739,7 @@ mod tests {
 
         let no_note_wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: None,
         };

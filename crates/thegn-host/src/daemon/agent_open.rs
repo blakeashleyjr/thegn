@@ -1400,6 +1400,7 @@ mod tests {
             adopt: false,
             already_capped: false,
             automation_origin: None,
+            secret_env_file_path: None,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),

@@ -1975,9 +1975,12 @@ pairs whose values are absent from the host environment (for example
 
 - **WHEN** a pane launch plan is dropped before spawning, a pane backend fails
   before starting the child, or a spawned child exits
-- **THEN** the launch-scoped secret input is removed; daemon-backed panes retain
-  the same owner through session completion, and secret values stay out of argv
-  and diagnostics
+- **THEN** the launch-scoped secret input is removed; a local or daemon PTY
+  backend owns it after accepting the spawn and releases it after child reap,
+  independently of the client relay's lifetime
+- **AND** a request that is refused before backend acceptance leaves cleanup
+  with the caller
+- **AND** secret values stay out of argv and diagnostics
 
 ### Requirement: Interactive env up opens before background setup finishes
 

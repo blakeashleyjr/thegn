@@ -368,6 +368,7 @@ impl PtyPane {
     /// blocking `poll_input(None)` returns immediately to drain PTY output — this
     /// is what makes the loop event-driven (zero idle wakeups) rather than polled.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn spawn_with_env(
         id: u32,
         argv: &[String],
@@ -2172,6 +2173,90 @@ mod tests {
                 .map(|r| r.trim_end().to_string()),
             Some("hello-pty".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_pty_releases_private_secret_after_exit_and_pre_exec_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let state_home = state.path().to_string_lossy().into_owned();
+        let _env =
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
+        let secret_dir = state.path().join("thegn/sandbox-env");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dropped_path = secret_dir.join("pane-dropped-plan.env");
+        std::fs::write(&dropped_path, "API_KEY=dropped-plan-sentinel\n").unwrap();
+        std::fs::set_permissions(&dropped_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let dropped_owner =
+            thegn_core::sandbox::SecretEnvFile::adopt_private_path(dropped_path.clone())
+                .expect("private state file is adoptable");
+        let plan = crate::agent::LaunchSpec {
+            argv: vec!["/bin/sh".into()],
+            cwd: None,
+            env: Vec::new(),
+            secret_env_file: Some(dropped_owner),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+        };
+        drop(plan);
+        wait_secret_file_removed(&dropped_path);
+
+        let path = secret_dir.join("pane-sentinel.env");
+        std::fs::write(&path, "API_KEY=local-pane-sentinel\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = thegn_core::sandbox::SecretEnvFile::adopt_private_path(path.clone())
+            .expect("private state file is adoptable");
+
+        let argv = sh(&format!("cat '{}'", path.display()));
+        assert!(!argv.iter().any(|arg| arg.contains("local-pane-sentinel")));
+        let (tx, mut rx) = tokio_mpsc::channel(128);
+        let mut pane =
+            PtyPane::spawn_with_env_and_secret(31, &argv, None, &[], 24, 80, tx, None, Some(owner))
+                .unwrap();
+        assert!(drain_until_exit(&mut pane, &mut rx, 5000));
+        assert!(
+            pane.emulator()
+                .row_text(0)
+                .is_some_and(|row| row.contains("local-pane-sentinel")),
+            "the child reads the secret env file"
+        );
+        wait_secret_file_removed(&path);
+
+        std::fs::write(&path, "API_KEY=pre-exec-sentinel\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = thegn_core::sandbox::SecretEnvFile::adopt_private_path(path.clone())
+            .expect("private state file is adoptable");
+        let (tx, _rx) = tokio_mpsc::channel(1);
+        let error = match PtyPane::spawn_with_env_and_secret(
+            32,
+            &["/no/such/thegn-test-program".into()],
+            None,
+            &[],
+            24,
+            80,
+            tx,
+            None,
+            Some(owner),
+        ) {
+            Ok(_) => panic!("missing executable unexpectedly spawned"),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("pre-exec-sentinel"));
+        wait_secret_file_removed(&path);
+    }
+
+    #[cfg(unix)]
+    fn wait_secret_file_removed(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!path.exists(), "secret env file cleanup did not complete");
     }
 
     #[test]

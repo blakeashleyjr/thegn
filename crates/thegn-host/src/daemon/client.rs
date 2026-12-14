@@ -783,6 +783,8 @@ pub(crate) struct DaemonSource {
     pub client: ControlClient,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// Shared with the [`LazyDaemonSource`] that built this (see [`HistoryOnce`]).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
@@ -915,6 +917,7 @@ impl DaemonSource {
                 rows: spec.rows,
                 cols: spec.cols,
                 worktree: self.worktree.clone(),
+                secret_env_file_path: self.secret_env_file_path.clone(),
                 // The compositor composed this argv through
                 // `sandbox::enter_argv`, which already applied the pane CPU
                 // cap. Without this the daemon would wrap it a second time.
@@ -922,6 +925,9 @@ impl DaemonSource {
                 ..Default::default()
             })
             .await?;
+        if let Some(owner) = self.secret_env_file.clone() {
+            owner.disarm();
+        }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
         let session = self
@@ -1218,6 +1224,8 @@ pub(crate) struct LazyDaemonSource {
     pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
@@ -1257,6 +1265,8 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             // Cloned, not fresh: `source()` runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
@@ -1278,6 +1288,8 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             attached_once: self.attached_once.clone(),
             gap_tracker: GapTracker::new(
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
@@ -2405,6 +2417,8 @@ mod tests {
                 cfg: DaemonConfig::default(),
                 control_addr: None,
                 worktree: None,
+                secret_env_file_path: None,
+                secret_env_file: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2423,6 +2437,8 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2476,6 +2492,8 @@ mod tests {
                 token: "fixture-scoped-token".into(),
             }),
             worktree: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),

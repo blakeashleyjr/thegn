@@ -6001,16 +6001,31 @@ impl Eq for SecretEnvFile {}
 
 impl Drop for SecretEnvFileOwner {
     fn drop(&mut self) {
-        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
-            && let Err(error) = remove_oci_env_file_in(&self.dir, &self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(
-                target: "thegn::sandbox",
-                %error,
-                path = %self.path.display(),
-                "unable to remove unspawned systemd secret env-file"
-            );
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            let dir = self.dir.clone();
+            let path = self.path.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("thegn-secret-env-cleanup".into())
+                .spawn(move || {
+                    if let Err(error) = remove_oci_env_file_in(&dir, &path)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::debug!(
+                            target: "thegn::sandbox",
+                            %error,
+                            path = %path.display(),
+                            "unable to remove unspawned systemd secret env-file"
+                        );
+                    }
+                })
+            {
+                tracing::debug!(
+                    target: "thegn::sandbox",
+                    %error,
+                    path = %self.path.display(),
+                    "unable to schedule unspawned systemd secret env-file cleanup"
+                );
+            }
         }
     }
 }
@@ -6026,6 +6041,47 @@ impl SecretEnvFile {
             .armed
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.path().to_path_buf()
+    }
+
+    /// Relinquish local cleanup after another backend has acknowledged ownership.
+    pub fn disarm(self) {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Adopt a generated private sandbox env-file in the current state scope.
+    /// This is used by the local pane daemon after it accepts a systemd argv;
+    /// it refuses paths outside the private sandbox-env directory and files
+    /// that are not regular, owner-only files owned by this user.
+    pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
+        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        if path.parent() != Some(dir.as_path())
+            || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
+        {
+            return None;
+        }
+        let dir_metadata = std::fs::symlink_metadata(&dir).ok()?;
+        if !dir_metadata.file_type().is_dir() {
+            return None;
+        }
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owner = nix::unistd::geteuid().as_raw();
+            if dir_metadata.uid() != owner
+                || dir_metadata.mode() & 0o022 != 0
+                || metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+            {
+                return None;
+            }
+        }
+        Some(Self::adopt(dir, path))
     }
 
     pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {

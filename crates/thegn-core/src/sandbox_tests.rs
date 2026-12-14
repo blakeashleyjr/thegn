@@ -4334,7 +4334,7 @@ fn secret_env_guard_drop_unlinks_unspawned_systemd_env_file() {
     let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
     assert!(path.is_file());
     drop(guarded);
-    assert!(!path.exists());
+    assert_secret_env_file_removed(&path);
 }
 
 #[test]
@@ -4361,15 +4361,19 @@ fn secret_env_guard_from_parts_lives_until_the_backend_owner_drops() {
     let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
     let (argv, owner) = guarded.into_parts();
     assert!(argv.iter().any(|arg| arg == &property));
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.contains("sentinel-lifecycle-value")),
+        "the sentinel stays out of backend argv"
+    );
     let owner = owner.expect("host secret owner");
-    let backend_owner = owner.clone();
+    let backend_owner = SecretEnvFile::adopt_private_path(path.clone())
+        .expect("backend validates and adopts the private path");
+    owner.clone().disarm();
     drop(owner);
     assert!(path.is_file(), "the backend owner retains the launch input");
     drop(backend_owner);
-    assert!(
-        !path.exists(),
-        "backend completion releases the launch input"
-    );
+    assert_secret_env_file_removed(&path);
 }
 
 #[test]
@@ -4397,10 +4401,15 @@ fn secret_env_guard_from_parts_cleans_up_after_pre_exec_failure() {
     let (_, owner) = guarded.into_parts();
     assert!(path.is_file());
     drop(owner);
-    assert!(
-        !path.exists(),
-        "a failed pre-exec launch releases its input"
-    );
+    assert_secret_env_file_removed(&path);
+}
+
+fn assert_secret_env_file_removed(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!path.exists(), "secret env file cleanup did not complete");
 }
 
 #[test]
