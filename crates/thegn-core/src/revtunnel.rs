@@ -108,6 +108,8 @@ pub fn encode_data_chunked(id: u32, data: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    #[cfg(test)]
+    resync_bytes_shifted: usize,
 }
 
 /// Why the decoder rejected the stream — a protocol violation the caller should
@@ -191,10 +193,11 @@ impl FrameDecoder {
     }
 
     /// Attempt to re-align after a mid-stream [`DecodeError`]: drop leading bytes
-    /// one at a time (up to `max_skip`) until the head of the buffer is a plausible
-    /// frame header (known type + `len <= MAX_FRAME_PAYLOAD`) or more bytes are
-    /// needed. Returns `Some((dropped, preview))` on re-alignment (resume decoding),
-    /// or `None` if `max_skip` was exceeded without one (caller treats as fatal).
+    /// (up to `max_skip`) until the head of the buffer is a plausible frame header
+    /// (known type + `len <= MAX_FRAME_PAYLOAD`) or more bytes are needed. It scans
+    /// offsets first, then drains the skipped prefix once. Returns
+    /// `Some((dropped, preview))` on re-alignment (resume decoding), or `None` if
+    /// `max_skip` was exceeded without one (caller treats as fatal).
     /// Defense-in-depth beyond the startup handshake; mirrors the LSP framing's
     /// resync-on-garbage behavior.
     pub fn resync(&mut self, max_skip: usize) -> Option<(usize, Vec<u8>)> {
@@ -205,14 +208,22 @@ impl FrameDecoder {
         let limit = max_skip.min(self.buf.len());
         match (0..=limit).find(|&off| plausible_header(&self.buf[off..])) {
             Some(dropped) => {
-                self.buf.drain(..dropped);
+                self.discard_resync_prefix(dropped);
                 Some((dropped, preview))
             }
             None => {
-                self.buf.drain(..limit);
+                self.discard_resync_prefix(limit);
                 None
             }
         }
+    }
+
+    fn discard_resync_prefix(&mut self, count: usize) {
+        #[cfg(test)]
+        if count > 0 {
+            self.resync_bytes_shifted += self.buf.len() - count;
+        }
+        self.buf.drain(..count);
     }
 }
 
@@ -473,8 +484,8 @@ mod tests {
         d.push(&wire);
         assert_eq!(d.resync(64).map(|(n, _)| n), Some(64));
         assert_eq!(d.next_frame().unwrap(), Some(Frame::Data(3, b"x".to_vec())));
-        // An all-garbage buffer shorter than the bound drains to empty and
-        // waits for more bytes.
+        // A short garbage buffer keeps its final 8 bytes: they may be a
+        // partial header completed by the next push.
         let mut d = FrameDecoder::new();
         d.push(&[0xFFu8; 20]);
         assert_eq!(d.resync(64).map(|(n, _)| n), Some(12));
@@ -482,9 +493,8 @@ mod tests {
 
     #[test]
     fn resync_over_a_large_buffer_is_linear() {
-        // Regression: dropping one byte at a time memmoved the whole buffer
-        // per byte. ~64 KiB of garbage ahead of ~4 MiB of frames cost about
-        // 256 GiB of memmove; a single drain is a few MiB.
+        // Regression: dropping one byte at a time shifted the frame bytes once
+        // per garbage byte. One prefix drain shifts the remaining bytes once.
         let mut wire = vec![0xFFu8; MAX_RESYNC_SKIP - 1];
         let frame = encode(&Frame::Data(1, vec![0u8; MAX_FRAME_PAYLOAD]));
         for _ in 0..4 {
@@ -492,14 +502,9 @@ mod tests {
         }
         let mut d = FrameDecoder::new();
         d.push(&wire);
-        let started = std::time::Instant::now();
         let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("should realign");
         assert_eq!(dropped, MAX_RESYNC_SKIP - 1);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "resync took {:?}",
-            started.elapsed()
-        );
+        assert_eq!(d.resync_bytes_shifted, wire.len() - dropped);
         assert!(matches!(d.next_frame(), Ok(Some(Frame::Data(1, _)))));
     }
 
