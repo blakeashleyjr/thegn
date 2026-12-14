@@ -3870,6 +3870,86 @@ fn teardown_argvs_include_compose_project_down() {
 }
 
 #[test]
+fn path_teardown_retains_registered_project_until_owning_daemon_succeeds() {
+    let state_home = tempfile::tempdir().unwrap();
+    let worktree = std::path::Path::new("/w/my.repo ");
+    let project = crate::sandbox_compose::hashed_project_name("thegn-work", worktree);
+    let oci_host = "tcp://example-host:2376";
+    crate::sandbox_compose::register_project(
+        state_home.path(),
+        &project,
+        worktree,
+        Backend::Docker,
+        Some(oci_host),
+    )
+    .unwrap();
+
+    let mut configured_down_calls = 0;
+    teardown_by_path_with(
+        state_home.path(),
+        worktree,
+        &Placement::Local,
+        |backend| {
+            if backend == Backend::Docker {
+                RuntimeProbe::Present
+            } else {
+                RuntimeProbe::Absent
+            }
+        },
+        |_, argv, _| {
+            if argv.iter().any(|arg| arg == "down")
+                && argv.iter().any(|arg| arg == oci_host)
+                && argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == project.as_str())
+            {
+                configured_down_calls += 1;
+                Some(false)
+            } else {
+                Some(true)
+            }
+        },
+    );
+    assert_eq!(configured_down_calls, 1);
+    assert_eq!(
+        crate::sandbox_compose::registered_project_records(state_home.path(), worktree).len(),
+        1,
+        "a failed down must retain the record for retry"
+    );
+
+    let mut retry_configured_down_calls = 0;
+    teardown_by_path_with(
+        state_home.path(),
+        worktree,
+        &Placement::Local,
+        |backend| {
+            if backend == Backend::Docker {
+                RuntimeProbe::Present
+            } else {
+                RuntimeProbe::Absent
+            }
+        },
+        |_, argv, _| {
+            if argv.iter().any(|arg| arg == "down")
+                && argv.iter().any(|arg| arg == oci_host)
+                && argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == project.as_str())
+            {
+                retry_configured_down_calls += 1;
+                Some(true)
+            } else {
+                Some(true)
+            }
+        },
+    );
+    assert_eq!(retry_configured_down_calls, 1);
+    assert!(
+        crate::sandbox_compose::registered_project_records(state_home.path(), worktree).is_empty()
+    );
+}
+
+#[test]
 fn wrap_script_skips_exec_for_or_and_pipe_fallbacks() {
     // A `||` fallback (`claude --resume || claude`) must run directly, NOT
     // as `exec …` — a failed `exec` (command not found) would exit the shell

@@ -4404,24 +4404,82 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
 /// Tries all OCI backends; logs best-effort failures at debug level. Intended for background
 /// cleanup when a worktree is closed and only its path is known (no cfg/loc).
 pub fn teardown_by_path(worktree: &str) {
-    let name = container_name(worktree);
     let state_home = util::xdg_state_home();
-    let projects =
-        crate::sandbox_compose::teardown_projects_in(&state_home, std::path::Path::new(worktree));
     let placement = Placement::Local;
-    for b in Backend::oci_runtimes() {
-        if available(&placement, b) == RuntimeProbe::Present {
-            run_teardown_argvs(&placement, b, teardown_argvs(b, None, &name, &projects));
-        }
-    }
+    teardown_by_path_with(
+        &state_home,
+        std::path::Path::new(worktree),
+        &placement,
+        |backend| available(&placement, backend),
+        run_control_t_owned,
+    );
     let record = state_home.join("thegn/compose-projects").join(format!(
         "{}.adopted",
-        crate::sandbox_compose::hashed_project_name(&name, std::path::Path::new(worktree))
+        crate::sandbox_compose::hashed_project_name(
+            &container_name(worktree),
+            std::path::Path::new(worktree)
+        )
     ));
     if let Err(error) = std::fs::remove_file(record)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::debug!(target: "thegn::sandbox", %error, "unable to remove Compose adoption record");
+    }
+}
+
+fn teardown_by_path_with(
+    state_home: &std::path::Path,
+    worktree: &std::path::Path,
+    placement: &Placement,
+    mut probe: impl FnMut(Backend) -> RuntimeProbe,
+    mut run: impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
+    let name = container_name(&worktree.to_string_lossy());
+    let registered = crate::sandbox_compose::registered_project_records(state_home, worktree);
+    let mut projects =
+        crate::sandbox_compose::teardown_projects_for(state_home, &name, &[worktree]);
+    projects.retain(|project| {
+        !registered
+            .iter()
+            .any(|record| record.project.as_str() == project.as_str())
+    });
+    for backend in Backend::oci_runtimes() {
+        if probe(backend) == RuntimeProbe::Present {
+            run_teardown_argvs(
+                placement,
+                backend,
+                teardown_argvs(backend, None, &name, &projects),
+                &mut run,
+            );
+        }
+    }
+
+    for record in registered {
+        let Some(argv) = crate::sandbox_compose::down_argv_for(
+            record.backend,
+            record.oci_host.as_deref(),
+            &record.project,
+        ) else {
+            continue;
+        };
+        match run(
+            placement,
+            &placement.control_argv(&argv),
+            crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT,
+        ) {
+            Some(true) => crate::sandbox_compose::forget_registered_project_in(state_home, &record),
+            Some(false) => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown failed; retaining its registration"
+            ),
+            None => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown unavailable or timed out; retaining its \
+                 registration"
+            ),
+        }
     }
 }
 
@@ -4553,14 +4611,19 @@ pub(crate) fn teardown_projects_for_loc(
     crate::sandbox_compose::teardown_projects_for(state_home, name, &worktrees)
 }
 
-fn run_teardown_argvs(placement: &Placement, backend: Backend, argvs: Vec<Vec<String>>) {
+fn run_teardown_argvs(
+    placement: &Placement,
+    backend: Backend,
+    argvs: Vec<Vec<String>>,
+    run: &mut impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
     for argv in argvs {
         let timeout = if argv.iter().any(|arg| arg == "down") {
             crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT
         } else {
             PROBE_TIMEOUT
         };
-        match run_control_t_owned(placement, &argv, timeout) {
+        match run(placement, &placement.control_argv(&argv), timeout) {
             Some(true) => {}
             Some(false) => {
                 tracing::debug!(backend = backend.label(), "sandbox teardown command failed")
