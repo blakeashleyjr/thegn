@@ -305,6 +305,29 @@ both `top` samples and use the second sample for the measured interval.
 - **AND** missing required samples, a missing Darwin end sample, or an exceeded
   ceiling fails the recipe while preserving the one JSON result
 
+### Requirement: Remote-configured idle work has fixed spawn and wake budgets
+
+The opt-in remote idle bench SHALL load fixture-controlled SSH, Sprites, and
+Vercel environments plus a launchable resident plugin over a 40-worktree
+fixture. It SHALL fail setup if the resident plugin is skipped or exits before
+the sample ends. It SHALL measure both the client and an isolated daemon, with
+the daemon's first pipeline-reaper deadline inside the measured window. On
+Linux, it SHALL fail if any process is spawned during the measured idle window
+or if client event-loop wakeups exceed 20 per second. Its output SHALL report
+the event-loop rollup, per-thread context-switch-derived rates with thread and
+process attribution, wake sources, and the parent thread and command for any
+counted spawn.
+
+#### Scenario: Remote environments and a plugin remain idle
+
+- **WHEN** `just bench-idle-remote` runs
+- **THEN** the sample uses isolated state, a local SSH stub, loopback provider
+  endpoints, and synthetic credentials
+- **AND** it confirms the plugin remains alive and traces the client and daemon
+- **AND** its measured process spawn rate is zero per minute
+- **AND** it enforces the event-loop wake budget and prints per-thread,
+  context-switch-derived rates and wake-source attribution
+
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
 The client SHALL fold live toast expiry into the event loop's existing earliest
