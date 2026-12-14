@@ -955,6 +955,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // concurrency, `next` targets and cycles). Structure only — thegn
     // validates the org chart it will never execute.
     batch!(crate::config_pipeline::validate_pipeline(cfg));
+    batch!(crate::config_workflow::validate_workflows(cfg));
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
