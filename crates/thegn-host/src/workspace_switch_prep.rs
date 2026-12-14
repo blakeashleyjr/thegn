@@ -588,19 +588,30 @@ pub(crate) fn preview_sidebar_entry(
     true
 }
 
-/// Remove the entry whose repo path is `root`.
+/// Remove `entry` only while the sidebar still contains that exact preview row.
 pub(crate) fn remove_preview_entry(
     list: &mut Vec<(String, String, String, String)>,
-    root: &str,
+    entry: &(String, String, String, String),
 ) -> bool {
-    let Some(index) = list
-        .iter()
-        .position(|(_, _, _, repo_path)| repo_path == root)
-    else {
+    let Some(index) = list.iter().position(|listed| listed == entry) else {
         return false;
     };
     list.remove(index);
     true
+}
+
+/// Clear a create preview when another request lands, removing only a row
+/// owned by a different request. A matching create keeps its landed row.
+pub(crate) fn clear_preview_for_cold_switch(
+    list: &mut Vec<(String, String, String, String)>,
+    preview: &mut Option<(u64, (String, String, String, String))>,
+    applied_seq: u64,
+) -> bool {
+    match preview.take() {
+        Some((seq, _)) if seq == applied_seq => false,
+        Some((_, entry)) => remove_preview_entry(list, &entry),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1214,10 +1225,66 @@ mod tests {
             ("one".into(), "One".into(), "repo".into(), "/same".into()),
             ("two".into(), "Two".into(), "repo".into(), "/other".into()),
         ];
-        assert!(remove_preview_entry(&mut list, "/same"));
+        let preview = list[0].clone();
+        assert!(remove_preview_entry(&mut list, &preview));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].0, "two");
-        assert!(!remove_preview_entry(&mut list, "/same"));
+        assert!(!remove_preview_entry(
+            &mut list,
+            &("one".into(), "One".into(), "repo".into(), "/same".into())
+        ));
+    }
+
+    #[test]
+    fn remove_preview_entry_preserves_a_hydrated_row_for_the_same_root() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![(
+            "project".into(),
+            "project".into(),
+            "repo".into(),
+            "/same".into(),
+        )];
+
+        assert!(!remove_preview_entry(&mut list, &preview));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].1, "project");
+    }
+
+    #[test]
+    fn cold_switch_clears_an_unrelated_preview_row() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![preview.clone()];
+        let mut marker = Some((4, preview));
+
+        assert!(clear_preview_for_cold_switch(&mut list, &mut marker, 5));
+        assert!(list.is_empty());
+        assert!(marker.is_none());
+    }
+
+    #[test]
+    fn cold_switch_keeps_its_own_preview_row() {
+        let preview = (
+            "project".into(),
+            "Project".into(),
+            "repo".into(),
+            "/same".into(),
+        );
+        let mut list = vec![preview.clone()];
+        let mut marker = Some((5, preview));
+
+        assert!(!clear_preview_for_cold_switch(&mut list, &mut marker, 5));
+        assert_eq!(list.len(), 1);
+        assert!(marker.is_none());
     }
 
     #[test]

@@ -42,6 +42,18 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+#### Scenario: A stale create preview does not remove its registered workspace
+
+- **WHEN** workspace creation is superseded after its preview row is shown and
+  hydration replaces that row with the registered workspace
+- **THEN** the stale create result leaves the registered workspace visible
+
+#### Scenario: A different cold switch removes an outstanding create preview
+
+- **WHEN** a cold workspace switch lands while a different create preview is
+  still pending
+- **THEN** the unrelated preview row is removed from the sidebar
+
 ### Requirement: Missing local worktree folders remain recoverable
 
 Sidebar hydration SHALL retain a local worktree registry row when its checkout
@@ -63,6 +75,19 @@ local filesystem check.
 - **WHEN** a registered worktree has a remote location or an effective remote
   environment
 - **THEN** its missing local path does not mark it `folder_gone`
+
+### Requirement: Restored linked worktrees are discovered after hydration
+
+Add-only worktree discovery SHALL notice when a previously prunable linked
+worktree's checkout-side Git metadata is restored, even when the shared Git
+administrative directory did not change, and SHALL add the eligible worktree
+to its registered workspace.
+
+#### Scenario: A prunable worktree is restored
+
+- **WHEN** a linked worktree excluded as prunable becomes usable without any
+  change to the shared worktree administration directory
+- **THEN** a later hydration relists it and adds its row to the sidebar
 
 ### Requirement: Manual ordering independent of recency
 

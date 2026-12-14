@@ -1,8 +1,9 @@
 //! Add-only discovery of Git worktrees for an already-registered project.
 //!
 //! Hydration fingerprints the shared Git `worktrees/` administrative
-//! directory with filesystem metadata before asking Git for its authoritative
-//! NUL-framed listing. The exclusion list is deliberately conservative:
+//! directory and checkout-side gitdir target state before asking Git for its
+//! authoritative NUL-framed listing. The exclusion list is deliberately
+//! conservative:
 //! bare, prunable, locked, detached-without-branch, and thegn's internal gate
 //! worktrees never become sidebar rows — and neither does a checkout claimed
 //! by a live creation worker: discovery adopts worktrees made outside thegn,
@@ -36,6 +37,8 @@ struct EntryFingerprint {
     id: PathBuf,
     dir: Option<MetadataFingerprint>,
     gitdir: Option<MetadataFingerprint>,
+    gitdir_target: Option<PathBuf>,
+    gitdir_target_exists: Option<bool>,
     head: Option<MetadataFingerprint>,
     locked: Option<MetadataFingerprint>,
 }
@@ -137,6 +140,22 @@ fn metadata(path: &Path) -> Result<Option<MetadataFingerprint>> {
     }
 }
 
+fn gitdir_target(id: &Path) -> Result<Option<PathBuf>> {
+    let path = id.join("gitdir");
+    match std::fs::read_to_string(&path) {
+        Ok(target) => {
+            let target = target.trim();
+            if target.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(target)))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
     let worktrees_dir = common_dir.join("worktrees");
     let directory = metadata(&worktrees_dir)?;
@@ -164,9 +183,16 @@ fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
     let entries = ids
         .into_iter()
         .map(|id| {
+            let checkout_gitdir = gitdir_target(&id)?;
+            let checkout_gitdir_exists = checkout_gitdir
+                .as_deref()
+                .map(|target| metadata(target).map(|metadata| metadata.is_some()))
+                .transpose()?;
             Ok(EntryFingerprint {
                 dir: metadata(&id)?,
                 gitdir: metadata(&id.join("gitdir"))?,
+                gitdir_target: checkout_gitdir,
+                gitdir_target_exists: checkout_gitdir_exists,
                 head: metadata(&id.join("HEAD"))?,
                 locked: metadata(&id.join("locked"))?,
                 id,
@@ -355,6 +381,10 @@ fn discover_root<F>(
             entry.id.file_name().is_some_and(|name| {
                 metadata(&worktrees_dir.join(name).join("locked")).ok()
                     == Some(entry.locked.clone())
+            }) && entry.gitdir_target.as_deref().is_none_or(|target| {
+                metadata(target).ok().is_some_and(|target_metadata| {
+                    Some(target_metadata.is_some()) == entry.gitdir_target_exists
+                })
             })
         })
     {
@@ -709,6 +739,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn restoring_a_prunable_checkout_changes_the_discovery_fingerprint() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let db = db_for(&_state, &root);
+        let mut cache = HashMap::new();
+        let mut failures = HashMap::new();
+        let calls = std::cell::Cell::new(0);
+        std::fs::remove_dir(&worktree).unwrap();
+
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            let mut prunable = entry(&worktree, Some("feature"));
+            prunable.prunable = true;
+            Some(vec![prunable])
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(db.worktrees().unwrap().is_empty());
+
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "restored\n").unwrap();
+        discover_with(&db, &mut cache, &mut failures, |_| {
+            calls.set(calls.get() + 1);
+            Some(vec![entry(&worktree, Some("feature"))])
+        })
+        .unwrap();
+
+        assert_eq!(calls.get(), 2);
+        assert_eq!(db.worktrees().unwrap().len(), 1);
     }
 
     #[test]

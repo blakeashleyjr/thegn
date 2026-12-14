@@ -11463,13 +11463,13 @@ async fn event_loop<T: Terminal>(
                                 }
                             };
                             pending_switch.clear_spinner_if_matches(seq, &mut model.status);
-                            if let Some((_, root)) = sb
+                            if let Some((_, entry)) = sb
                                 .create_preview
                                 .take_if(|(preview_seq, _)| *preview_seq == seq)
                             {
                                 crate::workspace_switch_prep::remove_preview_entry(
                                     &mut model.sidebar_workspaces,
-                                    &root,
+                                    &entry,
                                 );
                                 refresh_tab_model(&mut model, &session, &mut sb);
                             }
@@ -11509,12 +11509,11 @@ async fn event_loop<T: Terminal>(
                 }
                 crate::workspace_switch_prep::SwitchResult::CreatePreview { seq, entry } => {
                     if pending_switch.current(seq) {
-                        let root = entry.3.clone();
                         if crate::workspace_switch_prep::preview_sidebar_entry(
                             &mut model.sidebar_workspaces,
-                            entry,
+                            entry.clone(),
                         ) {
-                            sb.create_preview = Some((seq, root));
+                            sb.create_preview = Some((seq, entry));
                             refresh_tab_model(&mut model, &session, &mut sb);
                         }
                     }
@@ -11544,7 +11543,13 @@ async fn event_loop<T: Terminal>(
                     }
                     continue;
                 }
-                sb.create_preview = None;
+                if crate::workspace_switch_prep::clear_preview_for_cold_switch(
+                    &mut model.sidebar_workspaces,
+                    &mut sb.create_preview,
+                    request.seq,
+                ) {
+                    refresh_tab_model(&mut model, &session, &mut sb);
+                }
                 match result {
                     Err(_) => {
                         model.status = format!(
