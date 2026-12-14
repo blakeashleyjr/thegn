@@ -1082,3 +1082,17 @@ in the slim rail, the header SHALL show no layout chip.
 
 - **WHEN** the sidebar is reduced to the slim rail
 - **THEN** the rail shows no layout chip and exposes no layout-chip hit target
+
+### Requirement: A terminal filter can reveal rows in collapsed host groups
+
+Terminal rows SHALL remain in the sidebar row model while their host group is
+collapsed, marked invisible until a filter matches them. A matching terminal
+filter SHALL reveal the terminal row together with its host group and the
+TERMINALS section.
+
+#### Scenario: Filter a terminal under a collapsed host
+
+- **WHEN** the user collapses a terminal host group and filters for one of its
+  terminals
+- **THEN** the matching terminal, its host group, and the TERMINALS section
+  become visible

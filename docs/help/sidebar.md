@@ -59,6 +59,10 @@ deliberately quieter: plain text, a faint `▪`, and the filed count grayed —
 a drawer inside the repo, not a repo itself. Worktree and terminal rows are
 the body of the tree.
 
+Terminals are grouped by connection target under **TERMINALS**. A collapsed
+host group hides its terminal rows until a `/` filter matches one, which
+reveals the matching row and its group.
+
 Each project's block — its header, its worktrees and its folders — shares one
 background tint, and consecutive projects alternate between two, so two open
 repos never run together. The header band stays the darkest row either way, so

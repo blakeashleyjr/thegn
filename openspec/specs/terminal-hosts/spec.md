@@ -21,6 +21,11 @@ thegn SHALL manage terminal environments (local, ssh, mosh, container) persisted
 - **WHEN** a git-dependent query runs against a terminal group
 - **THEN** it returns empty/None without raising an error
 
+#### Scenario: SSH option arguments do not split a host group
+
+- **WHEN** terminals connect to the same host with different SSH options
+- **THEN** their sidebar rows share one host group based on the SSH target
+
 ### Requirement: A terminal is one shell, reachable from any workspace
 
 A terminal SHALL have at most one live session at a time regardless of which

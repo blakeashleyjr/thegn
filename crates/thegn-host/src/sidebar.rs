@@ -932,19 +932,49 @@ struct Group {
 /// Map a terminal's connection to its host group: `(collapse-key, display
 /// label, is_local)`. Local terminals (empty connection, or the literal
 /// `local`/`shell`) all collapse into one `local` group. Remote terminals group
-/// by host: the `ssh `/`mosh ` prefix is stripped, then the portion after the
-/// last `@` is the host — so `dave@prod` and `root@prod` fold into one `prod`
+/// by host: the `ssh `/`mosh ` prefix is stripped, then the first target
+/// argument is used; the portion after the last `@` is the host — so
+/// `dave@prod` and `root@prod` fold into one `prod`
 /// section. The collapse-key is lowercased so casing never splits a group.
 pub(crate) fn terminal_host(conn: &str, kind: &str) -> (String, String, bool) {
     let c = conn.trim();
     if c.is_empty() || c == "local" || c == "shell" || kind == "local" {
         return ("local".into(), "local".into(), true);
     }
-    let target = c
+    let command = c
         .strip_prefix("ssh ")
         .or_else(|| c.strip_prefix("mosh "))
         .unwrap_or(c)
         .trim();
+    let mut args = command.split_whitespace();
+    let mut target = None;
+    'arguments: while let Some(arg) = args.next() {
+        if arg == "--" {
+            target = args.next();
+            break;
+        }
+        if let Some(options) = arg.strip_prefix('-') {
+            let mut flags = options.chars();
+            while let Some(flag) = flags.next() {
+                if matches!(
+                    flag,
+                    'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
+                        | 'O' | 'o' | 'p' | 'Q' | 'R' | 'S' | 'W' | 'w'
+                ) {
+                    if flags.next().is_none() {
+                        let Some(_value) = args.next() else {
+                            break 'arguments;
+                        };
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        target = Some(arg);
+        break;
+    }
+    let target = target.unwrap_or(command);
     let host = target.rsplit('@').next().unwrap_or(target).trim();
     let host = if host.is_empty() { target } else { host };
     (host.to_lowercase(), host.to_string(), false)
@@ -1692,9 +1722,6 @@ pub fn build_rows(
                 ..SidebarRow::base(RowKind::TerminalHost, 1, label.clone(), slug.clone())
             });
 
-            if collapsed {
-                continue;
-            }
             for t in terms {
                 let active = session
                     .worktrees
@@ -1707,6 +1734,7 @@ pub fn build_rows(
                     .map(|i| RowTarget::Tab(i, session.worktrees[i].active_tab));
 
                 rows.push(SidebarRow {
+                    visible: !collapsed,
                     folder_gone: false,
                     tab_target: target.or_else(|| {
                         Some(RowTarget::Workspace {
@@ -4449,6 +4477,22 @@ mod tests {
             ("prod".into(), "prod".into(), false)
         );
         assert_eq!(
+            terminal_host("ssh prod -p 2222", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -p 2222 dave@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -b 192.0.2.10 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -vp 2222 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
             terminal_host("mosh root@prod", "remote"),
             ("prod".into(), "prod".into(), false)
         );
@@ -4670,7 +4714,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_host_hides_its_terminals() {
+    fn collapsed_host_terminals_remain_filterable() {
         let s = session(vec![], 0);
         let ws: Vec<(String, String, String, String)> = vec![];
         let terms = vec![term("local", "local", ""), term("t1", "remote", "ssh prod")];
@@ -4679,21 +4723,37 @@ mod tests {
             ..Default::default()
         };
         let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &terms);
-        // The prod host row is present but its terminal `t1` is not.
+        // The terminal row remains in the model but is hidden while collapsed.
         assert!(
             rows.iter()
                 .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod")
         );
         assert!(
-            !rows
+            rows
                 .iter()
-                .any(|r| r.kind == RowKind::Terminal && r.label == "t1")
+                .any(|r| r.kind == RowKind::Terminal && r.label == "t1" && !r.visible)
         );
         // The local group is still expanded.
         assert!(
             rows.iter()
                 .any(|r| r.kind == RowKind::Terminal && r.label == "local")
         );
+
+        let filtered = ViewState {
+            collapsed: ["terminals/host:prod".to_string()].into_iter().collect(),
+            filter: "t1".into(),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &ws, &filtered, &no_activity(), &[], &[], &terms);
+        assert!(rows.iter().any(|r| {
+            r.kind == RowKind::Terminal && r.label == "t1" && r.visible
+        }));
+        assert!(rows
+            .iter()
+            .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod" && r.visible));
+        assert!(rows
+            .iter()
+            .any(|r| r.kind == RowKind::SectionHeading && r.label == "TERMINALS" && r.visible));
     }
 
     #[test]
