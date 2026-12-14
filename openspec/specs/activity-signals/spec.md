@@ -11,7 +11,9 @@ The sidebar's per-worktree activity dots and the signal model behind them: what 
 Pane program detection SHALL recognize login shells whose argv[0] begins with
 `-` as interactive shells. When a shell is invoked with a short option cluster
 containing `c`, the detected pane program SHALL come from the first word of
-the shell command argument, as it does for `-c`.
+the shell command argument, as it does for `-c`. Only shell option words before
+the `--` option terminator or first positional operand SHALL be considered;
+flags appearing in script arguments SHALL NOT be treated as shell options.
 
 #### Scenario: Login shell is treated as a shell prompt
 
@@ -22,6 +24,11 @@ the shell command argument, as it does for `-c`.
 
 - **WHEN** a pane starts `sh -ec "exec yazi"` or `bash -xc "exec yazi"`
 - **THEN** its detected program is `yazi`
+
+#### Scenario: Script arguments do not become shell options
+
+- **WHEN** a pane starts `sh ./script.sh -ec yazi` or `sh -s -- -ec yazi`
+- **THEN** its detected program remains `sh`
 
 ### Requirement: A needs-attention dot requires a real agent
 

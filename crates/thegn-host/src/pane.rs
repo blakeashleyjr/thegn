@@ -276,6 +276,13 @@ pub fn program_name(argv: &[String]) -> String {
         && let Some(cmd) = argv
             .iter()
             .skip(1)
+            // Shell options end at `--` or at the first positional operand
+            // (for example, a script path). Never interpret later arguments
+            // as shell flags.
+            .take_while(|a| {
+                let arg = a.as_str();
+                arg != "--" && arg != "-" && arg.starts_with('-')
+            })
             .position(|a| {
                 a.strip_prefix('-')
                     .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
@@ -1910,6 +1917,14 @@ mod tests {
         assert_eq!(
             program_name(&["bash".into(), "-xc".into(), "exec yazi".into()]),
             "yazi"
+        );
+        assert_eq!(
+            program_name(&["sh".into(), "./script.sh".into(), "-ec".into(), "yazi".into()]),
+            "sh"
+        );
+        assert_eq!(
+            program_name(&["sh".into(), "-s".into(), "--".into(), "-ec".into(), "yazi".into()]),
+            "sh"
         );
         // A login shell with no inline command is just the shell.
         assert_eq!(program_name(&["/bin/zsh".into(), "-i".into()]), "zsh");
