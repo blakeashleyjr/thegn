@@ -2075,6 +2075,10 @@ pub(crate) fn dispatch_pr_view_key(
                 model.status = message.into();
                 return;
             }
+            if v.review.is_none() {
+                v.status = Some("review feedback is still loading".into());
+                return;
+            }
             if matches!(
                 crate::review_handoff::target(session, panes, cfg),
                 crate::review_handoff::PaneTarget::Headless { .. }

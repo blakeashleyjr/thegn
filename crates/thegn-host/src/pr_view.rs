@@ -1501,7 +1501,7 @@ pub(crate) fn pr_view_action_refusal(view: &PrView, action: &PrViewAction) -> Op
     };
     head.trim()
         .is_empty()
-        .then_some("PR head is still loading; try again after refresh")
+        .then_some("PR head is still loading; refresh the panel and reopen the PR view")
 }
 
 // --- free helpers ----------------------------------------------------------
@@ -1708,7 +1708,7 @@ mod tests {
         // Even if a by-number (or not-yet-hydrated) view becomes writable, an
         // empty head must not be sent as expected_head / commit_id.
         v.target = thegn_core::forge::PrRef::Current;
-        let head_msg = Some("PR head is still loading; try again after refresh");
+        let head_msg = Some("PR head is still loading; refresh the panel and reopen the PR view");
         assert_eq!(pr_view_action_refusal(&v, &approve), head_msg);
         let review = PrViewAction::Review {
             state: ReviewState::Comment,
@@ -1745,6 +1745,74 @@ mod tests {
                 &PrViewAction::OpenUrl("u".into())
             ),
             None
+        );
+    }
+
+    #[test]
+    fn dispatch_refuses_inline_comment_with_empty_head_before_running_action() {
+        let mut view = sample();
+        view.head_sha.clear();
+        view.composer = Some(Composer {
+            target: ComposerTarget::LineComment {
+                path: "src/lib.rs".into(),
+                line: 4,
+            },
+            field: TextArea::default(),
+        });
+        view.composer.as_mut().unwrap().field.insert_str("comment");
+        let mut view = Some(view);
+        let mut session = crate::session::Session::default();
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut focus = crate::focus::FocusState::default();
+        let cfg = thegn_core::config::Config::default();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _waker_fixture) = crate::platform::sound_process::test_waker();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut active_menu = None;
+        let (ide_tx, _ide_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('d'),
+            termwiz::input::Modifiers::CTRL,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+
+        assert_eq!(
+            model.status,
+            "PR head is still loading; refresh the panel and reopen the PR view"
+        );
+        assert!(view.as_ref().unwrap().composer.is_none());
+
+        let mut view = Some(sample());
+        let mut model = crate::chrome::FrameModel::default();
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('P'),
+            termwiz::input::Modifiers::NONE,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+        assert!(active_menu.is_none());
+        assert_eq!(
+            view.as_ref().unwrap().status.as_deref(),
+            Some("review feedback is still loading")
         );
     }
 

@@ -176,10 +176,13 @@ handoff. Files and panel review summaries MUST expose unresolved counts.
 All GitHub writes MUST run off the event loop and, on completion, MUST trigger a
 PR refresh that re-hydrates the panel cache and re-fetches the open view's data
 so newly-posted comments/reviews become visible. The view's diff, conversation,
-and complete identity-bearing review snapshot MUST load off the loop. Partial or
-transient refresh failure MUST preserve the last matching complete snapshot and
-render an honest stale/loading/unsupported status rather than crashing or
-replacing known feedback with an authoritative empty result.
+and complete identity-bearing review snapshot MUST load off the loop. A total
+refresh failure that supplies no new conversation or diff MUST preserve the last
+matching complete snapshot and render an honest stale/loading/unsupported status.
+When a partial delivery supplies a newly fetched conversation or diff but no
+matching complete review snapshot (including when the fetch has no matching
+cache entry), the view MUST discard its previous snapshot so Files and handoff
+cannot present feedback that no longer matches the visible data.
 
 #### Scenario: Enter opens the PR view
 
@@ -211,10 +214,15 @@ replacing known feedback with an authoritative empty result.
 - **WHEN** the resolved toggle is off
 - **THEN** resolved thread bodies are hidden, and enabling the toggle renders them marked as resolved
 
-#### Scenario: A refresh fails after a complete snapshot
+#### Scenario: A total refresh failure preserves a matching snapshot
 
-- **WHEN** a transient refresh returns only part of the review data or fails
-- **THEN** the last identity-matching complete snapshot remains visible with an honest status
+- **WHEN** a refresh fails without supplying a new conversation or diff after a complete matching snapshot loaded
+- **THEN** the matching snapshot remains visible with an honest status
+
+#### Scenario: Partial refresh has no matching cached review
+
+- **WHEN** the conversation fetch succeeds, the diff fetch fails, and no matching complete review snapshot is available
+- **THEN** the newly fetched conversation may remain visible, the prior review snapshot is cleared, and handoff reports `review feedback is still loading`
 
 #### Scenario: Browser escape hatch preserved
 
@@ -267,7 +275,10 @@ lines. Missing, stale, loading, and unsupported snapshots SHALL be labeled.
 
 From a selected review-thread row in the PR view, `p` SHALL format that thread
 and `P` SHALL format all unresolved feedback with PR identity, location, diff
-hunks, and comments. A recognized live agent pane in the active worktree SHALL
+hunks, and comments only when a complete matching review snapshot is available.
+When no such snapshot is available, `p` and `P` SHALL report `review feedback is
+still loading` and MUST NOT open a confirmation prompt or dispatch a handoff. A
+recognized live agent pane in the active worktree SHALL
 receive one bounded sanitized bracketed paste without a trailing newline, move
 focus to that pane, and wait for human submission. The action SHALL NOT target a
 focused arbitrary pane or another worktree.
