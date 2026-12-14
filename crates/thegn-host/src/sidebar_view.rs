@@ -622,8 +622,8 @@ pub fn draw_sidebar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
 
 /// Where the row menu paints: anchored just under its target row's *rendered*
 /// placement (so scroll offset and two-line detail rows are respected), clamped
-/// so every entry fits inside the sidebar rect. Shared by paint and the mouse
-/// hit-test so clicks can never drift from pixels.
+/// so the visible menu rows fit inside the sidebar rect. Shared by paint and
+/// the mouse hit-test so clicks can never drift from pixels.
 pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rect {
     let below = frame
         .rows
@@ -644,7 +644,11 @@ pub(crate) fn menu_rect(rect: Rect, frame: &SidebarFrame, menu: &RowMenu) -> Rec
 
 /// The menu entries shown in a bounded viewport and the first entry's index.
 /// The selected entry stays in the viewport as the cursor moves past its end.
-pub(crate) fn menu_window(entry_count: usize, cursor: usize, visible_rows: usize) -> (usize, usize) {
+pub(crate) fn menu_window(
+    entry_count: usize,
+    cursor: usize,
+    visible_rows: usize,
+) -> (usize, usize) {
     let rows = entry_count.min(visible_rows);
     if rows == 0 {
         return (0, 0);
@@ -654,11 +658,7 @@ pub(crate) fn menu_window(entry_count: usize, cursor: usize, visible_rows: usize
 }
 
 /// Resolve a screen row in the menu viewport back to its full entry index.
-pub(crate) fn menu_entry_at(
-    menu: &RowMenu,
-    menu_rect: Rect,
-    screen_y: usize,
-) -> Option<usize> {
+pub(crate) fn menu_entry_at(menu: &RowMenu, menu_rect: Rect, screen_y: usize) -> Option<usize> {
     if screen_y < menu_rect.y || screen_y >= menu_rect.y + menu_rect.rows {
         return None;
     }

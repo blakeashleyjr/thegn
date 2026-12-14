@@ -2173,31 +2173,57 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
         id: "/tmp/app".into(),
         worktrees: vec![
             WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
-            WorktreeGroup::new("lib/home", GroupKind::Home, "/tmp/lib"),
+            WorktreeGroup::new("zeta/home", GroupKind::Home, "/tmp/zeta"),
+            WorktreeGroup::new("alpha/home", GroupKind::Home, "/tmp/alpha"),
+            WorktreeGroup::new("beta/home", GroupKind::Home, "/tmp/beta"),
         ],
         active: 0,
     };
     let mut model = build_initial_model(&session, None);
     model.sidebar_workspaces = vec![
         ("app".into(), "app".into(), "repo".into(), "/tmp/app".into()),
-        ("lib".into(), "lib".into(), "repo".into(), "/tmp/lib".into()),
+        (
+            "zeta".into(),
+            "zeta".into(),
+            "repo".into(),
+            "/tmp/zeta".into(),
+        ),
+        (
+            "alpha".into(),
+            "alpha".into(),
+            "repo".into(),
+            "/tmp/alpha".into(),
+        ),
+        (
+            "beta".into(),
+            "beta".into(),
+            "repo".into(),
+            "/tmp/beta".into(),
+        ),
     ];
     let mut sb = focused_state(&mut model, &session);
 
-    // Put the cursor on the "lib" workspace row and pin it (`p`).
-    sb.cursor = model
-        .sidebar_rows
-        .iter()
-        .filter(|r| r.visible)
-        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "lib")
-        .expect("lib workspace row is visible");
-    press(&mut sb, 'p', &mut model, &session);
+    // Pin zeta, then alpha through the normal key action; the display order
+    // must survive the database's key-sorted readback.
+    for slug in ["zeta", "alpha"] {
+        sb.cursor = model
+            .sidebar_rows
+            .iter()
+            .filter(|r| r.visible)
+            .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == slug)
+            .expect("workspace row is visible");
+        press(&mut sb, 'p', &mut model, &session);
+    }
 
-    // Immediate: "lib" floats above the active "app".
-    assert!(sb.view.pins.contains(&"lib".to_string()));
+    assert_eq!(sb.view.pins, vec!["zeta", "alpha"]);
     assert_eq!(
         sidebar_workspace_order(&model.sidebar_rows),
-        vec!["/tmp/lib".to_string(), "/tmp/app".to_string()],
+        vec![
+            "/tmp/zeta".to_string(),
+            "/tmp/alpha".to_string(),
+            "/tmp/app".to_string(),
+            "/tmp/beta".to_string(),
+        ],
     );
 
     // The pin is written to the GLOBAL scope, NOT the active workspace's
@@ -2206,28 +2232,43 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     assert!(
         global
             .iter()
-            .any(|(k, v)| k == "pin:lib" && v == "order:0"),
+            .any(|(k, v)| k == "pin:zeta" && v == "order:0"),
         "pin saved in the global sidebar scope",
     );
     let ws_scoped =
         crate::handlers::sidebar_persist::read_ui_state_from_writer(session.id.clone()).unwrap();
     assert!(
-        !ws_scoped.iter().any(|(k, _)| k == "pin:lib"),
+        !ws_scoped.iter().any(|(k, _)| k == "pin:zeta"),
         "pin must NOT be saved under the active workspace's scope",
     );
 
-    // It reloads from the global scope — independent of which workspace is
-    // active at startup (the cross-workspace failure mode).
+    // It reloads the actual writer state in pin order.
     let mut reloaded = SidebarState::default();
     let db = thegn_core::db::Db::open_memory().unwrap();
     for (key, value) in global {
         db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
     }
     reloaded.load(&db, SIDEBAR_SCOPE);
-    assert!(
-        reloaded.view.pins.contains(&"lib".to_string()),
-        "pin restored from the global scope on reload",
-    );
+    assert_eq!(reloaded.view.pins, vec!["zeta", "alpha"]);
+
+    // Workspace removal queues this deletion while the current in-memory
+    // vector may still contain zeta. A subsequent pin must not recreate it.
+    sb.unpersist("pin:zeta");
+    sb.cursor = model
+        .sidebar_rows
+        .iter()
+        .filter(|r| r.visible)
+        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "beta")
+        .expect("beta workspace row is visible");
+    press(&mut sb, 'p', &mut model, &session);
+    let saved = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for (key, value) in saved {
+        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
+    }
+    let mut reloaded = SidebarState::default();
+    reloaded.load(&db, SIDEBAR_SCOPE);
+    assert_eq!(reloaded.view.pins, vec!["alpha", "beta"]);
 
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test

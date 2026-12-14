@@ -348,6 +348,46 @@ impl SidebarState {
         });
     }
 
+    /// Persist the current pin order as one transaction. Existing persisted
+    /// pins are eligible for reindexing, while only newly added pins may be
+    /// introduced; this keeps workspace-pruned pins out even if the in-memory
+    /// view has not yet been reconciled with that removal.
+    pub(crate) fn persist_pin_order(&self, newly_added: &[String]) {
+        let pins = self.view.pins.clone();
+        let newly_added: std::collections::HashSet<String> = newly_added.iter().cloned().collect();
+        crate::db_task::persist(move |db| {
+            let result = db.transaction_immediate(|db| {
+                let stored: Vec<String> = db
+                    .ui_state_in_scope(SIDEBAR_SCOPE)?
+                    .into_iter()
+                    .filter_map(|(key, _)| key.strip_prefix("pin:").map(str::to_string))
+                    .collect();
+                let stored: std::collections::HashSet<String> = stored.into_iter().collect();
+                let ordered: Vec<&String> = pins
+                    .iter()
+                    .filter(|key| stored.contains(*key) || newly_added.contains(*key))
+                    .collect();
+                for key in stored
+                    .iter()
+                    .filter(|key| !ordered.iter().any(|pin| *pin == *key))
+                {
+                    db.del_ui_state(SIDEBAR_SCOPE, &format!("pin:{key}"))?;
+                }
+                for (order, key) in ordered.iter().enumerate() {
+                    db.set_ui_state(
+                        SIDEBAR_SCOPE,
+                        &format!("pin:{key}"),
+                        &format!("order:{order}"),
+                    )?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                tracing::debug!(target: "thegn::sidebar", %error, "could not persist sidebar pin order");
+            }
+        });
+    }
+
     /// The currently-selected visible row, if any.
     pub(crate) fn selected_row<'a>(
         &self,

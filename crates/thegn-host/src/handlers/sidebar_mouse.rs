@@ -1090,6 +1090,61 @@ mod tests {
         (model, rect)
     }
 
+    #[test]
+    fn short_menu_wheel_reveals_and_clicks_the_displayed_action() {
+        let (mut model, mut rect) = fixture();
+        rect.rows = 6;
+        let entries = (0..7)
+            .map(|index| {
+                if index == 6 {
+                    crate::sidebar_view::RowMenuEntry::new("toggle-flat", "Flat mode", None)
+                } else {
+                    crate::sidebar_view::RowMenuEntry::new(
+                        &format!("action-{index}"),
+                        &format!("Action {index}"),
+                        None,
+                    )
+                }
+            })
+            .collect();
+        let mut sb = SidebarState {
+            menu: Some(crate::sidebar_view::RowMenu {
+                anchor: 0,
+                target_pin_key: "app".into(),
+                entries,
+                cursor: 0,
+            }),
+            ..SidebarState::default()
+        };
+        sb.sync(&mut model);
+        let session = crate::session::Session::default();
+
+        for _ in 0..6 {
+            assert!(
+                on_menu_mouse(&mut sb, &mut model, &session, rect, 0, false, Some(false)).is_none()
+            );
+        }
+        let menu = sb.menu.as_ref().expect("menu remains open after wheel");
+        assert_eq!(menu.cursor, 6);
+        let frame = crate::sidebar_view::build_sidebar(&model, rect, model.sidebar_scroll);
+        let mrect = menu_rect(rect, &frame, menu);
+        let mut surface = termwiz::surface::Surface::new(rect.cols, rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        assert!(surface.screen_chars_to_string().contains("Flat mode"));
+
+        let outcome = on_menu_mouse(
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            mrect.y + mrect.rows - 1,
+            true,
+            None,
+        );
+        assert!(matches!(outcome, Some(SidebarOutcome::Redraw)));
+        assert!(sb.view.flat, "the action displayed on the clicked row ran");
+    }
+
     fn y_of(model: &crate::chrome::FrameModel, rect: crate::compositor::Rect, pin: &str) -> usize {
         let hits = hit_rows(model, rect);
         let visible: Vec<&SidebarRow> = model.sidebar_rows.iter().filter(|r| r.visible).collect();

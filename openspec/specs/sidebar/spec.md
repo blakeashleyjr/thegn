@@ -728,7 +728,10 @@ MUST say that it skips the pull-back.
 Every sidebar action SHALL be reachable from the row context menu (`m` or
 right-click), grouped per row kind, with each entry showing the keyboard
 shortcut that fires it directly and destructive entries rendered as danger.
-The menu and the keyboard MUST dispatch through the same outcome path.
+The menu and the keyboard MUST dispatch through the same outcome path. If the
+entries exceed the sidebar height, keyboard and wheel navigation MUST keep the
+selected action visible, and clicking a menu row MUST run the action displayed
+on that row.
 
 #### Scenario: The menu teaches the keys
 
@@ -741,6 +744,13 @@ The menu and the keyboard MUST dispatch through the same outcome path.
 - **WHEN** the user opens a folder row's menu
 - **THEN** rename, new-worktree-here and delete-folder (keeps worktrees) are
   offered
+
+#### Scenario: A short sidebar keeps the selected menu action visible
+
+- **WHEN** the menu has more entries than the sidebar has rows and the user
+  navigates with the keyboard or wheel
+- **THEN** the selected action stays visible, and clicking its row runs that
+  displayed action
 
 ### Requirement: Creation and organization are reachable from the sidebar
 
