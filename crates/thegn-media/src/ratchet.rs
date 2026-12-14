@@ -297,6 +297,17 @@ fn char_literal_end_with(
                     return None;
                 }
                 index += 1;
+            } else if bytes.get(index) == Some(&b'x') {
+                // `\xNN`: exactly two hex digits. Treating it as a one-byte
+                // escape left `'\x00'` unrecognised, so its closing quote
+                // could open a phantom literal and swallow later code.
+                if !bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return None;
+                }
+                index += 3;
             } else {
                 // Rust's simple escapes consume one byte here. The scanner's
                 // job is only to keep the literal opaque, so validation of
@@ -551,7 +562,13 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
         Token::Ident(name) if tokens.get(index + 1) == Some(&Token::OpenParen) => {
             index += 2;
             let mut found = false;
-            while index < tokens.len() && tokens[index] != Token::CloseParen {
+            while index < tokens.len() {
+                // An empty group such as `all()` ends here; its closing paren
+                // belongs to this call, not to the enclosing one.
+                if tokens[index] == Token::CloseParen {
+                    index += 1;
+                    break;
+                }
                 let (nested, next) = predicate(tokens, index);
                 found |= nested;
                 if next == index {
@@ -980,6 +997,33 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         assert!(blanked.contains("let r ="));
         assert!(blanked.contains("&'a str"));
         assert_eq!(blanked.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn hex_escaped_char_literals_stay_opaque() {
+        // `'\x00'` must close where rustc closes it; otherwise its closing
+        // quote pairs with the next `,'` and the `"` after it opens a string
+        // that swallows the rest of the file.
+        let source = "let a = ['\\x00','\"']; // #[cfg(unix)]\n#[cfg(windows)] fn w() {}";
+        assert_eq!(
+            code_only(source),
+            "let a = ['\\x00','\"']; \n#[cfg(windows)] fn w() {}"
+        );
+        assert!(has_platform_cfg(source));
+        assert!(has_platform_cfg(
+            "let b = b'\\x7F'; let q = '\"'; #[cfg(unix)] fn u() {}"
+        ));
+    }
+
+    #[test]
+    fn empty_predicate_group_does_not_hide_a_later_sibling() {
+        // `all()` is a valid (always-true) predicate; its closing paren used
+        // to end the enclosing `any(...)` walk before `unix` was visited.
+        assert!(has_platform_cfg("#[cfg(any(all(), unix))] fn a() {}"));
+        assert!(has_platform_cfg(
+            "#[cfg(all(any(), not(any()), target_os = \"linux\"))] fn b() {}"
+        ));
+        assert!(!has_platform_cfg("#[cfg(any(all(), feature = \"x\"))]"));
     }
 
     #[test]
