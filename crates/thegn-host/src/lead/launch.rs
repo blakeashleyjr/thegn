@@ -431,7 +431,16 @@ fn launch_spec_with(
 
     let plan = LeadMountPlan {
         writable,
-        masked,
+        masked: {
+            let mut masked = masked;
+            if backend == SandboxBackend::Seatbelt
+                && !lead.macos_keychain
+                && let Some(home) = &host.home
+            {
+                masked.push(home.join("Library/Keychains"));
+            }
+            masked
+        },
         state_masked,
         masked_files,
         readable,
@@ -520,6 +529,7 @@ fn launch_spec_with(
                 &aliases,
                 host.home.as_deref(),
                 &guarded,
+                !lead.macos_keychain,
             )
             .map_err(|error| anyhow::anyhow!("rendering the Lead Seatbelt profile: {error}"))?;
             let mut sandboxed = vec![
@@ -1691,8 +1701,39 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_launch_default_omits_keychain_specific_denies() {
+        let mut fx = fixture();
+        let program = fx.root.join("lead-agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        fx.program = Some(program);
+
+        let launch = run_mode_backend(
+            &fx,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 0,
+            },
+            Ok(SandboxBackend::Seatbelt),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let profile = launch
+            .spec
+            .argv
+            .iter()
+            .find(|arg| arg.contains("(allow default"))
+            .unwrap();
+
+        assert!(!profile.contains("com.apple.SecurityServer"));
+        assert!(!profile.contains("com.apple.securityd"));
+        assert!(!profile.contains("Library/Keychains"));
+    }
+
+    #[test]
     fn seatbelt_launch_uses_host_proxy_and_absolute_agent_program() {
         let mut fx = fixture();
+        fx.cfg.lead.as_mut().unwrap().macos_keychain = false;
         let state = fx.root.join("state");
         std::fs::remove_dir(&state).unwrap();
         let canonical_state = fx.root.join("resolved-state");
@@ -1744,6 +1785,9 @@ mod tests {
         assert_eq!(profile.matches("(allow network-outbound").count(), 2);
         assert!(profile.contains("(deny network*\n)"));
         assert!(profile.contains("com.apple.dnssd.service"));
+        assert!(profile.contains("com.apple.SecurityServer"));
+        assert!(profile.contains("com.apple.securityd"));
+        assert!(profile.contains("Library/Keychains"));
         assert!(profile.contains("mDNSResponder"));
         let temp_dir = spec
             .env

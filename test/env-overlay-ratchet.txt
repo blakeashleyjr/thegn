@@ -253,6 +253,7 @@ jobs.runner
 keymap_preset
 lead.account
 lead.agent
+lead.macos_keychain
 lead.mcp_profile
 lead.network
 lead.notes_dir

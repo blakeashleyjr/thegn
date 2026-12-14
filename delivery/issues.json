@@ -2297,6 +2297,13 @@
       "changes": [
         "stop-owned-work"
       ]
+    },
+    {
+      "issue": "THE-3090",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "lead-macos-keychain-control"
+      ]
     }
   ]
 }

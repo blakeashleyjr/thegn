@@ -10,7 +10,6 @@ of opening the Lead. The
 setup SHALL check bubblewrap, preview the `[lead]` and `[daemon] enabled` lines before writing them with
 the config writer, confirm before restarting the daemon, run the agent and MCP logins by running
 `thegn lead login` in a thegn pane, and offer a reset that removes `[lead]`. Only claude SHALL be offered as the Lead's agent.
-
 #### Scenario: Unconfigured jump
 
 - **WHEN** the jump key is pressed with no `[lead]`
