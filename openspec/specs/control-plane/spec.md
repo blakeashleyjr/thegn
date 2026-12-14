@@ -192,6 +192,14 @@ ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
 
+#### Scenario: A lagged subscriber recovers after output stops
+
+- **WHEN** a subscriber's bounded frame queue fills and it later drains below
+  the recovery threshold
+- **AND** the session produces no further output
+- **THEN** the daemon sends that subscriber a fresh screen snapshot without
+  waiting for another output chunk
+
 ### Requirement: Control API drives a running instance
 
 The daemon SHALL expose a control API (HTTP/gRPC plus an SSE/WebSocket event
