@@ -19052,6 +19052,21 @@ async fn event_loop<T: Terminal>(
                     // forward to the pane app (the gesture owns the pointer).
                     pointer_capture,
                 );
+                if matches!(&pre, crate::handlers::overlay::MousePre::Consumed)
+                    && !left
+                    && !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL)
+                    && forwarded_pane_capture.is_some()
+                {
+                    // Deliver the captured release even though the overlay
+                    // consumed it, then retire the gesture state.
+                    crate::handlers::overlay::release_forwarded_capture(
+                        &mut forwarded_pane_capture,
+                        &mut panes,
+                    );
+                    mouse_left_down = false;
+                    mouse_selecting = false;
+                    mouse_sel = None;
+                }
                 if host_drag_active && matches!(&pre, &crate::handlers::overlay::MousePre::Consumed)
                 {
                     if left {
@@ -19627,7 +19642,9 @@ async fn event_loop<T: Terminal>(
                                 None => {}
                             }
                         }
-                        mouse_left_down = left;
+                        if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                            mouse_left_down = left;
+                        }
                         sidebar_dirty = true;
                         bars_dirty = true;
                         dirty = true;
@@ -19984,13 +20001,12 @@ async fn event_loop<T: Terminal>(
                             sb.marked.clear();
                             sb.sync(&mut model);
                         }
-                        focus.zone = crate::handlers::overlay::pane_focus_zone(id, drawer);
-                        if drawer != Some(id)
-                            && let Some(tab) = session.active_tab_mut()
-                        {
-                            let op = crate::session::SessionOp::FocusPane { pane: id };
-                            let _ = tab.apply_op(&op);
-                        }
+                        crate::handlers::overlay::focus_mouse_pane(
+                            id,
+                            drawer,
+                            &mut focus,
+                            &mut session,
+                        );
                         let freeze = panes.table.get(&id).and_then(|pane| {
                             crate::copymode::MouseFreeze::capture(pane.emulator())
                         });
@@ -20169,7 +20185,9 @@ async fn event_loop<T: Terminal>(
                                 &panel_ui,
                             );
                             dirty = true;
-                            mouse_left_down = left;
+                            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                                mouse_left_down = left;
+                            }
                             continue;
                         }
                         if let Some((crate::chrome::BarItemId::Widget(id), _)) = &left_hit
@@ -20180,7 +20198,9 @@ async fn event_loop<T: Terminal>(
                             // as the keyboard action.
                             toggle_files_drawer!();
                             dirty = true;
-                            mouse_left_down = left;
+                            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                                mouse_left_down = left;
+                            }
                             continue;
                         }
                         // Click a statusbar item/badge to focus it + open its
@@ -20468,16 +20488,20 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Some(crate::panel::PanelHit::Row(sec, i)) => {
-                                let source_i = i;
-                                let row_i = if sec == crate::panel::Section::Changes {
-                                    crate::handlers::panel_changes::display_index(
+                                // Resolve hit identity before retargeting a Git
+                                // drill changes the renderer and its index space.
+                                let (source_i, row_i) = if sec
+                                    == crate::panel::Section::Changes
+                                {
+                                    crate::handlers::panel_changes::resolve_change_hit(
                                         &panel_ui,
                                         &model,
-                                        source_i,
+                                        i,
+                                        crate::panel::frame::uses_git_full(&panel_ui),
                                     )
-                                    .unwrap_or(source_i)
+                                    .unwrap_or((i, i))
                                 } else {
-                                    i
+                                    (i, i)
                                 };
                                 if gitui::GitUi::is_drill(panel_ui.git.focus)
                                     && let Some(view) = sec.home_view()
@@ -21071,7 +21095,9 @@ async fn event_loop<T: Terminal>(
                     mouse_drag_started = false;
                     dirty = true;
                 }
-                mouse_left_down = left;
+                if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                    mouse_left_down = left;
+                }
             }
             Ok(Some(InputEvent::Key(k))) => {
                 plugins_state.user_input();
@@ -23029,7 +23055,6 @@ async fn event_loop<T: Terminal>(
                                 && let Some(kinds) =
                                     crate::handlers::onboarding::apply_wire_offer(tag, arg)
                             {
-                                model.status = "Wiring agents for thegn…".into();
                                 crate::handlers::onboarding::spawn_wire_offer(
                                     kinds,
                                     refresh_tx.clone(),

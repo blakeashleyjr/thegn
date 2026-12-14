@@ -50,6 +50,7 @@ struct Fixture {
     selection: Option<(u32, crate::copymode::Selection)>,
     dirty: bool,
     capture: bool,
+    forwarded_capture: Option<(u32, Rect)>,
 }
 
 impl Fixture {
@@ -87,6 +88,7 @@ impl Fixture {
             selection: Some((1, crate::copymode::Selection::new((0, 0)))),
             dirty: false,
             capture: false,
+            forwarded_capture: None,
         }
     }
 
@@ -126,7 +128,7 @@ impl Fixture {
             &self.model,
             &mut self.app,
             self.drawer,
-            &mut None,
+            &mut self.forwarded_capture,
             &mut self.panes,
             &mut self.focus,
             &mut self.session,
@@ -720,12 +722,40 @@ fn forwarded_pane_capture_keeps_drag_and_release_with_the_pressed_pane() {
         Some((2, second)),
         "wheel events remain attached to the pane under the pointer"
     );
+    let mut capture = Some((1, first));
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        capture,
+        "cross-pane drag remains with the press owner"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel is routed under the pointer without retiring capture"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, None),
+        capture,
+        "release outside a reporting pane still reaches the press owner"
+    );
+    capture = None;
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        None,
+        "a gesture starting on chrome cannot become an orphan drag"
+    );
 }
 
 #[test]
 fn clicking_drawer_pane_focuses_drawer_zone() {
-    assert_eq!(pane_focus_zone(99, Some(99)), Zone::Drawer);
-    assert_eq!(pane_focus_zone(1, Some(99)), Zone::Center);
+    let mut f = Fixture::new();
+    focus_mouse_pane(99, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Drawer);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 1);
+
+    focus_mouse_pane(2, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Center);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 2);
 }
 
 #[test]

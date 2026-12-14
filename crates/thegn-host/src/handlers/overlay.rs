@@ -106,7 +106,11 @@ pub(crate) fn pre_dispatch(
                 *dirty = true;
             }
         }
-        *mouse_left_down = left;
+        if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                *mouse_left_down = left;
+            }
+        }
         *mouse_selecting = false;
         *mouse_sel = None;
         return MousePre::Consumed;
@@ -141,7 +145,9 @@ pub(crate) fn pre_dispatch(
                 *dirty = true;
             }
         }
-        *mouse_left_down = left;
+        if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+            *mouse_left_down = left;
+        }
         *mouse_selecting = false;
         *mouse_sel = None;
         return MousePre::Consumed;
@@ -169,7 +175,9 @@ pub(crate) fn pre_dispatch(
                 *dirty = true;
             }
         }
-        *mouse_left_down = left;
+        if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+            *mouse_left_down = left;
+        }
         *mouse_selecting = false;
         *mouse_sel = None;
         return MousePre::Consumed;
@@ -215,7 +223,9 @@ pub(crate) fn pre_dispatch(
                     }
                 }
             }
-            *mouse_left_down = left;
+            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                *mouse_left_down = left;
+            }
             *mouse_selecting = false;
             *mouse_sel = None;
             return MousePre::Consumed;
@@ -227,7 +237,9 @@ pub(crate) fn pre_dispatch(
             }
             // Reset drag state since we skip the caller's branch-tail
             // bookkeeping.
-            *mouse_left_down = left;
+            if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+                *mouse_left_down = left;
+            }
             *mouse_selecting = false;
             *mouse_sel = None;
             return MousePre::Consumed;
@@ -316,7 +328,26 @@ fn captured_forwarding_hit(
     if !mouse_left_down || wheel {
         return hit;
     }
-    capture.or(hit)
+    capture
+}
+
+pub(crate) fn release_forwarded_capture(
+    capture: &mut Option<(u32, Rect)>,
+    panes: &mut crate::panes::Panes,
+) {
+    use crate::input::{PaneMouse, encode_mouse};
+
+    let Some((id, _)) = capture.take() else {
+        return;
+    };
+    if let Some(pane) = panes.table.get_mut(&id) {
+        let (mode, sgr) = pane.emulator().mouse_mode();
+        if let Some(bytes) = encode_mouse(PaneMouse::Release(0), mode, sgr, 0, 0) {
+            if let Err(error) = pane.write_input(&bytes) {
+                tracing::debug!(%error, "could not release captured pane mouse gesture");
+            }
+        }
+    }
 }
 
 pub(crate) fn pane_focus_zone(id: u32, drawer: Option<u32>) -> crate::focus::Zone {
@@ -324,6 +355,20 @@ pub(crate) fn pane_focus_zone(id: u32, drawer: Option<u32>) -> crate::focus::Zon
         crate::focus::Zone::Drawer
     } else {
         crate::focus::Zone::Center
+    }
+}
+
+pub(crate) fn focus_mouse_pane(
+    id: u32,
+    drawer: Option<u32>,
+    focus: &mut crate::focus::FocusState,
+    session: &mut crate::session::Session,
+) {
+    focus.zone = pane_focus_zone(id, drawer);
+    if drawer != Some(id)
+        && let Some(tab) = session.active_tab_mut()
+    {
+        tab.focus_pane(id);
     }
 }
 
@@ -377,10 +422,13 @@ pub(crate) fn forward_pane_mouse(
         .is_some_and(|(captured, _)| *captured == id && *mouse_left_down);
     let Some((mode, sgr)) = panes.table.get(&id).map(|p| p.emulator().mouse_mode()) else {
         if capture_active {
-            if !left {
+            let wheel = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
+            if !left && !wheel {
                 *forwarded_pane_capture = None;
             }
-            *mouse_left_down = left;
+            if !wheel {
+                *mouse_left_down = left;
+            }
             *mouse_selecting = false;
             return true;
         }
@@ -406,12 +454,7 @@ pub(crate) fn forward_pane_mouse(
         }
     } else if left && !*mouse_left_down {
         // A press also focuses the pane.
-        focus.zone = pane_focus_zone(id, drawer);
-        if drawer != Some(id) {
-            if let Some(tab) = session.active_tab_mut() {
-                tab.focus_pane(id);
-            }
-        }
+        focus_mouse_pane(id, drawer, focus, session);
         *forwarded_pane_capture = Some((id, content));
         *mouse_sel = None;
         *dirty = true;
@@ -430,7 +473,9 @@ pub(crate) fn forward_pane_mouse(
     {
         let _ = p.write_input(&bytes); // best-effort: input write: the pane may be gone; a dropped click is harmless
     }
-    *mouse_left_down = left;
+    if !m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
+        *mouse_left_down = left;
+    }
     *mouse_selecting = false;
     true
 }
