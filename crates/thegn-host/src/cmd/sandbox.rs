@@ -454,7 +454,11 @@ fn host_plan(
         };
         for c in rows
             .iter()
-            .filter(|c| c.ours && !manage::container_running(&c.status))
+            .filter(|c| {
+                c.ours
+                    && !manage::container_running(&c.status)
+                    && manage::container_health(&c.status) != manage::Health::Paused
+            })
         {
             rep.containers.push(c.name.clone());
         }
@@ -638,6 +642,72 @@ mod tests {
             "a partial prune never claims the plan's bytes"
         );
         assert!(fail_on_prune_failures("build-host-1", &done).is_err());
+    }
+
+    #[test]
+    fn host_prune_skips_paused_and_removes_stopped_container_and_each_owned_tag() {
+        use std::cell::RefCell;
+
+        let docker_listing = |cmd: &str| -> HostExecResult {
+            if cmd.starts_with("docker 'ps'") {
+                Ok((
+                    true,
+                    concat!(
+                        "{\"Names\":\"thegn-stopped\",\"Status\":\"Exited (0)\"}\n",
+                        "{\"Names\":\"thegn-paused\",\"Status\":\"Up 2 hours (Paused)\"}"
+                    )
+                    .into(),
+                    String::new(),
+                ))
+            } else if cmd.starts_with("docker 'images'") {
+                Ok((
+                    true,
+                    concat!(
+                        "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"a\",\"Size\":\"120MB\"}\n",
+                        "{\"ID\":\"shared\",\"Repository\":\"localhost/thegn/base\",\"Tag\":\"b\",\"Size\":\"120MB\"}\n",
+                        "{\"ID\":\"shared\",\"Repository\":\"foreign/base\",\"Tag\":\"stable\",\"Size\":\"120MB\"}"
+                    )
+                    .into(),
+                    String::new(),
+                ))
+            } else {
+                Ok((true, "[]".into(), String::new()))
+            }
+        };
+        let plan = host_plan(
+            &docker_listing,
+            Backend::Docker,
+            PruneKinds {
+                containers: true,
+                images: true,
+                volumes: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.containers, vec!["thegn-stopped"]);
+        assert_eq!(
+            plan.images,
+            vec!["localhost/thegn/base:a", "localhost/thegn/base:b"]
+        );
+        assert_eq!(plan.bytes, 120_000_000);
+
+        let removals = RefCell::new(Vec::<String>::new());
+        let execute = |cmd: &str| -> HostExecResult {
+            removals.borrow_mut().push(cmd.to_string());
+            Ok((true, String::new(), String::new()))
+        };
+        let done = host_execute(&execute, Backend::Docker, &plan);
+        assert_eq!(done.containers, vec!["thegn-stopped"]);
+        assert_eq!(done.images, plan.images);
+        assert_eq!(done.bytes, 120_000_000);
+        assert_eq!(
+            removals.into_inner(),
+            vec![
+                String::from("docker rm -f 'thegn-stopped'"),
+                String::from("docker image rm 'localhost/thegn/base:a'"),
+                String::from("docker image rm 'localhost/thegn/base:b'"),
+            ]
+        );
     }
 
     #[test]

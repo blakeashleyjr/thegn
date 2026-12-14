@@ -392,8 +392,8 @@ pub struct ContainerRequest {
     /// The `ContainerInfo.backend` label (`"docker"`, `"podman"`,
     /// `"podman-rootful"`).
     pub backend: String,
-    /// Whether the container was running when the action was raised (drives the
-    /// double-confirm on remove).
+    /// Whether the container was running or paused when the action was raised
+    /// (drives the force-removal warning on the double-confirm).
     pub running: bool,
 }
 

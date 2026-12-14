@@ -3357,7 +3357,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         if let Some(argv) = m::mgmt_image_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
         {
-            fp.images += m::parse_owned_images(&out).len() as u64;
+            fp.images += m::owned_image_count(&m::parse_owned_images(&out));
         }
         if let Some(argv) = m::mgmt_volume_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
@@ -3367,7 +3367,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         match m::mgmt_df_argv(backend).and_then(|argv| run(&prefix, &argv)) {
             Some(out) => {
                 let du = m::parse_system_df(&out);
-                fp.disk.saturating_add(du);
+                fp.add_disk_usage(du);
             }
             None => fp.partial = true,
         }
@@ -7227,7 +7227,11 @@ fn prune_with(
             };
             for c in rows
                 .iter()
-                .filter(|c| c.ours && !m::container_running(&c.status))
+                .filter(|c| {
+                    c.ours
+                        && !m::container_running(&c.status)
+                        && m::container_health(&c.status) != m::Health::Paused
+                })
             {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
                     let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);

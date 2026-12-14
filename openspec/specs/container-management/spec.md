@@ -125,6 +125,11 @@ executing (`--yes` for non-interactive use); volumes whose role labels mark
 persistent user state SHALL be skipped and named in the listing. With
 `--host <name>`, the same ownership-filtered prune SHALL execute on the
 provisioned host over its existing control channel with bounded timeouts.
+A paused container SHALL be shown as paused and excluded from prune plans;
+Docker image tags SHALL be pruned by managed reference so every owned tag can
+be removed without targeting foreign tags that share an image ID. A Docker
+image reported under multiple owned tags SHALL count once toward image count
+and reclaimable size.
 A prune MUST report a resource as removed only when its removal command
 exited zero; resources the runtime refused SHALL be named and the command
 SHALL exit non-zero. For `--host <name>`, a listing that fails (transport
@@ -144,6 +149,18 @@ sweep) — never on a background schedule.
 - **WHEN** the user runs `thegn sandbox prune --dry-run`
 - **THEN** the would-be removals are listed with kinds and sizes where known
   and nothing is removed
+
+#### Scenario: Prune skips paused containers
+
+- **WHEN** an owned container is paused and another owned container is stopped
+- **THEN** prune leaves the paused container in place and removes the stopped
+  container
+
+#### Scenario: Docker prune removes each owned tag once per image size
+
+- **WHEN** Docker reports one image under two managed tags and a foreign tag
+- **THEN** prune targets both managed references, preserves the foreign
+  reference, and counts the image size once
 
 #### Scenario: Host prune stays inside the label
 
