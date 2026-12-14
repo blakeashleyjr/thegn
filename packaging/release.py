@@ -610,6 +610,79 @@ def stage_archive(
             os.close(parent_fd)
 
 
+def stage_verified_binary(
+    manifest: Mapping[str, Any],
+    tag: str,
+    assets_dir: Path,
+    target: str,
+    output_dir: Path,
+    metadata_path: Path,
+    verification_path: Path,
+    *,
+    repository: str,
+    server_url: str,
+    source_digest: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """Stage a release binary only after its archive attestation is verified."""
+    archive_name, _ = _asset_names(manifest, tag, target)
+    archive_path = assets_dir / archive_name
+    check_attestation_verification(
+        load_attestation_verification(verification_path),
+        archive_sha256=_sha256(archive_path),
+        repository=repository,
+        server_url=server_url,
+        source_digest=source_digest,
+        run_id=run_id,
+    )
+    if os.path.lexists(metadata_path):
+        raise ReleaseError(f"release metadata output already exists: {metadata_path}")
+    archive_digest = _sha256(archive_path)
+    staged = stage_archive(
+        manifest,
+        tag,
+        assets_dir,
+        target,
+        output_dir,
+        {archive_name: archive_digest},
+    )
+    binary_name = manifest["project"]["binary"]
+    metadata = {
+        "schema_version": 1,
+        "tag": tag,
+        "target": target,
+        "source_digest": source_digest,
+        "repository": repository,
+        "run_id": run_id,
+        "archive": archive_name,
+        "archive_sha256": archive_digest,
+        "binary": binary_name,
+        "binary_sha256": staged[binary_name],
+    }
+    metadata_created = False
+    try:
+        descriptor = os.open(
+            metadata_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        metadata_created = True
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(metadata, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except (OSError, ValueError) as error:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        if metadata_created:
+            try:
+                metadata_path.unlink()
+            except OSError:
+                pass
+        raise ReleaseError(f"cannot write release metadata {metadata_path}: {error}") from error
+    return metadata
+
+
 def verify_package_payload(staged: Mapping[str, str], payload_root: Path, label: str) -> None:
     expected = {
         "usr/bin/thegn": ("thegn", "file"),
@@ -3097,6 +3170,23 @@ def _run(args: argparse.Namespace) -> None:
         for name in sorted(staged):
             print(f"{name}: {staged[name]}")
         return
+    if args.command == "stage-verified-binary":
+        metadata = stage_verified_binary(
+            manifest,
+            args.tag,
+            args.assets_dir,
+            args.target,
+            args.output_dir,
+            args.metadata_out,
+            args.verification,
+            repository=args.repository,
+            server_url=args.server_url,
+            source_digest=args.source_digest,
+            run_id=args.run_id,
+        )
+        print(f"{metadata['binary']}: {metadata['binary_sha256']}")
+        print(f"release metadata: {args.metadata_out}")
+        return
     if args.command == "verify-payload":
         staged = load_staged_digests(args.staged_digests)
         verify_package_payload(staged, args.payload_root, args.label)
@@ -3183,6 +3273,22 @@ def build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--digests-out", required=True, type=Path)
     stage_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     stage_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
+    verified_stage_parser = subparsers.add_parser(
+        "stage-verified-binary",
+        help="verify a release archive attestation and stage its binary with metadata",
+    )
+    verified_stage_parser.add_argument("--tag", required=True)
+    verified_stage_parser.add_argument("--assets-dir", required=True, type=Path)
+    verified_stage_parser.add_argument("--target", required=True)
+    verified_stage_parser.add_argument("--verification", required=True, type=Path)
+    verified_stage_parser.add_argument("--repository", required=True)
+    verified_stage_parser.add_argument("--server-url", required=True)
+    verified_stage_parser.add_argument("--source-digest", required=True)
+    verified_stage_parser.add_argument("--run-id", required=True)
+    verified_stage_parser.add_argument("--output-dir", required=True, type=Path)
+    verified_stage_parser.add_argument("--metadata-out", required=True, type=Path)
+    verified_stage_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    verified_stage_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
     payload_parser = subparsers.add_parser("verify-payload")
     payload_parser.add_argument("--tag", required=True, help="release tag, exactly v<workspace version>")
     payload_parser.add_argument("--staged-digests", required=True, type=Path)

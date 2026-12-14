@@ -707,6 +707,49 @@ if [[ $(uname -s) == Linux ]]; then
   # Thegn workspace build.
   printf '#!/usr/bin/env sh\nprintf "archive release bytes\\n"\n' >"$tmp/verified-thegn"
   chmod 0755 "$tmp/verified-thegn"
+  python3 - "$tmp/verified-thegn" "$tmp/release-metadata.json" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+binary = pathlib.Path(sys.argv[1])
+pathlib.Path(sys.argv[2]).write_text(json.dumps({
+    "schema_version": 1,
+    "tag": "v1.2.3",
+    "target": "x86_64-unknown-linux-gnu",
+    "binary": "thegn",
+    "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    "archive_sha256": "a" * 64,
+    "source_digest": "b" * 40,
+    "repository": "blakeashleyjr/thegn",
+    "run_id": "12345",
+}), encoding="utf-8")
+PY
+  absent_attestation_status=0
+  PATH="$fakebin:$PATH" HOME="$tmp/no-attestation-home" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    "$tmp/no-attestation/bin" >"$tmp/no-attestation.out" 2>&1 || absent_attestation_status=$?
+  [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata" &&
+    ! -e $tmp/no-attestation/bin && ! -e $tmp/no-attestation-home/.local/share ]] || {
+    echo "verified-binary install accepted a missing attestation metadata handoff" >&2
+    cat "$tmp/no-attestation.out" >&2
+    exit 1
+  }
+  cp "$tmp/release-metadata.json" "$tmp/tampered-release-metadata.json"
+  sed -i 's/[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
+    "$tmp/tampered-release-metadata.json"
+  tampered_metadata_status=0
+  PATH="$fakebin:$PATH" HOME="$tmp/tampered-home" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    --release-metadata "$tmp/tampered-release-metadata.json" "$tmp/tampered/bin" \
+    >"$tmp/tampered-metadata.out" 2>&1 || tampered_metadata_status=$?
+  [[ $tampered_metadata_status == 1 && $(<"$tmp/tampered-metadata.out") == *"mismatched metadata" &&
+    ! -e $tmp/tampered/bin && ! -e $tmp/tampered-home/.local/share ]] || {
+    echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
+    cat "$tmp/tampered-metadata.out" >&2
+    exit 1
+  }
   mkdir -p "$tmp/verified-bin"
   cat >"$tmp/verified-bin/cargo" <<'EOF'
 #!/usr/bin/env sh
@@ -718,6 +761,7 @@ EOF
     PATH="$tmp/verified-bin:$fakebin:$PATH" HOME="$tmp/verified-home" \
     XDG_CONFIG_HOME="$tmp/verified-config" XDG_DATA_HOME="$tmp/verified-data" \
     "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    --release-metadata "$tmp/release-metadata.json" \
     "$tmp/verified-install/bin" >"$tmp/verified-install.out"
   cmp -s "$tmp/verified-thegn" "$tmp/verified-install/bin/thegn" || {
     echo "verified-binary install changed the release archive bytes" >&2
@@ -726,6 +770,11 @@ EOF
   [[ ! -s $tmp/verified-cargo.log && $(<"$tmp/verified-install.out") == *"using verified release binary"* ]] || {
     echo "verified-binary install invoked Cargo or omitted its selected input" >&2
     cat "$tmp/verified-install.out" "$tmp/verified-cargo.log" >&2
+    exit 1
+  }
+  [[ -f $tmp/verified-data/thegn/release-metadata.json &&
+    $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
+    echo "verified-binary install did not persist release metadata for doctor" >&2
     exit 1
   }
 
