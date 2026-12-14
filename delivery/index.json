@@ -150,9 +150,13 @@
         {
           "issue": "THE-2755",
           "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-2759",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Pure builder heartbeat state and schema-1 status snapshot, with queue-count probe integration still pending the SSH runner."
+      "summary": "Pure builder heartbeat state and schema-1 snapshot plus THE-2759 doctor host status projection; polling, CLI snapshot exposure and UI remain follow-ups."
     },
     {
       "change": "add-ci-logs-and-autofix",
