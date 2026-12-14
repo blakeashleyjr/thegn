@@ -24533,18 +24533,26 @@ async fn event_loop<T: Terminal>(
                                         model.panel.task_specs.iter().find(|t| t.name == name)
                                     {
                                         // cwd and args are shell-quoted (THE-3535).
-                                        let line = crate::task::palette_task_line(task);
-                                        let queued = if let Some(focused_pane) =
-                                            panes.table.get_mut(&focused)
-                                        {
-                                            focused_pane.write_input(line.as_bytes()).is_ok()
-                                        } else {
-                                            false
-                                        };
-                                        model.status = injected_command_status(
-                                            queued,
-                                            format!("Running task {name}"),
-                                        );
+                                        match crate::task::palette_task_line(task) {
+                                            Some(line) => {
+                                                let queued = if let Some(focused_pane) =
+                                                    panes.table.get_mut(&focused)
+                                                {
+                                                    focused_pane.write_input(line.as_bytes()).is_ok()
+                                                } else {
+                                                    false
+                                                };
+                                                model.status = injected_command_status(
+                                                    queued,
+                                                    format!("Running task {name}"),
+                                                );
+                                            }
+                                            None => {
+                                                model.status =
+                                                    "task cwd or args have control characters: command not queued"
+                                                        .into();
+                                            }
+                                        }
                                     } else {
                                         model.status = format!("task {name} not found");
                                     }

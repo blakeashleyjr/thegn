@@ -1144,7 +1144,7 @@ in {
     paletteContentSearchHidden = lib.mkOption {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
-      description = "Include hidden and ignored files in the file index. Unset (null) = the binary's default.";
+      description = "Include dotfiles in content search while honoring ignore rules. Unset (null) = the binary's default.";
     };
 
     sessionScrollbackLines = lib.mkOption {

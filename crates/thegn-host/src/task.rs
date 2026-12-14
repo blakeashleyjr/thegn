@@ -788,8 +788,16 @@ pub fn configured_test_tasks(cfg: &Config) -> Vec<TestTask> {
 /// focused pane's shell: `command` verbatim (it is a shell command line), each
 /// `args` entry as one shell-quoted argv word, prefixed by `cd <cwd> &&` with
 /// the cwd shell-quoted so spaces and metacharacters in config can't split or
-/// inject commands.
-pub(crate) fn palette_task_line(t: &Task) -> String {
+/// inject commands. Returns `None` if cwd or an argument contains terminal
+/// control characters, so the pane never receives them as keystrokes.
+pub(crate) fn palette_task_line(t: &Task) -> Option<String> {
+    if t.args.iter().any(|arg| arg.chars().any(char::is_control))
+        || t.cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.chars().any(char::is_control))
+    {
+        return None;
+    }
     let mut cmd = t.command.clone();
     for a in &t.args {
         cmd.push(' ');
@@ -797,9 +805,9 @@ pub(crate) fn palette_task_line(t: &Task) -> String {
     }
     match &t.cwd {
         Some(cwd) if !cwd.is_empty() => {
-            format!("cd {} && {cmd}\n", thegn_core::util::sh_quote(cwd))
+            Some(format!("cd {} && {cmd}\n", thegn_core::util::sh_quote(cwd)))
         }
-        _ => format!("{cmd}\n"),
+        _ => Some(format!("{cmd}\n")),
     }
 }
 
@@ -1979,14 +1987,19 @@ mod tests {
             scope: None,
         };
         assert_eq!(
-            palette_task_line(&task),
-            "cd 'my dir; $(touch pwned)' && cargo test --features 'a b' '$(id)'\n"
+            palette_task_line(&task).as_deref(),
+            Some("cd 'my dir; $(touch pwned)' && cargo test --features 'a b' '$(id)'\n")
         );
+        task.cwd = Some("bad\ncwd".into());
+        assert_eq!(palette_task_line(&task), None);
+        task.cwd = None;
+        task.args = vec!["bad\u{1b}arg".into()];
+        assert_eq!(palette_task_line(&task), None);
         task.cwd = Some(String::new());
         task.args = vec!["plain".into()];
-        assert_eq!(palette_task_line(&task), "cargo test plain\n");
+        assert_eq!(palette_task_line(&task).as_deref(), Some("cargo test plain\n"));
         task.cwd = None;
-        assert_eq!(palette_task_line(&task), "cargo test plain\n");
+        assert_eq!(palette_task_line(&task).as_deref(), Some("cargo test plain\n"));
     }
 
     #[test]

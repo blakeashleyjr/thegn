@@ -558,6 +558,10 @@ impl PaletteSession {
             self.mode = mode;
             self.async_results.clear();
         }
+        if mode == PaletteMode::Content && inner.is_empty() {
+            self.async_results.content.clear();
+            self.async_results.content_done = true;
+        }
         self.selected = 0;
         self.scroll_offset = 0;
         self.search_gen += 1;
@@ -573,7 +577,7 @@ impl PaletteSession {
         // here; the local providers (tasks/tests/problems) resolve synchronously
         // in `kick_palette_search`, which always runs this turn — so neither
         // should flash a spinner.
-        self.searching = !mode.is_local();
+        self.searching = !mode.is_local() && !(mode == PaletteMode::Content && inner.is_empty());
         if mode == PaletteMode::All {
             self.palette.set_query(inner.to_string());
             self.searching = false;
@@ -775,6 +779,7 @@ impl PaletteSession {
                 } if g == sg => {
                     self.async_results.content.extend(matches);
                     if done {
+                        self.async_results.content_done = true;
                         self.searching = false;
                     }
                     dirty = true;
@@ -1576,15 +1581,37 @@ pub(crate) fn spawn_content_search(
         if cancel.is_cancelled() {
             return;
         }
-        // The bounded grep worker returns its result set in one call, polling
-        // the cancel token between files.
+        // Publish bounded batches as the walk finds them, polling cancellation
+        // between files. The generation check drops superseded batches.
         let is_cancelled = || cancel.is_cancelled();
-        let hits = crate::fff_backend::content_search(
+        let mut published = 0usize;
+        let hits = crate::fff_backend::content_search_with_batches(
             &root,
             &query,
             max_results,
             include_hidden,
             &is_cancelled,
+            |batch| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                published += batch.len();
+                let matches = batch
+                    .into_iter()
+                    .map(|hit| ContentMatch {
+                        path: hit.path,
+                        line_no: hit.line_no,
+                        line_text: hit.line_text,
+                    })
+                    .collect();
+                // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                let _ = tx.send(AsyncSearchResult::ContentMatches {
+                    sg,
+                    matches,
+                    done: false,
+                });
+                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            },
         );
         if cancel.is_cancelled() {
             // Superseded: drain_results would discard the stale generation.
@@ -1592,6 +1619,7 @@ pub(crate) fn spawn_content_search(
         }
         let matches = hits
             .into_iter()
+            .skip(published)
             .map(|hit| ContentMatch {
                 path: hit.path,
                 line_no: hit.line_no,
@@ -2549,6 +2577,85 @@ mod tests {
         assert!(!next.is_cancelled());
         drop(session);
         assert!(next.is_cancelled());
+    }
+
+    #[test]
+    fn content_backspace_to_prefix_clears_results_and_finishes_search() {
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Content;
+        session.raw_query = "/x".into();
+        session.searching = true;
+        let sg = session.search_gen;
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg,
+                matches: vec![ContentMatch {
+                    path: "src/old.rs".into(),
+                    line_no: 1,
+                    line_text: "x".into(),
+                }],
+                done: true,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 1);
+
+        let (mode, query) = session.backspace();
+
+        assert_eq!(mode, PaletteMode::Content);
+        assert!(query.is_empty());
+        assert!(session.async_results.content.is_empty());
+        assert!(session.async_results.content_done);
+        assert!(!session.searching);
+        assert_eq!(session.selected_key(), None);
+    }
+
+    #[test]
+    fn content_batches_stream_and_discard_superseded_generation() {
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Content;
+        session.search_gen = 2;
+        session.searching = true;
+        let content_match = |path: &str| ContentMatch {
+            path: path.into(),
+            line_no: 1,
+            line_text: "needle".into(),
+        };
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 1,
+                matches: vec![content_match("stale.rs")],
+                done: false,
+            })
+            .unwrap();
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 2,
+                matches: vec![content_match("first.rs")],
+                done: false,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 1);
+        assert_eq!(session.async_results.content[0].path, "first.rs");
+        assert!(!session.async_results.content_done);
+        assert!(session.searching);
+
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 2,
+                matches: vec![content_match("last.rs")],
+                done: true,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 2);
+        assert!(session.async_results.content_done);
+        assert!(!session.searching);
     }
 
     #[test]
