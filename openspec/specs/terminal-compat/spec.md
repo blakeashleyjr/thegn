@@ -129,6 +129,24 @@ explicit user-gesture path.
 - **WHEN** the user invokes a host copy action
 - **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
+### Requirement: Pane snapshots restore modifyOtherKeys state
+
+The daemon SHALL track each pane's exact xterm modifyOtherKeys level on the
+ordered PTY output path and include that level in snapshots at the same output
+sequence point as the screen. Tracking SHALL retain partial control sequences
+across reads, clear on an explicit level reset or RIS, remain pane-local, and
+produce no PTY reply.
+
+#### Scenario: Split modifyOtherKeys setting is snapshotted
+
+- **WHEN** a pane emits a modifyOtherKeys setting split across PTY reads
+- **THEN** the next snapshot SHALL restore its exact level at that snapshot's sequence
+
+#### Scenario: One pane changes its level
+
+- **WHEN** one pane changes its modifyOtherKeys level
+- **THEN** snapshots for other panes SHALL retain their own levels
+
 ### Requirement: Bounded linear corner APC framing
 
 The corner relay SHALL examine newly received bytes in amortized linear time, retain at most 4 MiB for one APC, and emit completed pieces incrementally.
