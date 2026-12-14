@@ -232,7 +232,8 @@ fn validate_names(
             })
             .map_err(|error| lane_error(lane, error))?
         } else {
-            let base = worktree::human_base(&lane.name, cfg);
+            let base = worktree::human_base_checked(&lane.name, cfg)
+                .map_err(|error| lane_error(lane, error))?;
             // An existing branch that is a path ancestor of `base` (`thegn`
             // for `thegn/x`) clashes with every `-N` suffix, so the dedupe
             // loop below would never end. Refuse the lane instead. Planned
@@ -478,6 +479,45 @@ mod tests {
             )
             .is_err()
         );
+        let worktrees =
+            thegn_core::util::git_out(repo.path(), &["worktree", "list"]).unwrap_or_default();
+        assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+        assert!(!repo.path().join("checkouts").exists());
+        drop(state);
+    }
+
+    #[test]
+    fn empty_slug_lane_is_rejected_before_any_worktree_is_created() {
+        let state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        ancestor_test_repo(repo.path());
+        let lanes = repo.path().join("lanes.txt");
+        std::fs::write(&lanes, "good\n!!!\n").unwrap();
+        let cfg = Config {
+            branch_prefix: "topic-".into(),
+            worktrees_dir: repo.path().join("checkouts").display().to_string(),
+            ..Config::default()
+        };
+
+        let error = run(
+            &cfg,
+            &lanes.display().to_string(),
+            BatchOptions {
+                repo: Some(repo.path().display().to_string()),
+                base: None,
+                env: None,
+                profile: None,
+                exact_branch: false,
+                folder: None,
+                json: false,
+            },
+            Path::new("."),
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+
+        assert!(error.contains("line 2: !!!:"), "{error}");
+        assert!(error.contains("no letters or digits"), "{error}");
         let worktrees =
             thegn_core::util::git_out(repo.path(), &["worktree", "list"]).unwrap_or_default();
         assert_eq!(worktrees.lines().count(), 1, "{worktrees}");

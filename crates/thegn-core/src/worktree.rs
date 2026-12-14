@@ -573,6 +573,17 @@ pub fn human_base(human: &str, cfg: &Config) -> String {
     format!("{}{}", cfg.branch_prefix, util::slugify(human))
 }
 
+/// Return a human branch base, refusing names whose slug contains no letters
+/// or digits.
+pub fn human_base_checked(human: &str, cfg: &Config) -> Result<String, String> {
+    if util::slugify(human).is_empty() {
+        return Err(format!(
+            "'{human}' has no letters or digits to build a branch name from"
+        ));
+    }
+    Ok(human_base(human, cfg))
+}
+
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
 ///
 /// Never terminates when a taken name is a path ancestor of `base`; check
@@ -597,14 +608,7 @@ pub fn branch_name_checked(
     cfg: &Config,
 ) -> Result<String, String> {
     let base = match human {
-        Some(name) => {
-            if util::slugify(name).is_empty() {
-                return Err(format!(
-                    "'{name}' has no letters or digits to build a branch name from"
-                ));
-            }
-            human_base(name, cfg)
-        }
+        Some(name) => human_base_checked(name, cfg)?,
         None => candidate_name(cfg),
     };
     let taken = BranchSet::load_checked(root)?;
@@ -2596,6 +2600,15 @@ mod tests {
         temp_repo_in(&repo);
         let name = std::ffi::OsStr::from_bytes(b"lane-\xff");
         let checkout = scratch.path().join(name);
+        match std::fs::create_dir(&checkout) {
+            Ok(()) => std::fs::remove_dir(&checkout).unwrap(),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                tracing::warn!(%error, "skipping: filesystem rejects non-UTF-8 names");
+                let _ = std::fs::remove_dir_all(&repo);
+                return;
+            }
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
         assert!(
             util::git_cmd(&repo)
                 .args(["worktree", "add", "-q", "-b", "odd"])
@@ -2751,6 +2764,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn clean_target_does_not_let_cargo_write_to_the_terminal() {
+        const CHILD_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_CHILD";
+        const PROJECT_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_PROJECT";
+        const STDERR_MARKER: &str = "CARGO_CLEAN_STDERR_SENTINEL";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let project = PathBuf::from(std::env::var_os(PROJECT_ENV).unwrap());
+            clean_target(&project).unwrap();
+            return;
+        }
+
         let scratch = tempfile::tempdir().unwrap();
         let bin = scratch.path().join("bin");
         let project = scratch.path().join("project");
@@ -2768,20 +2791,40 @@ mod tests {
                  if [ /dev/stdin -ef /dev/null ]; then in=null; else in=inherited; fi\n\
                  printf '%s %s\\n' \"$out\" \"$in\" > '{}'\n\
                  echo '     Removed 3 files'\n\
-                 echo 'warning: noise' >&2\n",
-                mark.display()
+                 echo '{}' >&2\n",
+                mark.display(),
+                STDERR_MARKER
             ),
         )
         .unwrap();
         crate::fsperm::make_executable_for_test(&cargo).unwrap();
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::clean_target_does_not_let_cargo_write_to_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(PROJECT_ENV, project.as_os_str())
+            .env("PATH", bin.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        let env = crate::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
-        clean_target(&project).unwrap();
-        drop(env);
+        assert!(
+            !output
+                .stderr
+                .windows(STDERR_MARKER.len())
+                .any(|window| window == STDERR_MARKER.as_bytes()),
+            "cargo stderr reached the child's parent stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             std::fs::read_to_string(&mark).unwrap().trim(),
             "null null",
