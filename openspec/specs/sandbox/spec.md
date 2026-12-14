@@ -226,6 +226,11 @@ credential files, Git global/system config, agent/keychain/control sockets,
 cloud/container credential paths, proxy tokens, unrelated repositories, and
 runtime state SHALL not be inherited. Prompt fields and checked-out content
 SHALL be treated as hostile data and SHALL not change the profile.
+SSH identity mounts SHALL be removed from credential-free worker specs using
+the same covered mount destinations used when resolving them. Local sandbox
+SSH config export SHALL use an owner-only flattened file only when Include
+flattening preserves OpenSSH scope; unsupported scoped Includes SHALL be
+refused with a warning.
 
 #### Scenario: Autonomous worker has no ambient host channels
 
@@ -233,6 +238,20 @@ SHALL be treated as hostile data and SHALL not change the profile.
 - **THEN** the worker sees only its task worktree and immutable tooling, cannot
   reach host HOME, credential/config directories, control sockets, or network,
   and Git uses isolated config with credential helpers disabled
+
+#### Scenario: SSH identity target is not inherited by an autonomous worker
+
+- **WHEN** a local sandbox plan adds an SSH identity target outside its covered
+  mounts and the plan is converted to a credential-free worker spec
+- **THEN** the identity target mount is removed using the plan's covered
+  destinations, including when host HOME is a symlink
+
+#### Scenario: SSH config export refuses scope-changing Includes
+
+- **WHEN** a local sandbox config contains an Include whose nested Host or Match
+  block cannot be flattened with equivalent OpenSSH evaluation
+- **THEN** the config is not exported and a warning explains that flattening
+  was refused
 
 #### Scenario: Missing isolation holds the handoff
 
