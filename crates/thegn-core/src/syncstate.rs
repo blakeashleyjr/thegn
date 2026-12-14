@@ -409,7 +409,7 @@ pub fn bundle_seed_script(
         "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
          contains() {{ git -C {wd} merge-base --is-ancestor {oid} HEAD >/dev/null 2>&1; }}; \
          cleanup() {{ rm -f -- {bundle} || fail cleanup; rmdir -- \"$(dirname -- {bundle})\" 2>/dev/null || :; }}; \
-         if [ -e {wd}/.git ] && contains; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         if [ -e {wd}/.git ] && contains && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
          [ -s {bundle} ] || fail bundle; \
          mkdir -p -- {wd} || fail workdir; \
          if [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ]; then \
@@ -417,7 +417,10 @@ pub fn bundle_seed_script(
            git -C {wd} checkout -q -f -B {br} {remote_ref} -- 2>&1 || fail checkout; \
            git -C {wd} remote remove origin 2>&1 || fail remote; \
          else \
-           if [ ! -e {wd}/.git ]; then git -C {wd} init -q 2>&1 || fail init; fi; \
+           if [ ! -e {wd}/.git ]; then \
+             [ -z "$(ls -A -- {wd} 2>/dev/null)" ] || fail workdir; \
+             git -C {wd} init -q 2>&1 || fail init; \
+           fi; \
            git -C {wd} fetch -q {bundle} {src} 2>&1 || fail fetch; \
            if git -C {wd} rev-parse -q --verify {local_ref} >/dev/null 2>&1; then \
              git -C {wd} checkout -q {br} -- 2>&1 || fail checkout; \
@@ -450,11 +453,13 @@ pub fn shallow_seed_script(
     format!(
         "fail() {{ printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
          cleanup() {{ rm -f -- {pack} {shallow} || fail cleanup; rmdir -- \"$(dirname -- {pack})\" 2>/dev/null || :; }}; \
-         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ]; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
+         if [ -e {wd}/.git ] && [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then cleanup; echo 'TG-SEED-OK present'; exit 0; fi; \
          [ -s {pack} ] && [ -f {shallow} ] || fail artifact_validation; \
          mkdir -p -- {wd} || fail workdir; \
-         [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
-         git -C {wd} init -q 2>&1 || fail init; \
+         if [ ! -e {wd}/.git ]; then \
+           [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+           git -C {wd} init -q 2>&1 || fail init; \
+         fi; \
          if [ -s {shallow} ]; then cp -- {shallow} {wd}/.git/shallow || fail boundary; fi; \
          git -C {wd} index-pack --stdin < {pack} 2>&1 || fail index; \
          git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
@@ -601,6 +606,8 @@ mod tests {
         assert!(s.contains("remote remove origin"));
         assert!(s.contains("merge -q --ff-only refs/thegn/seed"));
         assert!(s.contains("contains || fail verify"));
+        assert!(s.contains("diff-index --quiet HEAD --"));
+        assert!(s.contains("if [ ! -e '/work/it'\\''s here/.git ]; then"));
         assert!(s.contains("rm -f -- '/tmp/st g/bundle'"));
         assert!(
             !s.contains("--force") && !s.contains("+refs/"),
@@ -622,6 +629,8 @@ mod tests {
         assert!(script.contains("update-ref refs/heads/feat/x"));
         assert!(script.contains("fail checkout"));
         assert!(script.contains(OID));
+        assert!(script.contains("diff-index --quiet HEAD --"));
+        assert!(script.contains("if [ ! -e '/work/it'\\''s here/.git ]; then"));
     }
 
     #[test]

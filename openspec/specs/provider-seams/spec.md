@@ -137,6 +137,23 @@ The probe registry's output SHALL satisfy machine-checked shape invariants (`the
 - **WHEN** a CLI-backed provider's binary is absent from `PATH`
 - **THEN** its availability is `Unavailable` with a reason containing the binary name
 
+### Requirement: Initial provider create and seed are replayable
+
+Before creating a provider sandbox for initial provisioning, the host SHALL persist a versioned intent keyed by the resolved sandbox identity and tied to the provider kind and value-free custody account. A pre-existing listed sandbox SHALL remain ordinary reuse and SHALL NOT be claimed by a new attempt. After create is confirmed, the host SHALL persist the exact provider object identity before seeding. Replay SHALL reject an attempt whose worktree, environment, provider kind, account, or stored key differs from the request. An ambiguous create MAY be adopted only when the provider's custody evidence proves that the listed object belongs to the interrupted create; otherwise replay SHALL fail closed without seeding or destroying it. A created checkpoint SHALL be matched against the provider listing before seed replay. This initial attempt record SHALL remain separate from the deferred setup journal.
+
+#### Scenario: Create completed before the host checkpoint
+
+- **WHEN** the provider created the named sandbox and the host stopped before recording the create result
+- **THEN** replay adopts it only when provider custody proves the interrupted create, then checkpoints the exact listed object before seeding
+- **AND** an unrelated same-name object is neither seeded nor destroyed
+
+#### Scenario: Repository seed stopped partway through
+
+- **WHEN** an initial attempt has recorded its created sandbox and the repository seed stopped partway through
+- **THEN** replay verifies that the same provider object is still listed and reruns the idempotent seed against it
+- **AND** an interrupted checkout is completed instead of being accepted by a repository-exists guard
+- **AND** repeated replay does not create another sandbox
+
 ### Requirement: Authenticated tracker operations share bounded HTTP resources
 
 Linear, Jira, and Kaneo adapters SHALL share one process-wide capacity budget of
