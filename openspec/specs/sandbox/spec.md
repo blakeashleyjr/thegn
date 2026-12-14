@@ -455,6 +455,25 @@ paths found and SHALL leave the local and remote trees untouched.
 - **THEN** the mount refuses before starting a transfer, so the write cannot be
   overwritten by a re-pull
 
+### Requirement: Interrupted remote worktree staging is attempt-owned
+
+An interrupted SSH worktree transfer SHALL retain an incomplete marker bound to
+the remote authority, destination, and source generation. A retry MAY rebuild
+staging only when that exact marker matches, and MUST leave the destination and
+synced-state record untouched until the transfer completes.
+
+#### Scenario: Retry resumes the same staging attempt
+
+- **WHEN** an SSH transfer stops after writing part of a new remote staging tree
+- **AND** the retry targets the same authority, destination, and source generation
+- **THEN** the partial staging tree is rebuilt and promoted only after success
+- **AND** the incomplete marker remains available until synced state is recorded
+
+#### Scenario: Retry does not own a different attempt
+
+- **WHEN** a retry targets another authority, destination, or source generation
+- **THEN** the incomplete staging tree and marker are retained for reconciliation
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
