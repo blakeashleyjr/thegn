@@ -43,6 +43,25 @@
 //! that redo runs, its entry (`reset: moving to A`, matching the open undo at
 //! `HEAD@{1}`'s pre-state) counts `-1`, which is exactly what makes the next
 //! redo land on `commit: two` and a fresh undo land back on it too.
+//!
+//! # Checkouts we issue
+//!
+//! A checkout's reflog entry carries no sha we could mark unambiguously (a
+//! redo replays the user's own `checkout: moving from main to feat` verbatim,
+//! and branches often share a tip), so undo/redo checkouts are tagged in the
+//! reflog itself instead: the caller runs them with `GIT_REFLOG_ACTION` set
+//! to [`checkout_reflog_action`], which git writes as the whole subject. Those
+//! entries classify as [`ReflogAction::OurCheckout`] and carry their polarity
+//! explicitly, so they bracket exactly like our resets.
+//!
+//! # Rebases
+//!
+//! A finished rebase is one user action: the newest `rebase … (finish)` entry
+//! and every entry down to its matching `rebase … (start)` form a single step
+//! whose pre-state is the entry just older than the start (the branch before
+//! the rebase) and whose post-state is the finish entry's sha. A span that
+//! contains one of our marks, or whose start lies outside the read window, is
+//! not grouped (each entry stays its own step).
 
 /// What a reflog entry did, parsed from its `%gs` subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +90,14 @@ pub enum ReflogAction {
         /// The ref/sha HEAD moved to.
         to: String,
     },
+    /// A checkout thegn ran to undo or redo one, tagged via
+    /// [`checkout_reflog_action`].
+    OurCheckout {
+        /// The ref/sha HEAD moved to.
+        to: String,
+        /// Whether it re-applied a user action (`true`) or undid one.
+        redo: bool,
+    },
     /// Anything else — transparent to the planners.
     Other,
 }
@@ -90,9 +117,34 @@ pub struct ReflogEntry {
     pub raw: String,
 }
 
+/// Subject prefix of an undo checkout thegn ran (see [`checkout_reflog_action`]).
+const OUR_UNDO_CHECKOUT: &str = "checkout (thegn undo): moving to ";
+/// Subject prefix of a redo checkout thegn ran (see [`checkout_reflog_action`]).
+const OUR_REDO_CHECKOUT: &str = "checkout (thegn redo): moving to ";
+
+/// The `GIT_REFLOG_ACTION` value for a checkout thegn runs to undo (or, with
+/// `redo`, re-apply) a user checkout. Git writes it verbatim as the reflog
+/// subject, which [`parse_reflog`] classifies as [`ReflogAction::OurCheckout`].
+pub fn checkout_reflog_action(branch: &str, redo: bool) -> String {
+    let prefix = if redo {
+        OUR_REDO_CHECKOUT
+    } else {
+        OUR_UNDO_CHECKOUT
+    };
+    format!("{prefix}{branch}")
+}
+
 /// Classify a `%gs` subject. Order matters: `commit (amend)` before the
 /// `commit` catch-all (which also covers `(initial)`/`(merge)`).
 fn classify(raw: &str) -> ReflogAction {
+    for (prefix, redo) in [(OUR_UNDO_CHECKOUT, false), (OUR_REDO_CHECKOUT, true)] {
+        if let Some(to) = raw.strip_prefix(prefix) {
+            return ReflogAction::OurCheckout {
+                to: to.trim().to_string(),
+                redo,
+            };
+        }
+    }
     if raw.starts_with("commit (amend)") {
         return ReflogAction::Amend;
     }
@@ -235,11 +287,16 @@ pub enum UndoPlan {
         undoing: String,
     },
     /// `git checkout <branch>` — inverse (or replay) of a checkout entry.
+    /// The caller runs it with `GIT_REFLOG_ACTION` set to
+    /// [`checkout_reflog_action`]`(branch, redo)` so the planners recognise
+    /// the resulting reflog entry as ours.
     Checkout {
         /// The ref to check out.
         branch: String,
         /// Raw `%gs` of the action being un/re-done, for the confirm dialog.
         undoing: String,
+        /// Whether this re-applies (`true`) or undoes the checkout.
+        redo: bool,
     },
     /// Nothing to do.
     Nothing,
@@ -258,19 +315,37 @@ enum Step {
     User,
 }
 
+/// Every entry's [`Step`], plus each user step's pre-state: the index of the
+/// entry holding the state from before that action (the next-older entry,
+/// or for a grouped rebase the entry just older than its start).
+struct Steps {
+    steps: Vec<Step>,
+    pre: Vec<usize>,
+}
+
 /// Classify every entry, reconstructing undo/redo polarity for our resets:
 /// walking oldest→newest with a stack of still-open undos (each recording
 /// the sha HEAD moved away from — its next-older neighbour), one of our
 /// resets is a redo iff it targets the top open undo's pre-state; otherwise
 /// it opens a new undo. An open undo with no older neighbour records no
-/// pre-state and can never be matched.
-fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
+/// pre-state and can never be matched. Our checkouts carry their polarity in
+/// the reflog subject and only open/close undos on the stack. Finished
+/// rebases are then folded into one step (see the module docs).
+fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
     let mut steps = vec![Step::Noise; entries.len()];
     let mut open: Vec<Option<&str>> = Vec::new();
     for i in (0..entries.len()).rev() {
         steps[i] = match &entries[i].action {
             ReflogAction::Other => Step::Noise,
             ReflogAction::Checkout { from, to } if from == to => Step::Noise,
+            ReflogAction::OurCheckout { redo: true, .. } => {
+                open.pop();
+                Step::RedoMark
+            }
+            ReflogAction::OurCheckout { redo: false, .. } => {
+                open.push(entries.get(i + 1).map(|p| p.sha.as_str()));
+                Step::UndoMark
+            }
             ReflogAction::Reset { to } if marks.contains(to) => {
                 if matches!(open.last(), Some(Some(pre)) if sha_matches(to, pre)) {
                     open.pop();
@@ -283,7 +358,53 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
             _ => Step::User,
         };
     }
-    steps
+    let mut pre: Vec<usize> = (1..=entries.len()).collect();
+    let mut i = 0;
+    while i < entries.len() {
+        if steps[i] == Step::User
+            && let Some(start) = rebase_start_for(entries, &steps, i)
+        {
+            for step in &mut steps[i + 1..=start] {
+                *step = Step::Noise;
+            }
+            pre[i] = start + 1;
+            i = start + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Steps { steps, pre }
+}
+
+/// The rebase phase word of a `rebase …` subject: `finish` for
+/// `rebase -i (finish): …`, `pick` for `rebase (pick): …`.
+fn rebase_phase(raw: &str) -> Option<&str> {
+    let head = raw.split_once(':').map_or(raw, |(head, _)| head);
+    if !head.starts_with("rebase") {
+        return None;
+    }
+    let (_, phase) = head.rsplit_once('(')?;
+    phase.strip_suffix(')')
+}
+
+/// When `entries[finish]` is a `rebase … (finish)` user entry, the index of
+/// its matching `rebase … (start)` — provided every entry in between is a
+/// user action or noise (none of our marks, no other finished rebase).
+fn rebase_start_for(entries: &[ReflogEntry], steps: &[Step], finish: usize) -> Option<usize> {
+    if rebase_phase(&entries[finish].raw) != Some("finish") {
+        return None;
+    }
+    for k in finish + 1..entries.len() {
+        if matches!(steps[k], Step::UndoMark | Step::RedoMark) {
+            return None;
+        }
+        match rebase_phase(&entries[k].raw) {
+            Some("start") => return Some(k),
+            Some("finish") => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Plan the inverse of the most recent user action not already cancelled by
@@ -291,7 +412,7 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Vec<Step> {
 /// pre-state is the next-older entry's sha; a user action with no older
 /// entry — or a reflog that is all marks/noise — yields [`UndoPlan::Nothing`].
 pub fn plan_undo(entries: &[ReflogEntry], marks: &OurMarks) -> UndoPlan {
-    let steps = classify_steps(entries, marks);
+    let Steps { steps, pre } = classify_steps(entries, marks);
     let mut counter: i32 = 0;
     for (i, entry) in entries.iter().enumerate() {
         match steps[i] {
@@ -300,10 +421,11 @@ pub fn plan_undo(entries: &[ReflogEntry], marks: &OurMarks) -> UndoPlan {
             Step::RedoMark => counter -= 1,
             Step::User if counter != 0 => counter -= 1,
             Step::User => {
-                return match (&entry.action, entries.get(i + 1)) {
+                return match (&entry.action, entries.get(pre[i])) {
                     (ReflogAction::Checkout { from, .. }, _) => UndoPlan::Checkout {
                         branch: from.clone(),
                         undoing: entry.raw.clone(),
+                        redo: false,
                     },
                     (_, Some(prev)) => UndoPlan::HardResetTo {
                         sha: prev.sha.clone(),
@@ -322,7 +444,7 @@ pub fn plan_undo(entries: &[ReflogEntry], marks: &OurMarks) -> UndoPlan {
 /// otherwise the target is the user action whose decrement brings the counter
 /// back to zero, restored via its own entry sha (the post-action state).
 pub fn plan_redo(entries: &[ReflogEntry], marks: &OurMarks) -> UndoPlan {
-    let steps = classify_steps(entries, marks);
+    let Steps { steps, .. } = classify_steps(entries, marks);
     let mut counter: i32 = 0;
     for (i, entry) in entries.iter().enumerate() {
         match steps[i] {
@@ -339,6 +461,7 @@ pub fn plan_redo(entries: &[ReflogEntry], marks: &OurMarks) -> UndoPlan {
                         ReflogAction::Checkout { to, .. } => UndoPlan::Checkout {
                             branch: to.clone(),
                             undoing: entry.raw.clone(),
+                            redo: true,
                         },
                         _ => UndoPlan::HardResetTo {
                             sha: entry.sha.clone(),
@@ -596,6 +719,7 @@ mod tests {
             UndoPlan::Checkout {
                 branch: "main".into(),
                 undoing: "checkout: moving from main to feature/x".into(),
+                redo: false,
             }
         );
     }
@@ -711,7 +835,177 @@ mod tests {
             UndoPlan::Checkout {
                 branch: "feature/x".into(),
                 undoing: "checkout: moving from main to feature/x".into(),
+                redo: true,
             }
+        );
+    }
+
+    // ── checkouts we issue (THE-3529) ───────────────────────────────────
+
+    fn checkout_plan(branch: &str, undoing: &str, redo: bool) -> UndoPlan {
+        UndoPlan::Checkout {
+            branch: branch.into(),
+            undoing: undoing.into(),
+            redo,
+        }
+    }
+
+    /// The reflog row git writes for a checkout run with
+    /// `GIT_REFLOG_ACTION=checkout_reflog_action(branch, redo)`.
+    fn our_checkout(sha: &str, branch: &str, redo: bool) -> ReflogEntry {
+        entry(sha, &checkout_reflog_action(branch, redo))
+    }
+
+    #[test]
+    fn our_checkout_subjects_classify_with_polarity() {
+        assert_eq!(
+            classify(&checkout_reflog_action("feature/x", false)),
+            ReflogAction::OurCheckout {
+                to: "feature/x".into(),
+                redo: false,
+            }
+        );
+        assert_eq!(
+            classify(&checkout_reflog_action("main", true)),
+            ReflogAction::OurCheckout {
+                to: "main".into(),
+                redo: true,
+            }
+        );
+    }
+
+    #[test]
+    fn undo_walks_back_past_an_undone_checkout() {
+        // commit one, `git checkout -b feat`, z (back to main), z again: the
+        // second undo must undo `commit one`, not re-check-out `feat`; redo
+        // after the first undo replays the checkout.
+        let user_checkout = "checkout: moving from main to feat";
+        let mut entries = vec![
+            entry("aaa1", user_checkout),
+            entry("aaa1", "commit: one"),
+            entry("ppp0", "clone: from somewhere"),
+        ];
+        let m = OurMarks::default();
+
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("main", user_checkout, false)
+        );
+        entries.insert(0, our_checkout("aaa1", "main", false));
+
+        assert_eq!(plan_undo(&entries, &m), hard_reset("ppp0", "commit: one"));
+        assert_eq!(
+            plan_redo(&entries, &m),
+            checkout_plan("feat", user_checkout, true)
+        );
+
+        // Redo it: the pair cancels, so undo targets the checkout again and
+        // redo is spent.
+        entries.insert(0, our_checkout("aaa1", "feat", true));
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("main", user_checkout, false)
+        );
+        assert_eq!(plan_redo(&entries, &m), UndoPlan::Nothing);
+    }
+
+    #[test]
+    fn undo_walks_back_through_branch_flips_at_one_sha() {
+        // Two user checkouts between branches on the same tip: undoing both
+        // must walk back through each, never treating our second undo (which
+        // lands on the state the first one left) as a redo.
+        let to_feat = "checkout: moving from main to feat";
+        let to_main = "checkout: moving from feat to main";
+        let mut entries = vec![
+            entry("aaa1", to_main),
+            entry("aaa1", to_feat),
+            entry("aaa1", "commit: one"),
+            entry("ppp0", "clone: from somewhere"),
+        ];
+        let m = OurMarks::default();
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("feat", to_main, false)
+        );
+        entries.insert(0, our_checkout("aaa1", "feat", false));
+        assert_eq!(
+            plan_undo(&entries, &m),
+            checkout_plan("main", to_feat, false)
+        );
+        entries.insert(0, our_checkout("aaa1", "main", false));
+        assert_eq!(plan_undo(&entries, &m), hard_reset("ppp0", "commit: one"));
+        assert_eq!(
+            plan_redo(&entries, &m),
+            checkout_plan("feat", to_feat, true)
+        );
+    }
+
+    // ── rebases (THE-3529) ──────────────────────────────────────────────
+
+    /// `commit one` (aaa1), `commit two` (bbb2), then `rebase -i` rewriting
+    /// both onto ppp0 and finishing at rrr2. Newest first.
+    fn rebased() -> Vec<ReflogEntry> {
+        vec![
+            entry("rrr2", "rebase -i (finish): returning to refs/heads/main"),
+            entry("rrr2", "rebase -i (pick): two"),
+            entry("rrr1", "rebase -i (pick): one"),
+            entry("ppp0", "rebase -i (start): checkout HEAD~2"),
+            entry("bbb2", "commit: two"),
+            entry("aaa1", "commit: one"),
+            entry("ppp0", "clone: from somewhere"),
+        ]
+    }
+
+    #[test]
+    fn rebase_phase_reads_the_parenthesised_word() {
+        assert_eq!(rebase_phase("rebase (start): checkout main"), Some("start"));
+        assert_eq!(
+            rebase_phase("rebase -i (finish): returning to refs/heads/x"),
+            Some("finish")
+        );
+        assert_eq!(rebase_phase("rebase (pick): fix (tests): x"), Some("pick"));
+        assert_eq!(rebase_phase("commit: rebase (finish)"), None);
+        assert_eq!(rebase_phase("rebase: weird"), None);
+    }
+
+    #[test]
+    fn undo_a_finished_rebase_in_one_step() {
+        let mut entries = rebased();
+        let mut m = marks(&[]);
+        let finish = "rebase -i (finish): returning to refs/heads/main";
+
+        // One undo restores the pre-rebase branch, not a half-rebased state.
+        assert_eq!(plan_undo(&entries, &m), hard_reset("bbb2", finish));
+        entries.insert(0, reset_to("bbb2"));
+        m = marks(&["bbb2"]);
+
+        // The next undo walks past the whole rebase to `commit: two`.
+        assert_eq!(plan_undo(&entries, &m), hard_reset("aaa1", "commit: two"));
+        // Redo re-applies the whole rebase.
+        assert_eq!(plan_redo(&entries, &m), hard_reset("rrr2", finish));
+        entries.insert(0, reset_to("rrr2"));
+        m = marks(&["bbb2", "rrr2"]);
+        assert_eq!(plan_redo(&entries, &m), UndoPlan::Nothing);
+        assert_eq!(plan_undo(&entries, &m), hard_reset("bbb2", finish));
+    }
+
+    #[test]
+    fn rebase_without_its_start_in_the_window_is_not_grouped() {
+        let mut entries = rebased();
+        entries.truncate(3); // finish, pick two, pick one — start cut off.
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("rrr2", "rebase -i (finish): returning to refs/heads/main")
+        );
+    }
+
+    #[test]
+    fn rebase_in_progress_is_not_grouped() {
+        // No finish yet: each pick stays its own step.
+        let entries = rebased()[1..].to_vec();
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("rrr1", "rebase -i (pick): two")
         );
     }
 

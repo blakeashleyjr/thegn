@@ -1480,13 +1480,11 @@ pub fn todo_toggle_at(todos: &mut [TodoEntry], cursor: usize) {
 
 /// Reorder the cursor todo one step (via core's structural-safety rules);
 /// returns the cursor's new position (unchanged when the move is refused).
+/// Moves by row, not sha, so a commit listed twice moves the copy under the
+/// cursor.
 pub fn todo_move(todos: &mut Vec<TodoEntry>, cursor: usize, up: bool) -> usize {
-    let Some(sha) = todos.get(cursor).map(|t| t.sha.clone()) else {
-        return cursor;
-    };
-    match thegn_core::rebase_todo::move_entry(todos, &sha, up) {
-        Ok(moved) => {
-            let at = moved.iter().position(|t| t.sha == sha).unwrap_or(cursor);
+    match thegn_core::rebase_todo::move_entry_at(todos, cursor, up) {
+        Ok((moved, at)) => {
             *todos = moved;
             at
         }
@@ -2828,6 +2826,25 @@ mod tests {
         assert_eq!(todos[0].sha, sha);
         // Refused moves keep the cursor (already at the top).
         assert_eq!(todo_move(&mut todos, 0, true), 0);
+    }
+
+    /// THE-3529: with the same commit listed twice, the move acts on the row
+    /// under the cursor, not on the first row with that sha.
+    #[test]
+    fn todo_move_moves_the_duplicate_under_the_cursor() {
+        let row = |sha: &str, subject: &str| TodoEntry {
+            action: TodoAction::Pick,
+            sha: sha.into(),
+            subject: subject.into(),
+        };
+        let mut todos = vec![
+            row("aaa1", "first copy"),
+            row("bbb2", "two"),
+            row("aaa1", "second copy"),
+        ];
+        assert_eq!(todo_move(&mut todos, 2, true), 1);
+        let subjects: Vec<&str> = todos.iter().map(|t| t.subject.as_str()).collect();
+        assert_eq!(subjects, ["first copy", "second copy", "two"]);
     }
 
     #[test]
