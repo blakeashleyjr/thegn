@@ -389,11 +389,23 @@ pub async fn peek<S: StreamSink>(
     .await;
 
     match result {
-        Ok(PeekInner::Commit) => Peek::Commit {
-            prefix_out,
-            rest: stream,
-            sink,
-        },
+        Ok(PeekInner::Commit) => {
+            let rest: ByteStream = if line_buf.is_empty() {
+                stream
+            } else {
+                Box::pin(
+                    futures::stream::once(async move {
+                        Ok::<Bytes, reqwest::Error>(Bytes::from(line_buf))
+                    })
+                    .chain(stream),
+                )
+            };
+            Peek::Commit {
+                prefix_out,
+                rest,
+                sink,
+            }
+        }
         Ok(PeekInner::Empty) => Peek::Empty,
         Ok(PeekInner::Errored(e)) => Peek::Errored(e),
         Err(_) => Peek::TimedOut,
@@ -432,9 +444,11 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
 
     tokio::spawn(async move {
-        if !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err() {
-            return; // client gone
-        }
+        // A client that disconnects must not skip `on_finish`: the upstream has
+        // already spent tokens, so spend, metrics and the audit row still land
+        // (with whatever usage was observed). The tail sends below are best-effort.
+        let mut client_gone =
+            !prefix_out.is_empty() && tx.send(Bytes::from(prefix_out)).await.is_err();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut last_data = Instant::now();
         let total_deadline = tokio::time::Instant::now() + total;
@@ -444,7 +458,7 @@ where
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // consume the immediate first tick
 
-        loop {
+        while !client_gone {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
@@ -458,13 +472,19 @@ where
                         while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = line_buf.drain(..=pos).collect();
                             let out = sink.process(&line);
-                            if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
-                                return;
+                            if !client_gone
+                                && !out.is_empty()
+                                && tx.send(Bytes::from(out)).await.is_err()
+                            {
+                                client_gone = true;
                             }
                         }
                     }
                     Some(Err(_)) | None => break,
                 },
+                _ = tx.closed() => {
+                    client_gone = true;
+                }
                 _ = hb.tick() => {
                     if last_data.elapsed() >= cfg.idle {
                         // Idle watchdog: upstream went silent — terminate.
@@ -473,7 +493,7 @@ where
                     }
                     let frame = sink.heartbeat_frame();
                     if !frame.is_empty() && tx.send(Bytes::from(frame)).await.is_err() {
-                        return;
+                        client_gone = true;
                     }
                 }
             }
@@ -576,10 +596,83 @@ mod tests {
         format!("http://{addr}/")
     }
 
+    async fn split_sse_upstream(first: &'static [u8], second: &'static [u8]) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for (index, chunk) in [first, second].into_iter().enumerate() {
+                socket
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(chunk).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+                if index == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+        format!("http://{addr}/")
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    struct SendSignalSink {
+        inner: OpenAiSink,
+        output_lines: usize,
+        reached_blocking_send: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl StreamSink for SendSignalSink {
+        fn heartbeat_frame(&self) -> Vec<u8> {
+            self.inner.heartbeat_frame()
+        }
+
+        fn process(&mut self, line: &[u8]) -> Vec<u8> {
+            let output = self.inner.process(line);
+            if !output.is_empty() {
+                self.output_lines += 1;
+                if self.output_lines == 64 {
+                    if let Some(signal) = self.reached_blocking_send.take() {
+                        assert!(signal.send(()).is_ok());
+                    }
+                }
+            }
+            output
+        }
+
+        fn finish(&mut self) -> Vec<u8> {
+            self.inner.finish()
+        }
+
+        fn usage(&self) -> Usage {
+            self.inner.usage()
+        }
+
+        fn finish_reason(&self) -> Option<String> {
+            self.inner.finish_reason()
+        }
+
+        fn tool_proposal_signals(&self) -> Vec<ToolProposalSignal> {
+            self.inner.tool_proposal_signals()
+        }
+    }
+
     #[tokio::test]
     async fn mock_upstream_first_byte_deadline_falls_through() {
         let url = stalled_upstream(false).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = local_client().get(url).send().await.unwrap();
         let outcome = peek(
             response,
             OpenAiSink::default(),
@@ -596,7 +689,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_idle_deadline_ends_committed_stream() {
         let url = stalled_upstream(true).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = local_client().get(url).send().await.unwrap();
         let cfg = RelayConfig {
             first_byte: Duration::from_millis(100),
             idle: Duration::from_millis(35),
@@ -629,6 +722,160 @@ mod tests {
         .await
         .unwrap();
         assert!(result.windows(1).any(|window| window == b"x"));
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_still_finalizes_spend_and_audit() {
+        let url = stalled_upstream(true).await;
+        let response = local_client().get(url).send().await.unwrap();
+        let cfg = RelayConfig {
+            first_byte: Duration::from_millis(100),
+            idle: Duration::from_secs(30),
+            heartbeat: Duration::from_secs(10),
+        };
+        let Peek::Commit {
+            prefix_out,
+            rest,
+            sink,
+        } = peek(response, OpenAiSink::default(), cfg).await
+        else {
+            panic!("mock upstream should produce a first event");
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            prefix_out,
+            rest,
+            sink,
+            cfg,
+            Duration::from_secs(3600),
+            move |stats| {
+                let _ = done_tx.send(stats);
+            },
+        );
+        // The client goes away before reading anything.
+        drop(body);
+        tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("on_finish must run even when the client disconnects")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_finalizes_usage_after_send_failure_in_same_chunk() {
+        let mut chunk = Vec::new();
+        for _ in 0..64 {
+            chunk.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n");
+        }
+        chunk.extend_from_slice(
+            b"data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n",
+        );
+        chunk.extend_from_slice(b"data: [DONE]\n");
+        let stream: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok::<Bytes, reqwest::Error>(Bytes::from(chunk))
+        }));
+        let (send_tx, send_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            b"prefix".to_vec(),
+            stream,
+            SendSignalSink {
+                inner: OpenAiSink::default(),
+                output_lines: 0,
+                reached_blocking_send: Some(send_tx),
+            },
+            RelayConfig {
+                first_byte: Duration::from_secs(60),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        let data = body.into_data_stream();
+        tokio::time::timeout(Duration::from_millis(250), send_rx)
+            .await
+            .expect("relay should reach the full client queue")
+            .unwrap();
+        drop(data);
+        let stats = tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("on_finish must run after the failed send")
+            .unwrap();
+        assert_eq!(
+            stats.usage,
+            Usage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_body_wakes_relay_with_upstream_pending() {
+        let stream: ByteStream = Box::pin(futures::stream::pending());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            b"prefix".to_vec(),
+            stream,
+            OpenAiSink::default(),
+            RelayConfig {
+                first_byte: Duration::from_secs(60),
+                idle: Duration::from_secs(60),
+                heartbeat: Duration::from_secs(60),
+            },
+            Duration::from_secs(3600),
+            move |stats| {
+                assert!(done_tx.send(stats).is_ok());
+            },
+        );
+        let mut data = body.into_data_stream();
+        assert_eq!(
+            data.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"prefix")
+        );
+        drop(data);
+        let _stats = tokio::time::timeout(Duration::from_millis(250), done_rx)
+            .await
+            .expect("body closure must wake relay before its timers")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peek_preserves_partial_next_line_across_commit() {
+        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"";
+        let second = b"y\"}}]}\n\n";
+        let url = split_sse_upstream(first, second).await;
+        let response = local_client().get(url).send().await.unwrap();
+        let cfg = RelayConfig {
+            first_byte: Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+            heartbeat: Duration::from_secs(1),
+        };
+        let Peek::Commit {
+            prefix_out,
+            rest,
+            sink,
+        } = peek(response, OpenAiSink::default(), cfg).await
+        else {
+            panic!("first complete output line should commit the stream");
+        };
+        let body = spawn_relay(prefix_out, rest, sink, cfg, Duration::from_secs(2), |_| {});
+        let mut data = body.into_data_stream();
+        let output = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = data.next().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            bytes
+        })
+        .await
+        .unwrap();
+        assert!(output.windows(1).any(|window| window == b"y"));
+        assert!(output.windows(10).any(|window| window == b"content\":\"y"));
     }
 
     #[test]

@@ -384,6 +384,12 @@ rather than hanging.
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
 
+#### Scenario: A committed stream finalizes when its client disconnects
+
+- **WHEN** a client disconnects after a streaming lane has committed
+- **THEN** the relay stops consuming upstream data and finalizes the request
+  once with the usage and cost information it has received
+
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
 When `usage_aware = true`, lane ordering SHALL incorporate the `[usage]`
