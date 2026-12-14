@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-use crate::config::config_enum;
+use crate::config::{config_enum, config_warn};
 use crate::envplan::Language;
 use crate::toolchain_activation::ActivationPolicy;
 
