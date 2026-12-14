@@ -318,6 +318,13 @@ impl PrView {
 
     /// Apply an async data delivery (from `pr_view_tx`).
     pub fn apply_data(&mut self, data: PrViewData) {
+        // A partial refresh (e.g. conversation fetched, diff failed, no cache)
+        // replaces some halves without a fresh snapshot. The old snapshot no
+        // longer matches what is shown, so drop it: the Files feedback and the
+        // `p`/`P` handoff must not send feedback that misses new threads.
+        if data.review.is_none() && (data.conversation.is_some() || data.diff.is_some()) {
+            self.review = None;
+        }
         if let Some(c) = data.conversation {
             self.conversation = Some(c);
         }
@@ -1475,6 +1482,28 @@ pub(crate) fn pr_view_write_refusal(view: &PrView) -> Option<&'static str> {
         .then_some("read-only: open the PR's worktree (w) to act")
 }
 
+/// Why the view must not run `action`, if anything. Adds a head guard on top of
+/// `pr_view_write_refusal`: Approve, Review and LineComment pin the displayed
+/// PR head (`expected_head` / `commit_id`), and no fetch fills `head_sha` for a
+/// view that opened without it, so an empty head is refused rather than sent.
+pub(crate) fn pr_view_action_refusal(view: &PrView, action: &PrViewAction) -> Option<&'static str> {
+    if matches!(action, PrViewAction::OpenUrl(_)) {
+        return None;
+    }
+    if let Some(message) = pr_view_write_refusal(view) {
+        return Some(message);
+    }
+    let head = match action {
+        PrViewAction::Approve { expected_head, .. }
+        | PrViewAction::Review { expected_head, .. } => expected_head,
+        PrViewAction::LineComment { commit_id, .. } => commit_id,
+        _ => return None,
+    };
+    head.trim()
+        .is_empty()
+        .then_some("PR head is still loading; refresh the panel and reopen the PR view")
+}
+
 // --- free helpers ----------------------------------------------------------
 
 fn submodule_diff(f: &DiffFile) -> thegn_core::submodule::SubmoduleDiff {
@@ -1609,6 +1638,182 @@ mod tests {
             Some("read-only: open the PR's worktree (w) to act")
         );
         assert_eq!(pr_view_write_refusal(&sample()), None);
+    }
+
+    #[test]
+    fn partial_refresh_drops_the_stale_review_snapshot() {
+        let mut v = sample();
+        let old = PrConversation::default();
+        v.apply_data(PrViewData {
+            generation: 1,
+            conversation: Some(old.clone()),
+            diff: Some(PrDiff::default()),
+            review: Some(PrReviewSnapshot {
+                conversation: old,
+                ..PrReviewSnapshot::default()
+            }),
+            review_status: None,
+        });
+        assert!(v.review.is_some());
+
+        // A total failure changes nothing shown, so the snapshot still matches.
+        v.apply_data(PrViewData {
+            generation: 2,
+            conversation: None,
+            diff: None,
+            review: None,
+            review_status: Some("PR review unavailable or unsupported".into()),
+        });
+        assert!(v.review.is_some());
+
+        // Conversation refetched (with a new thread), diff failed, no cache.
+        let fresh = PrConversation {
+            threads: vec![ReviewThread {
+                id: "new-thread".into(),
+                ..ReviewThread::default()
+            }],
+            ..PrConversation::default()
+        };
+        v.apply_data(PrViewData {
+            generation: 3,
+            conversation: Some(fresh),
+            diff: None,
+            review: None,
+            review_status: Some("PR review unavailable or unsupported".into()),
+        });
+        assert_eq!(v.conversation.as_ref().unwrap().threads.len(), 1);
+        assert!(
+            v.review.is_none(),
+            "a snapshot missing the new thread must not stay available for handoff"
+        );
+    }
+
+    #[test]
+    fn head_pinned_writes_refuse_an_empty_head() {
+        let mut v = PrView::for_number(
+            "acme".into(),
+            "widget".into(),
+            42,
+            "https://github.com/acme/widget/pull/42".into(),
+        );
+        assert_eq!(v.head_sha, "");
+        let approve = PrViewAction::Approve {
+            number: 42,
+            expected_head: v.head_sha.clone(),
+        };
+        assert_eq!(
+            pr_view_action_refusal(&v, &approve),
+            Some("read-only: open the PR's worktree (w) to act")
+        );
+        // Even if a by-number (or not-yet-hydrated) view becomes writable, an
+        // empty head must not be sent as expected_head / commit_id.
+        v.target = thegn_core::forge::PrRef::Current;
+        let head_msg = Some("PR head is still loading; refresh the panel and reopen the PR view");
+        assert_eq!(pr_view_action_refusal(&v, &approve), head_msg);
+        let review = PrViewAction::Review {
+            state: ReviewState::Comment,
+            body: "x".into(),
+            number: 42,
+            expected_head: String::new(),
+        };
+        assert_eq!(pr_view_action_refusal(&v, &review), head_msg);
+        let line = PrViewAction::LineComment {
+            owner: "acme".into(),
+            repo: "widget".into(),
+            number: 42,
+            commit_id: String::new(),
+            path: "a".into(),
+            line: 1,
+            body: "x".into(),
+        };
+        assert_eq!(pr_view_action_refusal(&v, &line), head_msg);
+        let comment = PrViewAction::Comment { body: "x".into() };
+        assert_eq!(pr_view_action_refusal(&v, &comment), None);
+        assert_eq!(
+            pr_view_action_refusal(
+                &sample(),
+                &PrViewAction::Approve {
+                    number: 42,
+                    expected_head: "deadbeef".into(),
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            pr_view_action_refusal(
+                &PrView::for_number("acme".into(), "widget".into(), 42, String::new()),
+                &PrViewAction::OpenUrl("u".into())
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dispatch_refuses_inline_comment_with_empty_head_before_running_action() {
+        let mut view = sample();
+        view.head_sha.clear();
+        view.composer = Some(Composer {
+            target: ComposerTarget::LineComment {
+                path: "src/lib.rs".into(),
+                line: 4,
+            },
+            field: TextArea::default(),
+        });
+        view.composer.as_mut().unwrap().field.insert_str("comment");
+        let mut view = Some(view);
+        let mut session = crate::session::Session::default();
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut focus = crate::focus::FocusState::default();
+        let cfg = thegn_core::config::Config::default();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _waker_fixture) = crate::platform::sound_process::test_waker();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut active_menu = None;
+        let (ide_tx, _ide_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('d'),
+            termwiz::input::Modifiers::CTRL,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+
+        assert_eq!(
+            model.status,
+            "PR head is still loading; refresh the panel and reopen the PR view"
+        );
+        assert!(view.as_ref().unwrap().composer.is_none());
+
+        let mut view = Some(sample());
+        let mut model = crate::chrome::FrameModel::default();
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('P'),
+            termwiz::input::Modifiers::NONE,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+        assert!(active_menu.is_none());
+        assert_eq!(
+            view.as_ref().unwrap().status.as_deref(),
+            Some("review feedback is still loading")
+        );
     }
 
     #[test]
