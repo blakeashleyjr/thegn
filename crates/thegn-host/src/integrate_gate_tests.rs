@@ -12,6 +12,81 @@ fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
     assert!(sealed.gate_target_dir.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn reusable_gate_fallback_warning_renders_the_full_directory_error_chain() {
+    use std::io::{self, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+    let metadata = std::fs::metadata(temporary.path()).unwrap();
+    let requested = temporary.path().join("gate");
+    let error = match Directory::open(&requested, Some(&requested))
+        .context("gate state directory unavailable")
+    {
+        Err(error) => error,
+        Ok(_) => panic!("unsafe ancestor was admitted"),
+    };
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        warn_reusable_gate_admission_unavailable(temporary.path(), &error);
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("reused gate admission unavailable"),
+        "log: {log}"
+    );
+    assert!(
+        log.contains("gate state directory unavailable"),
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!("path {:?}", temporary.path())),
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "owner uid {}",
+            std::os::unix::fs::MetadataExt::uid(&metadata)
+        )),
+        "log: {log}"
+    );
+    assert!(log.contains("mode 775"), "log: {log}");
+}
+
 #[test]
 #[expect(clippy::disallowed_methods)]
 fn replacement_refs_never_change_gate_materialization_or_inherited_git_view() {
