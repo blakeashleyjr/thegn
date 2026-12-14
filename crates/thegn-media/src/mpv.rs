@@ -337,7 +337,9 @@ impl MediaBackend for MpvIpc {
             let count = self.get("playlist-count").await?.and_then(|v| v.as_i64());
             let wraps = loop_playlist.as_ref().and_then(loop_on) == Some(true);
             let (can_go_next, can_go_previous) = match (pos, count) {
-                (Some(p), Some(c)) if p >= 0 && c > 0 => (wraps || p + 1 < c, wraps || p > 0),
+                (Some(p), Some(c)) if p >= 0 && c > 0 && p < c => {
+                    (wraps || p < c - 1, wraps || p > 0)
+                }
                 _ => (false, false),
             };
 
@@ -548,11 +550,9 @@ fn meta_field(meta: Option<&Value>, keys: &[&str]) -> Option<String> {
 /// mpv reports durations as float seconds.
 fn secs(v: Value) -> Option<Duration> {
     let s = v.as_f64()?;
-    if s.is_finite() && s >= 0.0 {
-        Some(Duration::from_secs_f64(s))
-    } else {
-        None
-    }
+    // `try_from_secs_f64` rejects negatives, NaN and values past `Duration::MAX`
+    // (e.g. `1e300`), where `from_secs_f64` would panic.
+    Duration::try_from_secs_f64(s).ok()
 }
 
 #[cfg(test)]
@@ -580,6 +580,9 @@ mod tests {
         assert_eq!(secs(json!(248.5)), Some(Duration::from_secs_f64(248.5)));
         assert_eq!(secs(json!(-1.0)), None);
         assert_eq!(secs(json!("nope")), None);
+        // A hostile or buggy player must not be able to panic the poller.
+        assert_eq!(secs(json!(1e300)), None);
+        assert_eq!(secs(json!(f64::MAX)), None);
     }
 
     #[test]
@@ -872,6 +875,24 @@ pub(super) mod socket_tests {
         let s2 = mpv2.snapshot().await.unwrap().unwrap();
         assert_eq!(s2.loop_mode, Some(LoopMode::Playlist));
         assert!(s2.can_go_next, "playlist repeat wraps");
+    }
+
+    #[tokio::test]
+    async fn snapshot_disables_transport_for_out_of_range_playlist_position() {
+        let (_d, mpv, _s) = serve(|cmd| {
+            let prop = cmd[1].as_str().unwrap_or("");
+            Some(vec![match prop {
+                "pause" | "idle-active" => ok(json!(false)),
+                "loop-file" | "loop-playlist" => ok(json!("no")),
+                "playlist-pos" => ok(json!(i64::MAX)),
+                "playlist-count" => ok(json!(2)),
+                _ => err("property unavailable"),
+            }])
+        });
+
+        let state = mpv.snapshot().await.unwrap().unwrap();
+        assert!(!state.can_go_next);
+        assert!(!state.can_go_previous);
     }
 
     #[tokio::test]

@@ -44,3 +44,30 @@ tracks, and an error when D-Bus rejects a request or its payload is malformed.
 
 - **WHEN** D-Bus rejects the queue request or returns malformed data
 - **THEN** queue returns an error instead of an empty page
+
+### Requirement: Media providers reject invalid optional values
+
+The MPRIS backends SHALL ignore empty player-priority entries. Artwork URLs
+containing control characters and opaque track IDs that are invalid before
+whitespace normalization SHALL be omitted. The mpv backend SHALL treat
+out-of-range durations and playlist positions as missing; an invalid playlist
+position SHALL disable both next and previous controls without overflow.
+
+#### Scenario: Empty MPRIS player priority entry
+
+- **WHEN** either MPRIS backend receives an empty player-priority entry
+- **THEN** it does not select or pass an empty player name as a priority
+
+#### Scenario: Out-of-range mpv duration or position
+
+- **WHEN** mpv reports a duration outside the representable range or a
+  playlist position outside the reported playlist count
+- **THEN** the duration or position is treated as missing and invalid position
+  data disables both transport controls
+
+#### Scenario: Artwork URL or track ID has edge control whitespace
+
+- **WHEN** the playerctl metadata record contains a leading tab in the artwork
+  URL or a trailing tab in the track ID
+- **THEN** the artwork URL or track ID is omitted rather than accepted after
+  trimming
