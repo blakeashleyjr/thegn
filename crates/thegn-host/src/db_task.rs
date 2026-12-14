@@ -34,7 +34,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use termwiz::terminal::TerminalWaker;
@@ -111,9 +111,11 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-fn writer() -> &'static Writer {
-    static W: OnceLock<Writer> = OnceLock::new();
-    W.get_or_init(|| spawn_writer(Db::open))
+fn writer() -> MutexGuard<'static, Writer> {
+    static W: OnceLock<Mutex<Writer>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(spawn_writer(Db::open)))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Spawn the writer thread with a connection opener and return its send handle.
@@ -316,27 +318,60 @@ pub(crate) fn status(message: &str) {
     }
 }
 
-fn enqueue(writer: &Writer, job: impl FnOnce(&Db) + Send + 'static) -> bool {
+fn enqueue_job(writer: &Writer, job: Job) -> Result<bool, Job> {
     if !reserve(&writer.state) {
         note_drop(&writer.state);
-        return false;
+        return Ok(false);
     }
     if let Err(error) = writer.tx.send(Msg::Run(QueuedJob {
-        job: Box::new(job),
+        job,
         critical: false,
     })) {
         dequeue(&writer.state);
-        note_drop(&writer.state);
         tracing::debug!(%error, "db-writer stopped before write could be queued");
-        return false;
+        return match error.0 {
+            Msg::Run(queued) => Err(queued.job),
+            _ => unreachable!("enqueue sent a Run message"),
+        };
     }
-    true
+    Ok(true)
+}
+
+fn enqueue(writer: &Writer, job: impl FnOnce(&Db) + Send + 'static) -> bool {
+    match enqueue_job(writer, Box::new(job)) {
+        Ok(accepted) => accepted,
+        Err(_job) => {
+            note_drop(&writer.state);
+            false
+        }
+    }
+}
+
+fn enqueue_recovering(
+    writer: &mut Writer,
+    job: Job,
+    open: impl Fn() -> anyhow::Result<Db> + Send + 'static,
+) -> bool {
+    let job = match enqueue_job(writer, job) {
+        Ok(accepted) => return accepted,
+        Err(job) => job,
+    };
+    *writer = spawn_writer(open);
+    match enqueue_job(writer, job) {
+        Ok(accepted) => accepted,
+        Err(_job) => {
+            note_drop(&writer.state);
+            tracing::debug!("db-writer stopped before recovered write could be queued");
+            false
+        }
+    }
 }
 
 /// Queue required resurrection/removal state. Critical jobs bypass the
 /// best-effort cap and are never evicted while a DB open is unavailable.
 pub(crate) fn persist_critical(job: impl FnOnce(&Db) + Send + 'static) {
-    persist_critical_for(writer(), job);
+    let writer = writer();
+    persist_critical_for(&writer, job);
 }
 
 #[cfg(test)]
@@ -400,11 +435,12 @@ fn drain_retained(
 
 /// Queue a best-effort DB write to run on the writer thread, in send order.
 /// Fire-and-forget: returns immediately and never blocks the caller, so it is
-/// safe to call from the event loop. Failure to enqueue (writer gone) is
-/// logged at debug level if the writer has stopped; a full queue increments
-/// the drop counter and emits one warning per overflow episode.
+/// safe to call from the event loop. A disconnected writer is restarted and
+/// the write is retried; a full queue increments the drop counter and emits
+/// one warning per overflow episode.
 pub(crate) fn persist(job: impl FnOnce(&Db) + Send + 'static) {
-    enqueue(writer(), job);
+    let mut writer = writer();
+    enqueue_recovering(&mut writer, Box::new(job), Db::open);
 }
 
 /// Queue a replaceable write. A queued write is skipped if a newer value for
@@ -412,7 +448,8 @@ pub(crate) fn persist(job: impl FnOnce(&Db) + Send + 'static) {
 /// position of the key's first pending enqueue, so the newest value can run
 /// ahead of `persist` jobs queued after that first `persist_latest` call.
 pub(crate) fn persist_latest(key: String, job: impl FnOnce(&Db) + Send + 'static) {
-    enqueue_latest(writer(), key, job);
+    let writer = writer();
+    enqueue_latest(&writer, key, job);
 }
 
 fn enqueue_latest(writer: &Writer, key: String, job: impl FnOnce(&Db) + Send + 'static) -> bool {
@@ -464,7 +501,8 @@ pub(crate) struct ShutdownFlush {
 
 /// Bounded shutdown barrier with enough detail to report writes still queued or lost.
 pub(crate) fn shutdown_flush(timeout: Duration) -> ShutdownFlush {
-    shutdown_flush_for(writer(), timeout)
+    let writer = writer();
+    shutdown_flush_for(&writer, timeout)
 }
 
 fn shutdown_flush_for(writer: &Writer, timeout: Duration) -> ShutdownFlush {
@@ -557,6 +595,34 @@ mod tests {
         let db = Db::open_at(&path).unwrap();
         assert_eq!(
             db.get_ui_state("t", "flushed").unwrap().as_deref(),
+            Some("yes")
+        );
+    }
+
+    #[test]
+    fn best_effort_write_restarts_a_closed_writer_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recovered.db");
+        let (tx, rx) = channel();
+        drop(rx);
+        let mut writer = Writer {
+            tx,
+            state: Arc::new(QueueState::default()),
+        };
+        let open_path = path.clone();
+
+        assert!(enqueue_recovering(
+            &mut writer,
+            Box::new(|db| {
+                let _ = db.set_ui_state("t", "recovered", "yes");
+            }),
+            move || Db::open_at(&open_path),
+        ));
+        barrier(&writer);
+
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(
+            db.get_ui_state("t", "recovered").unwrap().as_deref(),
             Some("yes")
         );
     }
