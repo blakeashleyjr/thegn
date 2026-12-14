@@ -171,6 +171,35 @@ fn recovered_folding_row_regates_the_current_tip() {
 }
 
 #[test]
+fn released_in_progress_row_is_recovered_by_a_later_drain() {
+    let (_dir, root, db, item, former_owner, claim) =
+        expired_claim_fixture("folding", Some(CANDIDATE_A));
+    let settled = former_owner.settle_merge_claim_no_child(&claim).unwrap();
+    former_owner.release_merge_claim(&settled).unwrap();
+
+    let outcome = drive_queue_with(
+        &registered_config(),
+        &Config::default(),
+        &root,
+        &db,
+        vec![item.clone()],
+        |_| {},
+        ready_actions(
+            |_, _, _| {
+                Ok(AttemptOutcome::Ready {
+                    tip: CURRENT_TIP_B.into(),
+                })
+            },
+            unexpected_agent_handoff,
+            unused_agent_runner,
+        ),
+    );
+
+    assert_eq!(outcome.ready, ["feature"]);
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "ready");
+}
+
+#[test]
 fn recovered_verifying_row_never_lands_without_an_attempt() {
     let (_dir, root, db, item, _former_owner, _claim) =
         expired_claim_fixture("verifying", Some(CANDIDATE_A));

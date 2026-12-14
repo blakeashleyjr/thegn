@@ -872,14 +872,14 @@ pub(crate) fn target_stamp_action(
     }
 }
 
-fn expired_recoverable(view: &thegn_core::store::MergeClaimView, now_ms: i64) -> bool {
-    matches!(view.phase.as_str(), "claimed_no_child" | "settled")
-        && view.lease_until_ms.is_some_and(|until| until <= now_ms)
+fn claim_recoverable(view: &thegn_core::store::MergeClaimView, status: &str, now_ms: i64) -> bool {
+    (matches!(view.phase.as_str(), "claimed_no_child" | "settled")
+        && view.lease_until_ms.is_some_and(|until| until <= now_ms))
+        || (view.phase == "unclaimed" && recoverable_in_progress_status(status))
 }
 
-/// Recovery uses a claimable status because core validates this field before
-/// its expired-claim admission branch, which ignores it. `queued` cannot admit
-/// an unclaimed in-progress row because that branch also checks the row status.
+/// Recovery uses the normal queued admission marker. Core accepts it for an
+/// expired claim or an unclaimed `folding`/`verifying` row left by fenced release.
 const EXPIRED_RECOVERY_EXPECTED_STATUS: &str = "queued";
 
 /// Only statuses written by the drain under its claim are recoverable here:
@@ -925,6 +925,41 @@ fn drive_queue_with(
         ) -> crate::agent_run::AgentRunVerdict,
     >,
 ) -> DriveOutcome {
+    let context = DriveContext {
+        cfg,
+        full,
+        heartbeat_runtime: &claim::PRODUCTION_HEARTBEAT_RUNTIME,
+    };
+    drive_queue_with_runtime(&context, repo_root, db, items, progress, actions)
+}
+
+struct DriveContext<'a> {
+    cfg: &'a MergeQueueConfig,
+    full: &'a Config,
+    heartbeat_runtime: &'a claim::HeartbeatRuntime,
+}
+
+fn drive_queue_with_runtime(
+    context: &DriveContext<'_>,
+    repo_root: &Path,
+    db: &Db,
+    items: Vec<QueueItem>,
+    mut progress: impl FnMut(&DriveStep),
+    mut actions: DriveActions<
+        impl FnMut(&str, &thegn_core::remote::GitLoc, bool) -> anyhow::Result<AttemptOutcome>,
+        impl FnMut(&str) -> crate::agent_run::AgentDispatch,
+        impl FnMut(
+            &str,
+            &str,
+            &str,
+            &str,
+            &Failure,
+            Option<thegn_core::sandbox::SandboxSpec>,
+        ) -> crate::agent_run::AgentRunVerdict,
+    >,
+) -> DriveOutcome {
+    let cfg = context.cfg;
+    let full = context.full;
     let mut out = DriveOutcome::default();
     // Resolved once per drain, not per branch: `agent_command` verbatim, else a
     // named `[[agents]]` entry's headless form, else nothing.
@@ -1024,7 +1059,7 @@ fn drive_queue_with(
             let recoverable = match active_claim {
                 Ok(Some(view))
                     if recoverable_in_progress_status(&fresh.status)
-                        && expired_recoverable(&view, now_ms) =>
+                        && claim_recoverable(&view, &fresh.status, now_ms) =>
                 {
                     true
                 }
@@ -1067,23 +1102,15 @@ fn drive_queue_with(
         } else {
             fresh.status.as_str()
         };
-        let admission = if unregistered {
-            claim::RowClaim::admit_unregistered(
-                db,
-                &item,
-                &claim_repo,
-                expected_status,
-                &fresh.target_branch,
-            )
-        } else {
-            claim::RowClaim::admit(
-                db,
-                &item,
-                &claim_repo,
-                expected_status,
-                &fresh.target_branch,
-            )
-        };
+        let admission = claim::RowClaim::admit_with_runtime(
+            db,
+            &item,
+            &claim_repo,
+            expected_status,
+            &fresh.target_branch,
+            unregistered,
+            context.heartbeat_runtime,
+        );
         let claim = match admission {
             Ok(claim::Admission::Claimed(claim)) => Some(claim),
             Ok(
@@ -1113,6 +1140,7 @@ fn drive_queue_with(
             let message = if error
                 .to_string()
                 .contains(thegn_core::store::MERGE_CLAIM_LOST)
+                && claim.borrow().as_ref().is_some_and(claim::RowClaim::lost)
             {
                 format!(
                     "{}: merge claim lost; another drain recovered the row",
@@ -1211,14 +1239,23 @@ fn drive_queue_with(
             } else {
                 out.persistence_errors.push(error);
             }
-            if let Some(claim) = claim.borrow_mut().take()
-                && let Err(error) = claim.finish(db)
-                && !claim_lost
-            {
-                out.warnings.push(format!(
-                    "{}: could not release merge claim: {error}",
-                    item.branch
-                ));
+            if let Some(claim) = claim.borrow_mut().take() {
+                let finish = claim.finish(db);
+                if let Some(error) = finish.heartbeat_error {
+                    out.warnings.push(format!(
+                        "{}: {} {error}",
+                        item.branch,
+                        claim::HEARTBEAT_OPEN_ERROR
+                    ));
+                }
+                if let Err(error) = finish.cleanup
+                    && !claim_lost
+                {
+                    out.warnings.push(format!(
+                        "{}: could not release merge claim: {error}",
+                        item.branch
+                    ));
+                }
             }
             if claim_lost {
                 continue 'items;
@@ -1800,8 +1837,9 @@ fn drive_queue_with(
         }
         if let Some(claim) = claim.borrow_mut().take() {
             let claim_lost = claim.lost();
-            match claim.finish(db) {
-                Ok(()) => match post_release.borrow_mut().take() {
+            let finish = claim.finish(db);
+            if finish.cleanup.is_ok() {
+                match post_release.borrow_mut().take() {
                     Some(PostRelease::Apply(event)) => {
                         for note in crate::merge_lifecycle::apply_reported(
                             cfg,
@@ -1827,12 +1865,22 @@ fn drive_queue_with(
                         }
                     }
                     None => {}
-                },
-                Err(error) if !claim_lost => out.warnings.push(format!(
-                    "{}: could not settle and release merge claim: {error}",
-                    item.branch
-                )),
-                Err(_) => {
+                }
+            }
+            if let Some(error) = finish.heartbeat_error {
+                out.warnings.push(format!(
+                    "{}: {} {error}",
+                    item.branch,
+                    claim::HEARTBEAT_OPEN_ERROR
+                ));
+            }
+            if let Err(error) = finish.cleanup {
+                if !claim_lost {
+                    out.warnings.push(format!(
+                        "{}: could not settle and release merge claim: {error}",
+                        item.branch
+                    ));
+                } else {
                     if !out.warnings.iter().any(|warning| {
                         warning.starts_with(&item.branch)
                             && warning.contains("merge claim lost; another drain recovered the row")

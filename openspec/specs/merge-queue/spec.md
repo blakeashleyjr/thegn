@@ -1121,6 +1121,37 @@ second dispatch while one is running MUST be refused with an explanation.
 - **THEN** it reports a worker failure so a later land, drain, or batch fold
   can run
 
+### Requirement: A merge drain recovers when claim heartbeat setup fails
+
+The merge driver SHALL release a newly admitted claim if it cannot start the
+lease-heartbeat thread. A heartbeat database-open failure SHALL be reported as
+an operational error without marking the claim as lost; the driver SHALL still
+attempt its owner- and generation-fenced settle and release operations. A
+successful release SHALL run any deferred post-release lifecycle action even
+when the heartbeat-open warning is also reported. Releasing a `folding` or
+`verifying` row SHALL leave it eligible for a later drain, with admission still
+fenced by claim generation.
+
+#### Scenario: Heartbeat thread cannot start
+
+- **WHEN** the operating system refuses the merge claim heartbeat thread
+- **THEN** the driver settles and releases the fresh claim and reports a
+  persistence error
+
+#### Scenario: Heartbeat cannot open its database
+
+- **WHEN** the heartbeat thread cannot open its database connection
+- **THEN** the driver reports the open failure and attempts to settle and
+  release its claim without reporting that another drain recovered the row
+- **AND** a successful release still applies the pending landed or failure
+  lifecycle action
+
+#### Scenario: A released in-progress row is drained again
+
+- **WHEN** a claim on a `folding` or `verifying` row is released before the
+  status becomes terminal
+- **THEN** a later drain can admit the row and advance the claim generation
+
 ### Requirement: Queue state is visible outside the section
 
 thegn SHALL surface merge-queue state ambiently: a statusbar chip that is
