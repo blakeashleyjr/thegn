@@ -467,10 +467,9 @@ pub(crate) fn maybe_materialize(
                 remembered_agent,
             })
             .is_ok()
+            && wk.wake().is_err()
         {
-            if wk.wake().is_err() {
-                tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
-            }
+            tracing::debug!(target: "thegn::loading", "materialize spec wake failed");
         }
         if let Some(handoff) = handoff {
             crate::provision_bg::finish_in_background(&cfg, &wt, handoff);

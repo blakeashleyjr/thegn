@@ -523,7 +523,7 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, Loade
     if let Err(error) = ctx.tx.send(PluginMsg::Respawned {
         plugin: id.clone(),
         session: session_gen,
-        writer,
+        writer: Some(writer),
     }) {
         tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish; closing the respawned session");
         if admitted
@@ -1045,9 +1045,8 @@ fn try_spawn_respawn_session(
     waker: &TerminalWaker,
 ) -> Result<(ResidentSession, SessionGen), RespawnAdmissionError> {
     let id = plugin.spec.manifest.id.as_str().to_string();
-    match supervisor.try_wait_for_release(&id) {
-        Ok(Some(deadline)) => return Err(RespawnAdmissionError::Pending(deadline)),
-        Ok(None) | Err(_) => {}
+    if let Ok(Some(deadline)) = supervisor.try_wait_for_release(&id) {
+        return Err(RespawnAdmissionError::Pending(deadline));
     }
     let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     match spawn_session_after_release(supervisor, &id, launch, tx, waker, generation) {
@@ -1068,11 +1067,12 @@ fn spawn_session_after_release(
     generation: SessionGen,
 ) -> Result<(ResidentSession, SessionGen), PluginError> {
     let id = id.to_string();
+    let event_id = id.clone();
     let tx = tx.clone();
     let waker = waker.clone();
     ResidentSession::spawn(
         supervisor,
-        &id,
+        &event_id,
         &launch.argv,
         &launch.env,
         launch.cwd.as_deref(),
@@ -3158,7 +3158,7 @@ mod tests {
             state_anchor: tmp.path().join("state"),
         };
 
-        assert_eq!(respawn_now(plugin, &ctx), None);
+        assert!(respawn_now(plugin, &ctx).is_none());
 
         assert!(lock(&sessions).is_empty());
         assert!(probe.wait_for_release("hello").is_ok());

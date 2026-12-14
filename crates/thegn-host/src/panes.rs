@@ -1345,6 +1345,7 @@ impl Panes {
     /// derived program name when the caller knows better what the pane runs
     /// (attach-on-open labels the pane with the AGENT the daemon recorded at
     /// open, not the fallback shell the spec's argv names).
+    #[allow(clippy::too_many_arguments)] // admission root joined the existing spawn inputs
     pub(crate) fn spawn_daemon_backed(
         &mut self,
         argv: &[String],

@@ -1410,10 +1410,12 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
-            admission_root: Some(root),
+            admission_root: Some(root.clone()),
+            pane_request_id: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            client_id: pane_client_id(),
         });
         let spec = ExecSpec {
             argv: vec!["/bin/sh".into()],
@@ -2668,6 +2670,8 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: std::sync::Mutex::new(Some(ControlClient::new(ControlAddr::HttpOrigin {

@@ -902,7 +902,7 @@ async fn connect_event_stream(
 
 #[tokio::test]
 async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
-    use futures_util::{SinkExt as _, StreamExt as _};
+    use futures_util::StreamExt as _;
     use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
     use thegn_core::store::ControlStore as _;
 
@@ -2771,6 +2771,8 @@ async fn sse_observer_starts_with_the_same_mandatory_hello_as_other_transports()
 
 #[tokio::test]
 async fn sse_observer_terminates_when_pairing_expires() {
+    use thegn_core::store::ControlStore as _;
+
     let r = rig(false);
     let now = super::http::now_ms();
     let minted = auth::mint(

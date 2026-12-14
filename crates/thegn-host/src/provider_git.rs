@@ -2451,7 +2451,7 @@ mod tests {
         let home = root.path().join("remote-home");
         let home_slashes = format!("{}//", home.display());
         let home_for_env = home_slashes.as_str();
-        let state = IsolatedState::with_env(&[
+        let _state = IsolatedState::with_env(&[
             ("PATH", &ssh_path),
             ("THEGN_TEST_REMOTE_HOME", home_for_env),
         ]);

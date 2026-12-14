@@ -235,6 +235,7 @@ fn resolve(
                 warnings,
                 split_target: Some(target),
                 split_native_shell: native_shell,
+                request_id,
             }
         }
     }

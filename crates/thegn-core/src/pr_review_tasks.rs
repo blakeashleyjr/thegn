@@ -920,7 +920,7 @@ mod tests {
             ..existing(&first.upserts[0], AgentDispatchStatus::Done)
         };
 
-        let before_resolution = reconcile_review_tasks(&stale, context(), &[done.clone()]).unwrap();
+        let before_resolution = reconcile_review_tasks(&stale, context(), std::slice::from_ref(&done)).unwrap();
         assert!(before_resolution.upserts.is_empty());
 
         let mut reopened = stale;

@@ -4342,9 +4342,9 @@ mod ssh_down_tests {
             ],
         );
         // The clone already checked out `lane` (the source repo's HEAD), tracking origin/lane.
-        git(&remote, &["config", "user.name", "SSH Down Test"]);
+        git(remote, &["config", "user.name", "SSH Down Test"]);
         git(
-            &remote,
+            remote,
             &["config", "user.email", "ssh-down@example.invalid"],
         );
         let target = SshTarget::plain("127.0.0.1".into(), 22, false);
