@@ -85,17 +85,18 @@ fn oci_output_parsers_reject_truncation_and_garbage() {
     assert!(parse_container_ids(b"garbage\n").is_err());
     assert!(parse_container_ids(b"0123").is_err());
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/unrelated\nend\n").unwrap(),
+        parse_mount_sources(b"mounthex:2f746d702f756e72656c61746564\nend\n", 1).unwrap(),
         vec![PathBuf::from("/tmp/unrelated")]
     );
-    assert!(parse_mount_sources(b"garbage\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n").is_err());
+    assert!(parse_mount_sources(b"garbage\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n", 1).is_err());
 }
 
 #[test]
 fn oci_inspect_parser_accepts_one_record_per_batched_container() {
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n").unwrap(),
+        parse_mount_sources(b"mounthex:2f746d702f6669727374\nend\nmounthex:2f746d702f7365636f6e64\nend\n", 2)
+            .unwrap(),
         vec![PathBuf::from("/tmp/first"), PathBuf::from("/tmp/second")]
     );
 }
@@ -109,26 +110,39 @@ fn oci_inspect_parser_accepts_one_record_per_batched_container() {
 /// A blank is accepted ONLY directly after `end`.
 #[test]
 fn oci_inspect_parser_accepts_the_docker_compat_blank_separator() {
-    let podman = b"mount:/a\nmount:/b\nend\nmount:/c\nend\n".as_slice();
-    let docker = b"mount:/a\nmount:/b\nend\n\nmount:/c\nend\n\n".as_slice();
+    let podman = b"mounthex:2f61\nmounthex:2f62\nend\nmounthex:2f63\nend\n".as_slice();
+    let docker = b"mounthex:2f61\nmounthex:2f62\nend\n\nmounthex:2f63\nend\n\n".as_slice();
     let expected = vec![
         PathBuf::from("/a"),
         PathBuf::from("/b"),
         PathBuf::from("/c"),
     ];
-    assert_eq!(parse_mount_sources(podman).unwrap(), expected);
-    assert_eq!(parse_mount_sources(docker).unwrap(), expected);
+    assert_eq!(parse_mount_sources(podman, 2).unwrap(), expected);
+    assert_eq!(parse_mount_sources(docker, 2).unwrap(), expected);
     // A separator is not a licence to skip blanks anywhere else.
-    assert!(parse_mount_sources(b"mount:/a\n\nend\n").is_err());
-    assert!(parse_mount_sources(b"\nmount:/a\nend\n").is_err());
+    assert!(parse_mount_sources(b"mounthex:2f61\n\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"\nmounthex:2f61\nend\n", 1).is_err());
+}
+
+#[test]
+fn oci_inspect_parser_requires_one_end_marker_per_container() {
+    assert!(parse_mount_sources(b"mounthex:2f6f6e6c792d6f6e65\nend\n", 2).is_err());
+    assert!(parse_mount_sources(b"mounthex:2f61\nend\nmounthex:2f62\nend\n", 1).is_err());
+    // A newline and apparent terminator remain inside one hex-framed source.
+    assert_eq!(
+        parse_mount_sources(b"mounthex:2f610a656e640d\nend\n", 1).unwrap(),
+        vec![PathBuf::from("/a\nend\r")]
+    );
+    // A malformed record cannot forge the expected count with an apparent end.
+    assert!(parse_mount_sources(b"mounthex:2f610a656e640d\nend\n", 2).is_err());
 }
 
 #[test]
 fn oci_parsers_reject_blank_records_as_malformed() {
     assert!(parse_container_ids(b"\n").is_err());
     assert!(parse_container_ids(b"0123456789abcdef\n\n").is_err());
-    assert!(parse_mount_sources(b"\nend\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n").is_err());
+    assert!(parse_mount_sources(b"\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"mounthex:2f746d702f736f75726365\n\nend\n", 1).is_err());
 }
 
 #[test]
@@ -145,6 +159,9 @@ fn mount_source_matching_is_canonical_and_path_component_bounded() {
     assert!(mount_source_may_own(&target, &target));
     assert!(mount_source_may_own(&nested, &target));
     assert!(!mount_source_may_own(&sibling, &target));
+    assert!(mount_source_may_own(&base, &target));
+    #[cfg(unix)]
+    assert!(!mount_source_may_own(Path::new("/"), &target));
     assert!(mount_source_may_own(
         &target.join("does-not-exist"),
         &target
@@ -153,12 +170,166 @@ fn mount_source_matching_is_canonical_and_path_component_bounded() {
         Path::new("thegn-the690-missing-relative-source"),
         &target
     ));
+    if let Some(home) = home_directory() {
+        assert!(!mount_source_may_own(&home, &home.join("thegn-worktree-under-home")));
+    }
     #[cfg(unix)]
     {
         let link = base.join("nested-link");
         std::os::unix::fs::symlink(&nested, &link).unwrap();
         assert!(mount_source_may_own(&link, &target));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_probe_inspects_container_ids_in_bounded_batches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("inspect-counts");
+    let unrelated = dir.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    let long_source = dir.path().join(format!("unrelated-{}", "s".repeat(45)));
+    std::fs::create_dir(&long_source).unwrap();
+    let encoded_source = hex_encode(long_source.to_string_lossy().as_bytes());
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ps) i=0; while [ $i -lt 100 ]; do printf '0123456789abcdef%02x\\n' $i; i=$((i + 1)); done ;;\n  inspect) shift 3; count=$#; printf '%s\\n' \"$count\" >> '{}'; while [ $# -gt 0 ]; do printf 'mounthex:{}\\nmounthex:{}\\nmounthex:{}\\nend\\n'; shift; done ;;\n  *) exit 64 ;;\nesac\n",
+        calls.display(),
+        encoded_source,
+        encoded_source,
+        encoded_source
+    );
+    let binary = dir.path().join("docker");
+    std::fs::write(&binary, script).unwrap();
+    let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&binary, permissions).unwrap();
+
+    let target = dir.path().join("worktree");
+    std::fs::create_dir(&target).unwrap();
+    assert!(oci_resources_absent(Some(dir.path().as_os_str()), &target).is_ok());
+    let counts = std::fs::read_to_string(calls).unwrap();
+    let counts: Vec<usize> = counts.lines().map(|line| line.parse().unwrap()).collect();
+    assert!(counts.len() > 1);
+    assert!(counts.iter().all(|count| *count <= OCI_INSPECT_BATCH_SIZE));
+    assert_eq!(counts.iter().sum::<usize>(), 100);
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_probe_splits_a_batch_when_inspect_output_exceeds_capture_limit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("inspect-counts");
+    let source = dir
+        .path()
+        .join(format!("{}", "s".repeat(100)))
+        .join(format!("{}", "s".repeat(100)))
+        .join(format!("{}", "s".repeat(100)))
+        .join(format!("{}", "s".repeat(100)));
+    std::fs::create_dir_all(&source).unwrap();
+    let encoded_source = hex_encode(source.to_string_lossy().as_bytes());
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ps) i=0; while [ $i -lt 16 ]; do printf '0123456789abcdef%02x\\n' $i; i=$((i + 1)); done ;;\n  inspect) shift 3; count=$#; printf '%s\\n' \"$count\" >> '{}'; while [ $# -gt 0 ]; do printf 'mounthex:{}\\nmounthex:{}\\nmounthex:{}\\nend\\n'; shift; done ;;\n  *) exit 64 ;;\nesac\n",
+        calls.display(),
+        encoded_source,
+        encoded_source,
+        encoded_source
+    );
+    let binary = dir.path().join("docker");
+    std::fs::write(&binary, script).unwrap();
+    let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&binary, permissions).unwrap();
+    let target = dir.path().join("worktree");
+    std::fs::create_dir(&target).unwrap();
+
+    assert!(oci_resources_absent(Some(dir.path().as_os_str()), &target).is_ok());
+    let counts: Vec<usize> = std::fs::read_to_string(calls)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert!(counts.len() > 1);
+    assert!(counts.iter().all(|count| *count < OCI_INSPECT_BATCH_SIZE));
+    assert!(counts.contains(&OCI_INSPECT_BATCH_SIZE));
+    assert!(counts.contains(&(OCI_INSPECT_BATCH_SIZE / 2)));
+    assert_eq!(counts.iter().filter(|count| **count == 4).sum::<usize>(), 16);
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_probe_uses_one_deadline_across_inspect_batches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("inspect-counts");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ps) i=0; while [ $i -lt 32 ]; do printf '0123456789abcdef%02x\\n' $i; i=$((i + 1)); done ;;\n  inspect) shift 3; printf '%s\\n' \"$#\" >> '{}'; if [ \"$(wc -l < '{}')\" -gt 1 ]; then sleep 1; fi; while [ $# -gt 0 ]; do printf 'end\\n'; shift; done ;;\n  *) exit 64 ;;\nesac\n",
+        calls.display(),
+        calls.display()
+    );
+    let binary = dir.path().join("docker");
+    std::fs::write(&binary, script).unwrap();
+    let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&binary, permissions).unwrap();
+    let target = dir.path().join("worktree");
+    std::fs::create_dir(&target).unwrap();
+
+    let refusal = query_oci_runtime_with_budget(
+        &binary,
+        "docker",
+        &target,
+        std::time::Duration::from_millis(100),
+    )
+    .unwrap_err();
+    assert!(refusal.contains("scan budget expired"));
+    let counts: Vec<usize> = std::fs::read_to_string(calls)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert_eq!(counts, vec![OCI_INSPECT_BATCH_SIZE, OCI_INSPECT_BATCH_SIZE]);
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_probe_refuses_when_one_container_exceeds_capture_limit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = (0..12).fold(dir.path().join("source"), |path, _| {
+        path.join("s".repeat(240))
+    });
+    std::fs::create_dir_all(&source).unwrap();
+    let encoded_source = hex_encode(source.to_string_lossy().as_bytes());
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  ps) printf '%s\\n' 0123456789abcdef ;;\n  inspect) printf 'mounthex:{}\\nmounthex:{}\\nmounthex:{}\\nend\\n' ;;\n  *) exit 64 ;;\nesac\n",
+        encoded_source,
+        encoded_source,
+        encoded_source
+    );
+    let binary = dir.path().join("docker");
+    std::fs::write(&binary, script).unwrap();
+    let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&binary, permissions).unwrap();
+    let target = dir.path().join("worktree");
+    std::fs::create_dir(&target).unwrap();
+
+    let refusal = oci_resources_absent(Some(dir.path().as_os_str()), &target).unwrap_err();
+    assert!(refusal.contains("one container exceeds the capture limit"));
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 #[cfg(unix)]

@@ -750,6 +750,54 @@ external same-UID writer or treat a fixed query deadline as a bound on OS calls.
 - **THEN** documentation identifies that race as unproven rather than claiming
   an atomic filesystem or Git transaction
 
+### Requirement: OCI container mounts block automatic cleanup when they can reach a worktree
+
+Automatic merged-worktree cleanup SHALL inspect every container in bounded
+batches, splitting any batch whose response exceeds the capture byte limit,
+and SHALL refuse cleanup if one container still exceeds that limit. A runtime
+scan SHALL use one total time budget across listing, inspect batches, and splits.
+Cleanup SHALL refuse if any container bind-mount source is the worktree, is
+below it, or is an ancestor that can expose it. Filesystem roots and the current
+user's home directory SHALL not count as ancestor ownership. Inspect records
+SHALL frame mount sources so record delimiters inside a source remain data.
+Each inspect batch SHALL produce exactly one end marker per requested container;
+missing or extra markers SHALL make ownership unknown and refuse cleanup.
+
+#### Scenario: Many containers are checked in bounded batches
+
+- **WHEN** the OCI runtime reports more containers than fit in one inspect batch
+- **THEN** automatic cleanup inspects every container in bounded batches before
+  it decides whether the worktree is unattached
+
+#### Scenario: A non-root, non-home ancestor bind mount exposes the worktree
+
+- **WHEN** a container bind-mounts the repository root or another ancestor of a
+  merged worktree that is neither a filesystem root nor the current user's home
+  directory
+- **THEN** automatic cleanup retains the worktree while that container exists
+
+#### Scenario: Home directory mount is the documented ancestor exception
+
+- **WHEN** a container bind-mounts the current user's home directory and the
+  merged worktree is beneath it
+- **THEN** that mount alone does not prevent automatic cleanup
+
+#### Scenario: Oversized inspect batches are split within one scan budget
+
+- **WHEN** an inspect response exceeds the capture byte limit and can be
+  inspected in smaller batches before the total scan budget expires
+- **THEN** automatic cleanup splits the batch and validates each smaller
+  response
+- **AND** automatic cleanup refuses if a single container still exceeds the
+  capture limit or the total scan budget expires
+
+#### Scenario: Inspect output omits or invents a container terminator
+
+- **WHEN** an inspect batch emits a number of end markers different from the
+  number of requested container IDs
+- **THEN** automatic cleanup refuses because container ownership could not be
+  queried completely
+
 ### Requirement: Own private cross-host bundle storage through fetch
 
 The local merge-queue bundle receiver SHALL create an unpredictable private directory and an exclusive regular bundle leaf, retaining their identities until the actual Git fetch completes or fails. Unix directories and leaves SHALL be created with owner-only modes. Windows directories SHALL receive a protected owner-only DACL at creation and retain no-follow handle identity. Existing paths SHALL NOT be adopted or overwritten.

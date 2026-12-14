@@ -58,7 +58,7 @@ fn probe_error(message: impl Into<String>) -> ProbeError {
         kind: ProbeErrorKind::Other,
     }
 }
-fn timeout_error(message: impl Into<String>) -> ProbeError {
+pub(crate) fn timeout_error(message: impl Into<String>) -> ProbeError {
     ProbeError {
         message: message.into(),
         kind: ProbeErrorKind::Timeout,
