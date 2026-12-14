@@ -22,7 +22,7 @@ The plugin API contract (`plugin_api`) SHALL carry `API_VERSION`, and a committe
 
 ### Requirement: Requests and responses are expressible on the wire
 
-Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message.
+Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message. `Frame::parse_line` MUST reject a response line that carries both or neither of `result` and `error` (a present `"result": null` counts as a result; `"error": null` does not count as an error).
 
 #### Scenario: Response line decodes
 
@@ -138,6 +138,10 @@ matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host has a bounded implementation that
 performs the requested operation. A request MUST NOT produce a success-shaped
 response for work that did not occur.
+The capability a network `IoRequest` requires SHALL be `network:<host>`, where
+`<host>` is the URL authority's host without userinfo or port, lowercased, with
+an IPv6 literal kept whole in brackets (`http://[::1]:8080/` requires
+`network:[::1]`).
 
 #### Scenario: An I/O request has no implementation
 
