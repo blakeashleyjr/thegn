@@ -20,6 +20,7 @@ use thegn_core::issue::{AgentDispatch, AgentDispatchStatus};
 /// stage: a dispatch made outside a pipeline (the `D` key, a hand-run agent) is
 /// still worth seeing, but it is not part of the org chart.
 pub(crate) const UNSTAGED: &str = "unstaged";
+const NAMED_UNSTAGED: &str = "unstaged (named stage)";
 
 /// One drawable board row.
 ///
@@ -30,7 +31,7 @@ pub(crate) const UNSTAGED: &str = "unstaged";
 pub(crate) struct PipelineRow {
     /// Roster row id — the board's identity for a row (never its index).
     pub id: i64,
-    /// The stage this row is filed under; [`UNSTAGED`] for a `NULL` stage.
+    /// The stage this row is filed under; `UNSTAGED` for a `NULL` stage.
     pub stage: String,
     /// True on the first row of a stage group — the builder draws a group
     /// heading above it.
@@ -38,7 +39,7 @@ pub(crate) struct PipelineRow {
     /// Nesting depth: 0 for a root dispatch, 1+ for a chunk row under its
     /// parent. Capped so a pathological parent chain can't indent off-screen.
     pub depth: u8,
-    /// The roster parent, carried RAW rather than folded into [`Self::depth`].
+    /// The roster parent, carried RAW rather than folded into `depth`.
     ///
     /// `depth` only ever records a parent inside the same stage group, so it
     /// cannot tell the board the one thing a left-to-right board needs to draw:
@@ -47,7 +48,7 @@ pub(crate) struct PipelineRow {
     /// else on the row.
     pub parent_id: Option<i64>,
     /// Dispatch stamp in unix milliseconds — what the stall predicate measures
-    /// against. [`Self::age`] is its pre-formatted display twin; a string can't
+    /// against. `age` is its pre-formatted display twin; a string can't
     /// be compared to a `timeout_secs` budget.
     pub dispatched_at_ms: i64,
     /// Status glyph, straight from [`AgentDispatchStatus::glyph`] — the same
@@ -85,7 +86,7 @@ pub(crate) struct DispatchRoster {
     pub rows: Vec<AgentDispatch>,
     /// True when active rows or finished history were cut at the display caps.
     pub truncated: bool,
-    /// Stage names in configured order. Empty ⇒ [`ordered_rows`] falls back to
+    /// Stage names in configured order. Empty means `ordered_rows` falls back to
     /// alphabetical stage names.
     pub stage_order: Vec<String>,
     /// `Some` when the latest sample FAILED and `rows` is the last known-good
@@ -111,7 +112,7 @@ pub(crate) struct RosterSample {
     pub result: Result<DispatchRoster, String>,
 }
 
-/// What [`RosterFence::accept`] decided.
+/// What `RosterFence::accept` decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Accepted {
     /// The model roster changed: repaint and refresh the board.
@@ -214,19 +215,19 @@ impl DispatchRoster {
 /// blank stages are skipped by `Pipeline::stage_names`, so a half-written
 /// entry never opens a phantom column. An empty `[[pipeline.stages]]` yields an
 /// empty order and the board falls back to alphabetical stage names (see
-/// [`ordered_rows`]) — stable, just not the org chart's.
+/// `ordered_rows`) — stable, just not the org chart's.
 pub(crate) fn stage_order(cfg: &thegn_core::config::Config) -> Vec<String> {
     cfg.pipeline.stage_names()
 }
 
-/// The stage sequence both surfaces order by — [`ordered_rows`]' row groups and
+/// The stage sequence both surfaces order by — `ordered_rows` row groups and
 /// the board's COLUMNS — so the two can never disagree about precedence.
 ///
 /// 1. Stages named in `stage_order`, in that order (the org chart), skipping
 ///    blank names and duplicates.
 /// 2. Stages `present` on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. [`UNSTAGED`] last, when present.
+/// 3. `UNSTAGED` last, when present.
 ///
 /// `keep_empty` is the one difference between the two callers: the row fold
 /// skips a configured stage with no rows (there is nothing to list), while the
@@ -267,7 +268,7 @@ pub(crate) fn stage_sequence(
 /// 1. Stages named in `stage_order`, in that order (the org chart).
 /// 2. Stages present on the roster but absent from the config, by name — a
 ///    stage renamed in config must not make its live rows vanish.
-/// 3. `NULL`-stage rows last, under [`UNSTAGED`].
+/// 3. `NULL`-stage rows last, under `UNSTAGED`.
 ///
 /// Within a stage: root rows oldest-first by `dispatched_at_ms` (the order they
 /// were dispatched reads as the order work started), each followed immediately
@@ -288,6 +289,7 @@ pub(crate) fn ordered_rows(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(|s| if s == UNSTAGED { NAMED_UNSTAGED } else { s })
             .unwrap_or(UNSTAGED)
             .to_string();
         groups.entry(stage).or_default().push(ix);
@@ -604,7 +606,7 @@ fn roster_dirty() -> &'static std::sync::atomic::AtomicBool {
     &F
 }
 
-/// Mark the roster stale (see [`roster_dirty`]).
+/// Mark the roster stale (see `roster_dirty`).
 pub(crate) fn mark_roster_dirty() {
     roster_dirty().store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -723,6 +725,19 @@ mod tests {
             rows.iter().map(|r| r.group_head).collect::<Vec<_>>(),
             vec![true, true, true, true, true]
         );
+    }
+
+    #[test]
+    fn named_unstaged_stage_does_not_merge_with_null_stage_rows() {
+        let rows = ordered_rows(
+            &[d(1, Some(UNSTAGED), None, 10), d(2, None, None, 20)],
+            &[],
+            0,
+        );
+        assert_eq!(ids(&rows), vec![1, 2]);
+        assert_eq!(rows[0].stage, NAMED_UNSTAGED);
+        assert_eq!(rows[1].stage, UNSTAGED);
+        assert!(rows[0].group_head && rows[1].group_head);
     }
 
     #[test]
@@ -1143,6 +1158,24 @@ mod tests {
         assert!(f.accept(&mut cur, ok(g, &[1, 2])).changed);
         assert_eq!(cur.stale, None);
         assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn failed_sample_releases_the_fence_for_a_retry() {
+        let mut f = RosterFence::default();
+        let mut cur = DispatchRoster::default();
+        let generation = f.request(false).expect("request starts a read");
+        let sample = RosterSample {
+            generation,
+            at_ms: 1,
+            result: Err("sample panicked: database driver panic".into()),
+        };
+        f.accept(&mut cur, sample);
+        assert!(f.request(false).is_some());
+        assert_eq!(
+            cur.stale.as_ref().map(|stale| stale.error.as_str()),
+            Some("sample panicked: database driver panic")
+        );
     }
 
     #[test]

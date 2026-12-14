@@ -86,6 +86,9 @@ fn fixture() -> MonitorFrame {
         });
     }
     let mut frame = MonitorFrame::default();
+    frame.sampled.insert(CollectorId::Hwmon);
+    frame.sampled.insert(CollectorId::AmdSmu);
+    frame.sampled.insert(CollectorId::ThermalZone);
     frame.parts.hwmon.layout = Some(Arc::new(HwmonLayout {
         generation: 1,
         chips,
@@ -793,6 +796,49 @@ fn sensor_history_follows_stable_identity_and_stays_bounded() {
         package.history[(package.history_next + HISTORY_CAP - 1) % HISTORY_CAP],
         72.0 + (HISTORY_CAP + 3) as f32
     );
+}
+
+#[test]
+fn unsampled_hwmon_frames_do_not_advance_thermal_histories() {
+    let mut model = ThermalModel::default();
+    let sampled = fixture_with_fan();
+    model.absorb_frame(&sampled);
+    let sensor_len = model.sensors[0].history_len;
+    let fan_len = model.fans[0].history_len;
+    let package_len = model.package_history_len;
+    let core_len = model.core_history_len[0];
+    let gpu_len = model.gpu_history_len;
+    let mut external = sampled.clone();
+    external.sampled = CollectorSet::empty();
+    model.absorb_frame(&external);
+    assert_eq!(model.sensors[0].history_len, sensor_len);
+    assert_eq!(model.fans[0].history_len, fan_len);
+    assert_eq!(model.package_history_len, package_len);
+    assert_eq!(model.core_history_len[0], core_len);
+    assert_eq!(model.gpu_history_len, gpu_len);
+}
+
+#[test]
+fn fallback_package_sensor_stays_selected_while_present() {
+    let mut frame = fixture();
+    frame.parts.hwmon.layout = frame.parts.hwmon.layout.as_ref().map(|layout| {
+        let mut layout = (**layout).clone();
+        layout.sensors[0].label = Some("Core 99".into());
+        Arc::new(layout)
+    });
+    frame.parts.hwmon.values[0].value = Some(50.0);
+    frame.parts.hwmon.values[11].value = Some(75.0);
+    let mut model = ThermalModel::default();
+    model.absorb_frame(&frame);
+    let selected = model
+        .package_history_key
+        .clone()
+        .expect("CPU fallback is selected");
+    frame.parts.hwmon.values[11].value = Some(55.0);
+    frame.parts.hwmon.values[12].value = Some(90.0);
+    model.absorb_frame(&frame);
+    assert_eq!(model.package_history_key.as_deref(), Some(selected.as_str()));
+    assert_eq!(model.package_history_len, 2);
 }
 
 #[test]

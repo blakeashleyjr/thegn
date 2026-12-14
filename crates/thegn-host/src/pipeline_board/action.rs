@@ -10,7 +10,7 @@ use termwiz::terminal::TerminalWaker;
 use super::PipelineJump;
 
 /// Sample the agent-dispatch roster off the loop and deliver it as
-/// [`crate::hydrate::RefreshKind::Dispatches`].
+/// `crate::hydrate::RefreshKind::Dispatches`.
 ///
 /// Off-thread because `Db` is not `Send` and a table read is I/O — neither
 /// belongs on the event loop. **Adds no wake source**: it is a one-shot task
@@ -29,9 +29,12 @@ pub fn spawn_dispatch_sample(
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         // A failed open/read is a typed failure, never an empty roster: the
         // loop keeps the last known-good rows and marks them stale.
-        let rows = thegn_core::db::Db::open()
-            .map_err(|e| format!("open: {e}"))
-            .and_then(|db| read_roster(&db));
+        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            thegn_core::db::Db::open()
+                .map_err(|e| format!("open: {e}"))
+                .and_then(|db| read_roster(&db))
+        }))
+        .unwrap_or_else(|panic| Err(format!("sample panicked: {}", panic_message(&*panic))));
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -59,6 +62,14 @@ pub fn spawn_dispatch_sample(
             tracing::debug!(target: "thegn::pipeline", "board sample waker pulse failed: {e}");
         }
     });
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
 fn read_roster(
@@ -109,7 +120,7 @@ fn read_roster(
 /// never registered); the caller says so rather than doing nothing silently.
 ///
 /// Pane-level focus (jumping to the *session* running the stage, not just its
-/// worktree) is phase 2: [`PipelineJump::session`] is carried for it and
+/// worktree) is phase 2: `PipelineJump::session` is carried for it and
 /// deliberately unused here.
 pub fn pipeline_target(
     jump: &PipelineJump,
@@ -318,5 +329,12 @@ mod tests {
         let (rows, truncated) = read_roster(&db).unwrap();
         assert!(truncated);
         assert_eq!(rows.len(), thegn_core::db::Db::ROSTER_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn panic_payloads_are_preserved_as_sample_errors() {
+        let panic = std::panic::catch_unwind(|| panic!("roster read failed"))
+            .expect_err("fixture panics");
+        assert_eq!(panic_message(&*panic), "roster read failed");
     }
 }
