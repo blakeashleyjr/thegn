@@ -7692,6 +7692,7 @@ mod tests {
             crate::machine0::Machine0Spec {
                 endpoint: String::new(),
                 api_key: "k".into(),
+                account_identity: "test-credential".into(),
                 name: "tg-m0-1".into(),
                 image: String::new(),
                 size: String::new(),

@@ -43,6 +43,7 @@ async fn machine0_live_lifecycle() {
     let provider = Machine0Provider::new(Machine0Spec {
         endpoint: String::new(),
         api_key,
+        account_identity: "MACHINE0_API_KEY".into(),
         name: name.clone(),
         image: String::new(), // ⇒ DEFAULT_IMAGE (nixos-25-11-loaded)
         size: "auto".into(),

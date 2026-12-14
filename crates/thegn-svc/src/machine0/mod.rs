@@ -183,6 +183,9 @@ pub struct Machine0Spec {
     pub endpoint: String,
     /// The resolved `x-api-key` (never logged / never on an argv).
     pub api_key: String,
+    /// Stable configured credential reference used for local account identity;
+    /// this is never the resolved credential value.
+    pub account_identity: String,
     /// The VM name to manage (the resolved sandbox id).
     pub name: String,
     /// `imageName` at create, e.g. `"nixos-25-11-loaded"` (empty ⇒ machine0's
@@ -331,6 +334,18 @@ impl Machine0Provider {
         &self.spec
     }
 
+    fn pending_scope(&self) -> String {
+        let material = match crate::provider::authority_key(self.mcp.endpoint()) {
+            Ok(endpoint) if !self.spec.account_identity.is_empty() => {
+                format!("machine0\0{endpoint}\0{}", self.spec.account_identity)
+            }
+            // Invalid authority or missing stable account identity cannot be
+            // safely separated. Put these unresolved intents in one bucket.
+            _ => "machine0\0unknown-authority\0unknown-account".to_string(),
+        };
+        sha256_hex(material.as_bytes())
+    }
+
     // --- control plane (MCP) ------------------------------------------------
 
     /// Call an MCP tool, surfacing machine0's **business errors** — which arrive
@@ -339,6 +354,23 @@ impl Machine0Provider {
     /// failed `vm_start`/`vm_stop` would look like success.
     async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let v = self.mcp.call_tool(name, args).await?;
+        if let Some(err) = v.get("error").and_then(Value::as_str) {
+            let msg = v.get("message").and_then(Value::as_str).unwrap_or(err);
+            return Err(mcp::DefiniteRefusal::new(format!("machine0 {name}: {err}: {msg}")).into());
+        }
+        Ok(v)
+    }
+
+    async fn call_with_request_id(
+        &self,
+        name: &str,
+        args: Value,
+        request_id: u64,
+    ) -> Result<Value> {
+        let v = self
+            .mcp
+            .call_tool_with_request_id(name, args, request_id)
+            .await?;
         if let Some(err) = v.get("error").and_then(Value::as_str) {
             let msg = v.get("message").and_then(Value::as_str).unwrap_or(err);
             return Err(mcp::DefiniteRefusal::new(format!("machine0 {name}: {err}: {msg}")).into());
@@ -444,7 +476,12 @@ impl Machine0Provider {
     /// reachable. Returns the live VM (with its address + ssh user). Empty
     /// `image` ⇒ [`DEFAULT_IMAGE`]; the size is resolved (dynamic, per
     /// [`Self::resolve_size`]).
-    async fn spawn(&self, name: &str, image: &str) -> Result<Machine0Vm> {
+    async fn spawn(
+        &self,
+        name: &str,
+        image: &str,
+        create_guard: &std::fs::File,
+    ) -> Result<(Machine0Vm, pending::PendingCreate)> {
         let key_id = self.ensure_ssh_key().await?;
         let image = {
             let i = image.trim();
@@ -456,20 +493,43 @@ impl Machine0Provider {
             if r.is_empty() { DEFAULT_REGION } else { r }
         };
         let args = vm_create_args(name, image, &size, region, &key_id);
-        tokio::task::spawn_blocking({
+        let scope = self.pending_scope();
+        let pending = tokio::task::spawn_blocking({
             let name = name.to_string();
-            move || pending::record_at(&crate::vps::registry::dir(), &name)
+            let scope = scope.clone();
+            let lock_guard = create_guard
+                .try_clone()
+                .context("machine0: duplicate create lock for intent publication")?;
+            move || {
+                let _lock_guard = lock_guard;
+                pending::record_at(&crate::vps::registry::dir(), &scope, &name)
+            }
         })
         .await
         .context("machine0: pending create record worker failed")??;
 
-        if let Err(error) = self.call(tool::VM_CREATE, args).await {
+        if let Err(error) = self
+            .call_with_request_id(tool::VM_CREATE, args, pending.request_id)
+            .await
+        {
             if mcp::is_definite_refusal(&error) || crate::provider::is_provider_auth_expired(&error)
             {
                 let registry = crate::vps::registry::dir();
                 let name = name.to_string();
+                let scope = scope.clone();
+                let generation = pending.generation.clone();
+                let lock_guard = create_guard
+                    .try_clone()
+                    .context("machine0: duplicate create lock for refusal retirement")?;
                 match tokio::task::spawn_blocking(move || {
-                    retire_pending_after_create_error_at(&registry, &name, true)
+                    let _lock_guard = lock_guard;
+                    retire_pending_after_create_error_at(
+                        &registry,
+                        &scope,
+                        &name,
+                        &generation,
+                        true,
+                    )
                 })
                 .await
                 {
@@ -487,12 +547,29 @@ impl Machine0Provider {
             }
             return Err(error).with_context(|| pending_outcome_unknown(name));
         }
+        let registry = crate::vps::registry::dir();
+        let scope = pending.scope.clone();
+        let record_name = name.to_string();
+        let generation = pending.generation.clone();
+        let lock_guard = create_guard
+            .try_clone()
+            .context("machine0: duplicate create lock for acceptance publication")?;
+        let accepted = tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::mark_accepted_at(&registry, &scope, &record_name, &generation)
+        })
+        .await
+        .context("machine0: accepted create record worker failed")??;
+        anyhow::ensure!(
+            accepted,
+            "machine0: create intent generation changed before acceptance was recorded"
+        );
+        self.ensure_inventory_contains(name).await?;
         let vm = self
             .await_created_vm(name)
             .await
             .with_context(|| pending_outcome_unknown(name))?;
-        self.remove_pending_record(name).await;
-        Ok(vm)
+        Ok((vm, pending))
     }
 
     async fn await_created_vm(&self, name: &str) -> Result<Machine0Vm> {
@@ -519,18 +596,55 @@ impl Machine0Provider {
         .await
     }
 
-    async fn adopt(&self, name: &str) -> Result<Machine0Vm> {
+    async fn adopt(&self, name: &str) -> Result<(Machine0Vm, pending::PendingCreate)> {
+        let scope = self.pending_scope();
+        let record = tokio::task::spawn_blocking({
+            let name = name.to_string();
+            move || pending::read_at(&crate::vps::registry::dir(), &scope, &name)
+        })
+        .await
+        .context("machine0: pending create record worker failed")??
+        .ok_or_else(|| anyhow!("machine0: listed VM has no validated pending create intent"))?;
+        validate_adoption_record(&record)?;
+        self.ensure_inventory_contains(name).await?;
         let vm = self
             .await_created_vm(name)
             .await
             .with_context(|| pending_outcome_unknown(name))?;
-        Ok(vm)
+        Ok((vm, record))
     }
 
-    async fn pending_names() -> Result<Result<Vec<String>>> {
-        tokio::task::spawn_blocking(|| pending::names_at(&crate::vps::registry::dir()))
+    async fn ensure_inventory_contains(&self, name: &str) -> Result<()> {
+        let inventory = self.list().await?;
+        anyhow::ensure!(
+            inventory.iter().any(|listed| listed == name),
+            "machine0: inventory has not accounted for VM {name}; keeping its create reservation"
+        );
+        Ok(())
+    }
+
+    async fn pending_names(&self) -> Result<Result<Vec<String>>> {
+        let scope = self.pending_scope();
+        tokio::task::spawn_blocking(move || pending::names_at(&crate::vps::registry::dir(), &scope))
             .await
             .context("machine0: pending create listing worker failed")
+    }
+
+    async fn pending_record(
+        &self,
+        name: &str,
+        create_guard: &std::fs::File,
+    ) -> Result<Option<pending::PendingCreate>> {
+        let root = crate::vps::registry::dir();
+        let scope = self.pending_scope();
+        let name = name.to_string();
+        let lock_guard = create_guard.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::read_at(&root, &scope, &name)
+        })
+        .await
+        .context("machine0: pending create record worker failed")?
     }
 
     fn warn_pending_names_unknown(name: &str) {
@@ -541,11 +655,30 @@ impl Machine0Provider {
         );
     }
 
-    async fn remove_pending_record(&self, name: &str) {
+    async fn remove_pending_record(
+        &self,
+        name: &str,
+        generation: &str,
+        create_guard: &std::fs::File,
+    ) {
         let root = crate::vps::registry::dir();
         let name = name.to_string();
-        match tokio::task::spawn_blocking(move || pending::remove_at(&root, &name)).await {
-            Ok(Ok(())) => {}
+        let scope = self.pending_scope();
+        let generation = generation.to_string();
+        let lock_guard = match create_guard.try_clone() {
+            Ok(lock_guard) => lock_guard,
+            Err(error) => {
+                tracing::warn!(%error, "machine0: failed to duplicate create lock for intent retirement");
+                return;
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::remove_generation_at(&root, &scope, &name, &generation)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 // best-effort: readiness succeeded, so a stale record only over-counts until destroy.
                 tracing::warn!(%error, "machine0: failed to remove ready pending create record");
@@ -574,7 +707,7 @@ impl Machine0Provider {
     }
 
     pub(crate) async fn adopt_listed_pending(&self, name: &str) -> Result<()> {
-        let names = Self::pending_names().await?;
+        let names = self.pending_names().await?;
         match listed_pending_action(&names, name) {
             ListedPending::Settled => return Ok(()),
             ListedPending::Unknown => {
@@ -585,7 +718,7 @@ impl Machine0Provider {
         }
 
         let guard = create_lock().await?;
-        let names = Self::pending_names().await?;
+        let names = self.pending_names().await?;
         let action = listed_pending_action(&names, name);
         if action != ListedPending::Adopt {
             drop(guard);
@@ -595,11 +728,36 @@ impl Machine0Provider {
             return Ok(());
         }
 
-        let vm = self.adopt(name).await;
-        drop(guard);
-        let vm = vm?;
+        let (vm, record) = self.adopt(name).await?;
         self.finish_ready(name, vm).await?;
-        self.remove_pending_record(name).await;
+        if self.list().await?.iter().any(|listed| listed == name) {
+            self.remove_pending_record(name, &record.generation, &guard)
+                .await;
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    /// Explicitly reconcile a legacy unscoped intent after a complete provider
+    /// inventory confirms that its name is absent. Ordinary create and destroy
+    /// paths never remove a legacy file because it has no account or generation.
+    pub async fn reconcile_legacy_pending(&self, name: &str) -> Result<()> {
+        let guard = create_lock().await?;
+        let inventory = self.list().await?;
+        anyhow::ensure!(
+            !inventory.iter().any(|listed| listed == name),
+            "machine0: cannot reconcile legacy intent for visible VM {name}"
+        );
+        let registry = crate::vps::registry::dir();
+        let name = name.to_string();
+        let lock_guard = guard.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::reconcile_legacy_at(&registry, &name)
+        })
+        .await
+        .context("machine0: legacy pending reconciliation worker failed")??;
+        drop(guard);
         Ok(())
     }
 
@@ -1082,9 +1240,11 @@ impl Machine0Provider {
         self.ensure_provisioned(name).await
     }
 
-    async fn retire_local_state(&self, name: &str) -> Result<()> {
+    async fn retire_local_state(&self, name: &str, create_guard: &std::fs::File) -> Result<()> {
         let name = name.to_string();
+        let lock_guard = create_guard.try_clone()?;
         match tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
             retire_local_state_in(&attest::state_root(), &crate::vps::registry::dir(), &name)
         })
         .await
@@ -1095,19 +1255,20 @@ impl Machine0Provider {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    thegn_core::util::hex_lower(Sha256::digest(bytes))
+}
+
 fn retire_local_state_in(thegn_root: &Path, registry: &Path, name: &str) -> Result<()> {
     let attestation_result = attest::remove_in(thegn_root, name)
         .context("machine0: failed to remove the local provisioning attestation");
     let pin_result = crate::vps::registry::remove_known_hosts_pin_at(registry, name)
         .context("machine0: failed to remove the local known_hosts pin");
-    let pending_result = pending::remove_at(registry, name)
-        .context("machine0: failed to remove the local pending create record");
-
     match attestation_result {
         Err(error) => Err(error),
         Ok(()) => match pin_result {
             Err(error) => Err(error),
-            Ok(()) => pending_result,
+            Ok(()) => Ok(()),
         },
     }
 }
@@ -1145,11 +1306,13 @@ fn pending_outcome_unknown(name: &str) -> PendingOutcomeUnknown {
 
 fn retire_pending_after_create_error_at(
     registry: &Path,
+    scope: &str,
     name: &str,
+    generation: &str,
     definite_refusal: bool,
 ) -> Result<()> {
     if definite_refusal {
-        pending::remove_at(registry, name)
+        pending::remove_generation_at(registry, scope, name, generation).map(|_| ())
     } else {
         Ok(())
     }
@@ -1172,6 +1335,14 @@ fn listed_pending_action(pending_names: &Result<Vec<String>>, name: &str) -> Lis
         Ok(_) => ListedPending::Settled,
         Err(_) => ListedPending::Unknown,
     }
+}
+
+fn validate_adoption_record(record: &pending::PendingCreate) -> Result<()> {
+    anyhow::ensure!(
+        record.accepted,
+        "machine0: pending create has no correlated provider acceptance; refusing adoption"
+    );
+    Ok(())
 }
 
 /// Refuse creation when live or pending capacity is unknown or already at the cap.
@@ -1255,16 +1426,17 @@ impl RemoteProvider for Machine0Provider {
                 return Err(anyhow!("machine0: the sandbox name is empty"));
             }
             let create_guard = create_lock().await?;
-            let pending_names = Self::pending_names().await?;
+            let pending_names = self.pending_names().await?;
             let admission = admit_create(
                 self.list().await,
                 pending_names,
                 &name,
                 self.spec.max_instances(),
             )?;
-            let adopted = admission != pending::Admission::Create;
-            let spawned = match admission {
-                pending::Admission::Create => self.spawn(&name, &self.spec.image).await,
+            let (vm, record) = match admission {
+                pending::Admission::Create => {
+                    self.spawn(&name, &self.spec.image, &create_guard).await
+                }
                 pending::Admission::Adopt => self.adopt(&name).await,
                 pending::Admission::Unresolved => match self.vm_by_name(&name).await {
                     Ok(Some(_)) => self.adopt(&name).await,
@@ -1275,27 +1447,40 @@ impl RemoteProvider for Machine0Provider {
                         ))),
                     Err(_) => Err(pending_outcome_unknown(&name).into()),
                 },
-            };
-            drop(create_guard);
-            let vm = spawned?;
+            }?;
             // NixOS flake apply (no-op unless `provision_flake` is set). Attestation-gated
             // so a failed apply here is re-attempted on the next wake rather than
             // leaving a permanently half-provisioned VM.
             let handle = self.finish_ready(&name, vm).await?;
-            if adopted {
-                self.remove_pending_record(&name).await;
+            // Point lookup/readiness can lead the complete admission inventory.
+            // Keep the reservation until a fresh list accounts for the VM.
+            if self.list().await?.iter().any(|listed| listed == &name) {
+                self.remove_pending_record(&name, &record.generation, &create_guard)
+                    .await;
             }
+            drop(create_guard);
             Ok(handle)
         })
     }
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let create_guard = create_lock().await?;
             let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
             thegn_core::managed_ssh::read("machine0", &custody_account, id)
                 .context("machine0: validate managed SSH custody before destroy")?;
             let Some(vm) = self.vm_by_name_for_destroy(id).await? else {
-                self.retire_local_state(id).await?;
+                let inventory = self.list().await?;
+                anyhow::ensure!(
+                    !inventory.iter().any(|name| name == id),
+                    "machine0: vm {id} is visible in inventory; refusing to retire local state"
+                );
+                let record = self.pending_record(id, &create_guard).await?;
+                anyhow::ensure!(
+                    record.is_none(),
+                    "machine0: vm {id} is absent from inventory but its create outcome remains unresolved; keeping its reservation"
+                );
+                self.retire_local_state(id, &create_guard).await?;
                 thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                     .context("machine0: retire managed SSH custody")?;
                 return Ok(()); // already gone
@@ -1306,12 +1491,39 @@ impl RemoteProvider for Machine0Provider {
                 .await
             {
                 Ok(_) => {
-                    self.retire_local_state(id).await?;
+                    let inventory = self.list().await?;
+                    anyhow::ensure!(
+                        !inventory.iter().any(|name| name == id),
+                        "machine0: destroy returned but vm {id} remains in inventory; keeping its reservation"
+                    );
+                    if let Some(record) = self.pending_record(id, &create_guard).await? {
+                        let registry = crate::vps::registry::dir();
+                        let scope = self.pending_scope();
+                        let name = id.to_string();
+                        let generation = record.generation;
+                        let lock_guard = create_guard.try_clone()?;
+                        tokio::task::spawn_blocking(move || {
+                            let _lock_guard = lock_guard;
+                            pending::remove_generation_at(&registry, &scope, &name, &generation)
+                        })
+                        .await
+                        .context("machine0: destroy reservation retirement worker failed")??;
+                    }
+                    self.retire_local_state(id, &create_guard).await?;
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
                 }
                 Err(e) if is_not_found(&e.to_string()) => {
-                    self.retire_local_state(id).await?;
+                    let inventory = self.list().await?;
+                    anyhow::ensure!(
+                        !inventory.iter().any(|name| name == id),
+                        "machine0: destroy reported not-found but vm {id} remains in inventory; keeping its reservation"
+                    );
+                    anyhow::ensure!(
+                        self.pending_record(id, &create_guard).await?.is_none(),
+                        "machine0: destroy reported not-found while a create intent remains unresolved; keeping its reservation"
+                    );
+                    self.retire_local_state(id, &create_guard).await?;
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
                 }
@@ -1448,12 +1660,26 @@ impl ProviderCheckpoints for Machine0Provider {
                      restore that cannot succeed (run `thegn env checkpoints` to list valid images)"
                 ));
             }
-            let restore_guard = create_lock().await?;
             self.destroy(id).await?;
+            let restore_guard = create_lock().await?;
+            let admission = admit_create(
+                self.list().await,
+                self.pending_names().await?,
+                id,
+                self.spec.max_instances(),
+            )?;
+            anyhow::ensure!(
+                admission == pending::Admission::Create,
+                "machine0: restore cannot replace {id} while another create intent is unresolved"
+            );
             *self.endpoint.lock().unwrap() = None;
-            let spawned = self.spawn(id, checkpoint).await;
+            let (vm, record) = self.spawn(id, checkpoint, &restore_guard).await?;
+            self.finish_ready(id, vm).await?;
+            if self.list().await?.iter().any(|listed| listed == id) {
+                self.remove_pending_record(id, &record.generation, &restore_guard)
+                    .await;
+            }
             drop(restore_guard);
-            spawned?;
             Ok(())
         })
     }
@@ -2253,6 +2479,61 @@ mod wait_budget_tests {
 mod tests {
     use super::*;
 
+    const TEST_SCOPE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn provider_for_scope(
+        endpoint: &str,
+        api_key: &str,
+        account_identity: &str,
+    ) -> Machine0Provider {
+        Machine0Provider::new(Machine0Spec {
+            endpoint: endpoint.to_string(),
+            api_key: api_key.to_string(),
+            account_identity: account_identity.to_string(),
+            name: "dev".to_string(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: "/tmp/test-key".into(),
+            pubkey: String::new(),
+            max_instances: 1,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+        })
+    }
+
+    #[test]
+    fn pending_scope_survives_credential_rotation_and_default_port_spelling() {
+        let old_key = provider_for_scope(
+            "https://example-host.test/mcp",
+            "credential-a",
+            "MACHINE0_API_KEY",
+        );
+        let rotated_key = provider_for_scope(
+            "https://example-host.test:443/mcp",
+            "credential-b",
+            "MACHINE0_API_KEY",
+        );
+        assert_eq!(old_key.pending_scope(), rotated_key.pending_scope());
+
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("vps");
+        pending::record_at(&registry, &old_key.pending_scope(), "accepted").unwrap();
+        let admission = admit_create(
+            Ok(vec![]),
+            pending::names_at(&registry, &rotated_key.pending_scope()),
+            "next",
+            1,
+        );
+        assert!(
+            admission.is_err(),
+            "the unresolved slot must count after rotation"
+        );
+    }
+
     #[test]
     fn create_admission_fails_closed_when_the_list_errors() {
         let secret_error = "https://secret.example/token=abc";
@@ -2260,6 +2541,18 @@ mod tests {
             (
                 "provider failure",
                 Err(anyhow!("{secret_error}")),
+                false,
+                true,
+            ),
+            (
+                "authentication failure",
+                Err(anyhow!("HTTP 401 unauthorized")),
+                false,
+                true,
+            ),
+            (
+                "list timeout",
+                Err(anyhow!("request timed out")),
                 false,
                 true,
             ),
@@ -2357,6 +2650,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_unaccepted_intent_cannot_authorize_adoption() {
+        let root = tempfile::tempdir().unwrap();
+        let record = pending::record_at(&root.path().join("vps"), TEST_SCOPE, "dev").unwrap();
+
+        let error = validate_adoption_record(&record).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no correlated provider acceptance")
+        );
+        assert_eq!(
+            pending::read_at(&root.path().join("vps"), TEST_SCOPE, "dev").unwrap(),
+            Some(record)
+        );
+    }
+
+    #[test]
     fn an_unlisted_pending_create_is_unresolved_not_created_again() {
         assert_eq!(
             admit_create(Ok(vec![]), Ok(vec!["dev".to_string()]), "dev", 5,).unwrap(),
@@ -2368,22 +2678,24 @@ mod tests {
     }
 
     #[test]
-    fn definite_create_refusal_retires_the_reservation_but_ambiguous_error_keeps_it() {
+    fn definite_refusal_retires_but_mismatched_reply_keeps_the_generation_counted() {
         let root = tempfile::tempdir().unwrap();
         let registry = root.path().join("vps");
-        pending::record_at(&registry, "definite").unwrap();
+        let definite_record = pending::record_at(&registry, TEST_SCOPE, "definite").unwrap();
         let refusal = mcp::DefiniteRefusal::new("machine0 vm_create: invalid image".to_string());
         let refusal: anyhow::Error = refusal.into();
         assert!(mcp::is_definite_refusal(&refusal));
         retire_pending_after_create_error_at(
             &registry,
+            TEST_SCOPE,
             "definite",
+            &definite_record.generation,
             mcp::is_definite_refusal(&refusal),
         )
         .unwrap();
-        assert!(pending::names_at(&registry).unwrap().is_empty());
+        assert!(pending::names_at(&registry, TEST_SCOPE).unwrap().is_empty());
 
-        pending::record_at(&registry, "auth-refused").unwrap();
+        let auth_record = pending::record_at(&registry, TEST_SCOPE, "auth-refused").unwrap();
         let auth_refusal = crate::provider::lifecycle_status_error(
             "machine0",
             "mcp vm_create",
@@ -2392,25 +2704,34 @@ mod tests {
         assert!(crate::provider::is_provider_auth_expired(&auth_refusal));
         retire_pending_after_create_error_at(
             &registry,
+            TEST_SCOPE,
             "auth-refused",
+            &auth_record.generation,
             mcp::is_definite_refusal(&auth_refusal)
                 || crate::provider::is_provider_auth_expired(&auth_refusal),
         )
         .unwrap();
-        assert!(pending::names_at(&registry).unwrap().is_empty());
+        assert!(pending::names_at(&registry, TEST_SCOPE).unwrap().is_empty());
 
-        pending::record_at(&registry, "ambiguous").unwrap();
-        let ambiguous = anyhow!("machine0 vm_create: transport timeout");
+        let ambiguous_record = pending::record_at(&registry, TEST_SCOPE, "ambiguous").unwrap();
+        let ambiguous =
+            anyhow!("machine0 mcp vm_create: response id did not match persisted request id");
         assert!(!mcp::is_definite_refusal(&ambiguous));
         retire_pending_after_create_error_at(
             &registry,
+            TEST_SCOPE,
             "ambiguous",
+            &ambiguous_record.generation,
             mcp::is_definite_refusal(&ambiguous),
         )
         .unwrap();
         assert_eq!(
-            pending::names_at(&registry).unwrap(),
+            pending::names_at(&registry, TEST_SCOPE).unwrap(),
             vec!["ambiguous".to_string()]
+        );
+        assert_eq!(
+            pending::read_at(&registry, TEST_SCOPE, "ambiguous").unwrap(),
+            Some(ambiguous_record)
         );
     }
 
@@ -3152,17 +3473,17 @@ mod tests {
     }
 
     #[test]
-    fn retire_local_state_retires_the_pending_create() {
+    fn local_state_retirement_keeps_pending_create_until_explicit_resolution() {
         let root = tempfile::tempdir().unwrap();
         let registry = root.path().join("vps");
-        pending::record_at(&registry, "dev").unwrap();
-        pending::record_at(&registry, "other").unwrap();
+        pending::record_at(&registry, TEST_SCOPE, "dev").unwrap();
+        pending::record_at(&registry, TEST_SCOPE, "other").unwrap();
 
         retire_local_state_in(root.path(), &root.path().join("vps"), "dev").unwrap();
 
         assert_eq!(
-            pending::names_at(&registry).unwrap(),
-            vec!["other".to_string()]
+            pending::names_at(&registry, TEST_SCOPE).unwrap(),
+            vec!["dev".to_string(), "other".to_string()]
         );
     }
 
@@ -3194,13 +3515,13 @@ mod tests {
                     if matches!(
                         admit_create(
                             Ok(listed),
-                            pending::names_at(&registry),
+                            pending::names_at(&registry, TEST_SCOPE),
                             &format!("vm-{index}"),
                             3,
                         ),
                         Ok(pending::Admission::Create)
                     ) {
-                        pending::record_at(&registry, &format!("vm-{index}")).unwrap();
+                        pending::record_at(&registry, TEST_SCOPE, &format!("vm-{index}")).unwrap();
                         created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
@@ -3212,6 +3533,54 @@ mod tests {
             3,
             "pending reservations must cap lost-response creates at three"
         );
+    }
+
+    #[test]
+    fn multi_process_admission_worker() {
+        let Ok(registry) = std::env::var("THEGN_M0_ADMISSION_WORKER") else {
+            return;
+        };
+        let registry = PathBuf::from(registry);
+        let index = std::env::var("THEGN_M0_ADMISSION_INDEX").unwrap();
+        let lock = crate::vps::registry::open_lock_at(
+            &registry,
+            crate::vps::registry::MACHINE0_CREATE_LOCK,
+        )
+        .unwrap();
+        lock.lock().unwrap();
+        let admitted = matches!(
+            admit_create(
+                Ok(vec![]),
+                pending::names_at(&registry, TEST_SCOPE),
+                &format!("process-{index}"),
+                3,
+            ),
+            Ok(pending::Admission::Create)
+        );
+        if admitted {
+            pending::record_at(&registry, TEST_SCOPE, &format!("process-{index}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn separate_processes_share_the_admission_reservation_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for index in 0..8 {
+            children.push(
+                std::process::Command::new(&executable)
+                    .arg("multi_process_admission_worker")
+                    .env("THEGN_M0_ADMISSION_WORKER", root.path())
+                    .env("THEGN_M0_ADMISSION_INDEX", index.to_string())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(pending::names_at(root.path(), TEST_SCOPE).unwrap().len(), 3);
     }
 
     #[test]

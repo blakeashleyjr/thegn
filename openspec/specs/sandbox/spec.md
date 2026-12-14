@@ -1817,6 +1817,29 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
 - **THEN** the destroy resolves the VM by name, treats a not-found as success,
   and never leaks or errors
 
+#### Scenario: Machine0 create admission survives an ambiguous reply
+
+- **WHEN** a machine0 create request is admitted
+- **THEN** thegn durably records an intent scoped to the MCP endpoint and API
+  account, with an operation generation and stable request id, before sending
+  `vm_create`
+- **AND** concurrent processes serialize inventory reconciliation and intent
+  publication under the shared create lock
+- **AND** a create reply is accepted only when its JSON-RPC id matches the id
+  persisted in the intent; a missing or mismatched reply leaves the intent
+  ambiguous and counted
+- **AND** inventory may authorize adoption only when the scoped intent is
+  valid and records a correlated successful create response for that
+  generation; a same-name inventory row alone does not establish ownership
+- **AND** readiness or point lookup does not release a reservation until a
+  complete inventory includes the VM, while an ambiguous create remains
+  reserved until a terminal create refusal or confirmed destroy/removal
+- **AND** an inventory or pending-store error refuses ordinary create rather
+  than treating unknown state as zero
+- **AND** corrupt, legacy unscoped, and otherwise unrecognized pending files
+  remain counted while ownership is unknown; legacy files require explicit
+  reconciliation because scoped retirement cannot remove them
+
 ### Requirement: machine0 provisions NixOS VMs from a Nix flake
 
 thegn SHALL support NixOS on machine0: an env MAY set
