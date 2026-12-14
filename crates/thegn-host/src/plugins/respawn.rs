@@ -20,6 +20,16 @@ impl<P> RespawnQueue<P> {
         self.due.insert(id, (at, payload)).is_some()
     }
 
+    /// Schedule only when `id` has no pending entry, so a deferral never
+    /// replaces a newer restart request for the same plugin.
+    pub(crate) fn schedule_if_absent(&mut self, id: String, at: Instant, payload: P) -> bool {
+        if self.due.contains_key(&id) {
+            return false;
+        }
+        self.due.insert(id, (at, payload));
+        true
+    }
+
     pub(crate) fn cancel(&mut self, id: &str) -> bool {
         self.due.remove(id).is_some()
     }
@@ -110,6 +120,19 @@ mod tests {
         assert_eq!(
             queue.pop_due(t0 + Duration::from_secs(9)),
             Some(("a".into(), 2))
+        );
+    }
+
+    #[test]
+    fn respawn_queue_deferral_never_replaces_a_newer_restart() {
+        let t0 = Instant::now();
+        let mut queue = RespawnQueue::default();
+        assert!(queue.schedule_if_absent("a".into(), t0 + Duration::from_secs(1), 1_u8));
+        assert!(!queue.schedule_if_absent("a".into(), t0 + Duration::from_secs(9), 2_u8));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.pop_due(t0 + Duration::from_secs(1)),
+            Some(("a".into(), 1))
         );
     }
 

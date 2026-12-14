@@ -52,6 +52,12 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **AND** the plugin is disabled or its host generation shuts down
 - **THEN** the retry timer is canceled and cannot enqueue a restart for that plugin
 
+#### Scenario: One plugin's closing process does not delay other restarts
+
+- **WHEN** a resident plugin's restart comes due while its previous process is still closing within the close budget
+- **AND** another plugin's restart is due on the same restart worker
+- **THEN** the worker defers the first restart on its queue with a short recheck instead of waiting for the release, and the other plugin restarts without waiting behind it
+
 ### Requirement: Verbs apply to the negotiated model
 
 Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.

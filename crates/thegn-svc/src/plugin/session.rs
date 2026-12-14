@@ -192,6 +192,38 @@ impl ResidentSupervisor {
             }
         })
     }
+    /// Non-blocking probe for `wait_for_release`: `Some(deadline)` while the
+    /// old closing identity for `key` is still settling inside its close
+    /// budget, so a shared restart lane can defer this key and serve others.
+    /// `None` means `wait_for_release` would return without waiting (the key
+    /// is released, still running, past its deadline, or failed to settle).
+    pub fn release_pending(&self, key: &str) -> Option<std::time::Instant> {
+        let (shared, task) = {
+            let registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if registry.closed {
+                return None;
+            }
+            let entry = registry.entries.get(key)?;
+            (entry.shared.clone(), entry.task.clone())
+        };
+        let (_, deadline) = shared.closing()?;
+        if deadline <= Instant::now() {
+            return None;
+        }
+        let pending = match shared.outcome.borrow().as_ref() {
+            None => true,
+            Some(outcome) if !outcome.settled() => false,
+            Some(_) => match task.try_lock() {
+                Ok(task) => task
+                    .handle
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished()),
+                // Another waiter is joining the owner right now.
+                Err(_) => true,
+            },
+        };
+        pending.then(|| deadline.into_std())
+    }
     pub fn request_shutdown(&self, deadline: Instant) {
         let entries = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());

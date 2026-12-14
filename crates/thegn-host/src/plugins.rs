@@ -389,10 +389,16 @@ impl<P> RespawnTimers<P> {
     }
 }
 
+/// Recheck cadence for a plugin whose previous process is still closing. The
+/// shared worker never blocks on one plugin's release (THE-3497).
+const RESPAWN_RELEASE_RECHECK: Duration = Duration::from_millis(50);
+
+/// `fire` may hand the payload back with a new deadline to defer it; a newer
+/// restart already queued for the same plugin wins over the deferral.
 fn run_respawn_worker<P>(
     timers: &RespawnTimers<P>,
     stop: &StopSignal,
-    mut fire: impl FnMut(String, P),
+    mut fire: impl FnMut(&str, P) -> Option<(Instant, P)>,
 ) {
     let mut state = lock(&timers.state);
     loop {
@@ -403,8 +409,14 @@ fn run_respawn_worker<P>(
         }
         if let Some((id, payload)) = state.queue.pop_due(Instant::now()) {
             drop(state);
-            fire(id, payload);
+            let deferred = fire(&id, payload);
             state = lock(&timers.state);
+            if let Some((at, payload)) = deferred
+                && !state.closed
+                && !stop.is_stopped()
+            {
+                state.queue.schedule_if_absent(id, at, payload);
+            }
             continue;
         }
         let wait = state
@@ -427,6 +439,23 @@ struct RespawnCtx {
     tx: PluginTx,
     waker: TerminalWaker,
     state_anchor: PathBuf,
+}
+
+/// Respawn `plugin` unless its previous process is still releasing; then hand
+/// it back for a short recheck so other plugins' restarts are not held behind
+/// its close budget. Past the budget the probe clears and `respawn_now`
+/// reports the outstanding cleanup like before.
+fn respawn_or_defer(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, LoadedPlugin)> {
+    let id = plugin.spec.manifest.id.as_str();
+    if let Some(deadline) = ctx.supervisor.release_pending(id) {
+        tracing::debug!(target: "thegn::plugin", plugin = %id, "previous session still closing; deferring respawn");
+        return Some((
+            (Instant::now() + RESPAWN_RELEASE_RECHECK).min(deadline),
+            plugin,
+        ));
+    }
+    respawn_now(plugin, ctx);
+    None
 }
 
 fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
@@ -831,7 +860,11 @@ impl PluginsHost {
         if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-plug-resp", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             run_respawn_worker(&timers, &stop, move |id, plugin| {
-                fire_if_enabled(&disabled, &id, || respawn_now(plugin, &ctx));
+                let mut deferred = None;
+                fire_if_enabled(&disabled, id, || {
+                    deferred = respawn_or_defer(plugin, &ctx);
+                });
+                deferred
             });
         }) {
             tracing::warn!(target: "thegn::plugin", error = %error, "respawn worker failed to start");
@@ -2142,7 +2175,8 @@ mod tests {
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
             run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
+                fired_tx.send((id.to_string(), payload)).unwrap();
+                None
             });
             done_tx.send(()).unwrap();
         });
@@ -2175,7 +2209,8 @@ mod tests {
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
             run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
+                fired_tx.send((id.to_string(), payload)).unwrap();
+                None
             });
         });
 
@@ -2214,7 +2249,8 @@ mod tests {
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
             run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
+                fired_tx.send((id.to_string(), payload)).unwrap();
+                None
             });
         });
 
@@ -2275,6 +2311,118 @@ mod tests {
         slow.join().unwrap();
         setter.join().unwrap();
         assert!(disabled_promptly, "set_disabled waited for respawn work");
+    }
+
+    /// THE-3497: one plugin's still-closing process must not hold every other
+    /// plugin's restart behind its close budget on the shared respawn worker.
+    #[test]
+    fn respawn_worker_serves_other_plugins_while_one_release_is_pending() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let slow_pidfile = tmp.path().join("slow.pid");
+        let pidfile = tmp.path().join("plugin.pid");
+        let mut slow = resident_pidfile_spec(&slow_pidfile);
+        slow.manifest.id = PluginId::new("slow");
+        let plugins = admitted_plugins(
+            &thegn_core::config::Config {
+                plugins: vec![slow, resident_pidfile_spec(&pidfile)],
+                ..Default::default()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        let slow = plugins
+            .iter()
+            .find(|plugin| plugin.spec.manifest.id.as_str() == "slow")
+            .unwrap()
+            .clone();
+        let other = plugins
+            .iter()
+            .find(|plugin| plugin.spec.manifest.id.as_str() == "hello")
+            .unwrap()
+            .clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+        let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::new()));
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = plugin_channel();
+        let host = PluginsHost {
+            generation: 0,
+            stop: Arc::new(StopSignal::default()),
+            supervisor: supervisor.clone(),
+            sessions: sessions.clone(),
+            disabled: Arc::new(Mutex::new(Default::default())),
+            tx,
+            waker,
+            one_shot_gate: OneShotGate::default(),
+            state_anchor: tmp.path().join("state"),
+            respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
+            retry_runtime: runtime.handle().clone(),
+        };
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // The previous `slow` process's owner is parked inside its event
+        // callback, so after the kill its release stays pending for the whole
+        // close budget (CLOSE_BUDGET, 2 s) until the test lets it go.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let old = ResidentSession::spawn(
+            &supervisor,
+            "slow",
+            &[
+                "sh".into(),
+                "-c".into(),
+                "echo parked; exec sleep 30".into(),
+            ],
+            &BTreeMap::new(),
+            None,
+            move |_| {
+                let _ = entered_tx.send(());
+                let _ = lock(&release_rx).recv();
+            },
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        old.kill();
+        assert!(supervisor.release_pending("slow").is_some());
+
+        let start = Instant::now();
+        host.respawn(slow, Duration::ZERO);
+        host.respawn(other, Duration::from_millis(20));
+        wait_until("other plugin respawn", &|| {
+            lock(&sessions).contains_key("hello")
+        });
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "other plugin's restart waited {elapsed:?} behind a pending release"
+        );
+
+        drop(release_tx);
+        wait_until("deferred slow respawn", &|| {
+            lock(&sessions).contains_key("slow")
+        });
+        host.shutdown();
+        let report = runtime.block_on(
+            supervisor.shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5)),
+        );
+        drop(report);
+        wait_for_pidfile_and_exit(&pidfile);
+        wait_for_pidfile_and_exit(&slow_pidfile);
     }
 
     #[test]
