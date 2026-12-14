@@ -925,6 +925,16 @@ pub fn parse_ics_window_reported(
             .get(&(event.uid.clone(), event.recurrence_key()))
             .is_some_and(|maximum| sequence >= *maximum)
     });
+    // Equal-SEQUENCE components remain visible to diagnostics and callers,
+    // but their order must not depend on provider serialization order: cache
+    // upserts use last-writer-wins for a tied UID/RECURRENCE-ID key.
+    retained.sort_by(|a, b| {
+        a.uid
+            .cmp(&b.uid)
+            .then_with(|| a.recurrence_key().cmp(&b.recurrence_key()))
+            .then_with(|| a.sequence.unwrap_or(0).cmp(&b.sequence.unwrap_or(0)))
+            .then_with(|| format!("{a:?}").cmp(&format!("{b:?}")))
+    });
     let mut newest_revision_by_key = BTreeMap::new();
     let mut newest_event_by_uid = BTreeMap::new();
     let mut newest_bodyless_master_by_uid = BTreeMap::new();
@@ -1358,6 +1368,13 @@ impl Builder {
             .unwrap_or(chrono::Duration::MAX);
         let reaches =
             |d: NaiveDate| d <= hi && d.checked_add_signed(span).unwrap_or(NaiveDate::MAX) >= lo;
+        if self
+            .recurrence_id
+            .as_ref()
+            .is_some_and(|id| reaches(day_of(id)))
+        {
+            return true;
+        }
         if self.rdates.iter().any(|t| reaches(day_of(t))) || reaches(start) {
             return true;
         }

@@ -1083,6 +1083,13 @@ fn row_of(e: &CalEvent, href: Option<&str>) -> CalendarRow {
             .map(|d| d.timestamp_millis())
             .unwrap_or(0)
     };
+    let json = if e.resource_id.as_deref() == href {
+        serde_json::to_string(e).unwrap_or_else(|_| "{}".into())
+    } else {
+        let mut cached_event = e.clone();
+        cached_event.resource_id = href.map(str::to_owned);
+        serde_json::to_string(&cached_event).unwrap_or_else(|_| "{}".into())
+    };
     CalendarRow {
         uid: e.uid.clone(),
         recurrence_key: e.recurrence_key(),
@@ -1090,7 +1097,7 @@ fn row_of(e: &CalEvent, href: Option<&str>) -> CalendarRow {
         start_ms: ms(&e.start),
         end_ms: ms(&e.end),
         recurring: e.recurrence.as_ref().is_some_and(|r| !r.is_empty()),
-        json: serde_json::to_string(e).unwrap_or_else(|_| "{}".into()),
+        json,
         href: href.map(str::to_string),
     }
 }

@@ -510,6 +510,50 @@ impl EventPage {
     /// CalDAV constructor retaining the provider resource key for every
     /// admitted event and tombstone.
     pub(crate) fn from_meter_with_hrefs(
+        meter: AdmissionMeter,
+        mode: PageMode,
+        events: Vec<CalEvent>,
+        deleted: Vec<String>,
+        event_hrefs: Vec<String>,
+        deleted_hrefs: Vec<String>,
+        sync_token: String,
+    ) -> Result<Self, CalendarError> {
+        Self::build_with_hrefs(
+            meter,
+            mode,
+            events,
+            deleted,
+            event_hrefs,
+            deleted_hrefs,
+            sync_token,
+            false,
+        )
+    }
+
+    /// Build a CalDAV page after the parser reserved retained href copies
+    /// before allocating them.
+    pub(crate) fn from_meter_with_precharged_hrefs(
+        meter: AdmissionMeter,
+        mode: PageMode,
+        events: Vec<CalEvent>,
+        deleted: Vec<String>,
+        event_hrefs: Vec<String>,
+        deleted_hrefs: Vec<String>,
+        sync_token: String,
+    ) -> Result<Self, CalendarError> {
+        Self::build_with_hrefs(
+            meter,
+            mode,
+            events,
+            deleted,
+            event_hrefs,
+            deleted_hrefs,
+            sync_token,
+            true,
+        )
+    }
+
+    fn build_with_hrefs(
         mut meter: AdmissionMeter,
         mode: PageMode,
         events: Vec<CalEvent>,
@@ -517,6 +561,7 @@ impl EventPage {
         event_hrefs: Vec<String>,
         deleted_hrefs: Vec<String>,
         sync_token: String,
+        hrefs_precharged: bool,
     ) -> Result<Self, CalendarError> {
         // Every event and deletion handed over must have been admitted through
         // this meter; a page is only as accounted as its lease.
@@ -541,8 +586,10 @@ impl EventPage {
                 "resource hrefs do not match page rows".into(),
             ));
         }
-        for href in event_hrefs.iter().chain(&deleted_hrefs) {
-            meter.charge_retained(href.len())?;
+        if !hrefs_precharged {
+            for href in event_hrefs.iter().chain(&deleted_hrefs) {
+                meter.charge_retained(href.len())?;
+            }
         }
         meter.charge_retained(sync_token.len())?;
         Ok(EventPage {

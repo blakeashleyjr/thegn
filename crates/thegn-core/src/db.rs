@@ -210,7 +210,7 @@ mod db_open_memo;
 /// v81: shares.generation, the share run that owns the row (THE-340).
 /// v82: bind PR queue keys to forge/project and fence checkout rebinding.
 /// v83: claim and fence merge queue rows before a drain processes them.
-/// v84: calendar_events.rid, the RECURRENCE-ID key; primary key (account, uid, rid).
+/// v84: calendar_events.resource_key and rid; key by account, resource, UID, and recurrence.
 /// v85: agent_dispatches.override_*, the durable record of a forced set-status (THE-270).
 /// v86: agent_dispatches.retry_*, the durable run-fenced transport-retry budget (THE-239).
 /// v87: merge_queue.branch_ref/candidate_oid, the branch identity captured at enqueue (THE-230).
@@ -2257,17 +2257,39 @@ impl Db {
                     crate::db_migrate::verify_v130_schema(&conn)?;
                     Ok(())
                 };
-                if let Some(key) = verification_key {
-                    db_open_memo::verify_once(key, verify_schema)?;
+                let verified = if let Some(key) = verification_key {
+                    db_open_memo::verify_once(key, verify_schema)
                 } else {
-                    verify_schema()?;
+                    verify_schema()
+                };
+                match verified {
+                    Ok(()) => {
+                        return Ok(Db {
+                            conn,
+                            schema_mismatch: None,
+                            _slot: None,
+                        });
+                    }
+                    Err(error) if crate::db_migrate::verify_v84_schema(&conn).is_err() => {
+                        // The first v84 recurrence-key schema shipped with the
+                        // current cache version. Fall through to the idempotent
+                        // v84 repair so that it can add resource-scoped keys.
+                        tracing::debug!(
+                            target: "thegn::db",
+                            %error,
+                            "calendar cache schema needs its v84 resource-key repair"
+                        );
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            return Ok(Db {
-                conn,
-                schema_mismatch: None,
-                _slot: None,
-            });
+            if ver > SCHEMA_VERSION {
+                return Ok(Db {
+                    conn,
+                    schema_mismatch: None,
+                    _slot: None,
+                });
+            }
         }
         // Forward migration of an existing database: keep a verified, rotated copy
         // next to it first (the schema is forward-only). A failed backup warns but

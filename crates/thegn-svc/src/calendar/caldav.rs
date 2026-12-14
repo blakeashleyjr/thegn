@@ -258,6 +258,7 @@ fn page_from_multistatus(
             // Keep a legacy UID fallback for rows cached before href storage.
             let id = uid_from_href(&r.href);
             meter.admit_deletion(id.len())?;
+            meter.charge_retained(r.href.len())?;
             deleted.push(id);
             deleted_hrefs.push(r.href);
             return Ok(());
@@ -293,8 +294,19 @@ fn page_from_multistatus(
             || Ok(()),
             &mut report,
         );
-        let href = r.href.clone();
         let event_count = events.len() - before;
+        let href_copies = r
+            .href
+            .len()
+            .checked_mul(event_count.saturating_mul(2).saturating_add(1))
+            .ok_or_else(|| {
+                CalendarError::Parse("calendar resource identity size overflow".into())
+            })?;
+        meter.charge_retained(href_copies)?;
+        let href = r.href.clone();
+        for event in &mut events[before..] {
+            event.resource_id = Some(r.href.clone());
+        }
         event_hrefs.extend(std::iter::repeat_n(r.href, event_count));
         drop(ics);
         meter.release_transient(copy);
@@ -318,6 +330,7 @@ fn page_from_multistatus(
         if mode == PageMode::Delta && has_tombstone {
             let id = uid_from_href(&href);
             meter.admit_deletion(id.len())?;
+            meter.charge_retained(href.len())?;
             deleted.push(id);
             deleted_hrefs.push(href);
         }
@@ -332,7 +345,7 @@ fn page_from_multistatus(
     } else {
         mode
     };
-    EventPage::from_meter_with_hrefs(
+    EventPage::from_meter_with_precharged_hrefs(
         meter,
         mode,
         events,
@@ -706,8 +719,9 @@ pub(crate) fn href_in_collections(href: &str, ids: &[String]) -> bool {
     })
 }
 
-/// The event uid a collection href refers to: the last path segment with its
-/// `.ics` extension removed, which is the convention every CalDAV server uses.
+/// Legacy UID fallback for rows cached before href storage: the last path
+/// segment with its `.ics` extension removed. New rows are deleted by their
+/// opaque href; this value is used only when a cached row has no href.
 pub(crate) fn uid_from_href(href: &str) -> String {
     href.trim_end_matches('/')
         .rsplit('/')
@@ -870,6 +884,32 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
             page.event_hrefs,
             ["/cal/random-server-key.ics", "/cal/random-server-key.ics"]
         );
+        assert!(
+            page.events.iter().all(|event| {
+                event.resource_id.as_deref() == Some("/cal/random-server-key.ics")
+            })
+        );
+    }
+
+    #[test]
+    fn multi_component_href_copies_are_reserved_before_page_allocation() {
+        let href = format!("/{}", "h".repeat(crate::http::MAX_REQUEST_BYTES - 1));
+        let xml = format!(
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{}</d:multistatus>",
+            resource(
+                &href,
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nDTSTART:20300101T100000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nDTSTART:20300102T100000Z\nEND:VEVENT\nEND:VCALENDAR"
+            )
+        );
+        let mut meter = test_meter();
+        meter
+            .charge_retained(thegn_core::calendar::MIN_ACCOUNT_BYTES - 128 * 1024)
+            .unwrap();
+        assert!(matches!(
+            page_from_multistatus(&xml, "UTC", &[], PageMode::Snapshot, meter),
+            Err(CalendarError::Admission(error))
+                if error.limit == thegn_core::calendar::AdmissionLimit::AccountBytes
+        ));
     }
 
     #[test]

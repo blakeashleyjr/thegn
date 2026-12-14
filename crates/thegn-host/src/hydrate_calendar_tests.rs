@@ -406,6 +406,13 @@ impl TmpDb {
         let db = Db::open_at(&dir.join("thegn.db")).unwrap();
         TmpDb { dir, db }
     }
+
+    fn reload(&mut self) {
+        let path = self.dir.join("thegn.db");
+        let old = std::mem::replace(&mut self.db, Db::open_memory().unwrap());
+        drop(old);
+        self.db = Db::open_at(path).unwrap();
+    }
 }
 
 impl Drop for TmpDb {
@@ -1483,6 +1490,160 @@ fn transp_free_survives_the_cache_round_trip_with_overrides() {
         .find(|cached_event| cached_event.uid == "free-once")
         .unwrap();
     assert_eq!(cached_one_shot.busy, thegn_core::calendar::Busy::Free);
+}
+
+#[test]
+fn moved_and_cancelled_overrides_remain_reconciled_across_cache_windows() {
+    let t = TmpDb::new("override-window-boundary");
+    let mut master = event("series");
+    master.start = EventTime::Instant {
+        at: "2026-08-01T09:00:00Z".parse().unwrap(),
+    };
+    master.end = EventTime::Instant {
+        at: "2026-08-01T10:00:00Z".parse().unwrap(),
+    };
+    master.recurrence = Some(thegn_core::calendar::Recurrence {
+        rules: vec![thegn_core::calendar::RRule::parse("FREQ=DAILY;COUNT=32").unwrap()],
+        ..Default::default()
+    });
+    let mut moved = event("series");
+    moved.title = "Moved override".into();
+    moved.recurrence_id = Some(EventTime::Instant {
+        at: "2026-08-31T09:00:00Z".parse().unwrap(),
+    });
+    moved.start = EventTime::Instant {
+        at: "2026-09-03T11:00:00Z".parse().unwrap(),
+    };
+    moved.end = EventTime::Instant {
+        at: "2026-09-03T12:00:00Z".parse().unwrap(),
+    };
+    let mut cancelled = event("series");
+    cancelled.status = thegn_core::calendar::EventStatus::Cancelled;
+    cancelled.recurrence_id = Some(EventTime::Instant {
+        at: "2026-09-01T09:00:00Z".parse().unwrap(),
+    });
+    cancelled.start = cancelled.recurrence_id.clone().unwrap();
+    cancelled.end = EventTime::Instant {
+        at: "2026-09-01T10:00:00Z".parse().unwrap(),
+    };
+    assert!(apply_page(
+        &t.db,
+        "work",
+        "ics",
+        &page(vec![master, moved, cancelled], vec![], ""),
+        d(2026, 8, 1),
+        d(2026, 9, 30),
+    ));
+
+    let august = load_cached(&t.db, d(2026, 8, 1), d(2026, 8, 31)).unwrap();
+    let august = thegn_core::calendar::expand_calendar(
+        &august.events,
+        d(2026, 8, 1),
+        d(2026, 8, 31),
+        chrono_tz::UTC,
+    )
+    .unwrap();
+    assert!(!august.occurrences.iter().any(|event| {
+        event.start
+            == (EventTime::Instant {
+                at: "2026-08-31T09:00:00Z".parse().unwrap(),
+            })
+    }));
+
+    let september = load_cached(&t.db, d(2026, 9, 1), d(2026, 9, 30)).unwrap();
+    let september = thegn_core::calendar::expand_calendar(
+        &september.events,
+        d(2026, 9, 1),
+        d(2026, 9, 30),
+        chrono_tz::UTC,
+    )
+    .unwrap();
+    assert_eq!(
+        september
+            .occurrences
+            .iter()
+            .filter(|event| event.title == "Moved override")
+            .count(),
+        1
+    );
+    assert!(!september.occurrences.iter().any(|event| {
+        event.start
+            == (EventTime::Instant {
+                at: "2026-09-01T09:00:00Z".parse().unwrap(),
+            })
+    }));
+}
+
+#[test]
+fn reversed_equal_sequence_components_match_after_snapshot_delta_and_reload() {
+    let mut t1 = TmpDb::new("equal-sequence-order-a");
+    let mut t2 = TmpDb::new("equal-sequence-order-b");
+    let href = "/cal/opaque-series-resource".to_owned();
+    let master = "BEGIN:VEVENT\nUID:series\nSUMMARY:Master\nDTSTART:20260801T090000Z\nDTEND:20260801T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n";
+    let confirmed = "BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20260802T090000Z\nSUMMARY:Confirmed\nDTSTART:20260802T090000Z\nDTEND:20260802T100000Z\nSEQUENCE:4\nEND:VEVENT\n";
+    let cancelled = "BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20260802T090000Z\nSTATUS:CANCELLED\nSEQUENCE:4\nEND:VEVENT\n";
+    let make_page = |components: &str, mode: PageMode, token: &str| {
+        let input = format!("BEGIN:VCALENDAR\n{master}{components}END:VCALENDAR");
+        let events = thegn_core::calendar::ics::parse_ics(&input, "UTC");
+        let hrefs = vec![href.clone(); events.len()];
+        EventPage::try_new_with_hrefs(
+            mode,
+            events,
+            vec![],
+            hrefs,
+            vec![],
+            token,
+            &thegn_svc::calendar::AccountAdmission::isolated(
+                thegn_core::calendar::AdmissionBudget::default(),
+                thegn_core::calendar::Tz::UTC,
+            ),
+        )
+        .unwrap()
+    };
+    let render = |db: &Db| {
+        let cached = load_cached(db, d(2026, 8, 1), d(2026, 8, 5)).unwrap();
+        thegn_core::calendar::expand_calendar(
+            &cached.events,
+            d(2026, 8, 1),
+            d(2026, 8, 5),
+            chrono_tz::UTC,
+        )
+        .unwrap()
+        .occurrences
+        .into_iter()
+        .map(|event| (*event).clone())
+        .collect::<Vec<_>>()
+    };
+    let forward = format!("{confirmed}{cancelled}");
+    let reverse = format!("{cancelled}{confirmed}");
+
+    for (db, components) in [(&t1.db, forward.as_str()), (&t2.db, reverse.as_str())] {
+        let snapshot = make_page(components, PageMode::Snapshot, "");
+        assert!(apply_page(
+            db,
+            "work",
+            "caldav",
+            &snapshot,
+            d(2026, 8, 1),
+            d(2026, 8, 5)
+        ));
+    }
+    assert_eq!(render(&t1.db), render(&t2.db));
+
+    for (db, components) in [(&t1.db, reverse.as_str()), (&t2.db, forward.as_str())] {
+        let delta = make_page(components, PageMode::Delta, "delta-token");
+        assert!(apply_page(
+            db,
+            "work",
+            "caldav",
+            &delta,
+            d(2026, 8, 1),
+            d(2026, 8, 5)
+        ));
+    }
+    t1.reload();
+    t2.reload();
+    assert_eq!(render(&t1.db), render(&t2.db));
 }
 
 #[test]

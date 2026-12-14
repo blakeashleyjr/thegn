@@ -427,6 +427,59 @@ series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
 - **THEN** it remains labeled or struck through in the agenda, but is excluded
   from the marker, reminders, next-event, and busy-time views
 
+### Requirement: Series and recurrence instances have distinct event identities
+
+An iCalendar component's UID SHALL identify its logical series, and its
+optional `RECURRENCE-ID` SHALL identify the occurrence it overrides. The
+plugin event model SHALL accept and serialize `recurrence_id` as an optional
+field, with older events that omit it retaining their existing meaning.
+Host event IDs SHALL include the calendar source/account and the normalized
+provider resource when present and the normalized recurrence instance when
+present, so masters, their overrides, same-UID resources, and matching UIDs
+from separate accounts cannot collide. Identity fields SHALL be encoded
+unambiguously, and timed recurrence IDs SHALL retain accepted subsecond
+precision.
+
+During expansion, a detached override SHALL replace only the generated
+occurrence with the same normalized recurrence ID, including when its new
+start moves to another date. A cancelled detached override SHALL suppress
+only that generated occurrence. Windowed cache reads and ICS admission SHALL
+retain detached components when either the replacement span or original slot
+is relevant. Components with equal sequence and identity SHALL be ordered
+deterministically so snapshots and deltas select the same value. Component
+order SHALL NOT change parsed components or expanded calendar ordering.
+
+#### Scenario: An override moves across a query boundary
+
+- **WHEN** an occurrence in August moves to September
+- **THEN** an August query retains the override to suppress the original slot,
+  and a September query returns the moved occurrence
+
+#### Scenario: Same series UID exists in two CalDAV resources
+
+- **WHEN** two opaque resource hrefs in one account contain the same UID and
+  recurrence key
+- **THEN** updating or deleting one resource leaves the other resource's
+  cached component available
+
+#### Scenario: A recurring series has multiple detached components
+
+- **WHEN** one iCalendar resource contains a master and multiple components
+  with the same UID and distinct `RECURRENCE-ID` values
+- **THEN** each component remains independently addressable through parsing,
+  cache reload, query, and rendering
+
+#### Scenario: A plugin omits recurrence identity
+
+- **WHEN** an older plugin sends an event without `recurrence_id`
+- **THEN** the event deserializes as a series or one-off with its prior ID
+
+#### Scenario: A cancelled detached occurrence
+
+- **WHEN** a cancelled detached component has the same UID and recurrence ID
+  as one generated occurrence
+- **THEN** only that generated occurrence is omitted
+
 ### Requirement: Reminders are raised through the notification system
 
 When reminders are enabled, thegn SHALL raise a notification ahead of an event

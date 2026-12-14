@@ -250,6 +250,14 @@ started yet wait for the next sync.
 For a recurring event, an override with its `RECURRENCE-ID` replaces the
 generated occurrence, even if it moves to another day; a cancelled override
 hides that occurrence. Events at the same time are listed in a stable order.
+The cache keeps detached components available when either their original
+recurrence slot or replacement time falls outside the selected window, so
+queries on both sides of a move reconcile the same series.
+A detached component shares its series UID with the master, while its
+`RECURRENCE-ID` gives it a separate cache and display identity. CalDAV resource
+hrefs are stored as opaque provider keys, and the same UID in two resources
+keeps independent cache rows, so a resource filename does not need to match
+any component UID for a later deletion to remove it.
 A cancellation-only update with no new start time is applied too: with a
 `RECURRENCE-ID` it hides that occurrence, and without one it removes the series.
 When a calendar carries two versions of the same event, the higher `SEQUENCE`

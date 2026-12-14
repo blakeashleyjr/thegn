@@ -611,6 +611,23 @@ END:VCALENDAR";
 }
 
 #[test]
+fn equal_sequence_components_have_stable_order_when_reversed() {
+    let first = "BEGIN:VEVENT\nUID:s\nDTSTART:20261012T090000Z\nSUMMARY:first\nEND:VEVENT\n";
+    let second = "BEGIN:VEVENT\nUID:s\nDTSTART:20261012T090000Z\nSUMMARY:second\nEND:VEVENT\n";
+    let parse = |components: &str| {
+        parse_report(&format!("BEGIN:VCALENDAR\n{components}END:VCALENDAR"))
+            .0
+            .into_iter()
+            .map(|event| event.title)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse(&format!("{first}{second}")),
+        parse(&format!("{second}{first}"))
+    );
+}
+
+#[test]
 fn invalid_dtend_quarantines_instead_of_defaulting() {
     let input = one_event("UID:x\nDTSTART:20261012T090000Z\nDTEND:garbage");
     let (events, report) = parse_report(&input);
