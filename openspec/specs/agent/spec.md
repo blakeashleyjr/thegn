@@ -38,6 +38,64 @@ agent's inherited default credential home.
 - **THEN** launch resolution fails with a visible error instead of omitting the
   account assignment and using the agent's inherited default credential home
 
+### Requirement: Coding-agent account homes resolve to stable absolute paths
+
+An adopted account `dir` SHALL be injected as an absolute path: a leading `~`
+expands to the home directory, and a path still relative afterwards resolves
+against thegn's config directory, never the agent's working directory. A
+empty `dir` or a relative result whose config base is not absolute SHALL be
+refused visibly and SHALL NOT be mounted. A
+managed account home SHALL use a path component no longer than 255 bytes;
+a name whose canonical slug is longer is hashed like any non-canonical name.
+The provider inferred from an agent command SHALL come from its shell-word
+split program word, past leading `NAME=value` assignments and an `env` wrapper
+with only non-credential `NAME=value` arguments. Inference SHALL be refused
+when an assignment overrides the provider's credential-home variable, or when
+an `env` option may alter the executable or clear the injected credential home.
+
+#### Scenario: A relative adopted dir is the same in every worktree
+
+- **WHEN** an account sets `dir = "creds"`
+- **THEN** its credential home is `<config dir>/creds` for agents launched
+  from any worktree
+
+#### Scenario: An empty adopted dir cannot select the config directory
+
+- **WHEN** an account sets `dir = ""`
+- **THEN** account selection is refused and the thegn config directory is not
+  mounted as the credential home
+
+#### Scenario: A relative config base cannot produce a credential home
+
+- **WHEN** a relative adopted dir is joined to a relative thegn config dir
+- **THEN** account selection is refused because the resulting path is not
+  absolute
+
+#### Scenario: A quoted program path still selects the provider
+
+- **WHEN** an agent command is `"/opt/My Tools/codex"` or `env X=1 codex`
+- **THEN** the codex provider is inferred and account switching applies
+
+#### Scenario: An option-bearing env wrapper does not infer a provider
+
+- **WHEN** an agent command uses `env -S`, `env -i`, or another option-bearing
+  env wrapper
+- **THEN** no provider is inferred because the wrapper may change the
+  executable or discard the selected credential home
+
+#### Scenario: An env assignment cannot replace the selected credential home
+
+- **WHEN** an agent command assigns `CODEX_HOME` or `CLAUDE_CONFIG_DIR` before
+  the provider executable
+- **THEN** no provider is inferred and account switching does not select a
+  conflicting home
+
+#### Scenario: An overlong account name gets a creatable home
+
+- **WHEN** an all-alphanumeric account name is longer than 255 bytes
+- **THEN** its managed home component is a bounded hashed name and the home
+  can be created
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree
@@ -79,7 +137,20 @@ upload the relevant agents' host config/credential files so the agent is
 logged in there. Auth-critical files (a small explicit allowlist) MUST always
 be uploaded first without a budget check; the remaining config tree is
 uploaded best-effort under a time budget with bounded concurrency, and
-executable bits MUST be preserved.
+executable bits MUST be preserved. Every non-executable file carried into the
+sandbox — auth-critical, the rest of the config tree (per-file or archive
+members) and each `[[accounts]]` credential home — MUST land owner-only
+(mode 0600 where the provider supports modes).
+If an account-home write fails after any write was attempted, including a
+first write that times out, thegn MUST make a bounded best-effort attempt to
+discard the staging directory, even when the upload step budget has expired.
+
+#### Scenario: Account credential homes stay owner-only
+
+- **WHEN** an authed account's home (e.g. `.credentials.json`, `auth.json`) is
+  uploaded to `$HOME/.thegn/accounts/<provider>/<slug>/`
+- **THEN** its non-executable files are owner-only in the sandbox, as the
+  Phase 1 auth files are, and an executable hook keeps its exec bit
 
 #### Scenario: Auth-critical files guarantee a usable agent
 
@@ -282,7 +353,19 @@ When a headless command template uses `{prompt_file}`, the runner SHALL write
 the prompt to an owner-only file and SHALL NOT add its contents to the rendered
 command or task-prompt environment variables. The path remains part of the
 rendered command. The runner SHALL remove the file when the run ends and sweep
-stale prompt files when preparing the directory for a later run.
+stale prompt files when preparing the directory for a later run. A
+daemon-owned session launched with `{prompt_file}` SHALL hold its file for the
+session's whole life and remove it when the session ends; the stale-file sweep
+SHALL NOT remove a prompt file whose run or session is still alive, however
+old it is.
+
+#### Scenario: A long-lived daemon session keeps its prompt file
+
+- **WHEN** a daemon-owned `{prompt_file}` session is still running after its
+  prompt file has passed the stale-file age
+- **AND** a later agent run prepares the same worktree's prompt directory
+- **THEN** the session's prompt file is kept, and is removed when the session
+  ends
 
 #### Scenario: A sibling pane reads a prompt-file launch through procfs
 
@@ -592,8 +675,9 @@ tear the newly opened process down rather than resurrecting the row.
 #### Scenario: A failed session open leaves a failed row
 
 - **WHEN** the session open fails after the roster row was inserted
-- **THEN** the row is left `failed` (not `queued`), the error names the row id,
-  and nothing is left running that the roster does not record
+- **THEN** the row is left `failed` (not `queued`) and the error names the row
+  id; if a session was bound to the row and teardown cannot be confirmed, the
+  refusal identifies that session and says it may still be running
 
 #### Scenario: A concurrent verdict is not resurrected after open
 
@@ -768,6 +852,11 @@ harness has one.
 
 - WHEN an entry `command = "codex"` has `model = "o3"`
 - THEN the interactive launch is `codex -m o3` and the headless launch is `codex exec <prompt> -m o3`
+
+#### Scenario: Braces in a model remain literal in a headless launch
+
+- WHEN an entry's configured model contains braces, such as `model = "weird{x}model"`
+- THEN the headless harness receives the configured model as a literal model argument
 
 #### Scenario: A model on a flagless harness is a config error
 

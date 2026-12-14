@@ -211,15 +211,21 @@ For a resident plugin, set `background = true` and declare the
 account, network or plugin process. Add `--headless` for a one-line JSON screen snapshot (`--size COLSxROWS` sets the
 geometry), or pass `--fixture <file>` with your own `{"view": ..., "inputs": [...]}` document. `--record <file>` writes a
 new owner-only trace (an existing file is never overwritten); only synthetic fixtures recorded with `--include-content`
-can be replayed with `--replay <file>`. If a fixture file in the current directory is named `gallery`, pass it as
+can be replayed with `--replay <file>`. Input that replay would refuse (a paste over 32 KiB, a function key above F35,
+a control-character key) is left out of the trace, with a log warning while recording. If a fixture file in the
+current directory is named `gallery`, pass it as
 `--fixture ./gallery` to distinguish it from the bundled fixture. Use `--plugin-dir <DIR> --headless [--wait-ms N]` to
 preview the first valid view from the resident plugin in DIR; its manifest must declare mode `resident` and an `AppTab`
 contribution. The preview grants `surface:app` only, answers plugin requests with `denied`, and reads no secrets, manifest
 environment or plugin state. The JSON snapshot includes a `live` object with `plugin`, `surface`, `revision`,
 `rejected_views` and `junk_lines`. Without `--headless`, the plugin's views render live in the terminal; keyboard,
 paste and resize input is forwarded as `on_event`, and Ctrl+Q closes the preview. A crash keeps the last view visible
-with a status note. `--wait-ms` applies only to headless previews. A headless crash, timeout or unclean shutdown exits
-non-zero; the plugin is stopped and reaped before the command exits.
+with a status note; notes about rejected views or dropped events clear when a
+later valid view arrives. Host-call denials wait for writer capacity, and an
+exhausted bounded request queue closes the session with a visible failure.
+`--wait-ms` applies only to headless previews. A headless crash, timeout or
+unclean shutdown exits non-zero; the plugin is stopped and reaped before the
+command exits.
 `--record <file>` also works with `--plugin-dir`: it writes a new owner-only trace of what the plugin and thegn exchanged,
 as metadata only (method name, request id and an error flag per frame, never a payload, and the real session token is not
 recorded). A live trace is capped at 8 MiB and 20,000 records, is written even when the preview fails (a crash trace),

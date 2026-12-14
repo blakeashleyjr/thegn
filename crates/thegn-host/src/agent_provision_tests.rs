@@ -265,6 +265,35 @@ fn nix_provisioning_egress_hint_respects_allow_all_and_non_nix_plans() {
 }
 
 #[test]
+fn nix_egress_hint_matches_vercel_wildcard_semantics() {
+    // `vercel::egress` sends `*.x` for strict subdomains only and adds the apex
+    // explicitly for a bare `x`, so `*.nixos.org` alone leaves `nixos.org`
+    // blocked (the hint is right), while bare `nixos.org` covers the subdomains.
+    let plan = [ProvisionStep {
+        id: "nix".into(),
+        label: "Install Nix".into(),
+        kind: StepKind::Exec(String::new()),
+    }];
+    let mut pc = EnvProviderConfig {
+        provider: "vercel".into(),
+        egress: SandboxEgress::Deny,
+        egress_allow: vec!["*.nixos.org".into(), "github.com".into()],
+        ..EnvProviderConfig::default()
+    };
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_some());
+
+    pc.egress_allow = vec!["nixos.org".into(), "github.com".into()];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
+
+    pc.egress_allow = vec![
+        "*.nixos.org".into(),
+        "=nixos.org".into(),
+        "github.com".into(),
+    ];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
+}
+
+#[test]
 fn provision_preexisting_sandbox_is_not_destroyed() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_destroy = Arc::clone(&calls);

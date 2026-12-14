@@ -123,6 +123,25 @@ MUST never report recovery.
   disk unmounted)
 - **THEN** the tab hides and focus moves to a tab that still has content
 
+### Requirement: AMD SMU sampling respects the runtime power gate
+
+The AMD SMU collector SHALL sample readable `gpu_metrics` data even when a
+card has no `power/runtime_status` gate. When the gate reports `suspended`,
+the collector MUST skip reading `gpu_metrics` so monitoring does not wake the
+card.
+
+#### Scenario: AMD card has no runtime status gate
+
+- **WHEN** an AMD card exposes readable `gpu_metrics` but has no
+  `power/runtime_status` file
+- **THEN** the collector samples and exposes its available SMU readings
+
+#### Scenario: AMD card is runtime-suspended
+
+- **WHEN** an AMD card's runtime status gate reports `suspended`
+- **THEN** the collector skips the `gpu_metrics` read and reports its readings
+  as unavailable
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,

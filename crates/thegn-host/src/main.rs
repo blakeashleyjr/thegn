@@ -621,7 +621,8 @@ pub enum Command {
     /// Hidden legacy spelling of `repo recent` (kept working forever).
     #[command(hide = true)]
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,
@@ -1317,6 +1318,27 @@ mod user_error_tests {
         let error = super::public_refusal("the refusal names a validated row 42");
         let message = user_error_message(&error);
         assert_eq!(message, "the refusal names a validated row 42");
+    }
+
+    #[test]
+    fn typed_not_found_is_displayed_at_the_cli_boundary() {
+        let message = "no notification with id 999999";
+        let error = super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        assert_eq!(user_error_message(&error), "no notification with id 999999");
+        assert_eq!(
+            error.downcast_ref::<crate::cmd::NotFound>().map(|_| crate::cmd::EXIT_NOT_FOUND),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn unrelated_not_found_details_remain_generic() {
+        let error = anyhow::Error::new(crate::cmd::NotFound(
+            "internal path /private/worktree".to_string(),
+        ));
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("/private/worktree"));
     }
 
     #[test]

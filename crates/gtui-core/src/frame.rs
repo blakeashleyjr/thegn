@@ -39,7 +39,15 @@ pub struct Field {
 
 impl Field {
     /// A numeric (`f64`) field. Both `Time` and `Float64` columns are f64-backed.
+    ///
+    /// `ty` must be `Time` or `Float64`; text columns are built with
+    /// [`Field::new_str`]. Passing `FieldType::String` would produce a field whose
+    /// `ty` says text while its data is numeric, so it is rejected in debug builds.
     pub fn new(name: &str, ty: FieldType, values: Vec<f64>) -> Self {
+        debug_assert!(
+            ty != FieldType::String,
+            "Field::new builds numeric columns; use Field::new_str for FieldType::String"
+        );
         Self {
             name: name.to_string(),
             ty,
@@ -87,7 +95,7 @@ impl Field {
         match &self.data {
             Column::F64(v) => v
                 .get(i)
-                .map(|x| Cow::Owned(x.to_string()))
+                .map(|x| Cow::Owned(format_number(*x)))
                 .unwrap_or(Cow::Borrowed("")),
             Column::Str(v) => v.get(i).map_or(Cow::Borrowed(""), |s| Cow::Borrowed(s)),
         }
@@ -100,6 +108,23 @@ impl Field {
 
     pub fn is_empty(&self) -> bool {
         self.data.len() == 0
+    }
+}
+
+/// Magnitudes at or above this switch to scientific notation in [`Field::cell`].
+const SCI_LARGE: f64 = 1e15;
+/// Non-zero magnitudes below this switch to scientific notation in [`Field::cell`].
+const SCI_SMALL: f64 = 1e-6;
+
+/// Format a numeric cell. `f64`'s `Display` never uses an exponent, so 1e300
+/// would render as a 301-digit string; very large and very small magnitudes use
+/// scientific notation instead to keep table columns bounded.
+fn format_number(x: f64) -> String {
+    let magnitude = x.abs();
+    if x.is_finite() && magnitude != 0.0 && !(SCI_SMALL..SCI_LARGE).contains(&magnitude) {
+        format!("{x:e}")
+    } else {
+        x.to_string()
     }
 }
 
@@ -161,5 +186,41 @@ mod tests {
         assert_eq!(txt.cell_str(7), "");
         assert!(txt.floats().is_empty());
         assert_eq!(txt.cell(0), "a");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "use Field::new_str")]
+    fn new_rejects_string_type_for_numeric_data() {
+        Field::new("x", FieldType::String, vec![1.0]);
+    }
+
+    #[test]
+    fn extreme_magnitudes_render_in_scientific_notation() {
+        let f = Field::new(
+            "v",
+            FieldType::Float64,
+            vec![
+                1e300,
+                -1e300,
+                1e-300,
+                0.0,
+                1234.5,
+                1e14,
+                f64::INFINITY,
+                f64::NAN,
+            ],
+        );
+        assert_eq!(f.cell(0), "1e300");
+        assert_eq!(f.cell(1), "-1e300");
+        assert_eq!(f.cell(2), "1e-300");
+        assert_eq!(f.cell(3), "0");
+        assert_eq!(f.cell(4), "1234.5");
+        assert_eq!(f.cell(5), "100000000000000");
+        assert_eq!(f.cell(6), "inf");
+        assert_eq!(f.cell(7), "NaN");
+        for i in 0..f.len() {
+            assert!(f.cell(i).len() <= 24, "cell {i} too wide: {}", f.cell(i));
+        }
     }
 }

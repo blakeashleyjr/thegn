@@ -9,6 +9,42 @@ pub struct Dashboard {
     pub panels: Vec<Panel>,
 }
 
+/// A structural defect in a parsed [`Dashboard`], found by [`Dashboard::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DashboardError {
+    /// Two panels share the same `id`.
+    #[error("duplicate panel id {0}")]
+    DuplicatePanelId(u32),
+    /// A panel has zero width or height, or `x + w` / `y + h` overflows `u32`.
+    #[error("panel {0} has invalid grid bounds")]
+    InvalidGridBounds(u32),
+}
+
+impl Dashboard {
+    /// Check the invariants every consumer relies on, independent of any
+    /// particular grid size or datasource set: panel ids are unique, every
+    /// panel has a non-zero width and height, and its right/bottom edges fit in
+    /// `u32`. Call this wherever a dashboard is loaded from TOML; embedders
+    /// layer their own limits (grid columns, label sizes, datasources) on top.
+    pub fn validate(&self) -> Result<(), DashboardError> {
+        let mut ids = std::collections::HashSet::with_capacity(self.panels.len());
+        for panel in &self.panels {
+            if !ids.insert(panel.id) {
+                return Err(DashboardError::DuplicatePanelId(panel.id));
+            }
+            let g = &panel.grid_pos;
+            if g.w == 0
+                || g.h == 0
+                || g.x.checked_add(g.w).is_none()
+                || g.y.checked_add(g.h).is_none()
+            {
+                return Err(DashboardError::InvalidGridBounds(panel.id));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Panel {
     pub id: u32,
@@ -79,20 +115,62 @@ mod tests {
     fn builtin_host_dashboard_is_well_formed() {
         let d = builtin_host_dashboard();
         assert_eq!(d.panels.len(), 4);
-        // ids unique
-        let mut ids: Vec<u32> = d.panels.iter().map(|p| p.id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), 4);
+        // ids unique, sizes non-zero
+        assert_eq!(d.validate(), Ok(()));
         // every panel fits the 24-column grid and targets the host source
         for p in &d.panels {
             assert!(
-                p.grid_pos.x + p.grid_pos.w <= 24,
+                p.grid_pos
+                    .x
+                    .checked_add(p.grid_pos.w)
+                    .is_some_and(|r| r <= 24),
                 "panel {} overflows grid",
                 p.id
             );
             assert_eq!(p.datasource, "host");
             assert!(!p.targets.is_empty());
+        }
+    }
+
+    fn panel_toml(id: u32, (x, y, w, h): (u32, u32, u32, u32)) -> String {
+        format!(
+            "[[panels]]\nid = {id}\ntitle = \"P\"\ntype = \"stat\"\n\
+             [panels.grid_pos]\nx = {x}\ny = {y}\nw = {w}\nh = {h}\n\
+             [[panels.targets]]\nref_id = \"A\"\nexpr = \"x\"\n"
+        )
+    }
+
+    fn parse(panels: &[String]) -> Dashboard {
+        toml::from_str(&format!("title = \"T\"\n{}", panels.concat())).unwrap()
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_toml() {
+        let d = parse(&[panel_toml(1, (0, 0, 4, 4)), panel_toml(2, (4, 0, 4, 4))]);
+        assert_eq!(d.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_panel_ids() {
+        let d = parse(&[panel_toml(7, (0, 0, 4, 4)), panel_toml(7, (4, 0, 4, 4))]);
+        assert_eq!(d.validate(), Err(DashboardError::DuplicatePanelId(7)));
+    }
+
+    #[test]
+    fn validate_rejects_zero_sizes_and_overflowing_edges() {
+        let max = u32::MAX;
+        for (id, pos) in [
+            (1, (0, 0, 0, 4)),
+            (2, (0, 0, 4, 0)),
+            (3, (max, 0, 1, 4)),
+            (4, (0, max, 4, 1)),
+        ] {
+            let d = parse(&[panel_toml(id, pos)]);
+            assert_eq!(
+                d.validate(),
+                Err(DashboardError::InvalidGridBounds(id)),
+                "{pos:?}"
+            );
         }
     }
 

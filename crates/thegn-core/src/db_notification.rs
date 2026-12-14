@@ -290,6 +290,18 @@ impl NotificationStore for Db {
         )
     }
 
+    fn get_inbox_item_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>> {
+        self.notifications_query(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications WHERE kind='inbox_item' \
+             ORDER BY created_at_ms DESC, id DESC",
+            limit,
+        )
+    }
+
     /// Inbox ordering keeps every unread row ahead of read history.
     fn get_inbox_notifications(
         &self,
@@ -303,10 +315,10 @@ impl NotificationStore for Db {
     }
 
     /// Mark a single notification as read.
-    fn mark_notification_read(&self, id: i64) -> Result<()> {
-        self.conn()
-            .execute("UPDATE notifications SET read=1 WHERE id=?1", params![id])?;
-        Ok(())
+    fn mark_notification_read(&self, id: i64) -> Result<usize> {
+        Ok(self
+            .conn()
+            .execute("UPDATE notifications SET read=1 WHERE id=?1", params![id])?)
     }
 
     fn mark_notification_read_by_source(
@@ -414,10 +426,14 @@ impl NotificationStore for Db {
     }
 
     /// Delete a single notification row (dismiss).
-    fn delete_notification(&self, id: i64) -> Result<()> {
-        self.conn()
-            .execute("DELETE FROM notifications WHERE id=?1", params![id])?;
-        Ok(())
+    fn delete_notification(&self, id: i64) -> Result<usize> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM notifications WHERE id=?1", params![id])?)
+    }
+
+    fn delete_all_notifications(&self) -> Result<usize> {
+        Ok(self.conn().execute("DELETE FROM notifications", [])?)
     }
 
     fn put_attention_ack(

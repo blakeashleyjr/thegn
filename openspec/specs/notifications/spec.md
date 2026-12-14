@@ -551,3 +551,15 @@ authorization.
 
 - **WHEN** `THEGN_CALLER` contains a space
 - **THEN** the audit records `invalid`
+
+### Requirement: Notify CLI writes report what they touched
+
+`thegn notify read <id>` and `thegn notify dismiss <id>` SHALL fail with exit
+code 3 (target not found) when no notification has `<id>`, so scripts can tell
+"done" from "nothing there". `thegn notify dismiss-all` SHALL delete every row
+in a single statement, so it never leaves a partial dismissal.
+
+#### Scenario: Unknown id
+
+- **WHEN** `thegn notify dismiss 999999` runs and no such notification exists
+- **THEN** it prints `no notification with id 999999` and exits 3

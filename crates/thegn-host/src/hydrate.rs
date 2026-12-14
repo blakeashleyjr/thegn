@@ -380,8 +380,9 @@ pub(crate) enum RefreshKind {
     UpdateNotice,
     Pr,
     /// Status-line text from an off-loop producer: a completed PR merge action,
-    /// a launch-gate warning (`launch_notice`), or durable worktree bookkeeping
-    /// failure, applied to the event-loop-owned status line.
+    /// a launch-gate warning (`launch_notice`), durable worktree bookkeeping
+    /// failure, or the env wizard's `create_env` result, applied to the
+    /// event-loop-owned status line.
     PrActionStatus(String),
     /// The wall clock crossed a display boundary, so the `date`/`clock` bar
     /// widgets now render different text.

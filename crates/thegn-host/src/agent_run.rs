@@ -103,7 +103,7 @@ pub(crate) const MAX_RENDERED_COMMAND_BYTES: usize = 100 * 1024;
 
 /// Ceiling for an agent's task payload (the prompt itself), checked before any
 /// rendering or prompt-file write. A `{prompt}` launch is already bounded by
-/// [`MAX_RENDERED_COMMAND_BYTES`]; this bounds the `{prompt_file}` transport,
+/// `MAX_RENDERED_COMMAND_BYTES`; this bounds the `{prompt_file}` transport,
 /// which carries the prompt outside argv and had no ceiling of its own.
 pub(crate) const MAX_AGENT_PAYLOAD_BYTES: usize = 1024 * 1024;
 
@@ -198,14 +198,20 @@ pub(crate) fn prompt_file_dir(
     Ok(directory)
 }
 
-/// An owner-only prompt file, removed on drop unless [`PromptFile::persist`]
-/// hands it to a longer-lived owner (a daemon session).
+/// An owner-only prompt file, removed on drop. Whoever holds it (a queue run,
+/// or a daemon session for its whole life) owns the file's lifetime.
+///
+/// While held it keeps a shared advisory lock on the file, so the age sweep in
+/// any process (`sweep_stale_prompt_files`) leaves a live file alone however
+/// old it is. The lock dies with the holder, so a crash-left file is swept.
 #[cfg(unix)]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
-    directory: thegn_core::fsperm::PrivateDir,
-    name: String,
+    directory: Option<thegn_core::fsperm::PrivateDir>,
+    name: Option<String>,
     path: std::path::PathBuf,
-    armed: bool,
+    /// The open handle carrying the shared lock.
+    _lease: std::fs::File,
 }
 
 #[cfg(unix)]
@@ -213,31 +219,30 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
-
-    /// Disarm the drop-time removal and return the path. The file then lives
-    /// until [`sweep_stale_prompt_files`] removes it once it is older than
-    /// `bounded::MAX_TIMEOUT` (on the next prepare in the same worktree).
-    pub(crate) fn persist(mut self) -> std::path::PathBuf {
-        self.armed = false;
-        std::mem::take(&mut self.path)
-    }
 }
 
 #[cfg(unix)]
 impl Drop for PromptFile {
     fn drop(&mut self) {
-        if !self.armed {
+        let (Some(directory), Some(name)) = (self.directory.take(), self.name.take()) else {
             return;
-        }
-        if let Err(error) = self.directory.remove_file(&self.name) {
-            tracing::debug!(%error, "unable to remove prompt file");
+        };
+        let remove = move || {
+            if let Err(error) = directory.remove_file(&name) {
+                tracing::debug!(%error, "unable to remove prompt file");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_) => remove(),
         }
     }
 }
 
 /// Non-unix hosts cannot hold a prompt file: the type is uninhabited so the
-/// daemon path compiles and [`write_session_prompt_file`] refuses instead.
+/// daemon path compiles and `write_session_prompt_file` refuses instead.
 #[cfg(not(unix))]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
     never: std::convert::Infallible,
 }
@@ -247,17 +252,13 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         match self.never {}
     }
-
-    pub(crate) fn persist(self) -> std::path::PathBuf {
-        match self.never {}
-    }
 }
 
 /// Write `prompt` to an owner-only prompt file under the local worktree's git
 /// dir for a daemon-owned session. The caller has already checked that the
-/// worktree's placement is local. The returned file is still armed: the caller
-/// [`PromptFile::persist`]s it once the launch is committed, so a refused
-/// launch leaves nothing behind.
+/// worktree's placement is local. The caller hands the returned file to the
+/// session it launches, which removes it when the session ends; a refused
+/// launch drops it, so nothing is left behind.
 #[cfg(unix)]
 pub(crate) fn write_session_prompt_file(
     worktree: &str,
@@ -279,9 +280,12 @@ pub(crate) fn write_session_prompt_file(
     )
 }
 
-/// Sweep crash-left prompt files older than `bounded::MAX_TIMEOUT`, the longest
-/// permitted agent deadline. Only regular `prompt-*` files are touched; links
-/// and other names are left alone. This runs in the agent worker, off the UI loop.
+/// Sweep crash-left lease-managed prompt files older than `bounded::MAX_TIMEOUT`,
+/// the longest permitted agent deadline. Only regular `prompt-lease-*` files
+/// are touched; legacy `prompt-*` files remain untouched because an old daemon
+/// may still own one. Links and other names are left alone, and so is a file
+/// whose `PromptFile` is still held (its shared lock refuses the sweep's
+/// exclusive one). This runs in the agent worker, off the UI loop.
 #[cfg(unix)]
 pub(crate) fn sweep_stale_prompt_files(
     directory: &thegn_core::fsperm::PrivateDir,
@@ -305,16 +309,25 @@ pub(crate) fn sweep_stale_prompt_files(
         let Some(name) = entry.to_str() else {
             continue;
         };
-        if !name.starts_with("prompt-") {
+        // Before leases existed, daemon sessions wrote `prompt-*` names and
+        // held no lock. An old daemon can still own one during an upgrade, so
+        // only the lease-managed namespace is eligible for cleanup.
+        if !name.starts_with("prompt-lease-") {
             continue;
         }
         let result = (|| {
-            let file = directory.open_regular_nofollow(name)?;
+            let file = directory.open_regular_nofollow_read_write(name)?;
             let modified = file.metadata()?.modified()?;
-            if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
-                directory.remove_file(name)
-            } else {
-                Ok(false)
+            if !now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+                return Ok(false);
+            }
+            match lock_prompt_exclusive(&file) {
+                // No holder: crash-left. The lock is released when `file` drops.
+                Ok(()) => directory.remove_file(name),
+                // A live holder (a running session) still owns it.
+                Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+                // An inconclusive probe is never authority to unlink.
+                Err(std::fs::TryLockError::Error(error)) => Err(error),
             }
         })();
         match result {
@@ -340,18 +353,35 @@ pub(crate) fn write_prompt_file(
     prompt: &str,
 ) -> Result<PromptFile, String> {
     let (name, path) = directory
-        .create_owner_only_temp(prompt.as_bytes())
+        .create_owner_only_temp_with_prefix("prompt-lease-", prompt.as_bytes())
         .map_err(|error| {
             format!(
                 "{{prompt_file}}: create prompt file in {}: {error}",
                 directory.path().display()
             )
         })?;
+    // The lease: a separate open file description with a shared lock, so the
+    // sweep's exclusive `try_lock` on its own handle fails while this lives,
+    // even in the same process.
+    let lease = directory
+        .open_regular_nofollow(&name)
+        .and_then(lock_prompt_shared);
+    let lease = match lease {
+        Ok(file) => file,
+        Err(error) => {
+            if let Err(cleanup_error) = directory.remove_file(&name) {
+                tracing::debug!(target: "thegn::agent", %cleanup_error, "unable to remove prompt file after lease failure");
+            }
+            return Err(format!(
+                "{{prompt_file}}: unable to protect prompt file: {error}"
+            ));
+        }
+    };
     Ok(PromptFile {
-        directory,
-        name,
+        directory: Some(directory),
+        name: Some(name),
         path,
-        armed: true,
+        _lease: lease,
     })
 }
 
@@ -1445,7 +1475,11 @@ pub(crate) fn run_command_bounded(
     #[cfg(unix)]
     {
         let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-        match bounded::verdict(&run.outcome, true) {
+        // Not sandboxed in the exit-code sense: no container engine sits in
+        // front of this command (the headless Lead's bwrap/seatbelt wrapper
+        // reports its own setup failures as exit 1), so an exit 125 is the
+        // command's own and must not read as a sandbox-engine refusal.
+        match bounded::verdict(&run.outcome, false) {
             AgentRunVerdict::Exited(Some(0)) => Ok(()),
             other => {
                 let tail = &run.stderr.bytes[run.stderr.bytes.len().saturating_sub(2048)..];
@@ -2353,6 +2387,52 @@ pub(crate) fn run_outcome_cancellable(
     )
 }
 
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptLockFault {
+    Shared,
+    Exclusive,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static PROMPT_LOCK_FAULT: std::cell::Cell<Option<PromptLockFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn take_prompt_lock_fault(expected: PromptLockFault) -> bool {
+    PROMPT_LOCK_FAULT.with(|fault| {
+        if fault.get() == Some(expected) {
+            fault.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(unix)]
+fn lock_prompt_shared(file: std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(all(test, unix))]
+    if take_prompt_lock_fault(PromptLockFault::Shared) {
+        return Err(std::io::Error::other("injected shared-lock failure"));
+    }
+    file.try_lock_shared().map(|()| file).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn lock_prompt_exclusive(
+    file: &std::fs::File,
+) -> Result<(), std::fs::TryLockError> {
+    #[cfg(all(test, unix))]
+    if take_prompt_lock_fault(PromptLockFault::Exclusive) {
+        return Err(std::fs::TryLockError::Error(std::io::Error::other(
+            "injected exclusive-lock failure",
+        )));
+    }
+    file.try_lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3181,7 +3261,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&moved_path).unwrap().count(), 1);
         assert_eq!(
-            std::fs::read(moved_path.join(&file.name)).unwrap(),
+            std::fs::read(moved_path.join(file.name.as_deref().unwrap())).unwrap(),
             b"PINNED-PROMPT"
         );
         drop(file);
@@ -3191,23 +3271,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn persist_disarms_the_prompt_file_drop() {
+    fn prompt_file_lives_exactly_as_long_as_its_holder() {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let file = write_prompt_file(directory, "KEPT-PROMPT").unwrap();
-        let expected = file.path().to_path_buf();
-        let path = file.persist();
-        assert_eq!(path, expected);
-        assert_eq!(std::fs::read(&path).unwrap(), b"KEPT-PROMPT");
+        let file = write_prompt_file(directory, "HELD-PROMPT").unwrap();
+        let path = file.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELD-PROMPT");
+        drop(file);
+        assert!(!path.exists(), "dropping the holder removes the file");
+    }
 
-        // An armed file still removes itself on drop.
-        let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let armed = write_prompt_file(directory, "DROPPED-PROMPT").unwrap();
-        let armed_path = armed.path().to_path_buf();
-        drop(armed);
-        assert!(!armed_path.exists());
-        assert!(path.exists(), "the persisted file outlives its guard");
+    /// THE-3302: a daemon session holds its prompt file for its whole life,
+    /// which can exceed `bounded::MAX_TIMEOUT`; the age sweep must not remove
+    /// it while it is held, and must once the holder is gone (crash-left).
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_sweep_keeps_an_aged_file_whose_holder_is_alive() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        let held = write_session_prompt_file(worktree.path().to_str().unwrap(), "LIVE").unwrap();
+        let path = held.path().to_path_buf();
+        let aged = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+
+        // The next prepare in the same worktree sweeps; the live file stays.
+        let _directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
+        assert!(
+            path.exists(),
+            "a held prompt file must survive the age sweep"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"LIVE");
+
+        drop(held);
+        assert!(!path.exists(), "dropping the guard removes its own file");
+    }
+
+    /// THE-3302: `run_command_bounded` runs a plain host command (a headless
+    /// Lead turn), with no container engine in front of it, so an exit 125 is
+    /// the command's own exit, never "sandbox engine refused".
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_reports_exit_125_as_the_commands_own() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 125"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            run_command_bounded(&mut cmd, 30, &cancel),
+            Err("exited 125".to_string())
+        );
     }
 
     #[test]
@@ -3263,8 +3383,10 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (name, path) = directory.create_owner_only_temp(b"OLD-PROMPT").unwrap();
-        assert!(name.starts_with("prompt-"));
+        let (name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"OLD-PROMPT")
+            .unwrap();
+        let (legacy_name, legacy_path) = directory.create_owner_only_temp(b"LEGACY").unwrap();
         drop(directory);
         std::fs::OpenOptions::new()
             .write(true)
@@ -3272,12 +3394,64 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
             .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&legacy_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
 
         let _directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
         assert!(
             !path.exists(),
-            "stale prompt file should be removed on prepare"
+            "stale lease-managed prompt file should be removed on prepare"
         );
+        assert!(name.starts_with("prompt-lease-"));
+        assert!(legacy_name.starts_with("prompt-"));
+        assert!(legacy_path.exists(), "pre-lease names remain protected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_sweep_keeps_candidate_when_exclusive_probe_errors() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
+        let (_name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"PROTECTED")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        PROMPT_LOCK_FAULT.with(|fault| fault.set(Some(PromptLockFault::Exclusive)));
+
+        assert_eq!(
+            sweep_stale_prompt_files(
+                &directory,
+                std::time::SystemTime::now(),
+                bounded::MAX_TIMEOUT,
+            ),
+            0
+        );
+        assert!(
+            path.exists(),
+            "an inconclusive writable lock probe must keep the file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_launch_refuses_when_shared_lease_lock_fails() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        PROMPT_LOCK_FAULT.with(|fault| fault.set(Some(PromptLockFault::Shared)));
+
+        assert!(write_session_prompt_file(worktree.path().to_str().unwrap(), "PROMPT").is_err());
+        let task_dir = worktree.path().join(".git/thegn-task");
+        assert_eq!(std::fs::read_dir(task_dir).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -3288,7 +3462,9 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (fresh_name, fresh_path) = directory.create_owner_only_temp(b"FRESH").unwrap();
+        let (fresh_name, fresh_path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"FRESH")
+            .unwrap();
         let notes_path = directory.path().join("notes.txt");
         std::fs::write(&notes_path, b"KEEP").unwrap();
         std::fs::OpenOptions::new()
@@ -3331,7 +3507,7 @@ mod tests {
         );
         assert!(
             !fresh_path.exists(),
-            "only the aged prompt-* file is removed"
+            "only the aged lease-managed prompt file is removed"
         );
         assert!(directory.path().join("notes.txt").exists());
         assert!(
@@ -3352,8 +3528,9 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (name, path) = directory.create_owner_only_temp(b"BOUNDARY").unwrap();
-        assert!(name.starts_with("prompt-"));
+        let (_name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"BOUNDARY")
+            .unwrap();
         let now =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 * 24 * 60 * 60);
         let modified = now - (max_age - std::time::Duration::from_secs(1));

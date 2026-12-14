@@ -392,6 +392,20 @@ onto already-paid hosts keeps serving.
 - **WHEN** thegn is closed for a week while a managed host lives
 - **THEN** the next accrual tick adds exactly the gap's cost, once
 
+#### Scenario: Budget CLI refuses a scope nothing charges
+
+- **WHEN** `thegn placement budget --scope zone:typo --set-limit 10` (or
+  `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
+  or a configured provider
+- **THEN** the command fails without writing a cap, unless `--force` is given
+
+#### Scenario: Relative placement target resolves to its Git worktree root
+
+- **WHEN** `placement plan` or `placement explain` receives an explicit relative
+  `--worktree` from a subdirectory inside a local Git worktree
+- **THEN** it uses the owning worktree root for environment pins and decision
+  traces, while an explicit remote path remains unchanged
+
 ### Requirement: Presets set preferences, never constraints
 
 thegn SHALL expand a named placement preset into only the preference keys

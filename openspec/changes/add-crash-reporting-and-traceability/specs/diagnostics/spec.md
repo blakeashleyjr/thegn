@@ -145,20 +145,43 @@ installed and no log file is written.
 Every log line SHALL carry a process discriminator (`host`, `daemon`, or
 `cli`) and a per-process run id, in addition to the existing worktree tag.
 The daemon SHALL log the connecting client's run id when a client attaches,
-so one session can be correlated across the compositor's and the daemon's
-log files. `thegn logs tail` SHALL support filtering by run id.
+so the attach event records the client's id. `thegn logs tail --run` SHALL
+filter by each record's process run id; it does not correlate a client session
+across process logs.
 
-#### Scenario: Correlating a session across processes
+#### Scenario: Recording the attaching client run id
 
 - **WHEN** a compositor with run id R attaches to the daemon and both have
   file logging enabled
 - **THEN** every compositor line carries `proc=host run=R`, and the daemon's
-  file records an attach line naming client run id R
+  file records an attach line naming client run id R separately from its own
+  process run id
 
 #### Scenario: Tailing one run
 
-- **WHEN** a user runs `thegn logs tail` filtered to run id R
-- **THEN** only lines from that run are shown
+- **WHEN** a user runs `thegn logs tail --run R` with plain-text log files
+- **THEN** only records whose first physical line carries `run=R` are shown from
+  either process log, merged by timestamp; a run id identifies one process and
+  does not correlate a client session across processes
+
+#### Scenario: Keeping a multiline log record together
+
+- **WHEN** a parsed record is followed by continuation text, including text
+  that resembles the log columns or contains `run=R`
+- **THEN** the text remains attached to that record, stays searchable by
+  `--filter`, and does not start a record or supply a run identity
+
+#### Scenario: Reading a torn plain-text log
+
+- **WHEN** a plain-text log contains an invalid UTF-8 byte
+- **THEN** the byte is decoded as U+FFFD and the remaining records stay
+  searchable
+
+#### Scenario: One run source cannot be read
+
+- **WHEN** `thegn logs tail --run R` can read one process log but not the other
+- **THEN** it reports the unreadable source and still shows matching records
+  from the readable source
 
 ### Requirement: Each process owns its log file and every sink is bounded
 

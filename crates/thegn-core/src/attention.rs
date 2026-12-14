@@ -613,7 +613,8 @@ pub struct AttentionInputs {
 }
 
 /// Score one worktree: evaluate every signal, keep the most urgent
-/// (min by `(tier, sub)`; the winner's timestamp becomes `since`).
+/// (min by `(tier, sub)`, then the oldest timestamp among timestamped peers;
+/// the winner's timestamp becomes `since`).
 pub fn score(inputs: &AttentionInputs) -> AttentionScore {
     use AttentionReason as R;
     use AttentionTier as T;
@@ -627,7 +628,19 @@ pub fn score(inputs: &AttentionInputs) -> AttentionScore {
             since,
             episode,
         };
-        if best.is_none_or(|b| (cand.tier, cand.sub) < (b.tier, b.sub)) {
+        // On an equal `(tier, sub)` the older of two timestamped signals wins,
+        // so `since` is the longest wait, as `sort_key` promises. A timestamp
+        // never displaces an untimestamped peer (or vice versa): that keeps the
+        // first-considered signal, and with it the episode identity acks match.
+        let wins = best.is_none_or(|b| match (cand.tier, cand.sub).cmp(&(b.tier, b.sub)) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => matches!(
+                (cand.since, b.since),
+                (Some(c), Some(o)) if c < o
+            ),
+            std::cmp::Ordering::Greater => false,
+        });
+        if wins {
             best = Some(cand);
         }
     };
@@ -1256,6 +1269,24 @@ mod tests {
             ..Default::default()
         });
         assert!(old.sort_key() < new.sort_key(), "older waits sort first");
+        // Within one worktree, two equal-(tier, sub) unread notes resolve to
+        // the oldest, whatever their input order (THE-3288).
+        for unread in [
+            vec![
+                note(NotificationKind::AgentAttention, 900),
+                note(NotificationKind::AgentAttention, 100),
+            ],
+            vec![
+                note(NotificationKind::AgentAttention, 100),
+                note(NotificationKind::AgentAttention, 900),
+            ],
+        ] {
+            let s = score(&AttentionInputs {
+                unread,
+                ..Default::default()
+            });
+            assert_eq!(s.since, Some(100), "since is the longest wait");
+        }
         // No timestamp sorts after timestamped peers of the same (tier, sub).
         let no_ts = AttentionScore { since: None, ..old };
         assert!(old.sort_key() < no_ts.sort_key());

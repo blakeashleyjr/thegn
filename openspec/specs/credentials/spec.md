@@ -37,6 +37,14 @@ uniformly on every secret field, including issue-tracker and CI tokens.
   rewrites the field to the returned ref via the comment-preserving config
   write path, and the raw value no longer appears in the file
 
+#### Scenario: Migrate leaves an issue account from another layer alone
+
+- **WHEN** `thegn secret migrate` finds a literal issue-account token whose
+  account is not defined in the config file being rewritten, or whose token
+  there is not the effective one
+- **THEN** it stores nothing, writes no stub `[[issues.issue_accounts]]`
+  entry, and prints a message to move the token by hand
+
 ### Requirement: All secret resolution goes through one broker seam
 
 thegn SHALL resolve every secret through a single broker chokepoint backed by

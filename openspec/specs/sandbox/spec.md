@@ -895,6 +895,22 @@ headlessly.
 - **THEN** the env is written to global config, the token is stored via the
   secret writer, and no secret is printed
 
+#### Scenario: `env create` refuses an empty token reference
+
+- **WHEN** `thegn env create <name> --provider fly --token-env ""` (or
+  `--token-file` with an empty or whitespace-only value) runs
+- **THEN** it fails naming the flag and writes no `api_key_env = "env:"` /
+  `"file:"` reference
+
+#### Scenario: A failed config write does not orphan a stored token
+
+- **WHEN** `thegn env create <name> --token <value>` stores a token but the
+  config write then fails, including while rewriting an env whose prior token
+  reference points to `env:` or another backend
+- **THEN** only the secret account owned by that create attempt is forgotten;
+  existing or concurrently committed credentials remain intact, and an
+  unreadable or invalid config fails before any token is stored
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -924,6 +940,13 @@ back over the refresh channel and pulse the waker (no idle polling).
   a token, and submits with bind-to-current-worktree
 - **THEN** the env is written, the token stored, and the current worktree is
   bound to that env
+
+#### Scenario: The wizard writes the env off the event loop
+
+- **WHEN** the user submits the Add-environment wizard
+- **THEN** the status line reads "creating environment …" at once, the config
+  write and secret store run on a blocking worker, and the worker posts the
+  created/failed status back over the refresh channel and pulses the waker
 
 #### Scenario: The Environments panel row actions manage a live env
 
@@ -1085,6 +1108,13 @@ location so a later `env up` can seed it again.
 - **THEN** `thegn env down` reports the pull result and whether the remote
   directory was removed, and clears the recorded remote location
 
+#### Scenario: A refused `--stop` leaves the sshfs projection mounted
+
+- **WHEN** `thegn env down --stop` runs on an SSH or local env (with or without
+  `data = "sshfs"`)
+- **THEN** it refuses before unmounting anything, so the projection stays
+  mounted
+
 ### Requirement: Host state is inspectable and failures are actionable
 
 thegn SHALL surface each host's state (state-machine position, runtime info,
@@ -1173,6 +1203,13 @@ setup commands, agent CLIs + their logins, atuin) to host-backed sandboxes by
 default, over the host's generic exec channel, honoring the existing shell
 strategy knobs; personal-layer failures MUST be best-effort (warned, never
 blocking the pane).
+When setup is enabled, a configured setup script that exists on the host MUST
+be read as host-backed setup content; unreadable or non-UTF-8 host scripts
+MUST be reported as a failed best-effort setup step. A missing host path, or
+a path that cannot exist on the host because an intermediate component is a
+file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
+setup-script resolution entirely. A resolution failure MUST NOT skip other
+host provisioning steps or record the success marker.
 
 #### Scenario: Agent logins ride into a host sandbox
 
@@ -2052,6 +2089,11 @@ Environment selection precedence SHALL be worktree > workspace > repo `.thegn.to
 
 - **WHEN** `thegn env set <remote> --workspace` has registered worktrees without their own env selection
 - **THEN** it prints how many existing worktrees will inherit the selection and asks for confirmation before saving it
+
+#### Scenario: Clearing a worktree selection that resolves to the same env is not a switch
+
+- **WHEN** a worktree and its workspace both select the same env and `thegn env clear` clears the worktree selection
+- **THEN** `env set` compares the env resolved before and after the write, finds it unchanged, and neither pulls the bound sandbox nor warns that the previous sandbox is still running
 
 ### Requirement: Host patterns have one grammar
 

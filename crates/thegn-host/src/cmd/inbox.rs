@@ -41,6 +41,9 @@ pub enum Action {
 }
 
 const LIST_CAP: usize = 200;
+/// How many stored `inbox_item` rows `list` scans before its account/unread
+/// filters and the `LIST_CAP` truncation.
+const INBOX_SCAN: usize = 5000;
 const TEST_SHOW: usize = 10;
 const NO_DAEMON: &str =
     "daemon not running: inbox polling needs the daemon with [daemon] headless_producers = true";
@@ -53,6 +56,16 @@ pub(crate) struct ListRow {
     pub message: String,
     pub created_at: i64,
     pub read: bool,
+}
+
+/// The stored `inbox_item` rows `list` filters, newest first. The kind filter
+/// runs in the store, so newer agent or pipeline notifications cannot push
+/// older inbox items out of the scan window.
+fn stored_inbox_items(
+    db: &thegn_core::db::Db,
+) -> Result<Vec<thegn_core::notification::Notification>> {
+    use thegn_core::store::NotificationStore;
+    db.get_inbox_item_notifications(INBOX_SCAN)
 }
 
 /// Inbox rows from notification rows: `inbox_item` kind only, the account
@@ -361,9 +374,8 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             unread,
             json,
         } => {
-            use thegn_core::store::NotificationStore;
             let all = match thegn_core::db::Db::open_read_only_current()? {
-                Some(db) => db.get_all_notifications(5000)?,
+                Some(db) => stored_inbox_items(&db)?,
                 None => Vec::new(),
             };
             let rows = list_rows(&all, account.as_deref(), unread);
@@ -518,6 +530,20 @@ mod tests {
         assert_eq!(o["message"], "[work] Review PR");
         assert_eq!(o["read"], false);
         assert!(o["created_at"].is_i64() && o.get("url").is_none());
+    }
+
+    #[test]
+    fn list_finds_inbox_items_behind_a_flood_of_other_notifications() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        note(&db, "inbox_item", "work", "a1", "[work] Review PR");
+        for i in 0..=INBOX_SCAN {
+            note(&db, "agent_done", "work", &format!("x{i}"), "agent");
+        }
+        let all = stored_inbox_items(&db).unwrap();
+        let rows = list_rows(&all, None, false);
+        assert_eq!(rows.len(), 1, "the older inbox item is still listed");
+        assert_eq!(rows[0].item_id, "a1");
     }
 
     #[test]

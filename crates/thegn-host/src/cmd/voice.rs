@@ -71,10 +71,8 @@ struct Facts<'a> {
 /// should take. Never opens the microphone, so it cannot prove device access.
 fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
     if !facts.channel_allowed {
-        return Some(
-            "voice is experimental and off on the stable channel; relaunch with THEGN_CHANNEL=dev"
-                .into(),
-        );
+        // Voice is stable today, so this only fires if a future channel gates it.
+        return Some("voice is not available on the current release channel".into());
     }
     if !cfg.enabled {
         return Some("voice is disabled; run `thegn voice setup`".into());
@@ -181,6 +179,30 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// Model used when `voice setup` gets no `--model`; `None` means prompt.
+/// Non-embedded providers keep the configured server model, since an
+/// OpenAI-compatible server may reject a local Whisper name like `base.en`.
+fn default_model(kind: &str, yes: bool, current: &str, recommended: &str) -> Option<String> {
+    if kind != "embedded" {
+        let keep = if current.is_empty() {
+            recommended
+        } else {
+            current
+        };
+        return Some(keep.into());
+    }
+    yes.then(|| recommended.into())
+}
+
+/// Store `--endpoint` after validating the URL for every provider kind.
+fn set_endpoint(voice: &mut VoiceConfig, endpoint: Option<String>) -> Result<()> {
+    if let Some(endpoint) = endpoint {
+        thegn_svc::voice_http::validate_endpoint(&endpoint)?;
+        voice.endpoint = endpoint;
+    }
+    Ok(())
+}
+
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
     models::remove(dir, name)
 }
@@ -264,11 +286,13 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             let recommended = if language == "en" { "base.en" } else { "base" };
             let selected = match model {
                 Some(v) => v,
-                None if yes || kind != "embedded" => recommended.into(),
-                None => prompt(
-                    "Whisper model (tiny/base/small; .en for English)",
-                    recommended,
-                )?,
+                None => match default_model(&kind, yes, &cfg.voice.model, recommended) {
+                    Some(v) => v,
+                    None => prompt(
+                        "Whisper model (tiny/base/small; .en for English)",
+                        recommended,
+                    )?,
+                },
             };
             let provider = match kind.as_str() {
                 "embedded" => VoiceKind::Embedded,
@@ -284,9 +308,7 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             voice.model = selected;
             voice.model_path = model_path.map(|p| p.to_string_lossy().into_owned());
             voice.live_preview = !final_only;
-            if let Some(endpoint) = endpoint {
-                voice.endpoint = endpoint;
-            }
+            set_endpoint(&mut voice, endpoint)?;
             if let Some(reference) = credential {
                 validate_credential_reference(&reference)?;
                 voice.credential = Some(reference);
@@ -468,13 +490,92 @@ mod tests {
     }
 
     #[test]
+    fn setup_rerun_without_model_keeps_the_configured_server_model() {
+        // HUNT-host-39: rerunning HTTP setup without --model replaced the
+        // server model with the local Whisper recommendation.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Http;
+        cfg.voice.model = "Systran/faster-whisper-small".into();
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let setup = || Action::Setup {
+            language: Some("en".into()),
+            model: None,
+            kind: "http".into(),
+            endpoint: None,
+            credential: None,
+            model_path: None,
+            final_only: true,
+            yes: false,
+        };
+        run(&cfg, setup(), path.clone()).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.voice.model, "Systran/faster-whisper-small");
+
+        run(&saved, setup(), path.clone()).unwrap();
+        let rerun: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(rerun.voice.model, "Systran/faster-whisper-small");
+    }
+
+    #[test]
+    fn setup_rejects_invalid_endpoint_for_command_without_writing_config() {
+        // HUNT-host-39: `--kind command --endpoint 'not a url'` was saved
+        // unvalidated and broke config load after a switch to kind = "http".
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.model = "custom-command-model".into();
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        let original = toml::to_string(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: None,
+                kind: "command".into(),
+                endpoint: Some("not a url".into()),
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn readiness_channel_message_is_generic_and_uses_no_invalid_help_command() {
+        // HUNT-host-39: Feature::Voice is stable; the gate text said otherwise.
+        assert!(
+            thegn_core::channel::Feature::Voice.allowed_in(thegn_core::channel::Channel::Stable)
+        );
+        let cfg = VoiceConfig::default();
+        let msg = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert_eq!(msg, "voice is not available on the current release channel");
+        assert!(!msg.contains("thegn help"), "{msg}");
+    }
+
+    #[test]
     fn readiness_names_the_next_step_in_order() {
         let mut cfg = VoiceConfig {
             kind: VoiceKind::Embedded,
             ..VoiceConfig::default()
         };
-        let stable = readiness(&cfg, &facts(false, true, true)).unwrap();
-        assert!(stable.contains("THEGN_CHANNEL=dev"));
+        let gated = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert!(gated.contains("release channel"));
         assert!(
             readiness(&cfg, &facts(true, true, true))
                 .unwrap()

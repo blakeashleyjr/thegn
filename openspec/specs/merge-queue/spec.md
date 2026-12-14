@@ -107,6 +107,41 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Worktree removal retires merge-queue state
+
+When a worktree is closed by tab or removed from a workspace, thegn SHALL
+remove its unclaimed merge-queue row and the row's audit events. A claimed row
+MUST remain until the active drain releases its claim, and a recognized
+`BranchRetained` cleanup hold MUST remain as retained history. Bulk workspace
+removal applies this rule even when the user keeps the worktree files on disk.
+Offline `thegn repo forget` SHALL retain the audit event it records when it
+removes a queue row, even though the worktree registry is also removed.
+
+#### Scenario: Closing a tab retires its unclaimed queue row
+
+- **WHEN** a user closes a tab whose worktree has an unclaimed merge-queue row
+- **THEN** the worktree registration, queue row, and that row's audit events
+  are removed
+
+#### Scenario: Worktree removal preserves claimed and retained rows
+
+- **WHEN** a tab or workspace is removed while its queue row is claimed by an
+  active drain or marked as a recognized cleanup hold
+- **THEN** the claimed row remains for the drain to release and the cleanup
+  hold remains as retained history
+
+#### Scenario: Keep-files workspace removal retires queue rows
+
+- **WHEN** a user removes a workspace while keeping its worktree files
+- **THEN** unclaimed queue rows and their audit events are removed with the
+  workspace registrations, while the worktree files remain on disk
+
+#### Scenario: Offline forget keeps its removal history
+
+- **WHEN** `thegn repo forget --apply` removes a workspace queue row
+- **THEN** the queue row is removed and its forget audit event remains in
+  merge-queue history
+
 ### Requirement: The queue drains branches one at a time and auto-lands the clean ones
 
 thegn SHALL drain the queue serially, one branch at a time, oldest-queued
@@ -321,11 +356,21 @@ thegn SHALL expose a `merge` command namespace (`add`, `list`, `rm`, `clear`,
 `--json` output convention. The batch fold-everything path SHALL remain available
 as the `integrate` command.
 
+`merge conflicts --decision KEY=TEXT` SHALL match `KEY` against the longest
+valid conflicted item key followed by `=`, so paths containing `=` and file
+paths that prefix another item's hunk key are reconciled without shadowing.
+
 #### Scenario: Draining from the CLI reports outcomes
 
 - **WHEN** a user runs `merge drain`
 - **THEN** each branch's outcome (landed / ready / deferred / needs a human) is
   reported, and `--json` emits a machine-readable summary
+
+#### Scenario: Decision keys use the longest valid item prefix
+
+- **WHEN** a conflict path contains `=` or prefixes another item's hunk key
+- **THEN** the decision text is assigned to the longest valid `path[:line]`
+  key followed by `=`, and `merge drain --json` emits one document on errors
 
 #### Scenario: Landing a ready branch
 
@@ -533,6 +578,13 @@ become an expiry-sweep candidate.
 - **THEN** the worktree is filed into `merged_folder` — not returned to the
   ungrouped repo root — and the worktree directory and branch are left in
   place
+
+#### Scenario: Integration tracking canonicalizes whitespace worktree names
+
+- **WHEN** `thegn land` or `thegn integrate` records an outcome from a
+  worktree named `fix login:`
+- **THEN** the roster records the outcome under canonical issue id
+  `local:fix-login-` and does not report tracking as unavailable
 
 #### Scenario: Destructive on_landed degrades to filing for a land-in-place
 

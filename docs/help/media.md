@@ -107,6 +107,11 @@ arrives, before anything is stored or drawn:
   character, is dropped.
 - A label shows at most 256 characters and ends in `...` when visible text
   was cut. At most 30 combining accent marks are kept after one character.
+  Invisible formatting characters (zero-width, bidi, tag characters) are
+  removed; when that leaves the title and artist empty, the badge shows the
+  player name instead.
+- An MPD tag with bytes that are not valid UTF-8 shows those bytes as `�`
+  instead of failing the whole update.
 - A track, queue or playlist id over 1024 bytes, or one with a control
   character, is rejected rather than shortened; a queue or playlist row
   with such an id is left out.

@@ -1,6 +1,6 @@
 //! Automation throttle state and bounded audit-log persistence seam.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 
@@ -14,7 +14,7 @@ pub struct AutomationStateRow {
     pub last_fired_at: Option<i64>,
     pub recent_fires: Vec<i64>,
     pub action_fires: BTreeMap<String, Vec<i64>>,
-    pub once_keys: BTreeSet<EventKey>,
+    pub once_keys: Vec<EventKey>,
     pub updated_at: i64,
 }
 

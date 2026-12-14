@@ -393,6 +393,12 @@ fn terminal_field(value: &str) -> String {
     thegn_core::terminal_text::display_text(value).into_owned()
 }
 
+/// The `issue create` success line. The URL comes from the forge (or a proxy
+/// in front of it), so it goes through `terminal_field` like the view path.
+fn created_line(url: &str) -> String {
+    format!("Issue created: {}", terminal_field(url))
+}
+
 fn create_issue(
     worktree: Option<String>,
     title: String,
@@ -409,7 +415,7 @@ fn create_issue(
             .unwrap_or_default(),
     };
     match forges().for_loc(&loc).issue_create(&loc, &opts) {
-        Ok(issue) => outln!("Issue created: {}", issue.url),
+        Ok(issue) => outln!("{}", created_line(&issue.url)),
         Err(e) => msg::die(&format!("create issue failed: {e}")),
     }
     Ok(())
@@ -429,6 +435,17 @@ fn comment_issue(worktree: Option<String>, number: u64, body: String) -> Result<
 mod issue_gitloc_tests {
     use super::*;
     use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn created_line_strips_terminal_control_from_the_forge_url() {
+        let line = created_line("https://forge.example/i/1\x1b]52;c;cHduZWQ=\x07\x1b[2J");
+        assert!(line.starts_with("Issue created: https://forge.example/i/1"));
+        assert!(
+            !line.contains('\x1b'),
+            "escape reached the terminal: {line:?}"
+        );
+        assert!(!line.contains('\x07'), "BEL reached the terminal: {line:?}");
+    }
 
     #[test]
     fn create_issue_refuses_an_unrecognised_worktree_location() {

@@ -68,6 +68,16 @@ const PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
 static CLIPBOARD_PASTE_ADMITTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Apply an off-loop status message and mark the statusbar for the next frame.
+pub(crate) fn apply_pr_action_status(
+    model: &mut FrameModel,
+    statusbar_dirty: &mut bool,
+    status: String,
+) {
+    model.status = status;
+    *statusbar_dirty = true;
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -6200,9 +6210,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
@@ -6694,17 +6703,19 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> Option<String> {
-    let root = db
-        .repo_root_for(worktree)
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())?;
+fn bundle_scope_slug(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let base = std::path::Path::new(&root)
-        .file_name()?
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("registered repo path has no final component"))?
         .to_string_lossy()
         .into_owned();
-    db.slug_for_repo_nowait(&root, &base).ok()
+    Ok(Some(db.slug_for_repo_nowait(&root, &base)?))
 }
 
 /// Spawn the worktree's interactive shell pane in `dir`, routing through the
@@ -15944,7 +15955,9 @@ async fn event_loop<T: Terminal>(
                     want_pr_refresh |= !skip_net;
                     want_model_refresh = true;
                 }
-                RefreshKind::PrActionStatus(status) => model.status = status,
+                RefreshKind::PrActionStatus(status) => {
+                    apply_pr_action_status(&mut model, &mut statusbar_dirty, status)
+                }
                 RefreshKind::Issues => {
                     want_issue_refresh |= !skip_net;
                     want_model_refresh = true;
@@ -22080,13 +22093,21 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 // Modal: the "Add environment" wizard. Submit writes the env via
-                // the shared create_env path (config_write + secret backend).
+                // the shared create_env path (config_write + secret backend) on
+                // a blocking worker, which posts the status line back.
                 if env_wizard_ui.is_some() {
                     let outcome = env_wizard_ui
                         .as_mut()
                         .unwrap()
                         .handle_key(&k.key, k.modifiers);
-                    crate::env_wizard::apply_outcome(outcome, &mut env_wizard_ui, &mut model);
+                    crate::env_wizard::apply_outcome(
+                        outcome,
+                        &mut env_wizard_ui,
+                        &mut model,
+                        |args| {
+                            crate::env_wizard::spawn_create(args, refresh_tx.clone(), waker.clone())
+                        },
+                    );
                     dirty = true;
                     continue;
                 }
@@ -28944,7 +28965,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_bundle_palette(
                                                 &cfg,
@@ -28982,7 +29003,7 @@ async fn event_loop<T: Terminal>(
                                     &palette_db_tx,
                                     &waker,
                                     move |db| {
-                                        let slug = bundle_scope_slug(db, &wt_s);
+                                        let slug = bundle_scope_slug(db, &wt_s).ok().flatten();
                                         run_palette_db::PaletteRows::Items(
                                             crate::palette::build_identity_palette(
                                                 &cfg,

@@ -89,7 +89,9 @@ bridge's `thegn`, else exits with a clear error. The pass MUST be idempotent
 across re-provision and snapshot restore, MUST rewrite only thegn-marked
 entries (a host path carried up in synced settings is replaced), MUST NOT touch
 a foreign entry, an unparseable file or a user-edited skill, and MUST NOT fail
-the provisioning step.
+the provisioning step. Agent names MUST be matched case-insensitively. A
+dangling symlink at an integration file path MUST be treated as unreadable:
+the file is skipped, a warning is emitted, and provisioning continues.
 
 #### Scenario: Existing user is offered the wiring once
 
@@ -108,3 +110,9 @@ the provisioning step.
 - **WHEN** the synced `~/.claude.json` carries a thegn-marked entry naming the
   host's `thegn` path
 - **THEN** that entry becomes the in-sandbox resolver and no host path remains
+
+#### Scenario: Dangling integration files are skipped with a warning
+
+- **WHEN** an agent integration file is a dangling symlink during provisioning
+- **THEN** the file is left untouched, a warning is emitted, and provisioning
+  continues without writing through the symlink

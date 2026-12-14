@@ -275,6 +275,8 @@ Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
 to a 0600 file reference and rewrites only that account's token; an account
 defined in another config layer is skipped with a message to move it by hand.
+Issue-account tokens (`issues.issue_accounts[<name>].token`) follow the same
+rule.
 
 ### Tailing the event feed
 
@@ -368,7 +370,11 @@ on stderr. The combined flags retain the legacy hook-veto override and offline
 remote branch resolution. Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
-that name, and several matches are refused as ambiguous.
+that name, and several matches are refused as ambiguous. In ordinary mode, a local
+match, exact or short, is resolved without reading remote worktrees, so it wins over
+a remote worktree whose branch is literally that name; pass the remote worktree's
+path to remove it instead. With `--force` or `--yes --discard-sandbox`, an offline
+remote row recorded with the exact branch name keeps the legacy exact-match precedence.
 `thegn wt rm <target> --delete-branch` also force-deletes the worktree's branch
 with `git branch -D`, without checking whether it is merged. It refuses with
 the reason if that branch differs from the one recorded at creation, is the
@@ -647,7 +653,9 @@ the `host_discovery`/`tailnet` probe with the tailnet name and control URL
 redacted (`thegn doctor --full`, alias `--unredacted`, prints them). This is
 unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel). Promotion pins
 the reported node ID with the MagicDNS target and refuses to reuse that target
-if it is later reported with a different node ID.
+if it is later reported with a different node ID. If the target is already a
+host defined without a node ID, promotion refuses and names that alias; resolve
+the existing host definition before promoting the candidate.
 
 `thegn host add <target> --name <alias> --replace` takes over an alias with
 stale recorded state from a host no longer defined in configuration and clears

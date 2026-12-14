@@ -2101,6 +2101,8 @@ fn repos_recents_order_by_seq() {
     let recents = db.recent_repos(10).unwrap();
     assert_eq!(recents, vec!["/a".to_string(), "/b".to_string()]);
     assert!(db.recent_repos(1).unwrap().len() == 1);
+    // A negative limit is not SQLite's "unlimited" (THE-3308).
+    assert!(db.recent_repos(-1).unwrap().is_empty());
     assert!(db.is_known_repo("/a").unwrap());
     assert!(!db.is_known_repo("/nope").unwrap());
     assert!(db.known_repos().unwrap().contains(&"/b".to_string()));
@@ -4240,6 +4242,28 @@ fn get_all_notifications_respects_limit() {
 }
 
 #[test]
+fn get_inbox_item_notifications_is_not_crowded_out_by_newer_kinds() {
+    let db = db();
+    db.put_notification("inbox_item", "work:old", "old inbox", "")
+        .unwrap();
+    for i in 0..20 {
+        db.put_notification("agent_done", &format!("ref:{i}"), "msg", "/wt")
+            .unwrap();
+    }
+    // A cap smaller than the newer non-inbox rows still finds the inbox item.
+    let rows = db.get_inbox_item_notifications(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_ref, "work:old");
+    assert!(
+        db.get_all_notifications(5)
+            .unwrap()
+            .iter()
+            .all(|n| n.source_ref != "work:old"),
+        "the unfiltered cap is what used to hide it"
+    );
+}
+
+#[test]
 fn update_notification_message_by_source_rearms_only_on_change() {
     let db = db();
     db.put_notification_once("ci_run_failed", "src", "a", "/wt")
@@ -4284,6 +4308,34 @@ fn delete_notification_removes_single_row() {
     let remaining = db.get_all_notifications(10).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].id, id);
+}
+
+/// THE-3305: `notify read`/`notify dismiss` must be able to tell "acted on"
+/// from "no such id", so the single-row writes report the affected-row count.
+#[test]
+fn single_notification_writes_report_whether_the_id_existed() {
+    let db = db();
+    let id = db
+        .put_notification("agent_done", "linear:A-1", "done", "/wt")
+        .unwrap();
+    assert_eq!(db.mark_notification_read(id).unwrap(), 1);
+    assert_eq!(db.mark_notification_read(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id).unwrap(), 1);
+    assert_eq!(db.delete_notification(id).unwrap(), 0);
+}
+
+/// THE-3305: `notify dismiss-all` clears the tray in one statement.
+#[test]
+fn delete_all_notifications_clears_every_row_and_counts_them() {
+    let db = db();
+    for n in 0..3 {
+        db.put_notification("agent_done", &format!("linear:A-{n}"), "done", "/wt")
+            .unwrap();
+    }
+    assert_eq!(db.delete_all_notifications().unwrap(), 3);
+    assert!(db.get_all_notifications(10).unwrap().is_empty());
+    assert_eq!(db.delete_all_notifications().unwrap(), 0);
 }
 
 #[test]
@@ -7163,4 +7215,20 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&io));
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
+}
+
+#[test]
+fn recent_repos_propagates_row_errors() {
+    // A non-text path (a BLOB) cannot decode as a String: the error surfaces
+    // instead of the row being silently dropped (THE-3308).
+    let db = db();
+    db.touch_repo("/a", "a").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO repos(path,name,first_seen,last_opened,open_count,seq) \
+             VALUES(X'FF','bad',0,0,1,99)",
+            [],
+        )
+        .unwrap();
+    assert!(db.recent_repos(10).is_err());
 }

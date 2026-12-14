@@ -256,7 +256,8 @@ mod db_open_memo;
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
 /// v125: verified failed-job identities retained independently of CI log eviction.
-pub const SCHEMA_VERSION: i64 = 125;
+/// v126: cloud worker ledger and event log (THE-2877). Purely additive new tables.
+pub const SCHEMA_VERSION: i64 = 126;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2228,6 +2229,7 @@ impl Db {
                     crate::db_migrate::verify_v118_schema(&conn)?;
                     crate::db_migrate::verify_v124_schema(&conn)?;
                     crate::db_migrate::verify_v125_schema(&conn)?;
+                    crate::db_migrate::verify_v126_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2987,6 +2989,7 @@ impl Db {
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
         crate::db_migrate::migrate_v125(&conn)?;
+        crate::db_migrate::migrate_v126(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3102,6 +3105,7 @@ impl Db {
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v124_schema(&conn)?;
             crate::db_migrate::verify_v125_schema(&conn)?;
+            crate::db_migrate::verify_v126_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

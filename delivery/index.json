@@ -179,9 +179,13 @@
         {
           "issue": "THE-2876",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2877",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free worker contract, routing and placement, plus THE-2876's untrusted output, credential, egress, and approval security boundaries."
+      "summary": "Substrate-free worker contract, routing and placement with THE-2876 security boundaries; THE-2877 adds the runtime ledger, event log, roster, production driver and startup reattach. Production recovery and event-retention acceptance remains open."
     },
     {
       "change": "add-command-authority",
@@ -2121,7 +2125,7 @@
           "project": "Runtime Security & Host Architecture"
         }
       ],
-      "summary": "Use an exclusive per-attempt private SSH proxy wrapper for host-side Nix P2P copies.",
+      "summary": "Use an exclusive per-attempt private SSH proxy wrapper for host-side Nix P2P copies and reject managed wrapper or identity paths that NIX_SSHOPTS or OpenSSH cannot represent safely.",
       "delivered_at": "2026-11-27"
     },
     {

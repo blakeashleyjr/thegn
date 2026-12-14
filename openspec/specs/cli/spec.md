@@ -32,7 +32,15 @@ sandbox and possible loss. Deprecated `--force` MUST warn and behave as
 `--yes --discard-sandbox`. The combined flags MUST retain forced removal's
 hook-veto override and offline remote branch resolution for this compatibility
 period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
-MUST be reported as already gone.
+MUST be reported as already gone. A `wt rm` short-name target that matches a
+local worktree's `{branch_prefix}{target}` branch MUST resolve without live
+reads of remote rows; in ordinary mode that local match takes precedence over
+a remote row whose live branch is literally `target`, while among local rows
+an exact branch match still wins over a prefixed one. With `--force` or
+`--yes --discard-sandbox`, an offline remote row recorded with the exact branch
+name MUST retain legacy exact-match precedence over a local prefixed match.
+An explicitly supplied `--repos` filter for `wt new --program` MUST contain at
+least one non-empty member name; an empty filter is a public usage refusal.
 
 #### Scenario: Headless creation
 
@@ -84,6 +92,32 @@ MUST be reported as already gone.
 - **WHEN** `wt rm` is given a target matching no known worktree or branch
 - **THEN** it lists candidates and exits with code 3
 
+#### Scenario: Local short-name match skips remote reads
+
+- **WHEN** `wt rm fix-one` matches a local worktree on `<branch_prefix>fix-one`
+- **THEN** it resolves that local worktree without reading any remote row's
+  live branch, so an unreachable host cannot stall the removal
+
+#### Scenario: Offline force retains exact remote precedence
+
+- **WHEN** `wt rm fix-one --force` or `wt rm fix-one --yes --discard-sandbox`
+  sees a local `tg/fix-one` row and an offline remote row recorded as `fix-one`
+- **THEN** it resolves the recorded remote exact match before the local short
+  match without reading the remote branch live
+
+#### Scenario: Empty program repo filter is refused
+
+- **WHEN** `thegn wt new feature --program example-program --repos ""` or
+  `--repos ,` runs
+- **THEN** it exits non-zero with `--repos needs at least one member name`
+  before looking up the program or probing member repositories
+
+#### Scenario: Unknown remote branch is not reported as torn down early
+
+- **WHEN** `wt rm <remote path> --delete-branch` cannot learn the row's branch
+- **THEN** it warns that the branch will be kept for the matched checkout path
+  before confirming, and leaves sandbox outcome reporting to the lifecycle
+
 ### Requirement: Worktree creation filing retries locks against the registered identity
 
 When `wt new` files a newly registered worktree into an explicit or configured
@@ -127,6 +161,22 @@ cannot drift.
 - **WHEN** `thegn list` runs after the namespaces land
 - **THEN** its output is byte-identical to `thegn wt list` and no deprecation
   breaks the invocation
+
+### Requirement: Recent repo counts are non-negative and rows are complete
+
+`thegn repo recent [count]` and the hidden legacy spelling `thegn recent
+[count]` SHALL accept only non-negative counts. The command MUST return an
+error if any database row cannot be read instead of silently omitting it.
+
+#### Scenario: Negative recent count is rejected
+
+- **WHEN** the user runs `thegn repo recent -- -1` or `thegn recent -- -1`
+- **THEN** clap rejects the count and the command does not list every repo
+
+#### Scenario: Recent row errors are returned
+
+- **WHEN** reading a selected recent-repo row fails
+- **THEN** the command exits with an error rather than returning a partial list
 
 ### Requirement: List-shaped read commands emit machine-readable JSON
 
@@ -338,8 +388,10 @@ the write request and applied by the issue handler.
 #### Scenario: Invalid open state returns an error
 
 - **WHEN** session open cannot resolve its required worktree, agent stage, or
-  prompt state
-- **THEN** the command returns a named error instead of panicking
+  prompt state, or a brief file has an invalid binding or placeholder
+- **THEN** the command returns an actionable error naming `--vars` or the brief
+  path and reason, without echoing binding values or unvalidated placeholder
+  text, instead of panicking
 
 #### Scenario: The roster is scriptable
 
@@ -357,8 +409,15 @@ the write request and applied by the issue handler.
 
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
-- **THEN** the command refuses before the session is opened, so no worker is
-  launched only to be killed by the post-open tracking admission
+- **THEN** the command refuses before the session is opened, names the active
+  dispatch row id, and launches no worker
+
+#### Scenario: A late tracking refusal reports cleanup outcome
+
+- **WHEN** an active row is admitted after the pre-open check but before the
+  newly opened session is tracked
+- **THEN** the command reports the refusal and whether cleanup killed the new
+  session; if cleanup fails, it names the session that may remain untracked
 
 #### Scenario: A tracked wait closes its row at the observed exit
 

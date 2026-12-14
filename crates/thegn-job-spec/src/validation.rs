@@ -3,6 +3,11 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
+/// Policy ceiling for the run deadline and every step deadline: 7 days.
+pub const MAX_TIMEOUT_MS: u64 = 7 * 24 * 3_600_000;
+/// Policy ceiling for `shards`.
+pub const MAX_SHARDS: u32 = 1024;
+
 impl JobSpec {
     pub fn parse_yaml(input: &str) -> Result<Self> {
         let spec: Self = serde_saphyr::with_deserializer_from_str(input, |de| {
@@ -62,7 +67,11 @@ impl JobSpec {
                 byte_quantity(value).with_context(|| format!("resources.{name}"))?;
             }
         }
-        duration_ms(&self.timeout).context("timeout")?;
+        check_timeout(&self.timeout).context("timeout")?;
+        ensure!(
+            self.shards.get() <= MAX_SHARDS,
+            "shards exceeds the policy limit of {MAX_SHARDS}"
+        );
         for (i, step) in self.steps.iter().enumerate() {
             ensure!(!step.name.trim().is_empty(), "steps[{i}].name is empty");
             let valid = match (&step.run, &step.argv) {
@@ -81,7 +90,7 @@ impl JobSpec {
                 check_path(cwd, false).with_context(|| format!("steps[{i}].cwd"))?;
             }
             if let Some(timeout) = &step.timeout {
-                duration_ms(timeout).with_context(|| format!("steps[{i}].timeout"))?;
+                check_timeout(timeout).with_context(|| format!("steps[{i}].timeout"))?;
             }
         }
         check_env(&self.env).context("env")?;
@@ -113,7 +122,9 @@ impl JobSpec {
                 ensure!(
                     !key.trim().is_empty()
                         && !paths.is_empty()
-                        && restore_keys.iter().all(|k| !k.is_empty()),
+                        && restore_keys
+                            .iter()
+                            .all(|k| !k.is_empty() && !k.contains("${")),
                     "invalid caches[{i}] key, paths or restoreKeys"
                 );
                 check_cache_key(key).with_context(|| format!("caches[{i}].key"))?;
@@ -249,6 +260,16 @@ fn check_cache_key(mut key: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_timeout(input: &str) -> Result<()> {
+    let ms = duration_ms(input)?;
+    ensure!(
+        ms <= MAX_TIMEOUT_MS,
+        "exceeds the policy limit of {}h",
+        MAX_TIMEOUT_MS / 3_600_000
+    );
+    Ok(())
+}
+
 fn valid_env_name(s: &str) -> bool {
     s.bytes()
         .next()
@@ -287,10 +308,19 @@ fn check_path(path: &str, guest_home: bool) -> Result<()> {
         !path.is_empty()
             && !path.starts_with(['/', '~'])
             && !path.contains(['\0', '\\', ':'])
-            && !path.split('/').any(|part| part == ".."),
+            && path.trim() == path
+            && valid_components(path),
         "expected a confined guest path"
     );
     Ok(())
+}
+
+// Rejects `..`, `.` and blank components. A single trailing `/` marks a
+// directory and is allowed.
+fn valid_components(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.split('/')
+        .all(|part| !part.trim().is_empty() && part != "." && part != "..")
 }
 
 fn quantity(input: &str, units: &[(&str, u64)]) -> Result<u64> {

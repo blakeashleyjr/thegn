@@ -407,11 +407,7 @@ fn logout(cfg: &Config, base_url: Option<String>) -> Result<()> {
 fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
     let base = resolve_base(cfg, base_url)?;
     outln!("Instance: {base}");
-    // Configured either as a literal key, or via the `env:KANEO_API_KEY`
-    // placeholder whose variable is actually set.
-    let key = &cfg.issues.kaneo.api_key;
-    let has_api_key =
-        (!key.is_empty() && key != "env:KANEO_API_KEY") || std::env::var("KANEO_API_KEY").is_ok();
+    let has_api_key = api_key_configured(&cfg.issues.kaneo.api_key);
     let stored = thegn_core::db::Db::open()
         .ok()
         .and_then(|db| db.get_kaneo_token(&base).ok().flatten());
@@ -424,6 +420,18 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
         None => outln!("Device token: none (run `thegn kaneo login`)"),
     }
     Ok(())
+}
+
+/// Whether the configured Kaneo `api_key` resolves to a usable value. It uses
+/// the issue backend's typed secret resolver, including its literal, env, file,
+/// and keyring behavior.
+fn api_key_configured(key: &str) -> bool {
+    thegn_svc::secret::resolve(
+        key,
+        thegn_core::secretref::BareAs::Literal,
+        "issues:kaneo",
+    )
+    .is_some_and(|value| !value.trim().is_empty())
 }
 
 fn age_secs(fetched_at_ms: i64) -> i64 {
@@ -454,6 +462,28 @@ mod tests {
         assert_eq!(global.issues.issue_accounts.len(), 2);
         // An explicit project always wins.
         assert_eq!(resolve_project(&inside, Some("X".into())).unwrap(), "X");
+    }
+
+    /// THE-3298: an `env:` placeholder whose variable is unset is not a
+    /// configured key, whatever the variable is called. Before the fix only the
+    /// literal `env:KANEO_API_KEY` was special-cased, so `env:MY_KANEO_KEY`
+    /// with the variable unset reported "configured".
+    #[test]
+    fn api_key_status_resolves_any_env_placeholder() {
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("THEGN_TEST_KANEO_UNSET_KEY", None),
+            ("THEGN_TEST_KANEO_SET_KEY", Some("kaneo_live")),
+            ("THEGN_TEST_KANEO_BLANK_KEY", Some("  ")),
+            ("KANEO_API_KEY", None),
+        ]);
+        assert!(!api_key_configured("env:THEGN_TEST_KANEO_UNSET_KEY"));
+        assert!(!api_key_configured("env:THEGN_TEST_KANEO_BLANK_KEY"));
+        assert!(api_key_configured("env:THEGN_TEST_KANEO_SET_KEY"));
+        assert!(api_key_configured("env: THEGN_TEST_KANEO_SET_KEY"));
+        assert!(!api_key_configured("env:KANEO_API_KEY"));
+        assert!(!api_key_configured("keyring:"));
+        assert!(api_key_configured("kaneo_literal_key"));
+        assert!(!api_key_configured(""));
     }
 
     use thegn_core::db::Db;

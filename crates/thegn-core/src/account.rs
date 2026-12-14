@@ -460,12 +460,123 @@ pub fn provider(id: &str) -> Option<&'static Provider> {
 }
 
 /// Infer the provider from a command line's program basename
-/// (`/usr/bin/codex --foo` → codex).
+/// (`/usr/bin/codex --foo` → codex). The command is shell-word split, so a
+/// quoted or escaped path with spaces is one word. Leading `NAME=value`
+/// assignments and `env` wrappers with only `NAME=value` arguments are
+/// supported; option-bearing `env` wrappers are left uninferred because they
+/// can change which executable runs or discard the selected credential home.
 pub fn infer_provider(command: &str) -> Option<&'static Provider> {
-    let prog = command.split_whitespace().next()?;
+    let words = shell_words(command)?;
+    let (program_index, prog) = program_word(&words)?;
     // Both separators + `.exe` so `C:\…\codex.exe` infers like `/usr/bin/codex`.
     let base = crate::util::basename(prog);
-    provider(base.strip_suffix(".exe").unwrap_or(base))
+    let provider = provider(base.strip_suffix(".exe").unwrap_or(base))?;
+    if words[..program_index].iter().any(|word| {
+        word.split_once('=')
+            .is_some_and(|(name, _)| name == provider.home_env)
+    }) {
+        return None;
+    }
+    Some(provider)
+}
+
+/// POSIX-ish word split: whitespace separates words, `'..'` is literal,
+/// `".."` groups (with `\` escaping `"`, `\`, `$` and `` ` `` inside it), and
+/// a bare `\` escapes the next character. No expansion. `None` when a quote is
+/// unterminated.
+fn shell_words(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        q => cur.push(q),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            e @ ('"' | '\\' | '$' | '`') => cur.push(e),
+                            e => {
+                                cur.push('\\');
+                                cur.push(e);
+                            }
+                        },
+                        q => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let drive_path = cur.len() >= 2
+                    && cur.as_bytes()[0].is_ascii_alphabetic()
+                    && cur.as_bytes()[1] == b':';
+                if drive_path {
+                    cur.push('\\');
+                } else {
+                    // A trailing lone `\` is kept literally (a Windows path's last char).
+                    cur.push(chars.next().unwrap_or('\\'));
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// `NAME=value` where `NAME` is a shell identifier.
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The word that names the program, past leading assignments and safe `env`
+/// assignments. Options are refused because they may alter execution or clear
+/// the credential-home variable injected by thegn.
+fn program_word(words: &[String]) -> Option<(usize, &str)> {
+    let mut in_env = false;
+    for (index, w) in words.iter().map(String::as_str).enumerate() {
+        if !in_env && crate::util::basename(w) == "env" {
+            in_env = true;
+            continue;
+        }
+        if is_env_assignment(w) {
+            continue;
+        }
+        if in_env && w.starts_with('-') {
+            return None;
+        }
+        return Some((index, w));
+    }
+    None
 }
 
 /// The provider for an agent `choice`: an explicit `provider` field on the
@@ -482,6 +593,9 @@ pub fn provider_for(cfg: &Config, choice: &str) -> Option<&'static Provider> {
     infer_provider(&nc.command)
 }
 
+/// Longest file name (in bytes) common filesystems accept (`NAME_MAX`).
+const MAX_HOME_COMPONENT: usize = 255;
+
 /// Root of every thegn-managed account dir (`$XDG_STATE_HOME/thegn/accounts`).
 pub fn managed_root() -> PathBuf {
     util::xdg_state_home().join("thegn").join("accounts")
@@ -490,9 +604,12 @@ pub fn managed_root() -> PathBuf {
 /// Canonical, lossless component used for every managed account-home path.
 /// Existing canonical slugs keep their paths; other names carry a digest of
 /// the exact configured name so slug aliases cannot share credential bytes.
+/// A canonical slug longer than a filesystem path component allows (255
+/// bytes) is hashed too; no existing home can have such a component, since
+/// creating it always failed.
 pub fn home_component(name: &str) -> String {
     let slug = util::slugify(name);
-    if !slug.is_empty() && slug == name {
+    if !slug.is_empty() && slug == name && slug.len() <= MAX_HOME_COMPONENT {
         return slug;
     }
     use sha2::{Digest, Sha256};
@@ -600,15 +717,42 @@ fn managed_home_check(
     }
 }
 
+/// Resolve an adopted account `dir` to an absolute path. A relative path uses
+/// thegn's config dir as its base; refuse empty paths and results whose base is
+/// still relative so neither can depend on the launched agent's working dir.
+fn adopted_dir(raw: &str, home: &Path, config_dir: &Path) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(util::expand_tilde_in(raw, home));
+    let resolved = if dir.is_absolute() {
+        dir
+    } else {
+        config_dir.join(dir)
+    };
+    resolved.is_absolute().then_some(resolved)
+}
+
 fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, PathBuf, bool)> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
+    let home = util::home();
+    let config_dir = util::thegn_config_dir();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
+        seen.insert(account.name.clone());
         let dir = match &account.dir {
-            Some(d) => PathBuf::from(util::expand_tilde(d)),
+            Some(d) => match adopted_dir(d, &home, &config_dir) {
+                Some(dir) => dir,
+                None => {
+                    crate::msg::warn(&format!(
+                        "account '{}' has an empty or non-absolute adopted credential home; refusing to use it",
+                        account.name
+                    ));
+                    continue;
+                }
+            },
             None => managed_dir(provider_id, &account.name),
         };
-        seen.insert(account.name.clone());
         entries.push((account.name.clone(), dir, account.dir.is_none()));
     }
     let stored = db.list_accounts(provider_id).unwrap_or_else(|error| {
@@ -921,6 +1065,108 @@ mod tests {
     }
 
     #[test]
+    fn infer_provider_shell_splits_quoted_paths_and_skips_env_assignments() {
+        let id = |c: &str| infer_provider(c).map(|p| p.id);
+        assert_eq!(id("\"/opt/My Tools/codex\" --foo"), Some("codex"));
+        assert_eq!(id("'/opt/My Tools/claude'"), Some("claude"));
+        assert_eq!(id(r"/opt/My\ Tools/codex"), Some("codex"));
+        assert_eq!(id("X=1 codex"), Some("codex"));
+        assert_eq!(id("env X=1 codex resume"), Some("codex"));
+        assert_eq!(id("env FOO='a b' claude"), Some("claude"));
+        assert_eq!(id("CODEX_HOME=/tmp/other codex"), None);
+        assert_eq!(id("env CLAUDE_CONFIG_DIR=/tmp/other claude"), None);
+        assert_eq!(id("/usr/bin/env -i FOO='a b' claude"), None);
+        assert_eq!(id("env -u HOME codex"), None);
+        assert_eq!(id("env -S 'claude' codex"), None);
+        assert_eq!(id("env"), None);
+        assert_eq!(id("X=1"), None);
+        assert_eq!(id("\"unterminated codex"), None);
+        // `--name=value` is a flag of the program, not an env assignment.
+        assert_eq!(id("vim --cmd=codex"), None);
+    }
+
+    #[test]
+    fn infer_provider_preserves_native_windows_path_separators() {
+        assert_eq!(
+            infer_provider(r"C:\Tools\codex.exe --foo").map(|p| p.id),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn relative_adopted_dir_resolves_against_the_config_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config_dir = util::thegn_config_dir();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let absolute = _state.root().join("absolute-creds");
+        cfg.accounts.extend([
+            Account {
+                name: "rel".into(),
+                provider: "codex".into(),
+                dir: Some("creds".into()),
+            },
+            Account {
+                name: "abs".into(),
+                provider: "codex".into(),
+                dir: Some(absolute.to_string_lossy().into_owned()),
+            },
+        ]);
+        let entries = resolved_entries(&cfg, &db, "codex");
+        let dir_of = |n: &str| entries.iter().find(|(e, _, _)| e == n).unwrap().1.clone();
+        let rel = dir_of("rel");
+        assert!(
+            rel.is_absolute(),
+            "relative dir injected unresolved: {rel:?}"
+        );
+        assert_eq!(rel, config_dir.join("creds"));
+        assert_eq!(dir_of("abs"), absolute);
+        assert_eq!(
+            adopted_dir("~/creds", _state.root(), &config_dir),
+            Some(_state.root().join("creds"))
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn relative_config_base_refuses_adopted_relative_dir_at_launch() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("XDG_CONFIG_HOME", "relative")]);
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
+        cfg.accounts.push(Account {
+            name: "relative".into(),
+            provider: "codex".into(),
+            dir: Some("creds".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "relative").unwrap();
+        assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
+    }
+
+    #[test]
+    fn overlong_alphanumeric_names_get_a_bounded_hashed_component() {
+        let long = "a".repeat(300);
+        let component = home_component(&long);
+        assert!(
+            component.len() <= MAX_HOME_COMPONENT,
+            "component is {} bytes",
+            component.len()
+        );
+        assert_ne!(component, home_component(&"a".repeat(301)));
+        // Names that already fit keep their existing path.
+        let fits = "b".repeat(MAX_HOME_COMPONENT);
+        assert_eq!(home_component(&fits), fits);
+    }
+
+    #[test]
+    fn overlong_alphanumeric_name_creates_a_managed_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let long = "a".repeat(300);
+        let home = ensure_managed_home("codex", &long).unwrap();
+        assert!(home.is_dir());
+    }
+
+    #[test]
     fn provider_for_prefers_explicit_then_infers() {
         let mut cfg = Config::default();
         // Explicit provider field overrides the command basename.
@@ -932,6 +1178,32 @@ mod tests {
         assert_eq!(provider_for(&cfg, "codex").map(|p| p.id), Some("codex"));
         assert_eq!(provider_for(&cfg, "plain"), None);
         assert_eq!(provider_for(&cfg, "missing"), None);
+    }
+
+    #[test]
+    fn option_bearing_env_wrapper_does_not_select_an_account_at_launch() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents
+            .push(agent("wrapped", "env -S 'claude' codex", None));
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/codex-work".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "work").unwrap();
+        assert_eq!(provider_for(&cfg, "wrapped"), None);
+        assert_eq!(
+            launch_env_checked(&cfg, &db, "/wt", None, "wrapped").unwrap(),
+            None
+        );
+
+        cfg.agents[0].command = "env -i CODEX_HOME=/injected codex".into();
+        assert_eq!(provider_for(&cfg, "wrapped"), None);
+        assert_eq!(
+            launch_env_checked(&cfg, &db, "/wt", None, "wrapped").unwrap(),
+            None
+        );
     }
 
     #[test]

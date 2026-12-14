@@ -484,11 +484,12 @@ fn pending_reader(rows: &[ShareRow]) -> impl Fn(&str) -> Result<Vec<u16>> {
 }
 
 fn stop(cfg: &Config, port: u16, worktree: Option<String>, forget: bool) -> Result<()> {
-    let wt = resolve_worktree(worktree).to_string_lossy().into_owned();
+    let wt = resolve_worktree(worktree.clone()).to_string_lossy().into_owned();
     let db = Db::open().context("share: open the state DB")?;
-    stop_with_store(cfg, &db, &wt, port, forget)
+    stop_with_store_target(cfg, &db, &wt, port, forget, worktree.as_deref())
 }
 
+#[cfg(test)]
 fn stop_with_store(
     cfg: &Config,
     store: &dyn WorktreeAuxStore,
@@ -496,11 +497,32 @@ fn stop_with_store(
     port: u16,
     forget: bool,
 ) -> Result<()> {
+    stop_with_store_target(cfg, store, wt, port, forget, None)
+}
+
+fn stop_with_store_target(
+    cfg: &Config,
+    store: &dyn WorktreeAuxStore,
+    wt: &str,
+    port: u16,
+    forget: bool,
+    legacy_worktree: Option<&str>,
+) -> Result<()> {
     let rows = store.list_shares().context("share: read the state DB")?;
     let row = rows
-        .into_iter()
+        .iter()
         .find(|row| row.worktree == wt && row.local_port == port)
+        .or_else(|| {
+            legacy_worktree
+                .filter(|legacy| !std::path::Path::new(legacy).is_absolute())
+                .and_then(|legacy| {
+                    rows.iter()
+                        .find(|row| row.worktree == legacy && row.local_port == port)
+                })
+        })
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("share: no recorded share on port {port}"))?;
+    let wt = row.worktree.as_str();
     if forget {
         if !store.delete_share_generation(wt, port, row.generation)? {
             bail!("share: record changed before it could be forgotten");
@@ -1361,6 +1383,26 @@ mod tests {
             .expect("forget record");
         assert!(db.list_shares().expect("read rows").is_empty());
         assert_eq!(stop_plan(&row, true, None, None), StopPlan::Forget);
+    }
+
+    #[test]
+    fn stop_forget_finds_a_share_recorded_under_a_relative_argument() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        db.upsert_share(".", 3000, 41, "bore", Some("https://public.example"), "up")
+            .expect("insert pre-normalization share row");
+
+        stop_with_store_target(
+            &Config::default(),
+            &db,
+            "/worktree/root",
+            3000,
+            true,
+            Some("."),
+        )
+        .expect("legacy relative-keyed row remains forgettable");
+
+        assert!(db.list_shares().expect("read shares").is_empty());
     }
 
     #[test]

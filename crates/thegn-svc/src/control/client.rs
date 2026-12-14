@@ -979,7 +979,7 @@ impl ControlClient {
     /// payload is not valid base64.
     pub async fn snapshot(&self, session: &str) -> Result<(u64, u16, u16, Vec<u8>)> {
         let v = self
-            .request_long("GET", &format!("/v1/sessions/{session}/snapshot"), None)
+            .request_long("GET", &session_path(session, "/snapshot")?, None)
             .await?;
         let returned_session = required_field(&v, "session")?
             .as_str()
@@ -1026,7 +1026,7 @@ impl ControlClient {
         // (up to the input-hold cap), so it gets the long deadline, not the default.
         self.request_long(
             "POST",
-            &format!("/v1/sessions/{session}/input"),
+            &session_path(session, "/input")?,
             Some(json!({ "b64": b64, "enter": enter })),
         )
         .await
@@ -1043,7 +1043,7 @@ impl ControlClient {
     pub async fn resize(&self, session: &str, rows: u16, cols: u16) -> Result<()> {
         self.request(
             "POST",
-            &format!("/v1/sessions/{session}/resize"),
+            &session_path(session, "/resize")?,
             Some(json!({ "rows": rows, "cols": cols })),
         )
         .await
@@ -1070,7 +1070,7 @@ impl ControlClient {
         // client allows the caller's timeout plus a grace period.
         self.request_with(
             "POST",
-            &format!("/v1/sessions/{session}/wait"),
+            &session_path(session, "/wait")?,
             Some(json!({ "condition": condition, "timeout_ms": timeout_ms })),
             wait_deadline(timeout_ms),
         )
@@ -1089,7 +1089,7 @@ impl ControlClient {
         let v = self
             .request_long(
                 "POST",
-                &format!("/v1/sessions/{session}/split"),
+                &session_path(session, "/split")?,
                 Some(json!({ "dir": dir, "argv": argv })),
             )
             .await?;
@@ -1109,7 +1109,7 @@ impl ControlClient {
         let v = self
             .request(
                 "POST",
-                &format!("/v1/sessions/{session}/record"),
+                &session_path(session, "/record")?,
                 Some(json!({ "op": op })),
             )
             .await?;
@@ -1126,7 +1126,7 @@ impl ControlClient {
     pub async fn detach(&self, session: &str, client_id: &str) -> Result<()> {
         self.request(
             "POST",
-            &format!("/v1/sessions/{session}/detach"),
+            &session_path(session, "/detach")?,
             Some(json!({ "client_id": client_id })),
         )
         .await
@@ -1141,7 +1141,7 @@ impl ControlClient {
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn kill(&self, session: &str) -> Result<()> {
-        self.request_long("DELETE", &format!("/v1/sessions/{session}"), None)
+        self.request_long("DELETE", &session_path(session, "")?, None)
             .await
             .map(|_| ())
     }
@@ -1884,7 +1884,8 @@ impl ControlClient {
         include_history: bool,
     ) -> Result<AttachStream> {
         let path = format!(
-            "/v1/sessions/{session}/attach?client_id={client_id}&rows={rows}&cols={cols}&observer={observer}&history={include_history}"
+            "{}?client_id={client_id}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            session_path(session, "/attach")?,
         );
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
@@ -2042,6 +2043,20 @@ fn events_path(filter: &FeedFilter) -> String {
     } else {
         format!("/v1/events?{}", params.join("&"))
     }
+}
+
+/// `/v1/sessions/<id><suffix>` with `session` encoded as exactly one path
+/// segment, so an id holding `/`, `?`, `#` or `%` cannot select a different
+/// route than the verb names. Empty ids and the dot segments `.`/`..` are
+/// refused before sending: HTTP stacks normalise even percent-encoded dot
+/// segments, so they cannot be carried as data.
+fn session_path(session: &str, suffix: &str) -> Result<String> {
+    anyhow::ensure!(!session.is_empty(), "session id must not be empty");
+    anyhow::ensure!(
+        session != "." && session != "..",
+        "session id must not be a dot segment"
+    );
+    Ok(format!("/v1/sessions/{}{suffix}", percent_encode(session)))
 }
 
 fn percent_encode(value: &str) -> String {
@@ -3772,6 +3787,96 @@ mod tests {
         assert!(
             request_line.starts_with("DELETE /v1/sessions/s-skew "),
             "the refused session must be killed: {request_line}"
+        );
+    }
+
+    /// THE-3309: a session id is one path segment. `thegn session close
+    /// 'x/../../other'` must hit the kill route for that literal id, not a
+    /// different route the traversal would select.
+    #[tokio::test]
+    async fn session_ids_are_encoded_as_one_path_segment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
+                    if let Some(end) = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        break end + 4;
+                    }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let needed = header_end.saturating_add(content_length);
+                assert!(needed <= 64 * 1024, "request body exceeded bound");
+                while request.len() < needed {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request body");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request body exceeded bound");
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "segment-token".into(),
+        });
+
+        client.kill("x/../../other").await.unwrap();
+        client
+            .wait("a?b#c", json!({ "kind": "exit" }), Some(0))
+            .await
+            .unwrap();
+
+        // Dot segments are normalised even when encoded, so they never leave.
+        for refused in ["", ".", ".."] {
+            let error = client.kill(refused).await.unwrap_err().to_string();
+            assert!(error.contains("session id"), "{refused:?}: {error}");
+        }
+
+        let lines = server.await.unwrap();
+        assert!(
+            lines[0].starts_with("DELETE /v1/sessions/x%2F..%2F..%2Fother "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("POST /v1/sessions/a%3Fb%23c/wait "),
+            "{}",
+            lines[1]
         );
     }
 
