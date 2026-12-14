@@ -177,7 +177,12 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                                 state.scroll,
                                 &Line::styled(format!("{label}{value}"), base),
                             );
-                            if selected && f.choices.is_empty() && f.kind != FieldKind::Toggle {
+                            if selected
+                                && y >= state.scroll
+                                && y - state.scroll < inner.height
+                                && f.choices.is_empty()
+                                && f.kind != FieldKind::Toggle
+                            {
                                 draw_editor_selection(
                                     buf,
                                     inner.x.saturating_add(field_label_width(f)),
