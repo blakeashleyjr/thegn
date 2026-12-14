@@ -370,11 +370,14 @@ impl AlertState {
             // Rule 3: while an alert stands, "back to Ok" needs the retreat to
             // clear the threshold by `margin`, not merely to touch it.
             let effective = if l.fired > AlertLevel::Ok && now_level < l.fired {
-                let thr = rule.threshold(l.fired).unwrap_or(0.0);
-                let cleared = if m.is_under() {
-                    v > thr * (1.0 + margin)
-                } else {
-                    v < thr * (1.0 - margin)
+                // A live config reload can disable the fired level. With no
+                // threshold left to retreat past, the latch must release;
+                // defaulting to 0 would demand `v < 0` (over-metrics) and
+                // latch forever.
+                let cleared = match rule.threshold(l.fired) {
+                    None => true,
+                    Some(thr) if m.is_under() => v > thr * (1.0 + margin),
+                    Some(thr) => v < thr * (1.0 - margin),
                 };
                 if cleared { now_level } else { l.fired }
             } else {
@@ -652,6 +655,42 @@ mod tests {
         let ev = s.observe(&cpu(99.0), &c, 41 * SEC);
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].level, AlertLevel::Critical);
+    }
+
+    #[test]
+    fn disabling_the_fired_level_by_reload_releases_the_latch() {
+        // Regression: a reload that disables the fired level made the clear
+        // check `v < 0` for over-metrics, latching the alert forever.
+        let (mut s, mut c) = (AlertState::new(), cfg());
+        s.observe(&cpu(99.0), &c, 0);
+        s.observe(&cpu(99.0), &c, 10 * SEC);
+        assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Critical);
+        c.set(
+            AlertMetric::Cpu,
+            AlertRule {
+                warn: 80.0,
+                critical: 0.0,
+            },
+        );
+        s.observe(&cpu(10.0), &c, 11 * SEC);
+        s.observe(&cpu(10.0), &c, 21 * SEC);
+        assert_eq!(s.level(AlertMetric::Cpu), AlertLevel::Ok);
+        // Still above warn: steps down to the level that remains enabled.
+        let (mut s, mut c) = (AlertState::new(), cfg());
+        s.observe(&cpu(99.0), &c, 0);
+        s.observe(&cpu(99.0), &c, 10 * SEC);
+        c.set(
+            AlertMetric::Cpu,
+            AlertRule {
+                warn: 80.0,
+                critical: 0.0,
+            },
+        );
+        s.observe(&cpu(99.0), &c, 11 * SEC);
+        let ev = s.observe(&cpu(99.0), &c, 21 * SEC);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].level, AlertLevel::Warn);
+        assert_eq!(ev[0].threshold, 80.0);
     }
 
     #[test]
