@@ -7,6 +7,33 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.163] — 2026-12-14
+
+A hardening release. It lands the follow-up fixes from automated bug hunts across thegn-core and thegn-host: about
+130 findings in 40 areas, from calendar recurrence to the semantic index, devcontainer trust and CI refresh.
+
+### Fixed
+
+- The file-manager drawer no longer drops a command when two control sequences arrive in one read, or when a
+  sequence is split across reads.
+- CI refresh backs off again after a failed or incomplete job-detail fetch, while runs cut short only by the log
+  size limit still refresh.
+- Calendar recurrence rules handle week-number boundaries at the edges of the supported date range.
+- Crash diagnostics go through the log instead of printing to stderr.
+- Devcontainer feature and inventory handling refuses unsafe paths, and privilege checks cover more of the
+  configuration.
+- Usage history and the semantic index record files that have no entities, so they are not re-indexed on every
+  pass.
+- Account listings skip an unreadable row and keep the readable ones, instead of failing the whole list.
+- Atomic owner-only file writes, git ref handling, forge checkout, keymap parsing, host probes, MCP docs and
+  managed-tool installs each get small correctness fixes from the hunt findings.
+- Local OCI archive staging keeps literal operands intact.
+
+### Changed
+
+- The state database schema moves to v125, which keeps the names of verified failed CI jobs after the CI-log cache
+  evicts them.
+
 ## [0.1.0-alpha.162] — 2026-12-13
 
 A hardening release. Most of it comes from a sweep of automated bug hunts across the core crates: overflow-safe
