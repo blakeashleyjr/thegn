@@ -2105,10 +2105,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the worker rename collision fixture uses a temporary Git repository"
-    )]
     fn rename_collision_retries_with_a_suffixed_branch_on_the_real_worktree() {
         let repo = temp_repo("rename-collision");
         let cfg = test_cfg();
