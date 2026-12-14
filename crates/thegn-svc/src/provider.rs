@@ -1541,11 +1541,66 @@ impl RemoteProvider for SpritesProvider {
                     Ok(resp) => {
                         let status = resp.status();
                         if status.is_success() {
-                            let body = response_json(resp, "sprites", "POST /sprites").await?;
+                            let mut response = resp;
+                            if let Some(declared) = response.content_length()
+                                && declared > CONTROL_BODY_LIMIT as u64
+                            {
+                                return Err(anyhow!(
+                                    "sprites: POST /sprites response exceeded the {CONTROL_BODY_LIMIT}-byte body limit (declared {declared} bytes)"
+                                ));
+                            }
+                            let mut bytes = Vec::new();
+                            let mut interrupted = None;
+                            loop {
+                                match response.chunk().await {
+                                    Ok(Some(chunk)) => {
+                                        if chunk.len()
+                                            > CONTROL_BODY_LIMIT.saturating_sub(bytes.len())
+                                        {
+                                            return Err(anyhow!(
+                                                "sprites: POST /sprites response exceeded the {CONTROL_BODY_LIMIT}-byte body limit"
+                                            ));
+                                        }
+                                        bytes.extend_from_slice(&chunk);
+                                    }
+                                    Ok(None) => break,
+                                    Err(error) => {
+                                        interrupted = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(error) = interrupted {
+                                ambiguous = true;
+                                last = Some(format!(
+                                    "{:#}",
+                                    redacted_transport_error("sprites", "POST /sprites", &error)
+                                ));
+                                if attempt + 1 < CONTROL_ATTEMPTS {
+                                    tokio::time::sleep(CONTROL_BACKOFF).await;
+                                }
+                                continue;
+                            }
+                            let body = if bytes.is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                serde_json::from_slice(&bytes)
+                                    .context("sprites: decode POST /sprites response JSON")?
+                            };
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
-                                if !prior {
+                                let confirmed_absent = if ambiguous {
+                                    drop(_permit);
+                                    matches!(
+                                        self.list_inventory().await,
+                                        crate::vps::Inventory::Complete(rows)
+                                            if !rows.iter().any(|row| row == &self.name)
+                                    )
+                                } else {
+                                    true
+                                };
+                                if !prior && confirmed_absent {
                                     self.forget_record(&dir, &self.name).await;
                                 }
                                 let shown = echoed
@@ -1553,8 +1608,13 @@ impl RemoteProvider for SpritesProvider {
                                     .filter(|character| !character.is_control())
                                     .take(64)
                                     .collect::<String>();
+                                let reconciliation = if ambiguous && !confirmed_absent {
+                                    "; the earlier attempt remains unresolved; inspect provider inventory with `thegn fleet list`; its ledger row blocks another create"
+                                } else {
+                                    "; inspect provider inventory with `thegn fleet list`"
+                                };
                                 return Err(anyhow!(
-                                    "sprites: create answered with sprite name {shown:?}, not the requested {requested}; refusing it (if a sprite was made, thegn env reap --provider sprites --unrecorded lists it)",
+                                    "sprites: create answered with sprite name {shown:?}, not the requested {requested}; refusing it{reconciliation}",
                                     requested = self.name
                                 ));
                             }
@@ -1565,9 +1625,20 @@ impl RemoteProvider for SpritesProvider {
                         if status == reqwest::StatusCode::UNAUTHORIZED {
                             let error = lifecycle_status_error("sprites", "POST /sprites", status);
                             if ambiguous {
-                                return Err(error.context(
-                                    "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
-                                ));
+                                drop(_permit);
+                                let absent = matches!(
+                                    self.list_inventory().await,
+                                    crate::vps::Inventory::Complete(rows)
+                                        if !rows.iter().any(|row| row == &self.name)
+                                );
+                                if absent && !prior {
+                                    self.forget_record(&dir, &self.name).await;
+                                }
+                                return Err(error.context(if absent {
+                                    "sprites: earlier create attempt is absent from complete inventory"
+                                } else {
+                                    "sprites: an earlier create attempt may have succeeded; its ledger intent is retained; inspect provider inventory with `thegn fleet list`"
+                                }));
                             }
                             if !prior {
                                 self.forget_record(&dir, &self.name).await;
@@ -1588,15 +1659,15 @@ impl RemoteProvider for SpritesProvider {
                                     crate::vps::Inventory::Complete(rows)
                                         if rows.iter().any(|row| row == &self.name) =>
                                     {
-                                        " (the same name is listed after an earlier create attempt; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                        " (the same name is listed after an earlier create attempt; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
                                     }
                                     crate::vps::Inventory::Complete(_) => {
-                                        " (the earlier create and same-name conflict disagree with complete inventory; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                        " (the earlier create and same-name conflict disagree with complete inventory; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
                                     }
                                     crate::vps::Inventory::Partial { .. }
                                     | crate::vps::Inventory::Unknown(_)
                                     | crate::vps::Inventory::UnknownError(_) => {
-                                        " (an earlier create may have succeeded; run `thegn env reap --provider sprites --unrecorded` to reconcile before retrying)"
+                                        " (an earlier create may have succeeded; inspect provider inventory with `thegn fleet list`; its unresolved ledger row blocks another create)"
                                     }
                                 }
                             } else {
@@ -1620,14 +1691,20 @@ impl RemoteProvider for SpritesProvider {
                         }
                     }
                     Err(e) => {
-                        ambiguous = true;
+                        if e.is_builder() {
+                            // Request construction failed before any bytes could
+                            // be sent; this is a definite local refusal.
+                            refused = true;
+                        } else {
+                            ambiguous = true;
+                        }
                         last = Some(format!(
                             "{:#}",
                             redacted_transport_error("sprites", "POST /sprites", &e)
                         ));
                         // `send` has not produced an HTTP status: resets during
                         // an exchange are ambiguous but retryable within budget.
-                        if e.status().is_some() && !transient_err(&e) {
+                        if e.is_builder() || (e.status().is_some() && !transient_err(&e)) {
                             break;
                         }
                     }
@@ -1655,7 +1732,8 @@ impl RemoteProvider for SpritesProvider {
                 // Otherwise (transport failure, exhausted 5xx) the intent stays
                 // for the reaper: the sprite may exist.
                 return Err(anyhow!(
-                    "sprites create failed ({})",
+                    "sprites create failed for {} ({})",
+                    self.name,
                     last.unwrap_or_else(|| "no response".into())
                 ));
             };

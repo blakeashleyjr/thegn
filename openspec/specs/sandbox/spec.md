@@ -759,10 +759,18 @@ Previously recorded `ready` ownership SHALL survive a failed create attempt.
 
 #### Scenario: An ambiguous create remains unresolved
 
-- **WHEN** a create exchange resets before a refusal or same-name conflict and
-  inventory lists the sprite or is partial or unavailable
+- **WHEN** a create resets, a success body is interrupted, a retry returns a
+  mismatched name or 401, and inventory lists the sprite or is inconclusive
 - **THEN** the creating intent remains for reconciliation and does not authorize
-  reuse, deletion, or marker writes
+  reuse, deletion, or marker writes, even when a valid marker exists
+
+#### Scenario: A reset and same-name conflict retain conflicting evidence
+
+- **WHEN** a create exchange resets, a retry reports that the name already
+  exists, and complete inventory omits that name
+- **THEN** the creating intent remains because the conflict and inventory
+  disagree
+- **AND** inspect provider inventory with `thegn fleet list`; the retained row blocks create
 
 #### Scenario: A refused fresh attempt preserves ready ownership
 

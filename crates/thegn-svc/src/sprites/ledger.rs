@@ -156,10 +156,7 @@ pub fn reserve_create_at(
             if existing.provider != LEDGER_PROVIDER {
                 bail!("recorded by another provider");
             }
-            if in_scope(existing, scope) {
-                bail!("an existing Sprites record must not be replaced by a create intent");
-            }
-            Ok(())
+            bail!("an existing Sprites record must not be replaced by a create intent")
         },
     );
     if let Some(state) = existing_record {
@@ -190,7 +187,8 @@ pub fn adopt(scope: &OwnerScope, name: &str, cap: usize) -> Result<AdoptOutcome>
 /// [`adopt`] against an explicit ledger directory.
 ///
 /// - a record for another provider, controller or account → refused;
-/// - a sprites record under `scope` → [`AdoptOutcome::AlreadyOurs`] (no write);
+/// - a `ready` sprites record under `scope` → [`AdoptOutcome::AlreadyOurs`] (no write);
+/// - an unresolved sprites record under `scope` → refused;
 /// - no record → a `ready` record with `created_at = now` (the lifetime counts
 ///   from adoption), reserved under the sprites cap.
 ///
@@ -201,6 +199,7 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     /// What the locked check found in an existing record.
     enum Found {
         Ours,
+        Unresolved(String),
         OtherProvider(String),
         OtherScope,
     }
@@ -221,8 +220,10 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
         |existing| {
             found = Some(if existing.provider != LEDGER_PROVIDER {
                 Found::OtherProvider(existing.provider.clone())
-            } else if in_scope(existing, scope) {
+            } else if in_scope(existing, scope) && existing.state == "ready" {
                 Found::Ours
+            } else if in_scope(existing, scope) {
+                Found::Unresolved(existing.state.clone())
             } else {
                 Found::OtherScope
             });
@@ -231,6 +232,9 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     );
     match found {
         Some(Found::Ours) => Ok(AdoptOutcome::AlreadyOurs),
+        Some(Found::Unresolved(state)) => bail!(
+            "sprites: the ledger record for {name} is unresolved ({state}); refusing to adopt it"
+        ),
         Some(Found::OtherProvider(provider)) => bail!(
             "sprites: the name {name} is recorded by another provider ({provider}); refusing to adopt it"
         ),
@@ -254,10 +258,11 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
 }
 
 /// Whether [`adopt`] could adopt `name`, decided before any confirmation:
-/// `Ok(true)` = already recorded under `scope` (adopt is a no-op),
+/// `Ok(true)` = already ready under `scope` (adopt is a no-op),
 /// `Ok(false)` = no record (adopt would write one), `Err` = adopt would refuse
-/// (a record held by another provider, controller or account, or an
-/// unreadable record). Read-only; [`adopt`] re-checks under the lock.
+/// (an unresolved record, a record held by another provider, controller or
+/// account, or an unreadable record). Read-only; [`adopt`] re-checks under the
+/// lock.
 pub fn check_adoptable(scope: &OwnerScope, name: &str) -> Result<bool> {
     check_adoptable_at(&registry::dir(), scope, name)
 }
@@ -272,7 +277,11 @@ pub fn check_adoptable_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<
         .with_context(|| format!("sprites: cannot read the ledger record for {name}"))?;
     match existing {
         None => Ok(false),
-        Some(existing) if in_scope(&existing, scope) => Ok(true),
+        Some(existing) if in_scope(&existing, scope) && existing.state == "ready" => Ok(true),
+        Some(existing) if in_scope(&existing, scope) => bail!(
+            "sprites: the ledger record for {name} is unresolved ({}); refusing to adopt it",
+            existing.state
+        ),
         Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
             "sprites: the name {name} is recorded by another provider ({}); refusing to adopt it",
             existing.provider
@@ -626,10 +635,41 @@ mod tests {
         reserve_at(dir.path(), &scope(), "sx-a", 0)
             .unwrap()
             .preserve();
+        commit_at(dir.path(), &scope(), "sx-a").unwrap();
         assert_eq!(
             prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap(),
             Proof::Ledger
         );
+    }
+
+    #[test]
+    fn unresolved_intent_cannot_be_adopted_or_claimed_as_already_ours() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-a", 0)
+            .unwrap()
+            .preserve();
+        assert!(adopt_at(dir.path(), &scope(), "sx-a", 0).is_err());
+        assert!(check_adoptable_at(dir.path(), &scope(), "sx-a").is_err());
+        assert_eq!(
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .unwrap()
+                .state,
+            "creating"
+        );
+    }
+
+    #[test]
+    fn create_reservation_cannot_replace_incomplete_legacy_scope() {
+        for state in ["creating", "ready"] {
+            let (_state, dir) = ledger();
+            let mut legacy = record(&scope(), "sx-a", state, 1);
+            legacy.owner.clear();
+            registry::write_at(dir.path(), &legacy).unwrap();
+            let before = registry::read_checked_at(dir.path(), "sx-a").unwrap();
+            assert!(reserve_create_at(dir.path(), &scope(), "sx-a", 0).is_err());
+            assert_eq!(registry::read_checked_at(dir.path(), "sx-a").unwrap(), before);
+        }
     }
 
     #[test]
