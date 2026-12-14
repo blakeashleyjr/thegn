@@ -10,6 +10,24 @@ event loop so it never costs idle CPU.
 
 ## Requirements
 
+### Requirement: Telemetry distinguishes missing CPU readings
+
+The Telemetry panel SHALL render an absent mark for CPU when `cpu_pct` has no
+sample, including Half and Full views, and SHALL keep loop and focused remote
+sandbox health rows visible while local system statistics are being sampled.
+Disk mount labels SHALL be sanitized before their display width is measured.
+
+#### Scenario: CPU has not been sampled
+
+- **WHEN** memory or network data is present but `cpu_pct` is absent
+- **THEN** Half and Full Telemetry views show `—` for CPU rather than `0%`
+
+#### Scenario: Local stats are still sampling
+
+- **WHEN** CPU, memory and network samples are all absent
+- **THEN** the sampling message, loop telemetry and any focused remote health
+  block are all present
+
 ### Requirement: Half-width commit history stays readable
 
 The Git commits view at Half width SHALL use the full panel width for a
