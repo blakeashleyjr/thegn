@@ -672,7 +672,7 @@ pub(crate) fn seed_from_bundle_with(
             worktree,
             branch,
             to = %tip,
-            bytes = size,
+            bytes = bytes.len(),
             outcome = "seeded",
             "sandbox repository seeded from a git bundle"
         );
