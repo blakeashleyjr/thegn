@@ -1649,47 +1649,53 @@ mod tests {
     }
 
     #[test]
-    fn section_row_count_matches_rendered_window_with_short_header() {
+    fn full_environment_cursor_can_advance_beyond_the_rendered_window() {
         let model = model_with(PanelData {
-            diagnostics: (0..40)
-                .map(|i| crate::panel::DiagnosticItem {
-                    file: format!("src/{i}.rs"),
-                    line: i,
-                    col: None,
-                    severity: crate::panel::Severity::Error,
-                    message: format!("diagnostic-{i}"),
-                    source: "test".into(),
-                    code: None,
+            environments: (0..12)
+                .map(|i| crate::env_ui::EnvSnapshot {
+                    name: format!("environment-{i}"),
+                    kind: "ssh".into(),
+                    placement: "ssh".into(),
+                    region: String::new(),
+                    size: String::new(),
+                    bound: false,
+                    token: None,
+                    unpulled: false,
+                    detail: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
         });
         let ui = PanelUi {
-            width: crate::layout::PanelWidth::Normal,
-            tab: crate::panel::PanelTab::Work,
-            open: Section::Problems,
-            problems_cursor: 35,
-            cursor: 35,
+            width: crate::layout::PanelWidth::Full,
+            tab: crate::panel::PanelTab::System,
+            open: Section::Environments,
+            cursor: 2,
             row_mode: true,
-            order: vec![Section::Problems],
+            order: vec![Section::Environments, Section::Hosts],
             ..Default::default()
         };
-        let header_len = header_rows(&model, false, 44).len();
-        assert_ne!(header_len, 4, "fixture should exercise a non-four-row header");
+        assert_eq!(header_rows(&model, false, 150).len(), 2);
+        let navigation_rows = section_rows(Section::Environments, &model, &ui, 150, 15);
+        assert_eq!(
+            navigation_rows,
+            model.panel.environments.len(),
+            "navigation count must allow advancing to environment rows below the viewport"
+        );
+        let next_cursor = ui.cursor + 1;
+        assert!(next_cursor < navigation_rows, "j can advance to the next environment");
+        let selected_ui = PanelUi {
+            cursor: next_cursor,
+            ..ui
+        };
 
-        let frame = build_panel(&model, &ui, 44, 15, true);
-        let rendered_hits = frame
+        let frame = build_panel(&model, &selected_ui, 150, 15, true);
+        let selected = frame
             .rows
             .iter()
-            .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Problems, _))))
-            .count();
-
-        assert!(rendered_hits > 0, "the windowed list must render actionable rows");
-        assert_eq!(
-            section_rows(Section::Problems, &model, &ui, 44, 15),
-            rendered_hits,
-            "cursor row count must match the list window shown by the panel"
-        );
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Environments, 3)))
+            .expect("the newly selected environment row is rendered");
+        assert_eq!(selected.bg, Some(Tok::SelAccent));
     }
 
     #[test]

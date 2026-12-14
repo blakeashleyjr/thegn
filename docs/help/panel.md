@@ -91,7 +91,8 @@ when the Help tab is active, so they do not take space from section content.
   own gitui cheatsheet on `?`
 - Long lists show `↑N above` and `+N more` at every width. At Full width,
   the list sits beside a detail column pinned to the cursor row. `j`/`k`
-  navigate the actionable rows visible in the current list window.
+  advance through the full list, and the rendered window follows the selected
+  item as it moves beyond the rows currently shown.
 
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
