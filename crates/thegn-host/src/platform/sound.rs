@@ -61,8 +61,13 @@ const POWERSHELL_PATH_VAR: &str = "THEGN_SOUND_PATH";
 
 /// The PowerShell player's whole `-Command` script. It reads the path from
 /// `POWERSHELL_PATH_VAR` so no caller-controlled text is ever parsed.
-const POWERSHELL_SCRIPT: &str =
-    "$p = New-Object Media.SoundPlayer $env:THEGN_SOUND_PATH; $p.PlaySync()";
+const POWERSHELL_SCRIPT: &str = concat!(
+    "$path = $env:THEGN_SOUND_PATH; ",
+    "if ([string]::IsNullOrEmpty($path) -or ",
+    "-not (Test-Path -LiteralPath $path -PathType Leaf)) ",
+    "{ throw 'Sound file not found' }; ",
+    "$p = New-Object Media.SoundPlayer $path; $p.PlaySync()",
+);
 
 struct Player {
     id: &'static str,
@@ -340,6 +345,17 @@ mod tests {
         powershell_player()
             .play(&path, 1.0, &cancel)
             .expect("powershell plays the wav");
+    }
+
+    /// A missing file must fail before SoundPlayer can fall back to the system
+    /// beep and report a successful process exit.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_provider_fails_when_the_requested_wav_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing.wav");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(powershell_player().play(&path, 1.0, &cancel).is_err());
     }
 
     /// A 10 ms mono 8 kHz 8-bit PCM WAV of silence.

@@ -51,7 +51,7 @@ pub(crate) fn run_with_env(
 
 /// `run_bounded_env` without extra environment, for tests that pick their own
 /// deadline.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn run_bounded(
     program: &str,
     args: &[String],
