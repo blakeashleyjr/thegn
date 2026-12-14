@@ -85,6 +85,9 @@ pub enum Reserved {
     /// Agent-dispatch roster row ids (`agent_dispatches.id`). The roster is
     /// local SQLite, so a real source is implementable; nothing serves it yet.
     DispatchRow,
+    /// Cloud-worker roster ids (`workers.id`, `wk-…`). Local SQLite like the
+    /// dispatch roster, and reserved for the same reason.
+    WorkerRow,
     /// Sidebar folder names (`folders.name`, per workspace). Local SQLite, so a
     /// real source is implementable; nothing serves it yet. Not `Freeform` —
     /// these are enumerable rows, and saying otherwise would be a lie on the
@@ -103,6 +106,7 @@ impl Reserved {
         Reserved::Pr,
         Reserved::Issue,
         Reserved::DispatchRow,
+        Reserved::WorkerRow,
         Reserved::Folder,
         Reserved::Freeform,
     ];
@@ -114,6 +118,7 @@ impl Reserved {
             Reserved::Pr => "pr",
             Reserved::Issue => "issue",
             Reserved::DispatchRow => "dispatch-row",
+            Reserved::WorkerRow => "worker-row",
             Reserved::Folder => "folder",
             Reserved::Freeform => "freeform",
         }
@@ -131,6 +136,11 @@ impl Reserved {
             Reserved::DispatchRow => {
                 "the roster is local SQLite — a real source once the \
                  completion engine can read it without a full config load"
+            }
+            Reserved::WorkerRow => {
+                "the worker roster is local SQLite — a real source once the \
+                 completion engine can read it without a full config load, \
+                 exactly as for the dispatch roster"
             }
             Reserved::Folder => {
                 "folder names are local SQLite, scoped per workspace — a real \
@@ -172,6 +182,7 @@ impl SourceKind {
         SourceKind::Reserved(Reserved::Pr),
         SourceKind::Reserved(Reserved::Issue),
         SourceKind::Reserved(Reserved::DispatchRow),
+        SourceKind::Reserved(Reserved::WorkerRow),
         SourceKind::Reserved(Reserved::Folder),
         SourceKind::Reserved(Reserved::Freeform),
     ];
@@ -1148,6 +1159,77 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("release prepare", "lock_from", SourceKind::Structural),
+    // --- cloud workers (THE-2878) ------------------------------------------
+    slot("worker spawn", "env", SourceKind::Env),
+    slot("worker spawn", "worktree", SourceKind::Worktree),
+    slot("worker spawn", "prompt", SourceKind::Structural),
+    slot("worker spawn", "prompt_file", SourceKind::Structural),
+    slot("worker spawn", "billing", SourceKind::Structural),
+    slot("worker spawn", "model", SourceKind::Structural),
+    slot("worker spawn", "effort", SourceKind::Structural),
+    slot(
+        "worker spawn",
+        "budget_usd",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker spawn",
+        "issue",
+        SourceKind::Reserved(Reserved::Issue),
+    ),
+    slot(
+        "worker spawn",
+        "timeout",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("worker list", "env", SourceKind::Env),
+    slot(
+        "worker transcript",
+        "after",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker transcript",
+        "limit",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("worker send", "message", SourceKind::Structural),
+    slot("worker approve", "request", SourceKind::Structural),
+    slot(
+        "worker status",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker transcript",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker send",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker interrupt",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker collect",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker cancel",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker approve",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
 ];
 
 /// The row for `(command_path, arg_id)`, if any.

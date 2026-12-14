@@ -35,6 +35,7 @@ pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
 pub(crate) mod tombstone;
+pub(crate) mod workers;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1871,6 +1872,7 @@ async fn run(
         config: std::sync::Arc::new(cfg.clone()),
         profile_root: thegn_core::profile::active().root,
         endpoint: ep.display(),
+        workers: Default::default(),
     });
 
     // Restore cloud worker drivers from the durable ledger before the daemon
@@ -1916,6 +1918,8 @@ async fn run(
         {
             tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery pass failed");
         }
+        // THE-2878: the `workers.*` verbs act through this runtime.
+        svc.workers.insert(environment.clone(), runtime);
     }
 
     // The socket is bound: from here on every exit, including a startup error

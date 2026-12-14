@@ -96,6 +96,7 @@ pub mod target;
 pub mod theme;
 pub mod usage;
 pub mod voice;
+pub mod worker;
 pub mod wt;
 pub mod wt_batch;
 pub mod wt_prune;

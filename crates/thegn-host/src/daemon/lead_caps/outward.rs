@@ -200,6 +200,7 @@ mod tests {
             config: Arc::new(config),
             profile_root: profile.path().to_path_buf(),
             endpoint: "/tmp/test.sock".into(),
+            workers: Default::default(),
         };
         (svc, profile)
     }

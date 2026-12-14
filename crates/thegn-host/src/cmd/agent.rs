@@ -201,6 +201,59 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             keep_running,
             timeout,
             json,
+        } if env.as_deref().is_some_and(|e| is_agent_only_env(cfg, e)) => {
+            // THE-2878: an agent-only env runs a cloud worker; `agent run`
+            // is a thin alias for `thegn worker spawn` there.
+            let env = env.unwrap_or_default();
+            if let Some(refusal) = thegn_core::worker_api::agent_run_alias_refusal(
+                &env,
+                &agent,
+                backend.as_deref(),
+                keep_running,
+            ) {
+                anyhow::bail!("agent run: {refusal}");
+            }
+            if pull {
+                anyhow::bail!(
+                    "agent run: --pull does not apply to agent-only env {env}; collect the \
+                     worker's result with `thegn worker collect`"
+                );
+            }
+            let prompt = crate::cmd::session_brief::resolve_brief(
+                prompt.as_deref().unwrap_or(""),
+                brief_file.as_deref(),
+                &var,
+            )?;
+            let worktree = crate::cmd::resolve_worktree(Some(worktree))
+                .to_string_lossy()
+                .into_owned();
+            super::worker::spawn(
+                thegn_core::worker_api::WorkerSpawnRequest {
+                    env,
+                    worktree,
+                    prompt,
+                    issue_id: crate::cmd::session_track::qualify_track_account(track, account),
+                    ..Default::default()
+                },
+                wait.then(|| std::time::Duration::from_secs(timeout)),
+                json,
+            )
+        }
+        Action::Run {
+            agent,
+            backend,
+            worktree,
+            env,
+            brief_file,
+            prompt,
+            var,
+            track,
+            account,
+            wait,
+            pull,
+            keep_running,
+            timeout,
+            json,
         } => super::agent_spawn::run(
             cfg,
             super::agent_spawn::RunArgs {
@@ -223,6 +276,13 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             super::agent_spawn::result(cfg, super::agent_spawn::ResultArgs { row, session, json })
         }
     }
+}
+
+/// Whether `[env.<name>]` is an agent-only (cloud worker) environment.
+fn is_agent_only_env(cfg: &Config, env: &str) -> bool {
+    cfg.env
+        .get(env.trim())
+        .is_some_and(|e| e.placement == thegn_core::config::PlacementMode::AgentOnly)
 }
 
 #[derive(serde::Serialize)]

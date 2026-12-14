@@ -61,10 +61,18 @@ pub struct FakeWorkerProvider {
     inner: Arc<Mutex<Inner>>,
 }
 
+impl Default for FakeWorkerProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FakeWorkerProvider {
     /// All caps, `Included` billing, and a `Running -> output -> Completed`
-    /// timeline that advances one step per `status` call.
-    pub(crate) fn new() -> Self {
+    /// timeline that advances one step per `status` call. Public so the
+    /// daemon's worker-verb tests can script a bundle (THE-2878); production
+    /// reaches it only through the dev-channel `provider_for`.
+    pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 caps: all_caps(),

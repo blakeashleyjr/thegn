@@ -12,6 +12,10 @@
 //! THE-103 is that decision for the former browser-driving stub.
 
 use thegn_core::control_wire::FeedFilter;
+use thegn_core::worker_api::{
+    WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
+    WorkerSpawnRequest, WorkerTranscriptRequest,
+};
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
@@ -108,6 +112,16 @@ fn wire_schema() -> serde_json::Value {
         SessionSearchQuery,
         PluginsStatusReply,
         PluginStatusRow,
+    );
+    // Cloud-worker request bodies (THE-2878). The handlers take a JSON object
+    // and the daemon parses it into these, so they are the shape to send.
+    add!(
+        WorkerSpawnRequest,
+        WorkerIdRequest,
+        WorkerListRequest,
+        WorkerTranscriptRequest,
+        WorkerSendRequest,
+        WorkerApproveRequest,
     );
     let routes: Vec<serde_json::Value> = routes::API_CALLS
         .iter()

@@ -353,6 +353,51 @@
       "path": "/v1/automations/halt"
     },
     {
+      "cap": "workers.spawn",
+      "method": "POST",
+      "path": "/v1/workers/spawn"
+    },
+    {
+      "cap": "workers.list",
+      "method": "POST",
+      "path": "/v1/workers/list"
+    },
+    {
+      "cap": "workers.status",
+      "method": "POST",
+      "path": "/v1/workers/status"
+    },
+    {
+      "cap": "workers.transcript",
+      "method": "POST",
+      "path": "/v1/workers/transcript"
+    },
+    {
+      "cap": "workers.send",
+      "method": "POST",
+      "path": "/v1/workers/send"
+    },
+    {
+      "cap": "workers.interrupt",
+      "method": "POST",
+      "path": "/v1/workers/interrupt"
+    },
+    {
+      "cap": "workers.collect",
+      "method": "POST",
+      "path": "/v1/workers/collect"
+    },
+    {
+      "cap": "workers.cancel",
+      "method": "POST",
+      "path": "/v1/workers/cancel"
+    },
+    {
+      "cap": "workers.approve",
+      "method": "POST",
+      "path": "/v1/workers/approve"
+    },
+    {
       "cap": "mcp_proxy.profile_env",
       "method": "POST",
       "path": "/v1/mcp_proxy/profile_env"
@@ -614,6 +659,24 @@
     },
     "PluginStatusRow": {
       "$ref": "#/definitions/PluginStatusRow"
+    },
+    "WorkerSpawnRequest": {
+      "$ref": "#/definitions/WorkerSpawnRequest"
+    },
+    "WorkerIdRequest": {
+      "$ref": "#/definitions/WorkerIdRequest"
+    },
+    "WorkerListRequest": {
+      "$ref": "#/definitions/WorkerListRequest"
+    },
+    "WorkerTranscriptRequest": {
+      "$ref": "#/definitions/WorkerTranscriptRequest"
+    },
+    "WorkerSendRequest": {
+      "$ref": "#/definitions/WorkerSendRequest"
+    },
+    "WorkerApproveRequest": {
+      "$ref": "#/definitions/WorkerApproveRequest"
     }
   },
   "definitions": {
@@ -3245,6 +3308,160 @@
         "malformed",
         "closed_wakeups"
       ]
+    },
+    "WorkerSpawnRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "type": "string",
+          "description": "The `[env.<name>]` with `placement = \"agent-only\"`."
+        },
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of the registered worktree the worker's result lands in."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "The first-turn task."
+        },
+        "billing": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`included` or `metered`; omitted means the provider's own class."
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "budget_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "issue_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Roster issue identity (`linear:THE-123`); empty means ad hoc."
+        }
+      },
+      "required": [
+        "env",
+        "worktree",
+        "prompt"
+      ],
+      "description": "`workers.spawn` request."
+    },
+    "WorkerIdRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "A request naming one worker (`status`, `interrupt`, `collect`, `cancel`)."
+    },
+    "WorkerListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Only workers in this environment."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Only non-terminal workers.",
+          "default": false
+        }
+      },
+      "description": "`workers.list` request."
+    },
+    "WorkerTranscriptRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "after_seq": {
+          "type": "integer",
+          "format": "int64",
+          "default": 0
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "`workers.transcript` request: events after `after_seq`, oldest first."
+    },
+    "WorkerSendRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "message"
+      ],
+      "description": "`workers.send` request."
+    },
+    "WorkerApproveRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "allow": {
+          "type": "boolean",
+          "description": "`true` grants, `false` denies."
+        }
+      },
+      "required": [
+        "id",
+        "request_id",
+        "allow"
+      ],
+      "description": "`workers.approve` request (operator only)."
     }
   }
 }

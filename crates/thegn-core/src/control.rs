@@ -569,6 +569,26 @@ pub enum Verb {
     /// The daemon's headless producers: arming, leases and per-account inbox
     /// state (read; b163, THE-2214).
     ProducersStatus,
+    // --- agent-only cloud workers (THE-2878) ---
+    /// Spawn an agent-only cloud worker (write).
+    WorkersSpawn,
+    /// List the cloud-worker ledger (read).
+    WorkersList,
+    /// Read one cloud worker's status (read).
+    WorkersStatus,
+    /// Read one cloud worker's recorded event log (read; untrusted output).
+    WorkersTranscript,
+    /// Send a follow-up message to a running cloud worker (write).
+    WorkersSend,
+    /// Interrupt a running cloud worker's current turn (write).
+    WorkersInterrupt,
+    /// Collect a finished worker's result into its worktree (git).
+    WorkersCollect,
+    /// Cancel a cloud worker (write).
+    WorkersCancel,
+    /// Answer a cloud worker's pending approval request — admin only, like
+    /// `approvals.resolve`: approvals are a human act, never an agent's.
+    WorkersApprove,
 }
 
 impl Verb {
@@ -693,6 +713,15 @@ impl Verb {
         Verb::AutomationsHalt,
         Verb::McpProxyProfileEnv,
         Verb::ProducersStatus,
+        Verb::WorkersSpawn,
+        Verb::WorkersList,
+        Verb::WorkersStatus,
+        Verb::WorkersTranscript,
+        Verb::WorkersSend,
+        Verb::WorkersInterrupt,
+        Verb::WorkersCollect,
+        Verb::WorkersCancel,
+        Verb::WorkersApprove,
     ];
 
     /// Whether this verb produces a *stream* (pane output on attach, the event
@@ -765,6 +794,10 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::McpProxyProfileEnv
         // b163: producer arming, leases and scrubbed inbox account state.
         | Verb::ProducersStatus
+        // THE-2878: the worker ledger, one row, and its recorded events.
+        | Verb::WorkersList
+        | Verb::WorkersStatus
+        | Verb::WorkersTranscript
         | Verb::Me => Scope::Read,
         // Attaching streams pane output (read) but registers a client that
         // holds the session and can resize it — that is a write-side effect.
@@ -808,12 +841,19 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2197: stopping automations is the safe direction of the kill switch.
         | Verb::AutomationsPause
         // b155 (6a): a phone answer needs the inbox HMAC secret AND the nonce.
-        | Verb::ApprovalsRedeem => Scope::Write,
+        | Verb::ApprovalsRedeem
+        // THE-2878: driving an agent-only cloud worker.
+        | Verb::WorkersSpawn
+        | Verb::WorkersSend
+        | Verb::WorkersInterrupt
+        | Verb::WorkersCancel => Scope::Write,
         Verb::GitStage
         | Verb::GitCommit
         | Verb::MergeClear
         | Verb::WorktreeCreate
-        | Verb::FolderAssign => Scope::Git,
+        | Verb::FolderAssign
+        // THE-2878: collecting lands a worker's commits in a worktree.
+        | Verb::WorkersCollect => Scope::Git,
         Verb::ZoneAssign => Scope::Git,
         // Draining the queue folds already-enqueued branches: the same narrow
         // grant as enqueueing one.
@@ -849,7 +889,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2197: restarting automations is the operator's call alone.
         | Verb::AutomationsResume
         // b155 (6f): killing sessions is the operator's kill switch.
-        | Verb::AutomationsHalt => Scope::Admin,
+        | Verb::AutomationsHalt
+        // THE-2878: a worker's approval is a human act, like approvals.resolve.
+        | Verb::WorkersApprove => Scope::Admin,
     }
 }
 
@@ -1269,6 +1311,9 @@ mod tests {
             McpProxyProfileEnv,
             ProducersStatus,
             LayoutRead,
+            WorkersList,
+            WorkersStatus,
+            WorkersTranscript,
         ];
         let write = [
             OpenSession,
@@ -1311,6 +1356,10 @@ mod tests {
             AutomationsPause,
             ApprovalsRedeem,
             LayoutWrite,
+            WorkersSpawn,
+            WorkersSend,
+            WorkersInterrupt,
+            WorkersCancel,
         ];
         let git = [
             GitStage,
@@ -1319,6 +1368,7 @@ mod tests {
             WorktreeCreate,
             FolderAssign,
             ZoneAssign,
+            WorkersCollect,
         ];
         let merge_add = [MergeAdd, MergeDrain];
         let exec = [LaunchPreset, ToolsRun];
@@ -1347,6 +1397,7 @@ mod tests {
             // Restarting automations is the operator's call (THE-2197).
             AutomationsResume,
             AutomationsHalt,
+            WorkersApprove,
         ];
         for v in read {
             assert_eq!(required_scope(v), Scope::Read, "{v:?}");

@@ -3349,6 +3349,108 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
     );
 }
 
+/// THE-2878: every worker verb is a POST route, an API_CALLS row and one
+/// catalog row at its scope; under-scoped calls never reach the API, the Lead
+/// reaches only the daemon-gated verbs, and approving is operator-only.
+#[tokio::test]
+async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
+    use thegn_core::control::{Scope, required_scope};
+    let workers = [
+        ("workers.spawn", "/v1/workers/spawn", Scope::Write),
+        ("workers.list", "/v1/workers/list", Scope::Read),
+        ("workers.status", "/v1/workers/status", Scope::Read),
+        ("workers.transcript", "/v1/workers/transcript", Scope::Read),
+        ("workers.send", "/v1/workers/send", Scope::Write),
+        ("workers.interrupt", "/v1/workers/interrupt", Scope::Write),
+        ("workers.collect", "/v1/workers/collect", Scope::Git),
+        ("workers.cancel", "/v1/workers/cancel", Scope::Write),
+        ("workers.approve", "/v1/workers/approve", Scope::Admin),
+    ];
+    for (capability, path, scope) in workers {
+        assert!(
+            super::routes::ROUTES
+                .iter()
+                .any(|route| route.path == path && route.caps == [capability]),
+            "missing route for {capability}"
+        );
+        assert!(
+            super::routes::API_CALLS.contains(&(capability, "POST", path)),
+            "missing POST API_CALLS row for {capability}"
+        );
+        let entry = thegn_core::capability::lookup(capability).unwrap();
+        assert_eq!(required_scope(entry.verb), scope, "{capability}");
+    }
+
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let git = token(&r, "git");
+    let admin = token(&r, "admin");
+    let lead = token_with_label(&r, "read,write,git,admin", LEAD_LABEL.to_string());
+    // The fake leaves `workers_call` at `Unimplemented`: authorized = 501.
+    let authorized = StatusCode::NOT_IMPLEMENTED;
+    let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    for (path, under, enough) in [
+        ("/v1/workers/list", None, &read),
+        ("/v1/workers/status", None, &read),
+        ("/v1/workers/transcript", None, &read),
+        ("/v1/workers/spawn", Some(&read), &write),
+        ("/v1/workers/send", Some(&read), &write),
+        ("/v1/workers/interrupt", Some(&read), &write),
+        ("/v1/workers/cancel", Some(&read), &write),
+        ("/v1/workers/collect", Some(&write), &git),
+        ("/v1/workers/approve", Some(&write), &admin),
+    ] {
+        if let Some(under) = under {
+            assert_eq!(
+                post_json(&r, path, under, id.clone()).await.0,
+                StatusCode::FORBIDDEN,
+                "{path} under-scoped"
+            );
+        }
+        assert_eq!(
+            post_json(&r, path, enough, id.clone()).await.0,
+            authorized,
+            "{path}"
+        );
+    }
+    assert!(
+        !r.api.calls().iter().any(|call| call.starts_with("workers")),
+        "the fake records no worker calls: {:?}",
+        r.api.calls()
+    );
+    // The Lead reaches the reads and the daemon-gated verbs; collect runs
+    // host git and approve is a human act, so both are refused at the door.
+    for path in [
+        "/v1/workers/list",
+        "/v1/workers/spawn",
+        "/v1/workers/send",
+        "/v1/workers/interrupt",
+        "/v1/workers/cancel",
+    ] {
+        assert_eq!(
+            post_json(&r, path, &lead, id.clone()).await.0,
+            authorized,
+            "{path} for the Lead"
+        );
+    }
+    for path in ["/v1/workers/collect", "/v1/workers/approve"] {
+        let (status, body) = post_json(&r, path, &lead, id.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+            "{body}"
+        );
+    }
+    // A non-object body is refused once authorized.
+    assert_eq!(
+        post_json(&r, "/v1/workers/list", &read, serde_json::json!([]))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 /// THE-2197: pause is Write, resume is Admin, and a Lead token is refused
 /// resume even when it somehow holds admin scope.
 #[tokio::test]

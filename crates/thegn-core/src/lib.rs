@@ -497,6 +497,7 @@ pub mod voice_text;
 pub mod weather;
 pub mod work;
 pub mod worker;
+pub mod worker_api;
 pub mod worker_untrusted;
 pub mod workspace_mode;
 pub mod workspace_overlay;

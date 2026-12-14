@@ -445,6 +445,13 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::lead::Action,
     },
+    /// Drive cloud workers: agents on a provider thegn cannot shell into.
+    Worker {
+        // Boxed: `worker spawn` carries a dozen flags, and an unboxed payload
+        // grows every `Command` value parser tests keep on the stack.
+        #[command(subcommand)]
+        action: Box<cmd::worker::Action>,
+    },
     /// The native inbox (mail, Todoist, any command)
     Inbox {
         #[command(subcommand)]
@@ -1737,6 +1744,7 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
         Command::Lead { .. } => ("lead", Feature::Lead),
+        Command::Worker { .. } => ("worker", Feature::CloudWorkers),
         Command::Placement { .. } => ("placement", Feature::Placement),
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Only the separate direct-iroh
@@ -2062,6 +2070,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Voice { action } => cmd::voice::run(&cfg, action, config_path),
         Command::Automations { action } => cmd::automations::run(&cfg, action),
         Command::Lead { action } => cmd::lead::run(&cfg, action),
+        Command::Worker { action } => cmd::worker::run(&cfg, *action),
         Command::Inbox { action } => cmd::inbox::run(&cfg, action),
         Command::Pr { action } => cmd::pr::run(&cfg, action),
         Command::Issue { action } => cmd::issue::run(&cfg, action, &config_path),
