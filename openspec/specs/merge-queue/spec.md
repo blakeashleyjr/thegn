@@ -166,6 +166,12 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+#### Scenario: A missing queued branch ref is treated as absent
+
+- **WHEN** the drain looks up a queued branch ref that no longer exists
+- **THEN** it records no expected OID and does not warn that the OID is
+  unreadable, even if the checkout contains a file whose path matches the ref
+
 ### Requirement: Queue views prioritize actionable rows
 
 Thegn SHALL order merge-queue view rows by status priority, then by enqueue
@@ -179,6 +185,26 @@ processing order.
 - **WHEN** a queue view contains a newer blocked row and an older ready row
 - **THEN** the blocked row is shown first, with rows of the same priority ordered
   oldest enqueue time first
+
+### Requirement: Expired merge claims recover at their lease boundary
+
+A claim whose lease deadline is at or before the drain's current time SHALL be
+treated as expired for recovery and admission. A live-owner check SHALL require
+the deadline to be strictly later than the current time. Recovery of an expired
+`folding` or `verifying` row SHALL preserve its queue status for the new drain;
+an expired `agent_running` row SHALL remain held because a fixer may still be
+writing the worktree.
+
+#### Scenario: A claim expiring exactly now is recoverable
+
+- **WHEN** a recoverable claim's lease deadline equals the admission clock
+- **THEN** the new drain may acquire the claim without asking the user to remove
+  and re-add the queued row
+
+#### Scenario: An expired agent row is not recovered
+
+- **WHEN** a claim expires while its row is `agent_running`
+- **THEN** the drain leaves the row held because the fixer may still be active
 
 ### Requirement: Host-run merge gate results are labeled untrusted
 
@@ -295,6 +321,10 @@ thegn performs the land itself, so the object-DB coherence guarantee and the
 merge guard hold. Each agent invocation SHALL be bounded by
 `agent_timeout_secs`.
 
+Cancellation of the owning drain SHALL be forwarded to an active fixer so the
+fixer's process group is stopped and reaped without waiting for the agent
+timeout.
+
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
@@ -335,6 +365,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 
 - **WHEN** the agent fails to make the branch landable within `agent_max_attempts`
 - **THEN** the branch is marked `needs_human` and the target is left unchanged
+
+#### Scenario: Drain cancellation stops an active fixer
+
+- **WHEN** shutdown or user cancellation reaches a drain while its fixer is
+  running
+- **THEN** the fixer is interrupted and reaped without waiting for
+  `agent_timeout_secs`
 
 #### Scenario: Agent handoff disabled defers instead
 
