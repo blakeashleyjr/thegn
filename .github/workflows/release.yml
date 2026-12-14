@@ -4,7 +4,7 @@
 # the supported targets and attaches per-target archives, checksums, provenance,
 # rendered manager metadata, and standalone Linux packages to a GitHub Release.
 # Release publication is protected manual; Homebrew publication follows it
-# automatically, while the AUR remains a separate protected manual operation.
+# only through the paired, protected `publish-external` operation.
 # Uses taiki-e/upload-rust-binary-action, whose archive
 # naming (`thegn-<tag>-<target>.{tar.gz,zip}`) matches the `[package.metadata.
 # binstall]` pkg-url in crates/thegn-host/Cargo.toml, so a future `cargo binstall`
@@ -1179,11 +1179,7 @@ jobs:
             fi
           done
   publish-homebrew:
-    if: |
-      always() && github.event_name == 'workflow_dispatch' &&
-      (inputs.operation == 'publish-external' ||
-      (inputs.operation == 'publish-release' && needs.publish-release.result == 'success'))
-    needs: publish-release
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'
     runs-on: ubuntu-latest
     environment: package-publication-homebrew
     outputs:
@@ -1203,6 +1199,32 @@ jobs:
             echo "::error::Homebrew publication must be dispatched from the main branch."
             exit 1
           fi
+      - name: Verify the active publication ledger ruleset
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
+          RULESET_ID: ${{ vars.RELEASE_LEDGER_RULESET_ID }}
+          WRITER_ACTOR_ID: ${{ vars.RELEASE_LEDGER_WRITER_ACTOR_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$WRITER_ACTOR_ID" =~ ^[0-9]+$ ]] && [ -n "$GH_TOKEN" ] && [ -n "$RULESET_ID" ] || {
+            echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
+            exit 1
+          }
+          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          jq -e --argjson actor "$WRITER_ACTOR_ID" '
+            .target == "branch" and
+            .enforcement == "active" and
+            (.conditions | keys) == ["ref_name"] and
+            .conditions.ref_name.include == ["refs/heads/release-publication-ledger/*"] and
+            (.conditions.ref_name.exclude // []) == [] and
+            ([.rules[].type] | contains(["creation", "update", "deletion", "non_fast_forward"])) and
+            ([.bypass_actors[] | select(.actor_id == $actor and .actor_type == "User" and
+              .bypass_mode == "always")] | length == 1) and
+            (.bypass_actors | length == 1)
+          ' <<< "$ruleset" >/dev/null || {
+            echo "::error::The publication ledger ruleset is missing or does not match the required active policy."
+            exit 1
+          }
       - name: Validate release tag syntax
         env:
           TAG: ${{ inputs.tag }}
@@ -1242,7 +1264,7 @@ jobs:
       - name: Download formula from published release
         if: steps.publication.outputs.ready == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -1306,6 +1328,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
         run: |
           set -euo pipefail
           known_hosts="$GITHUB_WORKSPACE/.github/known_hosts"
@@ -1318,45 +1341,139 @@ jobs:
             "git@github.com:$TAP_REPOSITORY.git" "$PUBLISH_ROOT/tap"
           branch="$(git -C "$PUBLISH_ROOT/tap" symbolic-ref --short HEAD)"
           old="$(git -C "$PUBLISH_ROOT/tap" rev-parse --verify -q HEAD || true)"
+          ledger_remote="https://x-access-token:${GITHUB_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          manifest="$PUBLISH_ROOT/metadata/thegn-$TAG-manifest.json"
+          manifest_sha256="$(sha256sum "$manifest" | awk '{print $1}')"
+          ledger_identity=(
+            --tag-object "$(jq -er '.tag_object' "$manifest")"
+            --source-commit "$(jq -er '.commit' "$manifest")"
+            --workflow-sha "$(jq -er '.workflow_sha' "$manifest")"
+            --release-run-id "$(jq -er '.run_id' "$manifest")"
+            --release-run-attempt "$(jq -er '.run_attempt' "$RUNNER_TEMP/release-workflow-run.json")"
+            --repository "$GITHUB_REPOSITORY"
+          )
+          prior_ledger="$(python3 packaging/release.py publication-ledger-read \
+            --remote "$ledger_remote" --tag "$TAG" 2>/dev/null || true)"
+          prior_candidate="$(jq -r '.targets.homebrew.candidate_oid // empty' <<< "$prior_ledger")"
+          prior_destination="$(jq -r '.targets.homebrew.target_repository // empty' <<< "$prior_ledger")"
+          prior_ref="$(jq -r '.targets.homebrew.target_ref // empty' <<< "$prior_ledger")"
+          prior_generation="$(jq -r '.generation // empty' <<< "$prior_ledger")"
+          approved_old="$old"
+          candidate_oid="$old"
+          if [ "$prior_candidate" = "$old" ] && [ "$prior_destination" = "$TAP_REPOSITORY" ] \
+            && [ "$prior_ref" = "refs/heads/$branch" ] && [ "$prior_generation" = "$manifest_sha256" ]; then
+            approved_old="$(jq -r '.targets.homebrew.old_oid // empty' <<< "$prior_ledger")"
+            candidate_oid="$prior_candidate"
+          fi
+          ledger_armed=false
+          ledger_recorded=false
+          outcome_oid=unknown
+          persist_ledger_outcome() {
+            result=$?
+            if [ "$ledger_armed" = true ] && [ "$ledger_recorded" != true ]; then
+              ledger_result=unknown
+              if [ "$outcome_oid" != unknown ]; then
+                if [ -z "$outcome_oid" ]; then
+                  ledger_result=missing
+                elif [ "$candidate_oid" = "$approved_old" ] && [ "$outcome_oid" = "$approved_old" ]; then
+                  ledger_result=unchanged
+                elif [ "$outcome_oid" = "$candidate_oid" ]; then
+                  ledger_result=committed
+                elif [ "$outcome_oid" = "$approved_old" ]; then
+                  ledger_result=old
+                else
+                  ledger_result=conflict
+                fi
+              fi
+              python3 packaging/release.py publication-ledger-outcome \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                --target homebrew --outcome "$ledger_result" --observed-oid "$outcome_oid" \
+                || echo "::error::Could not persist the observed Homebrew publication outcome."
+            fi
+            return "$result"
+          }
+          trap persist_ledger_outcome EXIT
           {
             printf 'old=%s\n' "$old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
           mkdir -p "$PUBLISH_ROOT/tap/Formula"
-          cp "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
-            "$PUBLISH_ROOT/tap/Formula/thegn.rb"
+          if [ "$prior_candidate" != "$old" ] || [ "$prior_destination" != "$TAP_REPOSITORY" ] \
+            || [ "$prior_ref" != "refs/heads/$branch" ] || [ "$prior_generation" != "$manifest_sha256" ]; then
+            cp "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb" \
+              "$PUBLISH_ROOT/tap/Formula/thegn.rb"
+          fi
           git -C "$PUBLISH_ROOT/tap" add Formula/thegn.rb
           if git -C "$PUBLISH_ROOT/tap" diff --cached --quiet; then
+            git -C "$PUBLISH_ROOT/tap" bundle create "$RUNNER_TEMP/publication-candidate.bundle" HEAD
+            if ! git -C "$PUBLISH_ROOT/tap" cat-file blob HEAD:Formula/thegn.rb \
+              | cmp -s - "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb"; then
+              echo "::error::The Homebrew commit does not carry the approved formula bytes."
+              exit 1
+            fi
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$old" \
+              --target-repository "$TAP_REPOSITORY" --target-ref "refs/heads/$branch" \
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
             if ! remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
               ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
               printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
               echo "::error::Could not verify the unchanged Homebrew remote branch."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$old" ]; then
               echo "::error::Homebrew remote branch changed during no-op verification."
               exit 1
             fi
-            printf 'outcome=unchanged\nnew=%s\n' "$old" >> "$GITHUB_OUTPUT"
+            observed="$remote"
+            printf 'new=%s\n' "$candidate_oid" >> "$GITHUB_OUTPUT"
+            if [ "$candidate_oid" = "$approved_old" ]; then outcome=unchanged; else outcome=committed; fi
           else
-            git -C "$PUBLISH_ROOT/tap" \
+            GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/tap" \
               -c user.name='thegn release automation' \
               -c user.email='actions@users.noreply.github.com' \
               commit -m "thegn $TAG"
             new="$(git -C "$PUBLISH_ROOT/tap" rev-parse HEAD)"
-            printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
             if ! git -C "$PUBLISH_ROOT/tap" cat-file blob HEAD:Formula/thegn.rb \
               | cmp -s - "$PUBLISH_ROOT/metadata/thegn-$TAG-homebrew.rb"; then
               echo "::error::The Homebrew commit does not carry the approved formula bytes."
               exit 1
             fi
+            git -C "$PUBLISH_ROOT/tap" bundle create "$RUNNER_TEMP/publication-candidate.bundle" HEAD
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target homebrew --old-oid "$old" --candidate-oid "$new" \
+              --target-repository "$TAP_REPOSITORY" --target-ref "refs/heads/$branch" \
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
+            candidate_oid="$new"
+            approved_old="$old"
+            printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
             if ! GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$tap_ssh" git -C "$PUBLISH_ROOT/tap" \
                 ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
                 printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
@@ -1370,13 +1487,22 @@ jobs:
               echo "::error::Could not verify the Homebrew remote branch after push."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$new" ]; then
               echo "::error::Homebrew remote branch does not match the published candidate."
               exit 1
             fi
-            printf 'outcome=committed\n' >> "$GITHUB_OUTPUT"
+            outcome=committed
+            observed="$remote"
           fi
+          if [ "${outcome:-}" = unchanged ]; then observed="$remote"; fi
+          if [ -z "${outcome:-}" ]; then outcome=unchanged; observed="$remote"; fi
+          python3 packaging/release.py publication-ledger-outcome \
+            --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+            --target homebrew --outcome "$outcome" --observed-oid "$observed"
+          ledger_recorded=true
+          printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
       - name: Summarize Homebrew publication
         if: always()
         env:
@@ -1495,6 +1621,32 @@ jobs:
             echo "::error::External publication must be dispatched from the main branch."
             exit 1
           fi
+      - name: Verify the active publication ledger ruleset
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
+          RULESET_ID: ${{ vars.RELEASE_LEDGER_RULESET_ID }}
+          WRITER_ACTOR_ID: ${{ vars.RELEASE_LEDGER_WRITER_ACTOR_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$WRITER_ACTOR_ID" =~ ^[0-9]+$ ]] && [ -n "$GH_TOKEN" ] && [ -n "$RULESET_ID" ] || {
+            echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
+            exit 1
+          }
+          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          jq -e --argjson actor "$WRITER_ACTOR_ID" '
+            .target == "branch" and
+            .enforcement == "active" and
+            (.conditions | keys) == ["ref_name"] and
+            .conditions.ref_name.include == ["refs/heads/release-publication-ledger/*"] and
+            (.conditions.ref_name.exclude // []) == [] and
+            ([.rules[].type] | contains(["creation", "update", "deletion", "non_fast_forward"])) and
+            ([.bypass_actors[] | select(.actor_id == $actor and .actor_type == "User" and
+              .bypass_mode == "always")] | length == 1) and
+            (.bypass_actors | length == 1)
+          ' <<< "$ruleset" >/dev/null || {
+            echo "::error::The publication ledger ruleset is missing or does not match the required active policy."
+            exit 1
+          }
       - name: Validate release tag syntax
         env:
           TAG: ${{ inputs.tag }}
@@ -1569,7 +1721,7 @@ jobs:
       - name: Download release PKGBUILD and compare with generated metadata
         if: steps.publication.outputs.ready == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -1639,6 +1791,7 @@ jobs:
         if: steps.publication.outputs.ready == 'true'
         env:
           TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
         run: |
           set -euo pipefail
           known_hosts="$GITHUB_WORKSPACE/.github/known_hosts"
@@ -1652,34 +1805,71 @@ jobs:
           branch=master
           git -C "$PUBLISH_ROOT/aur" checkout -q -B master
           old="$(git -C "$PUBLISH_ROOT/aur" rev-parse --verify -q HEAD || true)"
+          ledger_remote="https://x-access-token:${GITHUB_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          manifest="$PUBLISH_ROOT/metadata/thegn-$TAG-manifest.json"
+          manifest_sha256="$(sha256sum "$manifest" | awk '{print $1}')"
+          ledger_identity=(
+            --tag-object "$(jq -er '.tag_object' "$manifest")"
+            --source-commit "$(jq -er '.commit' "$manifest")"
+            --workflow-sha "$(jq -er '.workflow_sha' "$manifest")"
+            --release-run-id "$(jq -er '.run_id' "$manifest")"
+            --release-run-attempt "$(jq -er '.run_attempt' "$RUNNER_TEMP/release-workflow-run.json")"
+            --repository "$GITHUB_REPOSITORY"
+          )
+          prior_ledger="$(python3 packaging/release.py publication-ledger-read \
+            --remote "$ledger_remote" --tag "$TAG" 2>/dev/null || true)"
+          prior_candidate="$(jq -r '.targets.aur.candidate_oid // empty' <<< "$prior_ledger")"
+          prior_destination="$(jq -r '.targets.aur.target_repository // empty' <<< "$prior_ledger")"
+          prior_ref="$(jq -r '.targets.aur.target_ref // empty' <<< "$prior_ledger")"
+          prior_generation="$(jq -r '.generation // empty' <<< "$prior_ledger")"
+          approved_old="$old"
+          candidate_oid="$old"
+          if [ "$prior_candidate" = "$old" ] && [ "$prior_destination" = archlinux/thegn-bin ] \
+            && [ "$prior_ref" = "refs/heads/$branch" ] && [ "$prior_generation" = "$manifest_sha256" ]; then
+            approved_old="$(jq -r '.targets.aur.old_oid // empty' <<< "$prior_ledger")"
+            candidate_oid="$prior_candidate"
+          fi
+          ledger_armed=false
+          ledger_recorded=false
+          outcome_oid=unknown
+          persist_ledger_outcome() {
+            result=$?
+            if [ "$ledger_armed" = true ] && [ "$ledger_recorded" != true ]; then
+              ledger_result=unknown
+              if [ "$outcome_oid" != unknown ]; then
+                if [ -z "$outcome_oid" ]; then
+                  ledger_result=missing
+                elif [ "$candidate_oid" = "$approved_old" ] && [ "$outcome_oid" = "$approved_old" ]; then
+                  ledger_result=unchanged
+                elif [ "$outcome_oid" = "$candidate_oid" ]; then
+                  ledger_result=committed
+                elif [ "$outcome_oid" = "$approved_old" ]; then
+                  ledger_result=old
+                else
+                  ledger_result=conflict
+                fi
+              fi
+              python3 packaging/release.py publication-ledger-outcome \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+                --target aur --outcome "$ledger_result" --observed-oid "$outcome_oid" \
+                || echo "::error::Could not persist the observed AUR publication outcome."
+            fi
+            return "$result"
+          }
+          trap persist_ledger_outcome EXIT
           {
             printf 'old=%s\n' "$old"
             printf 'branch=%s\n' "$branch"
             printf 'observed=unknown\n'
           } >> "$GITHUB_OUTPUT"
-          cp "$RUNNER_TEMP/aur-metadata/PKGBUILD" "$PUBLISH_ROOT/aur/PKGBUILD"
-          cp "$RUNNER_TEMP/aur-metadata/.SRCINFO" "$PUBLISH_ROOT/aur/.SRCINFO"
+          if [ "$prior_candidate" != "$old" ] || [ "$prior_destination" != archlinux/thegn-bin ] \
+            || [ "$prior_ref" != "refs/heads/$branch" ] || [ "$prior_generation" != "$manifest_sha256" ]; then
+            cp "$RUNNER_TEMP/aur-metadata/PKGBUILD" "$PUBLISH_ROOT/aur/PKGBUILD"
+            cp "$RUNNER_TEMP/aur-metadata/.SRCINFO" "$PUBLISH_ROOT/aur/.SRCINFO"
+          fi
           git -C "$PUBLISH_ROOT/aur" add PKGBUILD .SRCINFO
           if git -C "$PUBLISH_ROOT/aur" diff --cached --quiet; then
-            if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
-              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
-              printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
-              echo "::error::Could not verify the unchanged AUR remote branch."
-              exit 1
-            fi
-            printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
-            if [ "$remote" != "$old" ]; then
-              echo "::error::AUR remote branch changed during no-op verification."
-              exit 1
-            fi
-            printf 'outcome=unchanged\nnew=%s\n' "$old" >> "$GITHUB_OUTPUT"
-          else
-            git -C "$PUBLISH_ROOT/aur" \
-              -c user.name='thegn release automation' \
-              -c user.email='actions@users.noreply.github.com' \
-              commit -m "thegn $TAG"
-            new="$(git -C "$PUBLISH_ROOT/aur" rev-parse HEAD)"
-            printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
+            git -C "$PUBLISH_ROOT/aur" bundle create "$RUNNER_TEMP/publication-candidate.bundle" HEAD
             if ! git -C "$PUBLISH_ROOT/aur" cat-file blob HEAD:PKGBUILD \
               | cmp -s - "$RUNNER_TEMP/aur-metadata/PKGBUILD"; then
               echo "::error::The AUR commit does not carry the approved PKGBUILD bytes."
@@ -1690,11 +1880,73 @@ jobs:
               echo "::error::The AUR commit does not carry the approved .SRCINFO bytes."
               exit 1
             fi
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$old" \
+              --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
+            if ! remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
+              ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+              printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
+              echo "::error::Could not verify the unchanged AUR remote branch."
+              exit 1
+            fi
+            outcome_oid="$remote"
+            printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
+            if [ "$remote" != "$old" ]; then
+              echo "::error::AUR remote branch changed during no-op verification."
+              exit 1
+            fi
+            observed="$remote"
+            printf 'new=%s\n' "$candidate_oid" >> "$GITHUB_OUTPUT"
+            if [ "$candidate_oid" = "$approved_old" ]; then outcome=unchanged; else outcome=committed; fi
+          else
+            GIT_AUTHOR_DATE='@0 +0000' GIT_COMMITTER_DATE='@0 +0000' git -C "$PUBLISH_ROOT/aur" \
+              -c user.name='thegn release automation' \
+              -c user.email='actions@users.noreply.github.com' \
+              commit -m "thegn $TAG"
+            new="$(git -C "$PUBLISH_ROOT/aur" rev-parse HEAD)"
+            if ! git -C "$PUBLISH_ROOT/aur" cat-file blob HEAD:PKGBUILD \
+              | cmp -s - "$RUNNER_TEMP/aur-metadata/PKGBUILD"; then
+              echo "::error::The AUR commit does not carry the approved PKGBUILD bytes."
+              exit 1
+            fi
+            if ! git -C "$PUBLISH_ROOT/aur" cat-file blob HEAD:.SRCINFO \
+              | cmp -s - "$RUNNER_TEMP/aur-metadata/.SRCINFO"; then
+              echo "::error::The AUR commit does not carry the approved .SRCINFO bytes."
+              exit 1
+            fi
+            git -C "$PUBLISH_ROOT/aur" bundle create "$RUNNER_TEMP/publication-candidate.bundle" HEAD
+            python3 packaging/release.py publication-ledger-intent \
+              --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+              "${ledger_identity[@]}" --target aur --old-oid "$old" --candidate-oid "$new" \
+              --target-repository archlinux/thegn-bin --target-ref "refs/heads/$branch" \
+              --candidate-bundle "$RUNNER_TEMP/publication-candidate.bundle"
+            for attempt in $(seq 1 120); do
+              ready="$(python3 packaging/release.py publication-ledger-ready \
+                --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256")"
+              [ "$ready" = true ] && break
+              sleep 5
+            done
+            [ "${ready:-false}" = true ] || { echo "::error::Both publication intents were not durably approved."; exit 1; }
+            ledger_armed=true
+            candidate_oid="$new"
+            approved_old="$old"
+            printf 'new=%s\n' "$new" >> "$GITHUB_OUTPUT"
             if ! GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
               push --force-with-lease="refs/heads/$branch:$old" origin \
               "HEAD:refs/heads/$branch"; then
               if remote="$(GIT_SSH_COMMAND="$aur_ssh" git -C "$PUBLISH_ROOT/aur" \
                 ls-remote origin "refs/heads/$branch" | awk '{print $1}')"; then
+                outcome_oid="$remote"
                 printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
               else
                 printf 'observed=unknown\n' >> "$GITHUB_OUTPUT"
@@ -1708,13 +1960,22 @@ jobs:
               echo "::error::Could not verify the AUR remote branch after push."
               exit 1
             fi
+            outcome_oid="$remote"
             printf 'observed=%s\n' "$remote" >> "$GITHUB_OUTPUT"
             if [ "$remote" != "$new" ]; then
               echo "::error::AUR remote branch does not match the published candidate."
               exit 1
             fi
-            printf 'outcome=committed\n' >> "$GITHUB_OUTPUT"
+            outcome=committed
+            observed="$remote"
           fi
+          if [ "${outcome:-}" = unchanged ]; then observed="$remote"; fi
+          if [ -z "${outcome:-}" ]; then outcome=unchanged; observed="$remote"; fi
+          python3 packaging/release.py publication-ledger-outcome \
+            --remote "$ledger_remote" --tag "$TAG" --manifest-sha256 "$manifest_sha256" \
+            --target aur --outcome "$outcome" --observed-oid "$observed"
+          ledger_recorded=true
+          printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
       - name: Summarize AUR publication
         if: always()
         env:

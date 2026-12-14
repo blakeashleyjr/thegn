@@ -5,5 +5,10 @@
 - [x] Test confirmation, release-state guards, and tag retention behavior.
 - [ ] Configure the `release-retirement` GitHub environment with required
       reviewers and document its owner setup.
-- [ ] Add durable cross-run publication-saga reconciliation and exercise
-      crash/timeout recovery across both external targets.
+- [x] Persist manifest-bound Homebrew/AUR intents and observed outcomes in a
+      compare-and-swap protected-ref ledger.
+- [ ] Configure and verify the active `release-publication-ledger/*` ruleset,
+      writer token and actor identity, and restrict that writer from other
+      source refs before enabling external publication.
+- [ ] Add automatic cross-target reconciliation and roll-forward after a
+      partial publication.
