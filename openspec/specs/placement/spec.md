@@ -221,6 +221,15 @@ whose worktree no longer matches the selected detail MUST be ignored.
 - **WHEN** a plan for worktree A arrives after the user selected worktree B
 - **THEN** the UI keeps B's detail and discards A's result
 
+#### Scenario: An unresolvable host pin is an error, not an empty plan
+
+- **WHEN** the worktree's environment pins `host = "x"` and that pin resolves
+  to no host binding (no usable `[host.x]` and no inline placement to fall
+  back to)
+- **THEN** `thegn placement plan` and the placement plan detail report an
+  error naming the environment and the pinned host instead of a `pinned`
+  decision with an empty chosen host
+
 ### Requirement: Warm-pool spares occupy capacity for their whole life
 
 thegn SHALL reserve tenancy for a pool spare when it is minted, rebind the

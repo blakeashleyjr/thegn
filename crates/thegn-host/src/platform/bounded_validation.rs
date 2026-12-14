@@ -32,6 +32,9 @@ pub(crate) enum ValidationEnd {
 #[derive(Debug)]
 pub(crate) struct ValidationRun {
     pub(crate) end: ValidationEnd,
+    /// Retained stdout + stderr. When either stream was trimmed to its
+    /// retained tail, the text starts with an `[earlier output truncated]`
+    /// line so the report never reads as the command's whole output.
     pub(crate) text: String,
 }
 
@@ -41,7 +44,11 @@ pub(crate) struct ValidationRun {
 pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> ValidationRun {
     use crate::agent_run::bounded;
     let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-    let mut text = String::from_utf8_lossy(&run.stdout.bytes).into_owned();
+    let mut text = String::new();
+    if run.stdout.truncated || run.stderr.truncated {
+        text.push_str("[earlier output truncated]\n");
+    }
+    text.push_str(&String::from_utf8_lossy(&run.stdout.bytes));
     text.push_str(&String::from_utf8_lossy(&run.stderr.bytes));
     ValidationRun {
         end: end_of(&run.outcome),
@@ -109,5 +116,36 @@ mod tests {
             end_of(&AgentRunOutcome::Spawn(std::io::Error::other("x"))),
             ValidationEnd::Failed(why) if why.contains("spawn")
         ));
+    }
+
+    #[test]
+    fn noisy_output_says_its_head_was_dropped() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "head -c 200000 /dev/zero | tr '\\0' x; echo; echo final-line",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let run = super::run(&mut cmd, 60, &cancel);
+        assert_eq!(run.end, ValidationEnd::Exited(Some(0)));
+        assert!(
+            run.text.starts_with("[earlier output truncated]\n"),
+            "a trimmed tail must say so: {:?}",
+            &run.text[..run.text.len().min(80)]
+        );
+        assert!(run.text.trim_end().ends_with("final-line"));
+    }
+
+    #[test]
+    fn short_output_carries_no_truncation_marker() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let run = super::run(&mut cmd, 60, &cancel);
+        assert_eq!(run.text, "out\nerr\n");
     }
 }

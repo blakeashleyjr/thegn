@@ -449,6 +449,13 @@ evidence for a run MUST be bounded in both line count and line length.
 - **THEN** the result is recorded as inconclusive rather than being attributed
   to the build, the tests or the linter
 
+#### Scenario: Trimmed validation output says it was trimmed
+
+- **WHEN** a sandboxed validation command prints more than the bounded runner
+  retains, so only the tail of its stdout or stderr is kept
+- **THEN** the retained text begins with an `[earlier output truncated]` line,
+  so the report does not read as the command's whole output
+
 ### Requirement: An approval is bound to the commit it was granted against
 
 thegn SHALL record an approval of a pipeline stage's output against a specific
