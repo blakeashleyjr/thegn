@@ -796,44 +796,52 @@ mod tests {
         }
     }
 
-    fn pin_in_missing_cwd(name: &str) -> (Pin, tempfile::TempDir) {
-        let gone = tempfile::tempdir().unwrap();
+    /// A pin whose program no longer exists (uninstalled, or its build output
+    /// was deleted). The PTY layer rejects it before fork, so the spawn itself
+    /// fails; a merely-missing cwd only fails in the child, after fork.
+    fn pin_with_missing_program(name: &str) -> (Pin, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-program");
         let mut p = pin(name, PinLocation::Strip);
-        p.command = "true".into();
-        p.args = vec!["true".into()];
+        p.command = gone.to_string_lossy().into_owned();
+        p.args = vec![gone.to_string_lossy().into_owned()];
         p.restart = PinRestart::Always;
-        p.cwd = Some(gone.path().join("deleted").to_string_lossy().into_owned());
-        (p, gone)
+        p.cwd = Some(dir.path().to_string_lossy().into_owned());
+        (p, dir)
     }
 
     #[test]
     fn spawn_pin_returns_the_spawn_error() {
         // THE-3491: the cause must reach the caller, not collapse to `None`.
-        let (p, _dir) = pin_in_missing_cwd("gone");
+        let (p, _dir) = pin_with_missing_program("gone");
         let mut panes = panes();
         let mut sup = PinSupervisor::new(true, 0.2);
         let err = spawn_pin(&p, &mut panes, &mut sup, None, rect())
-            .expect_err("a missing cwd cannot spawn");
-        assert!(!format!("{err:#}").is_empty());
+            .expect_err("a missing program cannot spawn");
+        assert!(format!("{err:#}").contains("deleted-program"), "{err:#}");
         assert!(sup.instances().is_empty(), "nothing registered on failure");
     }
 
     #[test]
     fn respawn_failure_marks_pin_failed_and_names_it_in_the_notice() {
-        // THE-3491: a respawn whose spawn fails (the pin's cwd was deleted)
+        // THE-3491: a respawn whose spawn fails (here: the program is gone)
         // used to drop the error: no notice, and the pin read as running.
-        let (p, _dir) = pin_in_missing_cwd("watcher");
+        let (p, _dir) = pin_with_missing_program("watcher");
         let mut panes = panes();
         let mut sup = PinSupervisor::new(true, 0.2);
         sup.attach(&p, 41);
         assert_eq!(sup.on_exit(41, false), RestartDecision::Respawn);
         let notice = respawn_pin(&p, &mut panes, &mut sup, None, rect())
-            .expect_err("a missing cwd cannot respawn");
+            .expect_err("a missing program cannot respawn");
         assert!(
             notice.contains("'watcher'"),
             "notice names the pin: {notice}"
         );
         assert!(notice.contains("failed to restart"), "{notice}");
+        assert!(
+            notice.contains("deleted-program"),
+            "notice carries the cause: {notice}"
+        );
         assert_eq!(sup.instances()[0].health, PinHealth::Failed);
         assert_eq!(sup.instances()[0].pane, None);
     }
