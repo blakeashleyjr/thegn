@@ -3321,7 +3321,7 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
 
 #[test]
 fn strip_lists_all_tabs_wide() {
-    let mut wide_frames = Surface::new(120, 6);
+    let mut wide_frames = Surface::new(120, 9);
     let mut frame_row = 0;
     for cols in [40, 80, 120] {
         for count in [1, 5] {
@@ -3350,7 +3350,10 @@ fn strip_lists_all_tabs_wide() {
             } else {
                 "  1   2   3   4   5"
             };
-            assert_eq!(lines(&surface)[0], expected, "frame at width {cols}");
+            assert!(
+                lines(&surface)[0].trim_end().starts_with(expected),
+                "frame at width {cols}"
+            );
             draw_center_tabs(
                 &mut wide_frames,
                 Rect {
@@ -3363,9 +3366,12 @@ fn strip_lists_all_tabs_wide() {
             );
             frame_row += 1;
         }
-
+    }
+    for (frame_row, cols) in [40, 80, 120].into_iter().enumerate() {
         let crowded = FrameModel {
-            tabs: (1..=30).map(|index| format!("{index} agent task")).collect(),
+            tabs: (65..95)
+                .map(|code| char::from_u32(code).expect("valid ASCII tab title").to_string())
+                .collect(),
             active_tab: 14,
             ..FrameModel::default()
         };
@@ -3379,11 +3385,21 @@ fn strip_lists_all_tabs_wide() {
         draw_center_tabs(&mut surface, strip, &crowded);
         let chips = strip_chip_layout(&crowded, strip);
         assert!(chips.iter().any(|chip| chip.tab_index == Some(14)));
-        assert!(chips.iter().any(|chip| chip.overflow_target.is_some()));
+        assert!(chips.iter().any(|chip| chip.overflow_target.is_some()) == (cols < 120));
         assert!(chips
             .iter()
             .all(|chip| chip.x + chip.width <= strip_chip_end(&crowded, strip)));
         assert_eq!(UnicodeWidthStr::width(lines(&surface)[0].as_str()), cols);
+        draw_center_tabs(
+            &mut wide_frames,
+            Rect {
+                x: 0,
+                y: frame_row + 6,
+                cols,
+                rows: 1,
+            },
+            &crowded,
+        );
     }
     crate::testkit::frame::assert_frame(&wide_frames, "chrome/tab-strip-wide.txt");
 }
@@ -3395,19 +3411,27 @@ fn strip_overflow_shows_plus_n() {
         active_tab: 14,
         ..FrameModel::default()
     };
-    let strip = Rect {
-        x: 0,
-        y: 0,
-        cols: 18,
-        rows: 1,
-    };
-    let mut surface = Surface::new(strip.cols, 1);
-    draw_center_tabs(&mut surface, strip, &model);
-    let chips = strip_chip_layout(&model, strip);
+    for cols in [18, 13] {
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(strip.cols, 1);
+        draw_center_tabs(&mut surface, strip, &model);
+        let chips = strip_chip_layout(&model, strip);
 
-    assert!(chips.iter().any(|chip| chip.text == "+29"));
-    assert!(chips.iter().any(|chip| chip.tab_index == Some(model.active_tab)));
-    assert!(lines(&surface)[0].contains("+29"));
+        assert!(chips.iter().any(|chip| chip.text == "+29"));
+        assert!(chips.iter().any(|chip| chip.tab_index == Some(model.active_tab)));
+        let row = lines(&surface).remove(0);
+        assert!(row.contains("+29"), "overflow count missing at {cols}: {row:?}");
+        let active = chips
+            .iter()
+            .find(|chip| chip.tab_index == Some(model.active_tab))
+            .expect("the focused tab remains visible");
+        assert!(row.contains(active.text.as_str()), "focused chip missing at {cols}");
+    }
 }
 
 #[test]
@@ -3417,58 +3441,33 @@ fn focused_tab_never_dropped_when_narrow() {
         active_tab: 21,
         ..FrameModel::default()
     };
-    for cols in [18, 24, 40] {
-        let strip = Rect {
-            x: 0,
-            y: 0,
-            cols,
-            rows: 1,
-        };
-        let mut surface = Surface::new(cols, 1);
-        draw_center_tabs(&mut surface, strip, &model);
-        let chips = strip_chip_layout(&model, strip);
-        let active = chips
-            .iter()
-            .find(|chip| chip.tab_index == Some(model.active_tab))
-            .expect("focused tab remains in the visible window");
-        assert!(active.x + active.width <= strip_chip_end(&model, strip));
-        assert!(lines(&surface)[0].contains(active.text.as_str()));
+    let palette = theme::preset("prism").expect("built-in theme");
+    with_test_palette(palette, || {
+        for cols in [18, 24, 40] {
+            let strip = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let mut surface = Surface::new(cols, 1);
+            draw_center_tabs(&mut surface, strip, &model);
+            let chips = strip_chip_layout(&model, strip);
+            let active = chips
+                .iter()
+                .find(|chip| chip.tab_index == Some(model.active_tab))
+                .expect("focused tab remains in the visible window");
+            assert!(active.x + active.width <= strip_chip_end(&model, strip));
+            assert!(lines(&surface)[0].contains(active.text.as_str()));
 
-        let cells = surface.screen_cells();
-        let focused_bg = cells[strip.y][active.x].attrs().background();
-        assert_ne!(focused_bg, col(S::Bg0));
-    }
-}
-
-#[test]
-fn strip_repaints_after_tab_added() {
-    let strip = Rect {
-        x: 0,
-        y: 0,
-        cols: 40,
-        rows: 1,
-    };
-    let mut model = FrameModel {
-        tabs: vec!["1 shell".into(), "2 shell".into()],
-        active_tab: 1,
-        ..FrameModel::default()
-    };
-    let mut before = Surface::new(strip.cols, strip.rows);
-    draw_center_tabs(&mut before, strip, &model);
-
-    model.tabs.push("3 agent opened".into());
-    model.active_tab = 2;
-    let mut after = Surface::new(strip.cols, strip.rows);
-    draw_center_tabs(&mut after, strip, &model);
-
-    assert_ne!(lines(&before), lines(&after));
-    assert!(lines(&after)[0].contains("3 agent opened"));
-
-    model.tabs[2] = "3 agent renamed".into();
-    let mut renamed = Surface::new(strip.cols, strip.rows);
-    draw_center_tabs(&mut renamed, strip, &model);
-    assert_ne!(lines(&after), lines(&renamed));
-    assert!(lines(&renamed)[0].contains("3 agent renamed"));
+            let cells = surface.screen_cells();
+            let focused_offset = if active.padded { 1 } else { 0 };
+            let focused = &cells[strip.y][active.x + focused_offset];
+            let expected_bg = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            assert_eq!(focused.attrs().foreground(), col(S::Focus));
+            assert_eq!(focused.attrs().background(), expected_bg);
+        }
+    });
 }
 
 #[test]

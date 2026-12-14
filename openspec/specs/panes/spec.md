@@ -595,6 +595,17 @@ derive its labels and active index from the live session after tab creation.
 - **THEN** the next frame lists the new tab in the active worktree's strip
 - **AND** highlights the newly focused tab
 
+#### Scenario: Opening, resuming or forking an agent adds its tab to the strip
+
+- **WHEN** an agent is opened, resumed or forked into a tab
+- **THEN** its tab appears in the active worktree's tab strip
+- **AND** the active tab remains visible and focused
+
+#### Scenario: Tab changes repaint the strip
+
+- **WHEN** a tab is added or its title changes
+- **THEN** the next rendered frame shows the updated tab strip
+
 ### Requirement: A focused pane's split can be rotated
 
 Thegn SHALL provide clockwise and counterclockwise split-rotation actions that

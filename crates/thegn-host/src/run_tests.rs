@@ -3656,6 +3656,24 @@ fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
     let mut model = build_initial_model(&session, None);
     let mut sb = SidebarState::default();
 
+    let render_tabs = |model: &FrameModel| {
+        let chrome = crate::layout::compute(120, 12, false, false);
+        let mut surface = Surface::new(120, 12);
+        crate::chrome::draw_chrome(
+            &mut surface,
+            &chrome,
+            model,
+            &crate::panel::PanelUi::default(),
+        );
+        surface
+            .screen_chars_to_string()
+            .lines()
+            .nth(chrome.center_tabs.y)
+            .expect("center tab row exists")
+            .to_string()
+    };
+    let before = render_tabs(&model);
+
     for _ in 0..3 {
         add_preset_tab(&mut session, &mut model, &mut sb);
     }
@@ -3676,6 +3694,19 @@ fn preset_tab_creation_updates_the_live_tab_strip_before_redraw() {
         model.active_tab,
         "the focused live tab is the highlighted tab"
     );
+    let after = render_tabs(&model);
+    assert_ne!(before, after, "the next chrome frame paints the added tabs");
+    assert!(after.contains("4"), "new focused tab absent from {after:?}");
+
+    session
+        .active_group_mut()
+        .and_then(|group| group.tabs.get_mut(3))
+        .expect("new preset tab exists")
+        .title = "saved preset renamed".into();
+    refresh_tab_model(&mut model, &session, &mut sb);
+    let renamed = render_tabs(&model);
+    assert_ne!(after, renamed, "title-only change repaints the chrome row");
+    assert!(renamed.contains("saved preset renamed"));
 }
 
 #[test]
