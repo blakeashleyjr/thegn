@@ -6,7 +6,7 @@
 use super::{GitBackend, run_w};
 use anyhow::{Context, Result, bail};
 use thegn_core::git_operand as op;
-use thegn_core::reflog::{OurMarks, UndoPlan, plan_redo, plan_undo};
+use thegn_core::reflog::{OurMarks, UndoPlan, checkout_reflog_action, plan_redo, plan_undo};
 use thegn_core::remote::GitLoc;
 
 pub trait UndoOps: GitBackend {
@@ -23,7 +23,8 @@ pub trait UndoOps: GitBackend {
     /// Apply a plan. `autostash` wraps a hard reset of a dirty worktree in
     /// `stash push -u` / `stash pop` (lazygit's guard); the caller asks the
     /// user first. Returns the reset target sha (for `undo_marks`) when the
-    /// plan was a reset.
+    /// plan was a reset. A checkout records its provenance in the reflog
+    /// subject instead (`GIT_REFLOG_ACTION`), so it returns `None`.
     fn undo_apply(&self, loc: &GitLoc, plan: &UndoPlan, autostash: bool) -> Result<Option<String>> {
         undo_apply_within(self, loc, plan, autostash, super::MUTATION_LOCK_WAIT)
     }
@@ -40,14 +41,21 @@ fn undo_apply_within<B: GitBackend + ?Sized>(
 ) -> Result<Option<String>> {
     match plan {
         UndoPlan::Nothing => bail!("nothing to undo"),
-        UndoPlan::Checkout { branch, .. } => {
+        UndoPlan::Checkout { branch, redo, .. } => {
             let _txn = if !loc.is_remote() && crate::bridge::for_loc(loc).is_none() {
                 super::begin_mutation_txn(loc, &["checkout", branch], wait)?
             } else {
                 None
             };
             let branch = op::branch_name(branch)?;
-            run_w(loc, &[], &["checkout", branch])?;
+            // Tag the reflog entry so the planners see this checkout as ours
+            // (an undo/redo mark) rather than a fresh user action.
+            let action = checkout_reflog_action(branch, *redo);
+            run_w(
+                loc,
+                &[("GIT_REFLOG_ACTION", action.as_str())],
+                &["checkout", branch],
+            )?;
             Ok(None)
         }
         UndoPlan::HardResetTo { sha, .. } => {
@@ -162,6 +170,7 @@ mod tests {
         let co = UndoPlan::Checkout {
             branch: "--orphan".into(),
             undoing: String::new(),
+            redo: false,
         };
         assert!(CliGit.undo_apply(&loc, &co, false).is_err());
     }
@@ -222,11 +231,50 @@ mod tests {
             UndoPlan::Checkout {
                 branch: "main".into(),
                 undoing: "checkout: moving from main to feat".into(),
+                redo: false,
             }
         );
         let mark = CliGit.undo_apply(&loc, &plan, false).unwrap();
-        assert!(mark.is_none(), "checkout undos record no mark");
+        assert!(mark.is_none(), "checkout undos record no DB mark");
         assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+    }
+
+    /// THE-3529: commit, `checkout -b feat`, undo, undo. The checkout undo is
+    /// tagged in the reflog, so the second undo walks back to the commit
+    /// instead of toggling to `feat`, and redo after the first undo replays
+    /// the checkout.
+    #[test]
+    fn undoing_a_checkout_walks_back_instead_of_toggling() {
+        let repo = TestRepo::new("un-checkout-walk");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "zero\n", "c0");
+        repo.commit_file("f.txt", "one\n", "c1");
+        let c0 = repo.sha_of("c0");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "feat"]);
+        let loc = repo.loc();
+        let none = OurMarks::default();
+
+        let first = CliGit.undo_plan(&loc, &none).unwrap();
+        assert_eq!(CliGit.undo_apply(&loc, &first, false).unwrap(), None);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+
+        let redo = CliGit.redo_plan(&loc, &none).unwrap();
+        assert_eq!(
+            redo,
+            UndoPlan::Checkout {
+                branch: "feat".into(),
+                undoing: "checkout: moving from main to feat".into(),
+                redo: true,
+            }
+        );
+
+        match CliGit.undo_plan(&loc, &none).unwrap() {
+            UndoPlan::HardResetTo { sha, undoing } => {
+                assert_eq!(sha, c0);
+                assert!(undoing.contains("c1"), "{undoing:?}");
+            }
+            other => panic!("expected the commit to be undone, got {other:?}"),
+        }
     }
 
     #[test]
@@ -239,6 +287,7 @@ mod tests {
         let plan = UndoPlan::Checkout {
             branch: "main".into(),
             undoing: "checkout: moving from main to feat".into(),
+            redo: false,
         };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

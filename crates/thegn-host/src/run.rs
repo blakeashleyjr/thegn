@@ -13173,7 +13173,7 @@ async fn event_loop<T: Terminal>(
                                 thegn_core::reflog::UndoPlan::HardResetTo { undoing, .. } => {
                                     undoing.clone()
                                 }
-                                thegn_core::reflog::UndoPlan::Checkout { branch, undoing } => {
+                                thegn_core::reflog::UndoPlan::Checkout { branch, undoing, .. } => {
                                     format!("{undoing} (back to {branch})")
                                 }
                                 thegn_core::reflog::UndoPlan::Nothing => unreachable!(),

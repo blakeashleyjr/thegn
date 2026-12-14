@@ -2251,6 +2251,13 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+    },
+    {
+      "issue": "THE-3529",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "undo-checkout-and-rebase-steps"
+      ]
     }
   ]
 }

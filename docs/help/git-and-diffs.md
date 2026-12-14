@@ -140,6 +140,10 @@ marks are ignored. If the mark database cannot be read, undo and redo are
 refused; if recording fails after an operation, its result says
 `undo provenance not recorded`. On upgrade, legacy marks are kept only for
 registered host worktree keys; ambiguous sandbox-path marks are discarded.
+Undoing a checkout returns to the previous branch, and a further `z` keeps
+walking back through earlier actions; redo replays the checkout. A finished
+rebase undoes and redoes as one step, restoring the branch from before the
+rebase.
 
 ### files
 
