@@ -47,9 +47,9 @@ pub struct LspSupervisor {
 
 /// One `(root, registry key)` slot: a started client under its registered
 /// generation, or a cached "no server" (so we don't re-spawn on every
-/// request). Negative-cache entries are retained per key but do not consume
-/// process caps; all slots are released by `LspInner::reconcile_roots` or
-/// `LspInner::close`.
+/// request). Negative-cache entries do not consume process caps and are
+/// independently bounded; all slots are released by `LspInner::reconcile_roots`
+/// or `LspInner::close`.
 enum ClientSlot {
     Live {
         client: Arc<LspClient>,
@@ -71,12 +71,20 @@ enum ClientSlot {
 
 /// Ensures a stale client extracted under the map lock is torn down only
 /// after that lock has been released, including every early-return path.
-struct DeferredClientTeardown(Option<Arc<LspClient>>);
+struct DeferredClientTeardown {
+    client: Option<Arc<LspClient>>,
+    #[cfg(test)]
+    probe: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Drop for DeferredClientTeardown {
     fn drop(&mut self) {
-        if let Some(client) = self.0.take() {
-            teardown_off_loop(vec![client]);
+        if let Some(client) = self.client.take() {
+            #[cfg(test)]
+            let probe = self.probe.take();
+            #[cfg(not(test))]
+            let probe = None;
+            teardown_off_loop_with_probe(vec![client], probe);
         }
     }
 }
@@ -160,6 +168,8 @@ const LSP_RESTART_STABILITY: Duration = Duration::from_secs(10);
 
 /// Maximum live or starting language-server processes across the host.
 const MAX_TOTAL_INSTANCES: usize = 64;
+/// Bound cached unavailable and failed slots independently of process caps.
+const MAX_NEGATIVE_CACHE_ENTRIES: usize = limits::MAX_ROOTS * limits::MAX_SERVERS_PER_ROOT;
 /// Most simultaneously live-or-starting servers of ONE registry key across every root.
 // TODO(pin): primary sets this from a measurement
 const MAX_INSTANCES_PER_LANGUAGE: usize = 16;
@@ -177,6 +187,21 @@ fn start_backoff(failures: u32) -> Instant {
 /// arbitrary language server — `zls`, `clangd`, an in-house DSL server — hold
 /// a per-worktree instance.
 type ClientMap = HashMap<(PathBuf, String), ClientSlot>;
+
+fn make_negative_cache_room(map: &mut ClientMap) {
+    let negative_count = map
+        .values()
+        .filter(|slot| matches!(slot, ClientSlot::Unavailable | ClientSlot::Failed { .. }))
+        .count();
+    if negative_count < MAX_NEGATIVE_CACHE_ENTRIES {
+        return;
+    }
+    if let Some(key) = map.iter().find_map(|(key, slot)| {
+        matches!(slot, ClientSlot::Unavailable | ClientSlot::Failed { .. }).then(|| key.clone())
+    }) {
+        map.remove(&key);
+    }
+}
 
 /// One language server whose start failed and is inside its backoff window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +273,8 @@ pub struct LspInner {
     diag_tx: DiagnosticsSender,
     admission: RootAdmission,
     clients: Mutex<ClientState>,
+    #[cfg(test)]
+    teardown_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl LspSupervisor {
@@ -262,6 +289,8 @@ impl LspSupervisor {
                 diag_tx,
                 admission: RootAdmission::new(),
                 clients: Mutex::new(ClientState::default()),
+                #[cfg(test)]
+                teardown_probe: Mutex::new(None),
             }),
             raw_rx: Some(raw_rx),
         }
@@ -296,11 +325,21 @@ pub(crate) const LSP_EVICT_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Gracefully close and drop clients on a worker thread, never the render/input
 /// thread.
 fn teardown_off_loop(clients: Vec<Arc<LspClient>>) {
+    teardown_off_loop_with_probe(clients, None);
+}
+
+fn teardown_off_loop_with_probe(
+    clients: Vec<Arc<LspClient>>,
+    probe: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     if clients.is_empty() {
         return;
     }
     let spawned = thegn_core::thread_name::try_spawn_named("thegn-lsp-down", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        if let Some(probe) = probe {
+            probe();
+        }
         for client in &clients {
             client.shutdown(LSP_CLOSE_GRACE);
         }
@@ -465,7 +504,15 @@ impl LspInner {
             return Err(LspError::Bounded("LSP authority identity limit".into()));
         }
         let map_key = (root.to_path_buf(), key.to_string());
-        let mut stale_client = DeferredClientTeardown(None);
+        let mut stale_client = DeferredClientTeardown {
+            client: None,
+            #[cfg(test)]
+            probe: self
+                .teardown_probe
+                .lock()
+                .ok()
+                .and_then(|probe| probe.clone()),
+        };
         let (cell, generation, previous_failures, restart_backoff) = {
             let mut state = self
                 .clients
@@ -497,7 +544,7 @@ impl LspInner {
                         }) = state.map.remove(&map_key)
                         {
                             self.diag_tx.retire(root, key, generation);
-                            stale_client.0 = Some(client);
+                            stale_client.client = Some(client);
                             previous_failures = if started_at.elapsed() < LSP_RESTART_STABILITY {
                                 failures.saturating_add(1)
                             } else {
@@ -594,7 +641,7 @@ impl LspInner {
                 restart_backoff,
             )
         };
-        if let Some(client) = stale_client.0.take() {
+        if let Some(client) = stale_client.client.take() {
             teardown_off_loop(vec![client]);
         }
 
@@ -667,9 +714,11 @@ impl LspInner {
                     let root_live = state.live.as_ref().is_none_or(|live| live.contains(root));
                     if same_cell && root_live {
                         if error == LspError::NotAvailable {
+                            make_negative_cache_room(&mut state.map);
                             state.map.insert(map_key, ClientSlot::Unavailable);
                         } else {
                             let failures = previous_failures.saturating_add(1);
+                            make_negative_cache_room(&mut state.map);
                             state.map.insert(
                                 map_key,
                                 ClientSlot::Failed {
@@ -984,21 +1033,6 @@ impl LspInner {
         }
         teardown_off_loop(teardown);
         released
-    }
-
-    pub(crate) fn set_require_containment(&self, epoch: u64, require: bool) {
-        let mut state = match self.clients.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if state.config_epoch != epoch {
-            return;
-        }
-        if self.require_containment.swap(require, Ordering::AcqRel) != require {
-            state
-                .map
-                .retain(|_, slot| !matches!(slot, ClientSlot::Failed { .. }));
-        }
     }
 
     fn containment_gate(
@@ -1317,17 +1351,19 @@ pub struct LspDiagnostics {
 struct StreamLoss {
     documents: BTreeSet<String>,
     stream_wide: bool,
-    /// Stored documents that were covered when the document-mark budget forced
-    /// escalation. Bounded by the store's per-root file limit.
-    escalated_documents: Option<BTreeSet<String>>,
-    /// If the bounded snapshot did not fit the mark-byte budget, keep the
-    /// escalation until retirement rather than forgetting covered documents.
-    escalation_sticky: bool,
 }
 
 #[derive(Debug, Default)]
 struct RootDiagnostics {
-    files: BTreeMap<StoreFileKey, Vec<DiagnosticItem>>,
+    files: BTreeMap<StoreFileKey, RetainedFile>,
+}
+
+#[derive(Debug, Default)]
+struct RetainedFile {
+    items: Vec<DiagnosticItem>,
+    /// This file was retained when its stream-wide loss was escalated and
+    /// still needs a complete publication before the warning can clear.
+    escalated_loss_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1484,11 +1520,11 @@ fn item_bytes(item: &DiagnosticItem) -> usize {
         .saturating_add(item.code.as_ref().map_or(0, String::len))
 }
 
-/// Exact cost of one retained file entry: its map key, the Vec header and
-/// every item (each carrying its own copy of the file path).
+/// Exact cost of one retained file entry: its map key, the retained-file
+/// header and every item (each carrying its own copy of the file path).
 fn entry_bytes(key: &StoreFileKey, items: &[DiagnosticItem]) -> usize {
     items.iter().fold(
-        store_key_bytes(key).saturating_add(std::mem::size_of::<Vec<DiagnosticItem>>()),
+        store_key_bytes(key).saturating_add(std::mem::size_of::<RetainedFile>()),
         |n, item| n.saturating_add(item_bytes(item)),
     )
 }
@@ -1546,14 +1582,14 @@ impl LspDiagnostics {
         let root_state = self.by_root.get(&key.root);
         let old_bytes = root_state
             .and_then(|root| root.files.get(&key))
-            .map(|items| entry_bytes(&key, items));
+            .map(|file| entry_bytes(&key, &file.items));
         let new_root_bytes = if root_state.is_none() {
             root_bytes(&key.root)
         } else {
             0
         };
         let projected = pd.diagnostics.iter().fold(
-            store_key_bytes(&key).saturating_add(std::mem::size_of::<Vec<DiagnosticItem>>()),
+            store_key_bytes(&key).saturating_add(std::mem::size_of::<RetainedFile>()),
             |n, d| n.saturating_add(projected_item_bytes(&key.path, d)),
         );
         let over_roots = root_state.is_none() && self.by_root.len() >= limits::MAX_ROOTS;
@@ -1586,7 +1622,17 @@ impl LspDiagnostics {
             .saturating_add(bytes)
             .saturating_add(new_root_bytes);
         let root = self.by_root.entry(key.root.clone()).or_default();
-        root.files.insert(key.clone(), items);
+        let escalated_loss_pending = root
+            .files
+            .get(&key)
+            .is_some_and(|file| file.escalated_loss_pending);
+        root.files.insert(
+            key.clone(),
+            RetainedFile {
+                items,
+                escalated_loss_pending,
+            },
+        );
         if pd.complete {
             self.commit_complete(&key);
         } else {
@@ -1604,8 +1650,8 @@ impl LspDiagnostics {
     pub fn merge_into(&self, root: &Path, dst: &mut Vec<DiagnosticItem>) {
         dst.retain(|d| !d.source.starts_with(LSP_SOURCE_PREFIX));
         if let Some(files) = self.by_root.get(root) {
-            for items in files.files.values() {
-                dst.extend(items.iter().cloned());
+            for file in files.files.values() {
+                dst.extend(file.items.iter().cloned());
             }
         }
         dst.extend(self.health_rows(root));
@@ -1631,9 +1677,9 @@ impl LspDiagnostics {
         if !files.is_empty()
             && let Some(state) = self.by_root.get(root)
         {
-            for (key, items) in &state.files {
+            for (key, file) in &state.files {
                 if files.contains(&key.path) {
-                    add.extend(items.iter().cloned());
+                    add.extend(file.items.iter().cloned());
                 }
             }
         }
@@ -1846,12 +1892,9 @@ impl LspDiagnostics {
             .iter()
             .filter(|(root, _)| !keep(root))
             .map(|(root, state)| {
-                state
-                    .files
-                    .iter()
-                    .fold(root_bytes(root), |n, (key, items)| {
-                        n.saturating_add(entry_bytes(key, items))
-                    })
+                state.files.iter().fold(root_bytes(root), |n, (key, file)| {
+                    n.saturating_add(entry_bytes(key, &file.items))
+                })
             })
             .fold(0usize, usize::saturating_add);
         self.by_root.retain(|root, _| keep(root));
@@ -1874,10 +1917,10 @@ impl LspDiagnostics {
         let mut emptied = Vec::new();
         for (root, state) in &mut self.by_root {
             let before = state.files.len();
-            state.files.retain(|key, items| {
+            state.files.retain(|key, file| {
                 let keep = active.contains(&key.stream_key().bus_key());
                 if !keep {
-                    released = released.saturating_add(entry_bytes(key, items));
+                    released = released.saturating_add(entry_bytes(key, &file.items));
                 }
                 keep
             });
@@ -2021,8 +2064,15 @@ impl LspDiagnostics {
             for key in &stored {
                 self.remember_document(key);
             }
-            if let Some(loss) = self.loss_entry(stream) {
+            if let Some(loss) = self.loss_entry(stream.clone()) {
                 loss.stream_wide = true;
+            }
+            if let Some(state) = self.by_root.get_mut(&stream.root) {
+                for (key, file) in &mut state.files {
+                    if key.is_stream(&stream) {
+                        file.escalated_loss_pending = true;
+                    }
+                }
             }
         }
         touched
@@ -2044,8 +2094,6 @@ impl LspDiagnostics {
 
     fn remember_document(&mut self, key: &StoreFileKey) {
         let cost = loss_document_bytes(&key.path);
-        let room = self.loss_documents < MAX_LOSS_DOCUMENTS
-            && self.loss_bytes.saturating_add(cost) <= MAX_LOSS_MARK_BYTES;
         let stream = key.stream_key();
         let already_marked = {
             let Some(loss) = self.loss_entry(stream.clone()) else {
@@ -2056,6 +2104,10 @@ impl LspDiagnostics {
         if already_marked {
             return;
         }
+        // `loss_entry` above charged a new stream before this admission test;
+        // include both stream and document costs in the byte ceiling.
+        let room = self.loss_documents < MAX_LOSS_DOCUMENTS
+            && self.loss_bytes.saturating_add(cost) <= MAX_LOSS_MARK_BYTES;
         if room {
             if let Some(loss) = self.loss.get_mut(&stream) {
                 loss.documents.insert(key.path.clone());
@@ -2064,37 +2116,17 @@ impl LspDiagnostics {
             self.loss_bytes = self.loss_bytes.saturating_add(cost);
         } else {
             // Never evict a mark (that would turn a loss into "clean"):
-            // escalate to the stream and snapshot its currently stored files.
-            let budget = MAX_LOSS_MARK_BYTES.saturating_sub(self.loss_bytes);
-            let mut covered = BTreeSet::new();
-            let mut covered_bytes = 0usize;
-            let mut snapshot_fits = true;
-            if let Some(state) = self.by_root.get(&stream.root) {
-                for stored in state
-                    .files
-                    .keys()
-                    .filter(|stored| stored.is_stream(&stream))
-                    .take(limits::MAX_FILES_PER_ROOT)
-                {
-                    let cost = loss_document_bytes(&stored.path);
-                    if covered_bytes.saturating_add(cost) > budget {
-                        snapshot_fits = false;
-                        break;
+            // escalate to the stream and mark retained files in place. The
+            // flags are bounded by the store's file cap and need no paths.
+            if let Some(state) = self.by_root.get_mut(&stream.root) {
+                for (stored, file) in &mut state.files {
+                    if stored.is_stream(&stream) {
+                        file.escalated_loss_pending = true;
                     }
-                    covered_bytes = covered_bytes.saturating_add(cost);
-                    covered.insert(stored.path.clone());
                 }
             }
             if let Some(loss) = self.loss.get_mut(&stream) {
                 loss.stream_wide = true;
-                if loss.escalated_documents.is_none() && !loss.escalation_sticky {
-                    if snapshot_fits {
-                        self.loss_bytes = self.loss_bytes.saturating_add(covered_bytes);
-                        loss.escalated_documents = Some(covered);
-                    } else {
-                        loss.escalation_sticky = true;
-                    }
-                }
             }
         }
     }
@@ -2112,18 +2144,20 @@ impl LspDiagnostics {
                 .loss_bytes
                 .saturating_sub(loss_document_bytes(&key.path));
         }
-        if let Some(covered) = loss.escalated_documents.as_mut() {
-            covered.remove(&key.path);
-        }
-        if loss.documents.is_empty()
-            && !loss.escalation_sticky
-            && loss
-                .escalated_documents
-                .as_ref()
-                .is_none_or(BTreeSet::is_empty)
+        let documents_empty = loss.documents.is_empty();
+        if let Some(file) = self
+            .by_root
+            .get_mut(&key.root)
+            .and_then(|root| root.files.get_mut(key))
         {
-            // The stream-wide mark ends after all explicit marks and any
-            // escalation snapshot have completed publication.
+            file.escalated_loss_pending = false;
+        }
+        let escalated_pending = self.by_root.get(&key.root).is_some_and(|root| {
+            root.files
+                .iter()
+                .any(|(stored, file)| stored.is_stream(&stream) && file.escalated_loss_pending)
+        });
+        if documents_empty && !escalated_pending {
             self.loss.remove(&stream);
         }
         self.settle_loss();
@@ -2140,14 +2174,6 @@ impl LspDiagnostics {
                     .fold(loss_entry_bytes(stream), |n, path| {
                         n.saturating_add(loss_document_bytes(path))
                     })
-                    .saturating_add(
-                        loss.escalated_documents
-                            .as_ref()
-                            .into_iter()
-                            .flatten()
-                            .map(|path| loss_document_bytes(path))
-                            .fold(0usize, usize::saturating_add),
-                    )
             })
             .fold(0usize, usize::saturating_add);
         if self.loss.is_empty() {
@@ -2159,10 +2185,10 @@ impl LspDiagnostics {
         let Some(root) = self.by_root.get_mut(&key.root) else {
             return;
         };
-        let Some(items) = root.files.remove(key) else {
+        let Some(file) = root.files.remove(key) else {
             return;
         };
-        let mut released = entry_bytes(key, &items);
+        let mut released = entry_bytes(key, &file.items);
         if root.files.is_empty() {
             self.by_root.remove(&key.root);
             released = released.saturating_add(root_bytes(&key.root));
@@ -2176,12 +2202,9 @@ impl LspDiagnostics {
             .by_root
             .iter()
             .map(|(root, state)| {
-                state
-                    .files
-                    .iter()
-                    .fold(root_bytes(root), |n, (key, items)| {
-                        n.saturating_add(entry_bytes(key, items))
-                    })
+                state.files.iter().fold(root_bytes(root), |n, (key, file)| {
+                    n.saturating_add(entry_bytes(key, &file.items))
+                })
             })
             .fold(0usize, usize::saturating_add);
         let recomputed_loss_bytes = self
@@ -2193,14 +2216,6 @@ impl LspDiagnostics {
                     .fold(loss_entry_bytes(stream), |n, path| {
                         n.saturating_add(loss_document_bytes(path))
                     })
-                    .saturating_add(
-                        loss.escalated_documents
-                            .as_ref()
-                            .into_iter()
-                            .flatten()
-                            .map(|path| loss_document_bytes(path))
-                            .fold(0usize, usize::saturating_add),
-                    )
             })
             .fold(0usize, usize::saturating_add);
         StoreFootprint {
@@ -3025,7 +3040,41 @@ mod tests {
     }
 
     #[test]
-    fn stale_client_is_released_when_the_replacement_hits_a_cap() {
+    fn a_full_negative_cache_still_admits_a_live_start() {
+        let (inner, _rx) = enabled_inner();
+        {
+            let mut state = inner.clients.lock().unwrap();
+            for index in 0..MAX_NEGATIVE_CACHE_ENTRIES {
+                state.map.insert(
+                    (PathBuf::from(format!("/cached/{index}")), "missing".into()),
+                    ClientSlot::Unavailable,
+                );
+            }
+        }
+        assert!(matches!(
+            inner.client_with(Path::new("/new-missing"), "missing", |_, _, _, _| {
+                Err(LspError::NotAvailable)
+            }),
+            Err(LspError::NotAvailable)
+        ));
+        assert!(
+            inner
+                .client_with(Path::new("/installed"), "rust", fake_client)
+                .is_ok()
+        );
+        let negative_count = inner
+            .clients
+            .lock()
+            .unwrap()
+            .map
+            .values()
+            .filter(|slot| matches!(slot, ClientSlot::Unavailable | ClientSlot::Failed { .. }))
+            .count();
+        assert_eq!(negative_count, MAX_NEGATIVE_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn stale_client_teardown_runs_after_the_client_map_lock_is_released() {
         let (inner, _rx) = enabled_inner();
         let root = Path::new("/stale-cap");
         let stale = inner.client_with(root, "rust", fake_client).unwrap();
@@ -3049,18 +3098,33 @@ mod tests {
             }
         }
 
-        assert!(matches!(
-            inner.client_with(root, "rust", |_, _, _, _| {
+        let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *inner.teardown_probe.lock().unwrap() = Some(Arc::new(move || {
+            probe_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let worker_inner = inner.clone();
+        let worker = std::thread::spawn(move || {
+            worker_inner.client_with(root, "rust", |_, _, _, _| {
                 panic!("a capped replacement must not start")
-            }),
+            })
+        });
+        probe_rx.recv().unwrap();
+        assert!(inner.clients.try_lock().is_ok());
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
             Err(LspError::Bounded(message)) if message.contains("total instance limit")
         ));
-        assert!(!inner
-            .clients
-            .lock()
-            .unwrap()
-            .map
-            .contains_key(&(root.to_path_buf(), "rust".into())));
+        assert!(
+            !inner
+                .clients
+                .lock()
+                .unwrap()
+                .map
+                .contains_key(&(root.to_path_buf(), "rust".into()))
+        );
     }
 
     #[test]
@@ -3946,10 +4010,62 @@ mod tests {
         };
         store.mark_incomplete([key], Path::new("/p"));
 
+        // A recovers while B is still pending, then A is lost again. That
+        // repeated escalation must refresh the recovery set for both files.
+        store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a2")]));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+        let key = DiagnosticKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+            path: PathBuf::from("/p/a.rs"),
+        };
+        store.loss_documents = MAX_LOSS_DOCUMENTS;
+        store.mark_incomplete([key], Path::new("/p"));
         store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b2")]));
 
         assert!(store.is_incomplete("/p", "test", 1, "a.rs"));
         assert!(store.active_loss(Path::new("/p")) > 0);
+        store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a3")]));
+        assert_eq!(store.active_loss(Path::new("/p")), 0);
+    }
+
+    #[test]
+    fn byte_saturated_escalation_recovers_after_publication_or_retirement() {
+        let mut store = LspDiagnostics::new();
+        store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a")]));
+        store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b")]));
+        let stream = StoreStreamKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+        };
+        // The stream entry itself fits, but leaves no room for a document mark.
+        store.loss_bytes = MAX_LOSS_MARK_BYTES - loss_entry_bytes(&stream);
+        let key = DiagnosticKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+            path: PathBuf::from("/p/a.rs"),
+        };
+        store.mark_incomplete([key], Path::new("/p"));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+        store.apply(pd("/p", "/p/b.rs", vec![]));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+        store.apply(pd("/p", "/p/a.rs", vec![]));
+        assert_eq!(store.active_loss(Path::new("/p")), 0);
+
+        let key = DiagnosticKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+            path: PathBuf::from("/p/a.rs"),
+        };
+        store.loss_bytes = MAX_LOSS_MARK_BYTES - loss_entry_bytes(&stream);
+        store.mark_incomplete([key], Path::new("/p"));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+        store.retain_streams(&HashSet::new());
+        assert_eq!(store.active_loss(Path::new("/p")), 0);
     }
 
     #[test]
@@ -4438,7 +4554,7 @@ mod tests {
 
         let (inner, _rx) = enabled_inner();
         assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
-        inner.set_require_containment(1, true);
+        assert_eq!(inner.reconfigure(2, true, true, &[]), 0);
         assert!(matches!(
             inner.containment_gate(BackgroundWrap::ScopeUnusable),
             Err(LspError::Spawn(_))
@@ -4459,7 +4575,7 @@ mod tests {
     }
 
     #[test]
-    fn require_containment_flag_follows_set_require_containment() {
+    fn require_containment_flag_follows_reconfigure() {
         use thegn_core::sandbox_cpucap::BackgroundWrap;
 
         let (inner, _rx) = enabled_inner();
@@ -4469,13 +4585,13 @@ mod tests {
                 .containment_gate(BackgroundWrap::ScopeUnusable)
                 .is_ok()
         );
-        inner.set_require_containment(1, true);
+        assert_eq!(inner.reconfigure(2, true, true, &[]), 0);
         assert!(
             inner
                 .containment_gate(BackgroundWrap::ScopeUnusable)
                 .is_err()
         );
-        inner.set_require_containment(1, false);
+        assert_eq!(inner.reconfigure(3, true, false, &[]), 0);
         assert!(
             inner
                 .containment_gate(BackgroundWrap::ScopeUnusable)
@@ -4504,7 +4620,7 @@ mod tests {
 
         let (inner, _rx) = enabled_inner();
         assert_eq!(inner.reconfigure(2, true, false, &[]), 0);
-        inner.set_require_containment(1, true);
+        assert_eq!(inner.reconfigure(1, true, true, &[]), 0);
 
         assert!(
             inner
@@ -4519,7 +4635,7 @@ mod tests {
 
         let (inner, _rx) = enabled_inner();
         assert_eq!(inner.reconfigure(1, true, false, &[]), 0);
-        inner.set_require_containment(1, true);
+        assert_eq!(inner.reconfigure(2, true, true, &[]), 0);
         let root = Path::new("/containment-backoff");
         let starts = std::sync::atomic::AtomicUsize::new(0);
         assert!(matches!(
@@ -4537,7 +4653,7 @@ mod tests {
             Err(LspError::Protocol(message)) if message == "LSP start backoff active"
         ));
 
-        inner.set_require_containment(1, false);
+        assert_eq!(inner.reconfigure(3, true, false, &[]), 0);
         assert!(matches!(
             inner.client_with(root, "rust", |_, _, _, _| {
                 starts.fetch_add(1, Ordering::SeqCst);

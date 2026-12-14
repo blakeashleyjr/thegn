@@ -13924,27 +13924,21 @@ async fn event_loop<T: Terminal>(
             // preserved task entries. First evict partitions whose worktree tab
             // is gone (closed/deleted) so the store doesn't grow for the life
             // of the process — a pure in-memory set check, no fs I/O.
-            retain_lsp_diagnostics_roots(
-                &mut lsp_diags,
-                session
-                    .worktrees
-                    .iter()
-                    .map(|group| std::path::PathBuf::from(&group.path)),
-                &active_tab_path(&session),
-            );
-            // Retire language servers whose worktree is gone: frees their
-            // registry slots and negative cache, and tears the subprocesses
-            // down. Only when the root set changed, and off-loop — the
-            // supervisor's client map can be held by a spawn in progress.
-            // The active root is included even when it is the `current_dir()`
-            // fallback (no local worktree path), so its server is not churned.
+            let active_root = active_tab_path(&session);
             let mut live_roots: std::collections::HashSet<std::path::PathBuf> = session
                 .worktrees
                 .iter()
                 .filter(|g| !g.path.is_empty())
                 .map(|g| std::path::PathBuf::from(&g.path))
                 .collect();
-            live_roots.insert(active_tab_path(&session));
+            live_roots.insert(active_root.clone());
+            retain_lsp_diagnostics_roots(&mut lsp_diags, live_roots.iter().cloned(), &active_root);
+            // Retire language servers whose worktree is gone: frees their
+            // registry slots and negative cache, and tears the subprocesses
+            // down. Only when the root set changed, and off-loop — the
+            // supervisor's client map can be held by a spawn in progress.
+            // The active root is included even when it is the `current_dir()`
+            // fallback (no local worktree path), so its server is not churned.
             if live_roots != lsp_reconciled_roots {
                 lsp_reconciled_roots = live_roots.clone();
                 lsp_reconcile_epoch += 1;
