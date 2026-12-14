@@ -102,8 +102,11 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
     let explicit = (main_path != thegn_core::config::Config::path()).then_some(main_path);
     let overrides = crate::config_source::overrides();
     match crate::config_startup::check_sources(explicit, &overrides) {
-        Ok(warnings) => {
+        Ok((warnings, effective_config)) => {
             for warning in warnings {
+                add_warning(&mut health, main_path, warning);
+            }
+            for warning in crate::agent_run::headless_settings_warnings(&effective_config) {
                 add_warning(&mut health, main_path, warning);
             }
         }
@@ -201,9 +204,6 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
                     literal.path
                 ),
             );
-        }
-        for warning in crate::agent_run::headless_settings_warnings(&cfg) {
-            add_warning(health, path, warning);
         }
         if let Some(warning) = sandbox_rules_advisory_warning(&cfg) {
             add_warning(health, path, warning);
@@ -418,6 +418,28 @@ mod tests {
                 && finding.message.contains("[workspace.app.autopilot]")
                 && finding.message.contains("agent_command")
                 && finding.message.contains("not supported on this platform")
+        }));
+    }
+
+    #[test]
+    fn headless_queue_settings_warn_for_profile_workspace_override_with_inherited_command() {
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let mut effective = toml::from_str::<thegn_core::config::Config>(
+            "[autopilot]\nenabled = false\nagent_command = \"claude -p {prompt}\"\n",
+        )
+        .unwrap();
+        let profile = toml::from_str::<thegn_core::config::Config>(
+            "[project.app.autopilot]\nenabled = true\n",
+        )
+        .unwrap();
+        effective.workspace.extend(profile.workspace);
+
+        let warnings = crate::agent_run::headless_settings_warnings(&effective);
+
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("[workspace.app.autopilot]")
+                && warning.contains("agent_command")
+                && warning.contains("not supported on this platform")
         }));
     }
 

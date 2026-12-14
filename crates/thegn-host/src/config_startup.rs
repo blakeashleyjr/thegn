@@ -603,7 +603,7 @@ pub(crate) fn loop_update(
 pub(crate) fn check_sources(
     config: Option<&std::path::Path>,
     overrides: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, thegn_core::config::Config), String> {
     let seed = ConfigCaptureSeed::capture_process(CapturedCliInputs {
         config,
         profile: None,
@@ -623,8 +623,9 @@ pub(crate) fn check_sources(
             },
         )
         .map_err(|error| error.to_string())?;
+    let effective_config = captured.config().clone();
     let (admitted, _) = captured.into_parts();
-    Ok(admitted
+    let warnings = admitted
         .trace()
         .diagnostics()
         .iter()
@@ -636,7 +637,8 @@ pub(crate) fn check_sources(
             )
         })
         .map(|diagnostic| diagnostic.message.clone())
-        .collect())
+        .collect();
+    Ok((warnings, effective_config))
 }
 
 /// The typed admission category a capture failure is recorded under.

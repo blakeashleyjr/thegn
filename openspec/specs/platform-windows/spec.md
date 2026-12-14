@@ -54,17 +54,17 @@ saying so.
 - **WHEN** the same pin launches on a unix host
 - **THEN** the argv is `[$SHELL, -lc, exec <command>]` exactly as before
 
-### Requirement: Unix-substrate features reject with explicit errors on Windows
+### Requirement: Unix-substrate features stub with explicit errors on Windows
 
 Features whose substrate is inherently unix — the shared headless agent runner
 (POSIX `sh_quote` templating), the SIGUSR2 profiler, and `thegn debug`
 exec-replace — SHALL return an explicit error (or logged warning, for
-best-effort paths) on Windows rather than silently no-op or panic. Headless
-handoffs SHALL be rejected before queue activation or attempt accounting and
-report the stable `unsupported_headless_platform` capability code. The pane
-daemon, control client, and the profile singleton lock are NOT in this set:
-the daemon IPC runs over named pipes and the singleton lock uses std's
-cross-platform `File::try_lock`.
+best-effort paths) on Windows rather than silently no-op or panic. `thegn
+doctor` SHALL report `unsupported_headless_platform` for headless agent
+handoffs. Dispatch SHALL hold work before activation or attempt accounting and
+report the stable capability code. The pane daemon, control client, and the
+profile singleton lock are NOT in this set: the daemon IPC runs over named
+pipes and the singleton lock uses std's cross-platform `File::try_lock`.
 
 #### Scenario: Any headless handoff on Windows
 

@@ -2582,23 +2582,24 @@ fn harness_report(cfg: &Config) {
             }
         }
     }
-    match crate::agent_run::headless_unsupported() {
-        Some(reason) => {
+    let capability = crate::agent_run::headless_capability();
+    if !capability.supported {
+        if let Some(reason) = capability.reason.as_deref() {
             outln!("  headless agent handoff: UNSUPPORTED — {reason}");
-            for capability in crate::agent_run::headless_capability().task_kinds {
-                outln!(
-                    "    {}: unsupported — {}",
-                    capability.kind.as_str(),
-                    capability.reason.as_deref().unwrap_or("unknown reason")
-                );
-            }
+        } else {
+            outln!("  headless agent handoff: UNSUPPORTED");
         }
-        None => {
-            outln!("  headless agent handoff: supported");
-            for capability in crate::agent_run::headless_capability().task_kinds {
-                outln!("    {}: supported", capability.kind.as_str());
-            }
-        }
+    } else {
+        outln!("  headless agent handoff: supported");
+    }
+    for row in capability.task_kinds {
+        let support = if row.supported { "supported" } else { "unsupported" };
+        let reason = row
+            .reason
+            .as_deref()
+            .map(|reason| format!(" — {reason}"))
+            .unwrap_or_default();
+        outln!("    {}: {support}{reason}", row.kind.as_str());
     }
 }
 
