@@ -502,6 +502,7 @@ pub mod worker;
 pub mod worker_api;
 pub mod worker_untrusted;
 pub mod worker;
+pub mod worker;
 pub mod workspace_mode;
 pub mod workspace_overlay;
 pub mod worktree;
