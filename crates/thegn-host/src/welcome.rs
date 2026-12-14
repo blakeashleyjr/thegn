@@ -325,7 +325,7 @@ impl WelcomeTour {
         let init_keymap = if cfg.keymap_preset.is_empty() {
             "default".to_string()
         } else {
-            cfg.keymap_preset.clone()
+            crate::keymap::canonical_keymap_preset(&cfg.keymap_preset).to_string()
         };
         let init_tier = cfg.sandbox.profile.as_str().to_string();
         let mut tiers: Vec<String> = TIERS.iter().map(|t| t.to_string()).collect();
@@ -413,10 +413,9 @@ impl WelcomeTour {
                     .init_agent
                     .as_deref()
                     .and_then(|cur| list.iter().position(|a| a.id == cur));
-                let sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
-                self.agent_init_sel = sel;
+                self.agent_init_sel = current;
                 if self.agent_sel.is_none() {
-                    self.agent_sel = sel;
+                    self.agent_sel = current.or_else(|| list.iter().position(|a| a.path.is_some()));
                 }
                 self.agents = Probe::Done(list);
             }
@@ -2019,6 +2018,55 @@ mod tests {
                 assert!(keep.iter().any(|(n, _)| n == "shell"));
             }
             o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_fallback_selection_is_not_treated_as_the_configured_default() {
+        let cfg = Config::default();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        press(&mut t, KeyCode::Enter);
+        assert_eq!(t.chapter(), Chapter::Remote);
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+
+        // A configured agent outside the probe registry has no selected
+        // baseline row either, so the installed fallback remains saveable.
+        let cfg: Config =
+            toml::from_str("[[agents]]\nname = \"custom\"\ncommand = \"custom-agent\"\n")
+                .unwrap();
+        let mut t = WelcomeTour::new(&cfg);
+        t.apply_probe(agents(&["claude", "codex"]));
+        goto(&mut t, Chapter::Agents);
+        assert_eq!(t.agent_init_sel, None);
+        assert_eq!(t.agent_sel, Some(0));
+        assert!(t.changes().iter().any(|change| {
+            matches!(&change.op, WriteOp::PromoteAgent { name, .. } if name == "claude")
+        }));
+    }
+
+    #[test]
+    fn keymap_aliases_are_selected_without_pending_writes() {
+        for (alias, canonical) in [
+            ("IntelliJ", "jetbrains"),
+            ("code", "vscode"),
+            ("VSCode", "vscode"),
+        ] {
+            let cfg = Config {
+                keymap_preset: alias.into(),
+                ..Config::default()
+            };
+            let t = WelcomeTour::new(&cfg);
+            assert_eq!(KEYMAP_PRESETS[t.keymap_sel], canonical, "{alias}");
+            assert!(!t
+                .changes()
+                .iter()
+                .any(|change| matches!(&change.op, WriteOp::KeymapPreset(_))));
         }
     }
 

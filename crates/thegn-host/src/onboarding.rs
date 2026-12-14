@@ -322,7 +322,7 @@ impl OnboardingWizard {
         let keymap = if cfg.keymap_preset.is_empty() {
             "default".to_string()
         } else {
-            cfg.keymap_preset.clone()
+            crate::keymap::canonical_keymap_preset(&cfg.keymap_preset).to_string()
         };
         // Cycle rows: "auto" + the effective chain (a concrete configured
         // backend collapses the chain to itself, mirroring doctor's view).
@@ -1927,6 +1927,30 @@ mod tests {
         match enter(&mut w) {
             Outcome::Close { effects, .. } => assert!(effects.writes.is_empty()),
             o => panic!("expected close, got {o:?}"),
+        }
+    }
+
+    #[test]
+    fn rerun_canonicalizes_keymap_aliases_without_pending_writes() {
+        for (alias, canonical) in [
+            ("IntelliJ", "jetbrains"),
+            ("code", "vscode"),
+            ("VSCode", "vscode"),
+        ] {
+            let mut cfg = Config::default();
+            cfg.keymap_preset = alias.into();
+            let mut w = OnboardingWizard::new(&cfg);
+            assert_eq!(KEYMAP_PRESETS[w.keymap_sel], canonical, "{alias}");
+            goto(&mut w, Step::Appearance);
+            w.move_focus(1);
+            match enter(&mut w) {
+                Outcome::Do(e) => assert!(
+                    !e.writes.iter().any(|op| matches!(op, WriteOp::KeymapPreset(_))),
+                    "{alias} unexpectedly queued a keymap write: {:?}",
+                    e.writes
+                ),
+                o => panic!("expected Do, got {o:?}"),
+            }
         }
     }
 

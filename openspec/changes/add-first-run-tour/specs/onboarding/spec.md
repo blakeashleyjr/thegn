@@ -46,6 +46,16 @@ configuration SHALL produce no write.
 - **WHEN** the user picks an installed harness that is not the current default
 - **THEN** saving makes it the first `[[agents]]` entry and keeps every other entry
 
+#### Scenario: No known configured agent
+
+- **WHEN** no configured default agent matches a detected harness and the tour highlights an installed harness
+- **THEN** the highlighted harness remains a new choice and confirming it makes it the default
+
+#### Scenario: Configured keymap alias
+
+- **WHEN** the configured keymap preset is an alias such as `code`, `VSCode` or `IntelliJ`
+- **THEN** the setup surfaces select its canonical preset and leave it unchanged unless the user picks another preset
+
 ### Requirement: The sandbox chapter is honest about protection and availability
 
 The sandbox chapter SHALL show what the `open`, `standard` and `sealed` tiers

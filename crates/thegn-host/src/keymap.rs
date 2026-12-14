@@ -1912,6 +1912,16 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
     }
 }
 
+/// Return the canonical name for a built-in keymap preset alias.
+pub(crate) fn canonical_keymap_preset(preset: &str) -> &str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "default" => "default",
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => preset,
+    }
+}
+
 /// Build the host keymap for a focused context: the built-in defaults, custom
 /// `[[actions]]`, then each keybind layer from
 /// [`Config::effective_keybinds`](thegn_core::config::Config::effective_keybinds)
