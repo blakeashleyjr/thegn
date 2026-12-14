@@ -78,6 +78,7 @@ ref identity.
 - **WHEN** a non-forced sweep cannot derive the missing landed commit identity
 - **THEN** it records the refusal in the cleanup retry back-off
 - **AND** subsequent sweeps report the deferral informationally until it is due.
+- **AND** the informational deferral is emitted once per retry window.
 
 ### Requirement: Collection reports actual outcomes
 

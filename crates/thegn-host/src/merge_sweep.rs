@@ -347,11 +347,19 @@ fn record_cleanup(
 /// This query is global: repository scoping happens per row in
 /// `sweep_with_db`. Only `landed` rows are candidates. Anything still queued,
 /// deferred or mid-flight is someone's open work by definition.
-fn landed_entries(db: &Db, target: &str) -> anyhow::Result<Vec<MergeQueueRow>> {
+fn landed_entries(
+    db: &Db,
+    target: &str,
+) -> anyhow::Result<
+    Vec<(
+        MergeQueueRow,
+        Option<thegn_core::store::MergeEnqueueIdentity>,
+    )>,
+> {
     Ok(db
-        .list_merge_queue()?
+        .list_merge_queue_with_enqueue_identity()?
         .into_iter()
-        .filter(|r| r.status == "landed" && r.target_branch == target)
+        .filter(|(r, _)| r.status == "landed" && r.target_branch == target)
         .collect())
 }
 
@@ -480,29 +488,23 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
     };
     let mut entries = Vec::new();
     let now = util::now();
-    for row in &rows {
+    for (row, enqueue_identity) in &rows {
         let held = merge_sweep::CleanupHold::from_detail(row.error_detail.as_deref()).is_some();
         // Held rows have already completed worktree collection, so their
         // deleted paths cannot establish ownership. Use the repository
         // identity recorded at enqueue instead.
         if held {
             if force {
-                match db.merge_enqueue_identity(&row.worktree) {
-                    Ok(Some(enqueue_identity))
+                match enqueue_identity {
+                    Some(enqueue_identity)
                         if Path::new(&enqueue_identity.common_dir) == identity.as_path() =>
                     {
                         report.held_branches.push(row.branch.clone());
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => report.informational.push((
+                    Some(_) => {}
+                    None => report.informational.push((
                         row.branch.clone(),
                         "repository identity unknown; held row left untouched".into(),
-                    )),
-                    Err(error) => report.informational.push((
-                        row.branch.clone(),
-                        format!(
-                            "repository identity unavailable; held row left untouched: {error}"
-                        ),
                     )),
                 }
             }
@@ -590,9 +592,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
     for entry in due {
         let snapshot = rows
             .iter()
-            .find(|r| r.worktree == entry.worktree)
+            .find(|(r, _)| r.worktree == entry.worktree)
             .expect("projected row");
-        let mut row = snapshot.clone();
+        let mut row = snapshot.0.clone();
         if row.result_oid.as_deref().is_none_or(str::is_empty) {
             let derived = match derive_missing_landed_oid(repo_root, &row.branch, &target) {
                 Ok(derived) => derived,
@@ -621,14 +623,6 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
                         class: crate::merge_lifecycle::CleanupRefusal::Identity,
                         reason: "landed queue row changed during identity backfill".into(),
                     });
-                    if !force {
-                        record_retry_deferral(
-                            db,
-                            &row,
-                            crate::merge_lifecycle::CleanupRefusal::Identity,
-                            &mut report,
-                        );
-                    }
                     continue;
                 }
                 Err(error) => {
@@ -648,6 +642,10 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
                     continue;
                 }
             }
+            // Backfill changed the compare-and-swap row. If reload itself
+            // fails, retry bookkeeping must compare against this post-write
+            // snapshot or it will be rejected as stale.
+            row.result_oid = Some(derived.clone());
             let reloaded = match db.list_merge_queue() {
                 Ok(rows) => rows.into_iter().find(|candidate| {
                     candidate.worktree == row.worktree
@@ -679,14 +677,6 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
                     class: crate::merge_lifecycle::CleanupRefusal::Identity,
                     reason: "landed queue row unavailable after identity backfill".into(),
                 });
-                if !force {
-                    record_retry_deferral(
-                        db,
-                        &row,
-                        crate::merge_lifecycle::CleanupRefusal::Identity,
-                        &mut report,
-                    );
-                }
                 continue;
             };
             if reloaded.status != "landed"
@@ -697,14 +687,6 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
                     class: crate::merge_lifecycle::CleanupRefusal::Identity,
                     reason: "landed queue row changed after identity backfill".into(),
                 });
-                if !force {
-                    record_retry_deferral(
-                        db,
-                        &row,
-                        crate::merge_lifecycle::CleanupRefusal::Identity,
-                        &mut report,
-                    );
-                }
                 continue;
             }
             row = reloaded;
@@ -1107,13 +1089,22 @@ mod tests {
         let (root_one, worktree_one) = fixture(&parent, "held-one", &db, &isolation);
         let (_root_two, worktree_two) = fixture(&parent, "held-two", &db, &isolation);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        for worktree in [worktree_one.to_str().unwrap(), worktree_two.to_str().unwrap()] {
-            conn.execute(
-                "UPDATE merge_queue SET error_detail=?1 WHERE worktree=?2",
-                rusqlite::params![merge_sweep::CleanupHold::BranchRetained.marker(), worktree],
-            )
-            .unwrap();
-        }
+        conn.execute(
+            "UPDATE merge_queue SET branch='repo_one_branch', error_detail=?1 WHERE worktree=?2",
+            rusqlite::params![
+                merge_sweep::CleanupHold::BranchRetained.marker(),
+                worktree_one.to_str().unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE merge_queue SET branch='repo_two_branch', error_detail=?1 WHERE worktree=?2",
+            rusqlite::params![
+                merge_sweep::CleanupHold::BranchRetained.marker(),
+                worktree_two.to_str().unwrap()
+            ],
+        )
+        .unwrap();
         drop(conn);
 
         let mut cfg = local_config();
@@ -1121,7 +1112,7 @@ mod tests {
         cfg.merge_queue.target_branch = "main".into();
         let report = sweep_with_db(&cfg, &root_one, true, &db);
 
-        assert_eq!(report.held_branches, ["feature"]);
+        assert_eq!(report.held_branches, ["repo_one_branch"]);
         assert!(report.informational.is_empty());
         assert!(!report.is_incomplete());
     }
@@ -1447,6 +1438,15 @@ mod tests {
                     .iter()
                     .any(|row| row.worktree == wt.to_string_lossy() && row.result_oid.is_none())
             );
+            if !force {
+                let row = db.list_merge_queue().unwrap().remove(0);
+                let retry = merge_sweep::CleanupRetry::from_detail(row.error_detail.as_deref())
+                    .expect("non-forced identity refusal persists retry back-off");
+                assert_eq!(retry.attempts, 1);
+                let deferred = sweep_with_db(&cfg, &root, false, &db);
+                assert!(deferred.kept.is_empty());
+                assert!(deferred.informational[0].1.contains("cleanup deferred"));
+            }
         }
     }
 
@@ -3305,13 +3305,6 @@ mod retry_tests {
     #[expect(clippy::disallowed_methods)]
     fn cleanup_retry_missing_landed_identity_derivation_is_deferred() {
         let fixture = refused_fixture("retry-missing-identity");
-        let output = fixture
-            ._isolation
-            .git(&fixture.worktree)
-            .args(["-c", "core.hooksPath=/dev/null", "add", "tracked"])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
         std::fs::write(fixture.worktree.join("unmerged-change"), "change\n").unwrap();
         let output = fixture
             ._isolation
@@ -3364,5 +3357,43 @@ mod retry_tests {
         assert_eq!(deferred.informational.len(), 1);
         assert!(deferred.informational[0].1.contains("cleanup deferred"));
         assert!(!deferred.is_incomplete());
+    }
+
+    #[test]
+    fn cleanup_retry_after_identity_backfill_uses_post_backfill_snapshot() {
+        let fixture = refused_fixture("retry-backfill-snapshot");
+        let mut row = fixture.db.list_merge_queue().unwrap().remove(0);
+        row.result_oid = None;
+        rusqlite::Connection::open(&fixture.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE merge_queue SET result_oid=NULL WHERE worktree=?1",
+                [fixture.worktree.to_str().unwrap()],
+            )
+            .unwrap();
+
+        let derived = "dddddddddddddddddddddddddddddddddddddddd";
+        assert!(
+            fixture
+                .db
+                .backfill_landed_result_oid(&row, derived)
+                .unwrap()
+        );
+        row.result_oid = Some(derived.into());
+        assert!(
+            fixture
+                .db
+                .defer_merge_cleanup(
+                    &row,
+                    merge_sweep::CleanupRetry {
+                        attempts: 1,
+                        next_at: util::now().saturating_add(60),
+                        class_id: Some("database".into()),
+                    },
+                )
+                .unwrap()
+        );
+        let marked = fixture.db.list_merge_queue().unwrap().remove(0);
+        assert!(merge_sweep::CleanupRetry::from_detail(marked.error_detail.as_deref()).is_some());
     }
 }

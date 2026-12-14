@@ -1776,6 +1776,35 @@ impl WorktreeAuxStore for Db {
         Ok(v)
     }
 
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>> {
+        let mut stmt = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,
+                      enqueue_common_dir,enqueue_admin_dir
+               FROM merge_queue ORDER BY queued_at"#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let queue_row = merge_queue_row(row)?;
+            let common_dir = row.get::<_, Option<String>>(12)?;
+            let admin_dir = row.get::<_, Option<String>>(13)?;
+            let identity = match (common_dir, admin_dir) {
+                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
+                    common_dir,
+                    admin_dir,
+                }),
+                _ => None,
+            };
+            Ok((queue_row, identity))
+        })?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
     fn admit_merge_claim(&self, request: &MergeClaimRequest) -> Result<Option<MergeClaim>> {
         validate_claim_request(request)?;
         let token = mint_claim_token();
