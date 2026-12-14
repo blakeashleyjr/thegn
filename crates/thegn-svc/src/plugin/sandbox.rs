@@ -336,6 +336,26 @@ fn mount_plan_with_plugin_dir(
     chdir: &Path,
     plugin_dir: Option<&Path>,
 ) -> Result<LeadMountPlan, String> {
+    mount_plan_with_plugin_dir_and_config(
+        host,
+        needs,
+        own,
+        state_dir,
+        chdir,
+        plugin_dir,
+        &thegn_core::util::thegn_config_dir(),
+    )
+}
+
+fn mount_plan_with_plugin_dir_and_config(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+    plugin_dir: Option<&Path>,
+    configured_config_dir: &Path,
+) -> Result<LeadMountPlan, String> {
     let home = match existing(&host.home) {
         Some(home) if home.parent().is_some() => home,
         _ => {
@@ -351,15 +371,25 @@ fn mount_plan_with_plugin_dir(
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
     tmpfs_roots.extend(control.iter().chain(&private).cloned());
 
-    // Directory plugins are stored below the otherwise-private config dir.
-    // Only that discovered directory and its descendants may overlap it.
-    let config_dir = existing(&thegn_core::util::thegn_config_dir());
-    let plugin_root = config_dir
-        .as_ref()
-        .and_then(|config| existing(&config.join("plugins")));
+    // Directory plugins are stored directly below the otherwise-private
+    // config/plugins dir. A redirected plugins root must not grant an
+    // exception elsewhere in the private config tree.
+    let config_dir = existing(configured_config_dir);
+    let plugin_root = config_dir.as_ref().and_then(|config| {
+        existing(&config.join("plugins")).filter(|root| {
+            root.parent() == Some(config.as_path())
+                && root.file_name().is_some_and(|name| {
+                    name == std::ffi::OsStr::new("plugins")
+                })
+        })
+    });
     let plugin_dir = plugin_dir
         .and_then(existing)
-        .filter(|dir| plugin_root.as_ref().is_some_and(|root| dir.starts_with(root)));
+        .filter(|dir| {
+            plugin_root
+                .as_ref()
+                .is_some_and(|root| dir.parent() == Some(root.as_path()))
+        });
 
     let mut readable: Vec<PathBuf> = Vec::new();
     for given in own {
@@ -377,6 +407,13 @@ fn mount_plan_with_plugin_dir(
                                 .as_ref()
                                 .is_some_and(|dir| path.starts_with(dir)))
                 })
+            })
+            .or_else(|| {
+                host.masked_files
+                    .iter()
+                    .find(|file| {
+                        existing(file).is_some_and(|protected| overlaps(&path, &protected))
+                    })
             })
             .or_else(|| home.starts_with(&path).then_some(&home));
         if let Some(hidden) = hidden {

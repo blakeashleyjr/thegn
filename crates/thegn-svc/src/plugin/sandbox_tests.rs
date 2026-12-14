@@ -440,6 +440,71 @@ fn plan_refuses_own_paths_inside_private_dirs() {
 }
 
 #[test]
+fn launch_refuses_own_paths_overlapping_a_masked_file() {
+    let mut fx = fixture();
+    let protected = fx.home.join(".claude.json");
+    std::fs::write(&protected, "credential placeholder").unwrap();
+    fx.host.masked_files.push(protected.clone());
+
+    let mut plugin = loaded(spec("p", &["/bin/sh"], &[]));
+    plugin.spec.cwd = protected.display().to_string();
+    let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
+    let why = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap_err();
+
+    assert!(why.problem.contains("plugin path"), "{why}");
+    assert!(why.problem.contains(".claude.json"), "{why}");
+}
+
+#[test]
+fn discovered_plugin_exception_requires_a_direct_child_of_the_real_plugins_root() {
+    let fx = fixture();
+    let config = fx._root.path().join("config");
+    let plugins = config.join("plugins");
+    let plugin_dir = plugins.join("normal");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let mut host = fx.host.clone();
+    host.private.push(config.clone());
+
+    let plan = mount_plan_with_plugin_dir_and_config(
+        &host,
+        &SandboxNeeds::default(),
+        std::slice::from_ref(&plugin_dir),
+        &fx.state,
+        &plugin_dir,
+        Some(&plugin_dir),
+        &config,
+    )
+    .unwrap();
+    assert!(
+        plan.readable
+            .contains(&std::fs::canonicalize(&plugin_dir).unwrap())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let redirected = config.join("redirected");
+        let redirected_plugin = redirected.join("redirected-plugin");
+        std::fs::create_dir_all(&redirected_plugin).unwrap();
+        std::fs::remove_dir_all(&plugins).unwrap();
+        symlink(&redirected, &plugins).unwrap();
+
+        let why = mount_plan_with_plugin_dir_and_config(
+            &host,
+            &SandboxNeeds::default(),
+            std::slice::from_ref(&redirected_plugin),
+            &fx.state,
+            &redirected_plugin,
+            Some(&redirected_plugin),
+            &config,
+        )
+        .unwrap_err();
+        assert!(why.contains("which the plugin sandbox hides"), "{why}");
+    }
+}
+
+#[test]
 fn sandboxed_plugin_without_fs_cannot_read_a_file_in_home() {
     let Some(backend) = live_backend() else {
         return;

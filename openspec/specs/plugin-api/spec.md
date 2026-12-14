@@ -186,10 +186,13 @@ their validation diagnostics. A `trusted_native` value from a plugin directory
 manifest SHALL NOT grant trust.
 
 Every own path (the effective cwd, plugin directory and resolved program)
-SHALL be refused when it overlaps a hidden control or private directory. The
-only private-directory exception is a discovered directory plugin and paths
-inside its canonical directory below `<config>/plugins/<id>`; that exception
-does not apply to home, control directories or other private directories.
+SHALL be refused when it overlaps a hidden control or private directory or a
+canonical protected file masked by the sandbox. The only private-directory
+exception is a discovered directory plugin whose canonical directory is an
+immediate child of the canonical `<config>/plugins` directory; only paths
+inside that plugin directory may use the exception. A redirected `plugins`
+root does not qualify, and the exception does not apply to home, control
+directories, protected files or other private directories.
 
 #### Scenario: A surface-only plugin loads sandboxed
 
