@@ -263,7 +263,12 @@ impl WorkspacePool {
         } else if tab_closed {
             let group = &mut rw.worktrees[gi];
             group.tabs.remove(ti);
+            // Keep focus on the same tab: a removal before it shifts it left.
+            if ti < group.active_tab {
+                group.active_tab -= 1;
+            }
             group.active_tab = group.active_tab.min(group.tabs.len().saturating_sub(1));
+            group.renumber();
         } else {
             let tab = &mut rw.worktrees[gi].tabs[ti];
             tab.center.remove(pane_id);
@@ -479,6 +484,43 @@ mod tests {
         assert_eq!(exit.snapshot.worktrees.len(), 1);
         assert_eq!(exit.snapshot.worktrees[0].name, "home");
         assert!(pool.resident_terminal_names().next().is_none());
+    }
+
+    #[test]
+    fn exited_parked_terminal_tab_keeps_focus_on_the_active_tab() {
+        // Tabs [main, 2, 3] with "2" active; "main"'s shell exits while parked.
+        let mut terminal = group("prod", GroupKind::Terminal, 41);
+        terminal.tabs[0].title = "main".into();
+        for (title, id) in [("2", 42), ("3", 43)] {
+            let mut tab = crate::session::Tab::new(title);
+            tab.center = CenterTree::Leaf(id);
+            tab.focused_pane = id;
+            terminal.tabs.push(tab);
+        }
+        terminal.active_tab = 1;
+        let mut pool = WorkspacePool::default();
+        let mut p = panes();
+        pool.stash(
+            "repo".into(),
+            ResidentWorkspace {
+                worktrees: vec![terminal],
+                active: 0,
+            },
+            &mut p,
+        );
+
+        let exit = pool.detach_exited_terminal_pane(41).expect("parked owner");
+
+        assert!(exit.tab_closed && !exit.group_closed);
+        assert_eq!(exit.tab_index, 0);
+        let prod = &exit.snapshot.worktrees[0];
+        assert_eq!(
+            prod.active_tab().map(|tab| tab.focused_pane),
+            Some(42),
+            "the previously active tab stays active"
+        );
+        let titles: Vec<_> = prod.tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(titles, ["1", "2"], "ordinal titles are renumbered");
     }
 
     #[test]

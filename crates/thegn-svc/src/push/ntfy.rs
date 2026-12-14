@@ -31,6 +31,8 @@ pub struct NtfyPublisher {
     /// Resolved bearer token (SecretRef expanded), or `None` for a public topic.
     token: Option<String>,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl NtfyPublisher {
@@ -40,6 +42,7 @@ impl NtfyPublisher {
             topic: cfg.topic.trim().to_string(),
             token: cfg.resolved_token(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -88,6 +91,10 @@ impl PushProvider for NtfyPublisher {
         PushKind::Ntfy
     }
 
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
         Box::pin(async move {
             let mut last = PushError::Other("no attempt made".into());
@@ -98,6 +105,8 @@ impl PushProvider for NtfyPublisher {
                     Err(e @ PushError::Transient(_)) => {
                         last = e;
                         if attempt + 1 < MAX_ATTEMPTS {
+                            self.retries
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                         }
                     }
@@ -159,6 +168,7 @@ mod tests {
             topic: topic.to_string(),
             token: token.map(str::to_string),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

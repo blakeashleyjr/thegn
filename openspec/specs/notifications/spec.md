@@ -335,6 +335,26 @@ unbounded backlog.
 - **THEN** excess messages are counted as dropped and producer execution
   continues without waiting for network I/O
 
+#### Scenario: A slow sink does not delay other sinks
+
+- **WHEN** one sink is stalled behind a slow server or a `Retry-After` wait
+- **THEN** every other sink keeps delivering from its own queue and worker, and
+  only the stalled sink's queue overflows
+
+#### Scenario: An unbuildable sink is visible, not silent
+
+- **WHEN** a configured sink's provider cannot be built (for example its
+  `env:`/`file:` secret does not resolve)
+- **THEN** a warning names the sink (never the endpoint) and each message
+  routed to it is counted as a dead letter
+
+#### Scenario: Retries count real re-attempts
+
+- **WHEN** a sink's local token bucket paces a burst, or its provider
+  re-attempts a failed POST
+- **THEN** the retries counter grows only by the provider's re-attempts, and a
+  worker that cannot start counts each queued message as a dead letter
+
 ### Requirement: Provider probes do not send messages
 
 Sink probes SHALL report provider capability, configuration/secret-resolution

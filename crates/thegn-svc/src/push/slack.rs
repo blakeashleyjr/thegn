@@ -45,6 +45,8 @@ pub fn priority_color(priority: Priority) -> &'static str {
 pub struct SlackPublisher {
     url: String,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl SlackPublisher {
@@ -52,6 +54,7 @@ impl SlackPublisher {
         Ok(Self {
             url: resolve_endpoint(&cfg.url)?,
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -64,6 +67,7 @@ impl SlackPublisher {
         Ok(Self {
             url: url.into(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -95,12 +99,16 @@ impl SlackPublisher {
                 Err(error @ PushError::Transient(_)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
+                        self.retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                     }
                 }
                 Err(error @ PushError::RateLimited(delay)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
+                        self.retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(delay).await;
                     }
                 }
@@ -114,6 +122,10 @@ impl SlackPublisher {
 impl PushProvider for SlackPublisher {
     fn kind(&self) -> PushKind {
         PushKind::Slack
+    }
+
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {

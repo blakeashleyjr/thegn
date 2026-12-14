@@ -462,7 +462,8 @@ tab.
 ## Notifications
 
 The Notifications tab reports configured notification sinks and their kind,
-queue drops, rate drops, retries, sent messages, and dead letters. It appears
+queue drops, rate drops, retries (re-attempts after a failed delivery; local
+rate-limit pacing is not counted), sent messages, and dead letters. It appears
 when a sink is configured or a notification counter has been reported. No
 masthead chip expands into this tab.
 

@@ -270,14 +270,9 @@ fn install_push_workers(
 ) {
     let snapshot = notify_state.delivery_snapshot();
     let (providers, rows) = crate::push_notify::providers_for(&notifications.push);
+    let router = crate::push_notify::spawn_workers(providers, &rows, &snapshot);
     snapshot.configure(rows);
-    if providers.is_empty() {
-        notify_state.replace_cfg_and_push(notifications, None);
-        return;
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel(crate::push_notify::QUEUE_DEPTH);
-    notify_state.replace_cfg_and_push(notifications, Some(tx));
-    crate::push_notify::spawn(rx, providers, snapshot);
+    notify_state.replace_cfg_and_push(notifications, router);
 }
 
 /// Resolve `[theme] undercurl` to a capability: "on"/"off" are explicit, and
@@ -6200,9 +6195,8 @@ fn drain_drag_events(
         (first.x as usize).saturating_sub(1),
     );
     let mut last = first;
-    let mut crossed_slop = press.is_some_and(|(y, x)| {
-        first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1
-    });
+    let mut crossed_slop = press
+        .is_some_and(|(y, x)| first_position.0.abs_diff(y) > 1 || first_position.1.abs_diff(x) > 1);
     loop {
         match next() {
             Some(InputEvent::Mouse(m))
@@ -7960,10 +7954,8 @@ async fn event_loop<T: Terminal>(
         keymap.config().ui.sidebar_wide_ratio,
     );
     layout::set_window_cols(cols);
-    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
-        keymap.config(),
-        keymap.keybind_layers(),
-    );
+    panel_ui.docs.cfg_keys =
+        crate::keyhint::cheatsheet_groups_with_layers(keymap.config(), keymap.keybind_layers());
     // Resolve `[calendar]` once: the zone lookups and `auto` week-start/clock
     // resolution are the only environment reads the popup needs, and doing them
     // here keeps opening the popup allocation-cheap.
@@ -16902,11 +16894,7 @@ async fn event_loop<T: Terminal>(
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
             .iter()
             .filter_map(|id| {
-                crate::keymap::chord_hint_for_mode_with_layers(
-                    id,
-                    mode,
-                    keymap.keybind_layers(),
-                )
+                crate::keymap::chord_hint_for_mode_with_layers(id, mode, keymap.keybind_layers())
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
@@ -24264,13 +24252,12 @@ async fn event_loop<T: Terminal>(
                                     let registry =
                                         crate::help::pages::registry_logged(&current_config);
                                     if registry.page(page).is_some() {
-                                        let badge =
-                                            crate::keymap::chord_hint_for_mode_with_layers(
-                                                "help",
-                                                mode,
-                                                keymap.keybind_layers(),
-                                            )
-                                                .unwrap_or_else(|| "help".to_string());
+                                        let badge = crate::keymap::chord_hint_for_mode_with_layers(
+                                            "help",
+                                            mode,
+                                            keymap.keybind_layers(),
+                                        )
+                                        .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
                                             std::sync::Arc::new(registry),
                                             page.to_string(),
@@ -26220,7 +26207,10 @@ async fn event_loop<T: Terminal>(
                                                     model.preview.as_ref(),
                                                     session
                                                         .active_group()
-                                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                                        .filter(|group| {
+                                                            group.kind
+                                                                == crate::session::GroupKind::Branch
+                                                        })
                                                         .map(|group| group.path.as_str()),
                                                     !model.panel_pending,
                                                     model.active_placement_kind.as_deref(),
@@ -26249,9 +26239,9 @@ async fn event_loop<T: Terminal>(
                                                     }
                                                 }
                                                 if let Some(url) = match &remote_gate {
-                                                    crate::preview_forward::RemoteGate::Url(url) => {
-                                                        Some(url.clone())
-                                                    }
+                                                    crate::preview_forward::RemoteGate::Url(
+                                                        url,
+                                                    ) => Some(url.clone()),
                                                     _ => forward_url_at(&model, panel_ui.cursor)
                                                         .map(str::to_owned),
                                                 } {
@@ -27268,7 +27258,9 @@ async fn event_loop<T: Terminal>(
                                     model.preview.as_ref(),
                                     session
                                         .active_group()
-                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                        .filter(|group| {
+                                            group.kind == crate::session::GroupKind::Branch
+                                        })
                                         .map(|group| group.path.as_str()),
                                     !model.panel_pending,
                                     model.active_placement_kind.as_deref(),

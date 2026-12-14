@@ -1378,13 +1378,10 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 format!("Terminal \"{}\" exited", exit.name)
             };
         } else if exit.tab_closed {
-            ctx.loading_state.on_tab_closed(&exit.name, exit.tab_index);
-            crate::handlers::tab_keys::shift_named_map(
+            rekey_named_tab_state(
+                ctx.panes,
+                ctx.loading_state,
                 ctx.loading_remote,
-                &exit.name,
-                exit.tab_index,
-            );
-            crate::handlers::tab_keys::shift_named_set(
                 ctx.loading_retired,
                 &exit.name,
                 exit.tab_index,
@@ -1941,9 +1938,14 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
         && let Some(group) = group_name
     {
         // Only the dead TAB left the group: shift the tab-index-keyed state.
-        ctx.loading_state.on_tab_closed(&group, ti);
-        crate::handlers::tab_keys::shift_named_map(ctx.loading_remote, &group, ti);
-        crate::handlers::tab_keys::shift_named_set(ctx.loading_retired, &group, ti);
+        rekey_named_tab_state(
+            ctx.panes,
+            ctx.loading_state,
+            ctx.loading_remote,
+            ctx.loading_retired,
+            &group,
+            ti,
+        );
         crate::handlers::tab_keys::shift_indexed_map(ctx.respawn_crash_count, gi, ti);
     }
     if let Some((name, db_id)) = closed_group {
@@ -1973,6 +1975,24 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     ctx.sb.focus_active_row(ctx.model);
     *ctx.need_relayout = true;
     *ctx.dirty = true;
+}
+
+/// Re-key the loop's group-name-keyed per-tab state after an exited terminal
+/// lost only tab `ti`: splash/loading trackers and the pending spawn-progress
+/// cards (`Panes::spawn_pending`), mirroring the interactive close-tab path so a
+/// renumbered tab keeps its own card.
+fn rekey_named_tab_state(
+    panes: &mut Panes,
+    loading_state: &mut crate::loading::track::LoadingTracker,
+    loading_remote: &mut HashMap<(String, usize), bool>,
+    loading_retired: &mut HashSet<(String, usize)>,
+    group: &str,
+    ti: usize,
+) {
+    loading_state.on_tab_closed(group, ti);
+    crate::handlers::tab_keys::shift_named_map(loading_remote, group, ti);
+    crate::handlers::tab_keys::shift_named_set(loading_retired, group, ti);
+    panes.on_tab_closed(group, ti);
 }
 
 /// Detach an exited terminal's dead tab from the live `session` + (optionally)
@@ -3186,6 +3206,45 @@ mod tests {
                 .contains("Copy from a pane was not sent to the terminal clipboard")
         );
         assert!(dirty);
+    }
+
+    #[test]
+    fn exited_terminal_tab_rekeys_pending_spawn_trackers() {
+        // Terminal "term" has tabs [0, 1, 2]; tab 1's shell exits. Tab 2's
+        // pending spawn card must follow it to index 1, and tab 1's own
+        // tracker retires with it.
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let now = std::time::Instant::now();
+        for (group, tab) in [("term", 0), ("term", 1), ("term", 2), ("other", 2)] {
+            panes.spawn_pending.insert(
+                (group.into(), tab, 7),
+                crate::spawn_progress::SpawnProgress::kicked(now),
+            );
+        }
+        let mut loading_state = crate::loading::track::LoadingTracker::default();
+        let mut loading_remote = HashMap::new();
+        let mut loading_retired = HashSet::new();
+
+        rekey_named_tab_state(
+            &mut panes,
+            &mut loading_state,
+            &mut loading_remote,
+            &mut loading_retired,
+            "term",
+            1,
+        );
+
+        let mut keys: Vec<_> = panes.spawn_pending.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("other".to_string(), 2, 7),
+                ("term".to_string(), 0, 7),
+                ("term".to_string(), 1, 7),
+            ]
+        );
     }
 }
 

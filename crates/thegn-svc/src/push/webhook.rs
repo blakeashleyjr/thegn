@@ -34,6 +34,8 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
 pub struct WebhookPublisher {
     url: String,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl WebhookPublisher {
@@ -41,6 +43,7 @@ impl WebhookPublisher {
         Ok(Self {
             url: resolve_endpoint(&cfg.url)?,
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -53,6 +56,7 @@ impl WebhookPublisher {
         Ok(Self {
             url: url.to_string(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -84,12 +88,16 @@ impl WebhookPublisher {
                 Err(error @ PushError::Transient(_)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
+                        self.retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                     }
                 }
                 Err(error @ PushError::RateLimited(delay)) => {
                     last = error;
                     if attempt + 1 < MAX_ATTEMPTS {
+                        self.retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(delay).await;
                     }
                 }
@@ -103,6 +111,10 @@ impl WebhookPublisher {
 impl PushProvider for WebhookPublisher {
     fn kind(&self) -> PushKind {
         PushKind::Webhook
+    }
+
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
@@ -182,5 +194,24 @@ mod tests {
             Err(error) => error,
         };
         assert!(!error.to_string().contains("javascript"));
+    }
+
+    #[tokio::test]
+    async fn retries_made_counts_only_real_reattempts() {
+        // A closed loopback port refuses instantly: a transient failure the
+        // provider re-attempts twice before giving up (3 attempts total).
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .expect("loopback port");
+        let publisher =
+            WebhookPublisher::from_url(&format!("http://127.0.0.1:{port}/hook")).expect("url");
+        assert_eq!(publisher.retries_made(), 0);
+        let error = publisher
+            .publish_rendered(&rendered())
+            .await
+            .expect_err("closed port cannot accept");
+        assert!(matches!(error, PushError::Transient(_)), "{error}");
+        assert_eq!(publisher.retries_made(), u64::from(MAX_ATTEMPTS - 1));
     }
 }

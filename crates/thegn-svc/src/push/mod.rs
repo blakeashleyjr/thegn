@@ -137,6 +137,12 @@ pub trait PushProvider: Send + Sync {
         };
         Box::pin(async move { self.publish(&msg).await })
     }
+    /// Total re-attempts this provider has made after a failed POST (its own
+    /// bounded retry). The worker reads the delta around each delivery so the
+    /// delivery view counts real retries, never local rate-limit waits.
+    fn retries_made(&self) -> u64 {
+        0
+    }
     /// Provider caps are synchronous and safe to show in doctor.
     fn caps(&self) -> PushCaps {
         PushCaps::ntfy()
