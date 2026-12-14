@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_sibling_env_disables_lifetime_destroys_for_the_pass() {
+    fn unavailable_sibling_env_disables_lifetime_destroys_for_the_pass() {
         let _state = crate::testenv::IsolatedState::new();
         write("sx-old", "ready", NOW_S - 7200, "ctl-a");
         let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
@@ -891,6 +891,23 @@ mod tests {
             lifetime_reap: false,
             max_lifetime_secs: 0,
         };
+
+        let summary = pass(
+            &[reap_env("sx-opted-in", &fake, true, 3600), unresolved],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert!(fake.destroys.lock().unwrap().is_empty());
+        assert!(summary.destroyed.is_empty());
+        assert!(registry::read_checked("sx-old").unwrap().is_some());
+    }
+
+    #[test]
+    fn unscoped_sibling_env_disables_lifetime_destroys_for_the_pass() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
         let unscoped = ReapEnv {
             name: "sx-unscoped".into(),
             api: Some(Box::new(Arc::new(Fake {
@@ -906,7 +923,6 @@ mod tests {
         let summary = pass(
             &[
                 reap_env("sx-opted-in", &fake, true, 3600),
-                unresolved,
                 unscoped,
             ],
             &BoundSet::default(),
