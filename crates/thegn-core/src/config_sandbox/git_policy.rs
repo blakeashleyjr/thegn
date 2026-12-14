@@ -281,6 +281,18 @@ pub fn control_pins(common: &Path, admin: &Path, worktree: &Path) -> Vec<PathBuf
     pins
 }
 
+/// Directories of the common dir holding OTHER repositories' git control
+/// files: sibling worktrees' admin dirs (`<common>/worktrees`) and submodule
+/// git dirs (`<common>/modules`). Host git executes their `config`, `hooks`
+/// and `commondir` when it later runs in that sibling worktree or submodule,
+/// so a caller that binds the common dir read-write (the legacy binds) must
+/// bind these read-only and re-open only the current worktree's admin dir
+/// (THE-3653). The planned modes need nothing extra: their common dir is
+/// read-only and only the current admin dir is carved out.
+pub fn shared_admin_fences(common: &Path) -> [PathBuf; 2] {
+    [common.join("worktrees"), common.join("modules")]
+}
+
 /// The directory under `refs/heads/` holding `branch`'s loose ref, or an error
 /// for a branch that cannot be confined (top level, malformed).
 fn branch_parent(branch: &str) -> Result<&str, String> {

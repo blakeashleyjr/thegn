@@ -2019,14 +2019,18 @@ fn pin_target_facts(
 /// Today's (pre-THE-2009) binds: the worktree and the common dir read-write,
 /// with the git control files (`hooks`, `config`, `info`, the gitfile, and the
 /// per-worktree `commondir`, `gitdir`, `config.worktree`) pinned read-only on
-/// top, so no mode or placement leaves them writable (THE-2147).
+/// top, so no mode or placement leaves them writable (THE-2147). Sibling
+/// worktrees' admin dirs (`<common>/worktrees`) and submodule git dirs
+/// (`<common>/modules`) are bound read-only too, with only the current
+/// worktree's admin dir re-opened read-write (THE-3653).
 ///
 /// `verify` is true for a local worktree: pin targets are checked without
-/// following symlinks and a missing `hooks`/`info` directory or linked-worktree
-/// `config.worktree` is created; an unsafe or uncreatable target fails closed
-/// by binding the whole common dir read-only. For a remote placement the paths
-/// are the remote's and cannot be checked here, so every pin is emitted as is
-/// (the caller drops the ones the remote reports absent).
+/// following symlinks and a missing `hooks`/`info`/`worktrees`/`modules`
+/// directory or linked-worktree `config.worktree` is created; an unsafe or
+/// uncreatable target fails closed by binding the whole common dir (and the
+/// current admin dir) read-only. For a remote placement the paths are the
+/// remote's and cannot be checked here, so every pin is emitted as is (the
+/// caller drops the ones the remote reports absent).
 fn legacy_git_mounts(
     worktree: &std::path::Path,
     common: Option<&std::path::Path>,
@@ -2040,6 +2044,45 @@ fn legacy_git_mounts(
     let common_index = mounts.len();
     mounts.push(path_mount(gc, false));
     let admin = admin.unwrap_or(gc);
+    // THE-3653: fence the other worktrees' admin dirs and the submodule git
+    // dirs (host git runs their config and hooks), then re-open the current
+    // admin dir (HEAD, index, logs) read-write; its own control files are
+    // re-pinned below.
+    for fence in crate::config_sandbox::git_policy::shared_admin_fences(gc) {
+        if verify {
+            if std::fs::symlink_metadata(&fence).is_err()
+                && let Err(error) = std::fs::create_dir(&fence)
+            {
+                // A failed create fails closed in the check below.
+                tracing::debug!(target: "thegn::sandbox", path = %fence.display(), %error, "could not create git admin dir");
+            }
+            let real_dir = std::fs::symlink_metadata(&fence).is_ok_and(|m| m.file_type().is_dir());
+            if !real_dir {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %fence.display(),
+                    "git admin dir is not a real directory; shared .git mounted read-only"
+                );
+                mounts[common_index].ro = true;
+                continue;
+            }
+        }
+        mounts.push(path_mount(&fence, true));
+    }
+    let mut admin_index = None;
+    if admin != gc && admin.parent() == Some(gc.join("worktrees").as_path()) {
+        if !verify || std::fs::symlink_metadata(admin).is_ok_and(|m| m.file_type().is_dir()) {
+            admin_index = Some(mounts.len());
+            mounts.push(path_mount(admin, false));
+        } else {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                path = %admin.display(),
+                "worktree admin dir is not a real directory; shared .git mounted read-only"
+            );
+            mounts[common_index].ro = true;
+        }
+    }
     for pin in crate::config_sandbox::git_policy::control_pins(gc, admin, worktree) {
         if !verify {
             mounts.push(path_mount(&pin, true));
@@ -2096,7 +2139,60 @@ fn legacy_git_mounts(
             mounts[common_index].ro = true;
         }
     }
+    // Failing closed covers the re-opened admin dir too.
+    if mounts[common_index].ro
+        && let Some(i) = admin_index
+    {
+        mounts[i].ro = true;
+    }
     mounts
+}
+
+/// What `remote_ensure_real_dir` found at a remote git admin dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteDir {
+    /// A real directory (possibly just created).
+    Real,
+    /// Missing and could not be created: nothing to bind.
+    Absent,
+    /// A symlink or a non-directory: binding it would follow or fail.
+    Unsafe,
+}
+
+/// The remote script behind `remote_ensure_real_dir`: prints `D` for a real
+/// directory (creating a missing one), `A` when it is still missing, `U` for
+/// a symlink or other file.
+fn remote_ensure_dir_script(path: &std::path::Path) -> String {
+    let quoted = crate::util::sh_quote(&path.to_string_lossy());
+    format!(
+        "p={quoted}; if [ -L \"$p\" ]; then printf U; exit 0; fi; \
+         [ -e \"$p\" ] || mkdir -- \"$p\" 2>/dev/null; \
+         if [ -L \"$p\" ]; then printf U; elif [ -d \"$p\" ]; then printf D; \
+         elif [ -e \"$p\" ]; then printf U; else printf A; fi"
+    )
+}
+
+/// Make sure `path` on a remote placement is a real directory, creating it
+/// when missing. `None` when the remote could not be asked (the caller keeps
+/// the bind, so a missing source aborts the launch: fail closed).
+fn remote_ensure_real_dir(
+    loc: &crate::remote::GitLoc,
+    path: &std::path::Path,
+) -> Option<RemoteDir> {
+    let out = loc
+        .sh_command(&remote_ensure_dir_script(path))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    match out.stdout.as_slice() {
+        b"D" => Some(RemoteDir::Real),
+        b"A" => Some(RemoteDir::Absent),
+        b"U" => Some(RemoteDir::Unsafe),
+        _ => None,
+    }
 }
 
 /// Read-only pins for the worktree files the host later executes (`.claude/`,
@@ -2552,6 +2648,31 @@ fn resolve_placed_with(
                         && matches!(loc.read_git_path_checked("config.worktree"), Ok(None))
                     {
                         absent.push(admin.join("config.worktree"));
+                    }
+                    // THE-3653: create a missing `worktrees/`/`modules/` on
+                    // the remote (as the local path does) so the read-only
+                    // fence has a source; a symlinked one fails closed.
+                    for fence in crate::config_sandbox::git_policy::shared_admin_fences(common) {
+                        match remote_ensure_real_dir(loc, &fence) {
+                            Some(RemoteDir::Real) | None => {}
+                            Some(RemoteDir::Absent) => absent.push(fence),
+                            Some(RemoteDir::Unsafe) => {
+                                tracing::warn!(
+                                    target: "thegn::sandbox",
+                                    path = %fence.display(),
+                                    "remote git admin dir is not a real directory; shared .git mounted read-only"
+                                );
+                                for m in git_mounts.iter_mut() {
+                                    if m.dest.as_str() == common.as_os_str()
+                                        || admin
+                                            .as_ref()
+                                            .is_some_and(|a| m.dest.as_str() == a.as_os_str())
+                                    {
+                                        m.ro = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     git_mounts.retain(|m| {
                         !m.ro || !absent.iter().any(|p| p.as_os_str() == m.dest.as_str())
@@ -4700,7 +4821,10 @@ fn systemd_mount_props_with_carveouts(
                 crate::sandbox_mounts::systemd_path_property("ReadOnlyPaths", &m.dest)?,
             );
         }
-        if is_common {
+        // A writable re-open below a read-only path (the policy's carve-outs
+        // under a read-only common dir; the current admin dir under the
+        // legacy `worktrees/` fence, THE-3653) must win over it.
+        if is_common || nested_in_rw {
             let prefix = format!("{}/", m.dest);
             for rw in spec
                 .mounts
