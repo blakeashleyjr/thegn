@@ -53,6 +53,10 @@ impl Default for Thresholds {
     }
 }
 
+/// A filesystem must be larger than this many free-space floors
+/// ([`Thresholds::disk_free_crit_kib`]) for the floor to apply.
+pub const DISK_FLOOR_MIN_MULTIPLE: u64 = 4;
+
 /// How bad one figure is. Ordered `Ok < Warn < Crit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -89,8 +93,15 @@ impl Thresholds {
     }
 
     /// A mount's used percent, or critical when under the free-space floor.
-    pub fn disk(&self, percent: u64, avail_kib: u64) -> Severity {
-        if avail_kib < self.disk_free_crit_kib {
+    /// The floor only applies to filesystems larger than
+    /// [`DISK_FLOOR_MIN_MULTIPLE`] times it (`total_kib`): a small boot or EFI
+    /// partition never has a gigabyte free and is graded by percent alone.
+    pub fn disk(&self, percent: u64, avail_kib: u64, total_kib: u64) -> Severity {
+        let floor_applies = total_kib
+            > self
+                .disk_free_crit_kib
+                .saturating_mul(DISK_FLOOR_MIN_MULTIPLE);
+        if floor_applies && avail_kib < self.disk_free_crit_kib {
             Severity::Crit
         } else {
             grade(percent, self.disk_warn, self.disk_crit)
@@ -115,22 +126,29 @@ pub enum RowState {
     Run,
     Asleep,
     Booting,
+    /// The provider reports a failure (`error`, `failed`, `build_failed`).
+    Failed,
     /// Recorded here but no longer listed by the provider.
     Gone,
-    /// The provider gave no state word.
+    /// The provider gave no state word, or one thegn does not recognise.
     Unknown,
 }
 
 impl RowState {
-    /// Map a provider state word.
+    /// Map a provider state word. Only known running words are `Run`; an
+    /// unrecognised word is `Unknown`, never assumed live.
     pub fn from_provider(state: Option<&str>) -> Self {
         match state.map(|s| s.trim().to_ascii_lowercase()) {
             None => Self::Unknown,
             Some(_) if fleet_cost::is_stopped_state(state) => Self::Asleep,
-            Some(s) if matches!(s.as_str(), "starting" | "creating" | "booting" | "pending") => {
-                Self::Booting
-            }
-            Some(_) => Self::Run,
+            Some(s) => match s.as_str() {
+                "starting" | "creating" | "booting" | "pending" => Self::Booting,
+                "running" | "started" | "active" | "ready" | "up" | "live" => Self::Run,
+                "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy" => {
+                    Self::Failed
+                }
+                _ => Self::Unknown,
+            },
         }
     }
 
@@ -139,6 +157,7 @@ impl RowState {
             Self::Run => "run",
             Self::Asleep => "asleep",
             Self::Booting => "booting",
+            Self::Failed => "failed",
             Self::Gone => "gone",
             Self::Unknown => "?",
         }
@@ -231,16 +250,21 @@ impl RemoteRow {
     }
 
     /// The worst filesystem by severity, then used percent:
-    /// `(mount, percent, avail KiB)`.
-    pub fn worst_disk(&self, t: &Thresholds) -> Option<(String, u64, u64)> {
+    /// `(mount, percent, avail KiB, total KiB)`.
+    pub fn worst_disk(&self, t: &Thresholds) -> Option<(String, u64, u64, u64)> {
         let s = self.sample()?;
         let worst = s
             .mounts
             .iter()
-            .max_by_key(|m| (t.disk(m.percent(), m.avail_kib), m.percent()));
+            .max_by_key(|m| (t.disk(m.percent(), m.avail_kib, m.total_kib), m.percent()));
         match worst {
-            Some(m) => Some((m.mount.clone(), m.percent(), m.avail_kib)),
-            None => Some(("/".into(), s.disk_percent()?, s.disk_avail_kib?)),
+            Some(m) => Some((m.mount.clone(), m.percent(), m.avail_kib, m.total_kib)),
+            None => Some((
+                "/".into(),
+                s.disk_percent()?,
+                s.disk_avail_kib?,
+                s.disk_total_kib?,
+            )),
         }
     }
 
@@ -254,9 +278,9 @@ impl RemoteRow {
     }
 
     /// The row's worst severity (a stale or absent reading is `Ok`: greyed,
-    /// not alarming).
+    /// not alarming; a provider-reported failure is at least `Warn`).
     pub fn severity(&self, t: &Thresholds, now_ms: i64) -> Severity {
-        let mut sev = if self.flagged() {
+        let mut sev = if self.flagged() || self.state == RowState::Failed {
             Severity::Warn
         } else {
             Severity::Ok
@@ -271,8 +295,8 @@ impl RemoteRow {
             sev = sev.max(t.load(l[0], s.cpus));
         }
         sev = sev.max(t.mem(s.memory_percent(), s.mem_psi_avg10));
-        if let Some((_, pct, avail)) = self.worst_disk(t) {
-            sev = sev.max(t.disk(pct, avail));
+        if let Some((_, pct, avail, total)) = self.worst_disk(t) {
+            sev = sev.max(t.disk(pct, avail, total));
         }
         if let Some(left) = self
             .reading
@@ -338,7 +362,7 @@ pub fn sort_rows(rows: &mut [RemoteRow], key: SortKey, t: &Thresholds, now_ms: i
                 m(b).total_cmp(&m(a))
             }
             SortKey::Disk => {
-                let d = |r: &RemoteRow| num(r.worst_disk(t).map(|(_, p, _)| p as f64));
+                let d = |r: &RemoteRow| num(r.worst_disk(t).map(|(_, p, _, _)| p as f64));
                 d(b).total_cmp(&d(a))
             }
             SortKey::Life => {
@@ -602,6 +626,7 @@ fn body_cell(
             match r.state {
                 RowState::Run => Tone::Good,
                 RowState::Booting => Tone::Warn,
+                RowState::Failed => Tone::Crit,
                 _ => Tone::Dim,
             },
         ),
@@ -633,12 +658,12 @@ fn body_cell(
             None => dash(),
         },
         Column::Disk => match r.worst_disk(t) {
-            Some((_, pct, avail)) => (
+            Some((_, pct, avail, total)) => (
                 format!(
                     "{pct}% {}",
                     remote_health::gb(avail * 1024).replace(" GB", "G")
                 ),
-                tone_for(t.disk(pct, avail)),
+                tone_for(t.disk(pct, avail, total)),
             ),
             None => dash(),
         },
@@ -783,10 +808,14 @@ mod tests {
         assert_eq!(t.mem(Some(92), None), Severity::Crit);
         assert_eq!(t.mem(Some(10), Some(10.0)), Severity::Warn);
         assert_eq!(t.mem(Some(10), Some(40.0)), Severity::Crit);
-        assert_eq!(t.disk(79, 50_000_000), Severity::Ok);
-        assert_eq!(t.disk(85, 50_000_000), Severity::Warn);
-        assert_eq!(t.disk(90, 50_000_000), Severity::Crit);
-        assert_eq!(t.disk(10, 1000), Severity::Crit, "under 1 GB free");
+        let big = 50_000_000;
+        assert_eq!(t.disk(79, 20_000_000, big), Severity::Ok);
+        assert_eq!(t.disk(85, 20_000_000, big), Severity::Warn);
+        assert_eq!(t.disk(90, 20_000_000, big), Severity::Crit);
+        assert_eq!(t.disk(10, 1000, big), Severity::Crit, "under 1 GB free");
+        let floor = t.disk_free_crit_kib * DISK_FLOOR_MIN_MULTIPLE;
+        assert_eq!(t.disk(10, 1000, floor), Severity::Ok, "small: percent only");
+        assert_eq!(t.disk(10, 1000, floor + 1), Severity::Crit);
         assert_eq!(t.life(16 * 60), Severity::Ok);
         assert_eq!(t.life(10 * 60), Severity::Warn);
         assert_eq!(t.life(4 * 60), Severity::Crit);
@@ -820,9 +849,39 @@ mod tests {
         let row = row("a", RowState::Run, Some(sample));
         assert_eq!(
             row.worst_disk(&t),
-            Some(("/mnt/data".into(), 50, 512 * 1024))
+            Some(("/mnt/data".into(), 50, 512 * 1024, 10 * 1024 * 1024))
         );
         assert_eq!(row.severity(&t, NOW), Severity::Crit);
+    }
+
+    /// THE-3531: a stock cloud image's `/boot/efi` (~100 MB) never has 1 GiB
+    /// free; it must not pin the row to critical. It is graded by percent.
+    #[test]
+    fn small_boot_partition_is_graded_by_percent_not_the_free_floor() {
+        let t = Thresholds::default();
+        let mut s = sample(0.1, 10, 10);
+        s.mounts.push(DiskMount {
+            mount: "/boot/efi".into(),
+            total_kib: 104_444,
+            used_kib: 6_186,
+            avail_kib: 98_258,
+        });
+        let quiet = row("a", RowState::Run, Some(s.clone()));
+        assert_eq!(quiet.severity(&t, NOW), Severity::Ok);
+        let line = &render(&[quiet], 200, &t, NOW)[1];
+        assert_eq!(line[0].tone, Tone::Normal, "name not coloured critical");
+        let summary = Summary::of(
+            &[row("a", RowState::Run, Some(s.clone()))],
+            &FleetCost::default(),
+            &t,
+            NOW,
+        );
+        assert_eq!(summary.warn, 0);
+        // A nearly full small partition still warns by percent.
+        s.mounts[1].used_kib = 100_000;
+        s.mounts[1].avail_kib = 4_444;
+        let full = row("a", RowState::Run, Some(s));
+        assert_eq!(full.severity(&t, NOW), Severity::Crit);
     }
 
     #[test]
@@ -923,5 +982,39 @@ mod tests {
         assert_eq!(spark(&[0.0, 1.0], 5), "▁█");
         assert_eq!(rate(1500), "1.5K");
         assert_eq!(rate(12), "12B");
+    }
+
+    /// THE-3531: provider failure words (Daytona `error`, Vercel
+    /// `build_failed`) and unrecognised words must not read as running.
+    #[test]
+    fn failed_and_unrecognised_states_are_not_running() {
+        let t = Thresholds::default();
+        for word in ["running", "Started", "active"] {
+            assert_eq!(RowState::from_provider(Some(word)), RowState::Run, "{word}");
+        }
+        for word in ["error", "failed", "build_failed", "ERROR"] {
+            let state = RowState::from_provider(Some(word));
+            assert_ne!(state, RowState::Run, "{word}");
+            assert_eq!(state.label(), "failed", "{word}");
+        }
+        let odd = RowState::from_provider(Some("resizing"));
+        assert_ne!(odd, RowState::Run);
+        assert_eq!(odd.label(), "?");
+        let failed = row(
+            "a",
+            RowState::from_provider(Some("build_failed")),
+            Some(sample(0.1, 10, 10)),
+        );
+        assert!(!failed.live());
+        let summary = Summary::of(
+            std::slice::from_ref(&failed),
+            &FleetCost::default(),
+            &t,
+            NOW,
+        );
+        assert_eq!((summary.up, summary.warn), (0, 1));
+        let line = &render(&[failed], 200, &t, NOW)[1];
+        assert_eq!(line[1].text.trim(), "failed");
+        assert_eq!(line[1].tone, Tone::Crit);
     }
 }

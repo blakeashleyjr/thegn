@@ -50,6 +50,13 @@ transport symptom such as a stream ending.
 - **WHEN** both samples of the same boot carry the same OOM-kill lines
 - **THEN** no warning is raised
 
+#### Scenario: Identical kills are told apart by pid
+
+- **WHEN** the previous sample's kept kill lines are five `rustc` kills and the
+  current sample's window has shifted by one further `rustc` kill
+- **THEN** the new kill is reported, because kills are matched by pid as well
+  as process name and resident size
+
 ### Requirement: Health is summarised as a level
 
 thegn SHALL summarise a sample as `ok`, `warn` (memory or disk at 90% or
@@ -60,6 +67,27 @@ sandbox's lifetime has less than an hour left.
 
 - **WHEN** a sample's memory is at 95% of its limit
 - **THEN** its level is `warn`
+
+### Requirement: The Remotes table grades disks and provider states honestly
+
+The Remotes table SHALL mark a filesystem critical for low free space (under
+1 GiB) only when it is larger than four times that floor; smaller filesystems,
+such as a cloud image's `/boot/efi`, SHALL be graded by used percent alone. It
+SHALL show a remote as running only for a known running state word
+(`running`, `started`, `active`, `ready`, `up`, `live`); provider failure words
+(`error`, `failed`, `build_failed`, …) SHALL show as `failed` and count as a
+warning, and any other word SHALL show as unknown.
+
+#### Scenario: Small EFI partition
+
+- **WHEN** a sample has a 100 MB `/boot/efi` mount that is 6% used
+- **THEN** that mount does not make the row critical
+
+#### Scenario: Provider reports a failure
+
+- **WHEN** the provider lists a remote as `build_failed`
+- **THEN** its state reads `failed`, it is not counted as up, and its figures
+  are greyed
 
 ### Requirement: A background sampler watches running sandboxes
 
