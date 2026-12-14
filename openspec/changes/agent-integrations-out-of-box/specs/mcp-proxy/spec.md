@@ -30,6 +30,11 @@ directory exists for the user. Hermes settings (`~/.hermes/config.yaml`,
 relocated by an absolute `HERMES_HOME`) are edited as text: the marker is a
 comment above each entry under the top-level `mcp_servers:` mapping, and a
 flow, sequence, CRLF or duplicate container is refused rather than rewritten.
+Pi 1.8.0 and later SHALL use `~/.pi/agent/mcp.json` under `mcpServers`,
+resolved through `PI_CODING_AGENT_DIR` with pi's tilde and relative-path rules;
+the same two marked JSON entries SHALL be written there. Sprites and Vercel
+provisioning SHALL write those entries with the in-sandbox command resolver
+and preserve foreign or unparseable settings.
 
 #### Scenario: Wire twice, one entry
 
@@ -77,19 +82,41 @@ flow, sequence, CRLF or duplicate container is refused rather than rewritten.
 - **THEN** `thegn` and `thegn-serve` are added under thegn's marker comment,
   the user's text is unchanged, and `--remove` restores the file exactly
 
+#### Scenario: Pi is wired in its MCP settings
+
+- **WHEN** `thegn mcp wire --agent pi` runs for pi 1.8.0 or later
+- **THEN** `mcp.json` receives marked `thegn` and `thegn-serve` entries,
+  preserves other servers, and `--remove` removes only those marked entries
+
+#### Scenario: Pi provisioning is independent of login sync
+
+- **WHEN** a Vercel plan installs pi and strips credential-bearing steps
+- **THEN** the credential-free integration step writes marked `thegn` and
+  `thegn-serve` entries through the in-sandbox resolver, while no host login
+  files are uploaded
+
+#### Scenario: Pi host paths are replaced during provisioning
+
+- **WHEN** pi's carried `mcp.json` contains a thegn-marked entry naming the
+  host's `thegn` path
+- **THEN** both managed entries use the in-sandbox resolver, unrelated user
+  servers are preserved, and an unparseable file remains byte-identical
+
 ### Requirement: Remote environments are wired with the in-sandbox command
 
-After the provisioning steps that install coding agents and sync their logins,
-a Sprites or Vercel environment SHALL have each installed agent's MCP settings
-wired with thegn's two entries, its lifecycle hooks (Claude `Stop`/`Notification`,
-Codex `notify`) and the `thegn` skill seeded in the agent's
-user-level skill folder. The entry command MUST NOT be the host's `thegn` path:
-it is an argv-only resolver that runs `thegn` from `PATH`, else the resident
-bridge's `thegn`, else exits with a clear error. The pass MUST be idempotent
-across re-provision and snapshot restore, MUST rewrite only thegn-marked
-entries (a host path carried up in synced settings is replaced), MUST NOT touch
-a foreign entry, an unparseable file or a user-edited skill, and MUST NOT fail
-the provisioning step. Agent names MUST be matched case-insensitively. A
+After agent installation, a Sprites or Vercel environment SHALL run agent
+integration independently of host login sync. It SHALL remove stale thegn-
+marked MCP entries from carried settings for agents other than pi, and seed the
+`thegn` skill when enabled. For pi 1.8.0 and later, it SHALL merge the two
+marked entries into `$PI_CODING_AGENT_DIR/mcp.json` (default
+`~/.pi/agent/mcp.json`) with the in-sandbox command resolver. That resolver
+runs `thegn` from `PATH`, else the resident bridge's `thegn`, else exits with a
+clear error. Vercel credential policy strips host login-sync steps, but MUST
+retain this credential-free integration step; Sprites login sync remains behind
+its existing credential grant. Integration MUST be idempotent across
+re-provision and snapshot restore, MUST rewrite only thegn-marked entries, MUST
+leave foreign or unparseable settings and user-edited skills untouched, and
+MUST NOT fail provisioning. Agent names MUST be matched case-insensitively. A
 dangling symlink at an integration file path MUST be treated as unreadable:
 the file is skipped, a warning is emitted, and provisioning continues.
 

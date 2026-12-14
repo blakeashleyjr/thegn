@@ -624,6 +624,10 @@ pub enum StepKind {
     /// `$HOME` so the agent (claude code, codex, …) is logged-in there. The
     /// applier maps each id to its paths via [`agent_config_paths`].
     AgentConfigs(Vec<String>),
+    /// Provision agent integrations that do not carry host credentials. This
+    /// remains enabled for credential-free providers where `AgentConfigs` is
+    /// stripped.
+    AgentIntegrations(Vec<String>),
     /// Snapshot the sandbox so the (heavy) install is paid once.
     Checkpoint,
     /// Host-executed (not in-sandbox): push the closure of these host `/nix/store`
@@ -682,6 +686,7 @@ pub const PROVISION_MARKER: &str = ".thegn-provisioned";
 pub const DEFERRED_STEP_IDS: &[&str] = &[
     "agents_install",
     "agents_config",
+    "agents_integrate",
     "atuin_sync",
     "checkpoint",
 ];
@@ -1088,6 +1093,11 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
             id: "agents_config".into(),
             label: "Sync agent logins".into(),
             kind: StepKind::AgentConfigs(opts.agents.clone()),
+        });
+        steps.push(ProvisionStep {
+            id: "agents_integrate".into(),
+            label: "Configure agent integrations".into(),
+            kind: StepKind::AgentIntegrations(opts.agents.clone()),
         });
     }
 
@@ -3189,7 +3199,7 @@ mod tests {
     }
 
     #[test]
-    fn agents_add_install_and_config_steps() {
+    fn agents_add_install_config_and_integration_steps() {
         let opts = PlanOpts {
             agents: vec!["claude".into(), "hermes".into()],
             checkpoint: false,
@@ -3198,8 +3208,18 @@ mod tests {
         let p = plan(&EnvRequirements::default(), &opts);
         let ids: Vec<&str> = p.steps.iter().map(|s| s.id.as_str()).collect();
         assert!(ids.contains(&"agents_install") && ids.contains(&"agents_config"));
+        assert!(ids.contains(&"agents_integrate"));
         let cfg = p.steps.iter().find(|s| s.id == "agents_config").unwrap();
         assert!(matches!(&cfg.kind, StepKind::AgentConfigs(a) if a.len() == 2));
+        let integrations = p
+            .steps
+            .iter()
+            .find(|s| s.id == "agents_integrate")
+            .unwrap();
+        assert!(matches!(
+            &integrations.kind,
+            StepKind::AgentIntegrations(a) if a.len() == 2
+        ));
     }
 
     #[test]
@@ -3699,6 +3719,7 @@ mod tests {
             vec![
                 "agents_install",
                 "agents_config",
+                "agents_integrate",
                 "atuin_sync",
                 "checkpoint"
             ]

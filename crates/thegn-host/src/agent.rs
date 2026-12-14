@@ -5212,15 +5212,20 @@ fn provision_provider_env_inner_run(
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
                 };
-                // Same agents in the sandbox: remove unusable MCP entries and seed the skill.
+                synced
+            }
+            StepKind::AgentIntegrations(agents) => {
+                // This path is credential-free, so it remains after login sync is stripped.
                 crate::agent_integrate::integrate_sandbox_agents(
                     &provider,
                     &id,
                     &sprite_home,
+                    &opts.workdir,
                     agents,
                     cfg.skills.enabled,
+                    &exec_env,
                 );
-                synced
+                Ok(())
             }
             StepKind::AtuinSync => upload_atuin_creds(&provider, &id, &sprite_home, &exec_env),
             StepKind::LocalParity {

@@ -140,6 +140,7 @@ pub fn sprites_disclosure(mode: crate::config::ModelCredentials) -> &'static str
 fn credential_step_label(kind: &StepKind) -> Option<&'static str> {
     match kind {
         StepKind::AgentConfigs(_) => Some("agent-configs"),
+        StepKind::AgentIntegrations(_) => None,
         StepKind::Dotfiles(_) => Some("dotfiles"),
         StepKind::AtuinSync => Some("atuin-sync"),
         StepKind::HomeClosurePush(_) => Some("home-closure-push"),
@@ -295,6 +296,7 @@ mod tests {
                 step("exec", StepKind::Exec("true".into())),
                 step("dotfiles", StepKind::Dotfiles(vec![".gitconfig".into()])),
                 step("agents", StepKind::AgentConfigs(vec!["claude".into()])),
+                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
                 step("checkpoint", StepKind::Checkpoint),
                 step(
                     "closure",
@@ -345,10 +347,58 @@ mod tests {
         let kept: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             kept,
-            vec!["exec", "checkpoint", "parity", "restore", "seed"]
+            vec![
+                "exec",
+                "integrations",
+                "checkpoint",
+                "parity",
+                "restore",
+                "seed"
+            ]
         );
         assert!(plan.steps.iter().all(|s| !refuses_step(&s.kind)));
         assert!(strip_credential_steps(&mut plan).is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn credential_free_plan_keeps_agent_integrations_after_stripping_logins() {
+        let mut plan = EnvPlan {
+            steps: vec![
+                step("agents", StepKind::AgentConfigs(vec!["pi".into()])),
+                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
+            ],
+            tier: Tier::Bare,
+        };
+
+        assert_eq!(strip_credential_steps(&mut plan), vec!["agent-configs"]);
+        assert_eq!(
+            plan.steps,
+            vec![step(
+                "integrations",
+                StepKind::AgentIntegrations(vec!["pi".into()])
+            )]
+        );
+        let StepKind::AgentIntegrations(agents) = &plan.steps[0].kind else {
+            unreachable!("credential-free agent integration remains in the plan")
+        };
+        assert_eq!(agents, &vec!["pi".to_string()]);
+        let (settings, _) = crate::mcp::wire::apply_all_pi(
+            "{}",
+            &["mcpServers"],
+            crate::mcp::wire::SANDBOX_COMMAND,
+            crate::mcp::wire::SANDBOX_PREFIX,
+            false,
+        )
+        .unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["mcpServers"]["thegn"]["command"],
+            crate::mcp::wire::SANDBOX_COMMAND
+        );
+        assert_eq!(
+            settings["mcpServers"]["thegn-serve"]["command"],
+            crate::mcp::wire::SANDBOX_COMMAND
+        );
     }
 
     #[test]
