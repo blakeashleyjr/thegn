@@ -1826,6 +1826,7 @@ fn compose_spec_propagates_volume_refusal_without_host_fallback() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -2368,6 +2369,7 @@ fn compose_spec_host_fallback_is_login_shell() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -2407,6 +2409,59 @@ fn compose_spec_host_fallback_is_login_shell() {
         spec.warning_summary().as_deref(),
         Some("sandbox auto selected host")
     );
+}
+
+#[test]
+fn compose_spec_provider_pane_uses_prepared_explicit_workdir_before_shell_setup() {
+    with_temp_state("provider-explicit-workdir-compose", || {
+        let cfg: Config = toml::from_str(
+            r#"
+[sandbox]
+backend = "none"
+profile = "standard"
+network = "nat"
+
+[env.cloud]
+placement = "provider"
+[env.cloud.provider]
+provider = "custom"
+id = "fixture"
+exec_command = ["fixture-exec", "{id}", "--"]
+workdir = "/srv/code"
+"#,
+        )
+        .unwrap();
+        crate::provider_workdir::cache_home("fixture", "/root");
+        let loc = GitLoc::from_db("/local/worktree", None);
+        let outcome = prepare_sandbox_env(
+            &cfg,
+            Path::new("/repo"),
+            "/local/worktree",
+            &loc,
+            None,
+            false,
+            Some("cloud"),
+        )
+        .expect("the static provider placement resolves without a provider call");
+        assert_eq!(outcome.provider_workdir, "/srv/code");
+        let spec = compose_spec(
+            &cfg,
+            "/local/worktree",
+            None,
+            "shell",
+            &loc,
+            &outcome,
+            LaunchExtras::default(),
+        )
+        .unwrap();
+        let argv = spec.argv.join(" ");
+        assert!(argv.starts_with("cd '/srv/code' 2>/dev/null;"), "{argv}");
+        assert!(
+            argv.find("cd '/srv/code'").unwrap() < argv.find("${SHELL").unwrap(),
+            "{argv}"
+        );
+        assert!(!argv.contains("/root/workspace"), "{argv}");
+    });
 }
 
 #[cfg(unix)]
@@ -2450,6 +2505,7 @@ fn invalidated_devcontainer_exec_refuses_before_invoking_a_host_shell() {
             is_remote: false,
             cwd_override: None,
             location: None,
+            provider_workdir: String::new(),
             degraded_from_provider: false,
             route_ssh_target: None,
             admission: crate::sandbox_admission::Admission::for_test(
@@ -2622,6 +2678,7 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
         is_remote: false,
         cwd_override: None,
         location: None,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(
@@ -4518,6 +4575,7 @@ fn outcome_for(
         is_remote,
         cwd_override: None,
         location,
+        provider_workdir: String::new(),
         degraded_from_provider: false,
         route_ssh_target: None,
         admission: crate::sandbox_admission::Admission::for_test(

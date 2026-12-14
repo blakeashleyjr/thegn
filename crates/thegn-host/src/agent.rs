@@ -472,6 +472,10 @@ pub struct SandboxOutcome {
     /// local). Set for a `Placement::Provider` env so the chrome's git/fs reads
     /// route into the sandbox via [`GitLoc::Provider`](thegn_core::remote::GitLoc).
     pub location: Option<String>,
+    /// The resolved env's explicit `[env.<name>.provider] workdir` (trimmed;
+    /// `""` when unset or not a provider env). A provider pane's `cd` targets it
+    /// ahead of the cached-`$HOME` default, matching where provisioning cloned.
+    pub provider_workdir: String,
     /// True when a `Placement::Provider` env failed to come up and `failover`
     /// degraded this open to a bare host shell. Distinct from a genuinely-local
     /// (or ssh/k8s) env that also carries `location = None`: it tells the launch
@@ -655,6 +659,14 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // chrome's git/fs reads route into the sandbox via the control-plane exec
     // prefix. `None` for local/ssh/k8s (their data plane is unchanged). The
     // worktree dir inside the env is the provider `workdir` (default /workspace).
+    let provider_workdir = match &placement {
+        thegn_core::placement::Placement::Provider(_) => cfg
+            .env
+            .get(&env_name)
+            .map(|e| e.provider.workdir.trim().to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
     let mut location = match &placement {
         thegn_core::placement::Placement::Provider(p) => {
             // Resolve against the sandbox's cached `$HOME` (workspace lives under the
@@ -783,6 +795,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 is_remote: false,
                 cwd_override: None,
                 location: None,
+                provider_workdir: String::new(),
                 degraded_from_provider: false,
                 route_ssh_target: None,
                 admission,
@@ -1069,6 +1082,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     is_remote: env_is_remote,
                     cwd_override,
                     location,
+                    provider_workdir: provider_workdir.clone(),
                     degraded_from_provider,
                     route_ssh_target,
                     admission,
@@ -1339,6 +1353,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                         is_remote: env_is_remote,
                         cwd_override,
                         location,
+                        provider_workdir: provider_workdir.clone(),
                         degraded_from_provider,
                         route_ssh_target,
                         admission,
@@ -1645,6 +1660,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         is_remote: env_is_remote,
         cwd_override,
         location,
+        provider_workdir,
         degraded_from_provider,
         route_ssh_target,
         admission,
@@ -7147,7 +7163,8 @@ pub fn compose_spec(
     let provider_sandbox_disabled = provider_sandbox.is_some();
     let cmd = provider_sandbox.unwrap_or(cmd);
     // A provider pane lands at $HOME; prefix `cd <workdir>` so direnv/devShell load.
-    let cmd = crate::provider_workdir::with_workdir_cd(choice, placement, cmd);
+    let cmd =
+        crate::provider_workdir::with_workdir_cd(choice, placement, &sb.provider_workdir, cmd);
     let cmd = if sb.is_remote {
         format!(
             "{}{cmd}",

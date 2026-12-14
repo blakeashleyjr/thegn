@@ -488,16 +488,36 @@ pub(crate) fn deferred_attach_refusal(
     if !is_agent_choice(cfg, choice) || agent_gate(journal) != AgentGate::Wait {
         return None;
     }
+    // Every interpolated value is display-sanitized and length-capped (as the
+    // background provision notices are): a worktree path or step carrying
+    // ESC/newline bytes must not corrupt the rendered status line.
     let step = journal
-        .map(|journal| journal.step.as_str())
+        .map(|journal| crate::provision_bg::clean(&journal.step))
         .filter(|step| !step.is_empty())
-        .unwrap_or("background setup")
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect::<String>();
+        .unwrap_or_else(|| "background setup".to_string());
+    let choice = crate::provision_bg::clean(choice);
+    let quoted_worktree = thegn_core::util::sh_quote(worktree);
+    let retry = if crate::provision_bg::clean(worktree) == worktree
+        && crate::provision_bg::clean(&quoted_worktree) == quoted_worktree
+        && !quoted_worktree.contains('`')
+    {
+        format!("Run `thegn env up --worktree {quoted_worktree}` to wait for it")
+    } else {
+        "Run `thegn env up` from the worktree to wait for it".to_string()
+    };
+    let worktree = crate::provision_bg::clean(worktree);
     Some(format!(
-        "{choice} is not started yet: its CLI and login are still being set up in the background ({step}); it opens once setup finishes. Run `thegn env up --worktree {worktree}` to wait for it"
+        "{choice} is not started yet: its CLI and login are still being set up in the background ({step}); it opens once setup finishes. {retry}"
     ))
+}
+
+/// The provision marker path inside the worktree's DERIVED sandbox `derived`,
+/// resolved against THAT sandbox's own workdir (explicit config, else its cached
+/// `$HOME`). The claimed spare may run as a different user (`/home/nix` vs
+/// `/root`), so probing the spare's workdir would miss a marker the derived
+/// sandbox really has and destroy a provisioned sandbox as a "bare husk".
+fn derived_marker_path(pc: &thegn_core::config::EnvProviderConfig, derived: &str) -> String {
+    thegn_core::envplan::EnvPlan::marker_path(&crate::provider_workdir::resolve(pc, derived))
 }
 
 pub(crate) fn deferred_pending_env(
@@ -892,13 +912,18 @@ pub fn claim_spare(
         if let Some(d) = derived.filter(|d| *d != name)
             && let Some(dp) = crate::agent::provider_for_named(&env.provider, &d)
         {
-            let marker = thegn_core::envplan::EnvPlan::marker_path(&workdir);
+            // Serialize the final listing, marker probe, and cleanup decision
+            // with provisioning of this exact sandbox. A provision that started
+            // while the claim was listing must finish before we decide whether
+            // the derived sandbox is a bare husk.
+            let _provision = sandbox_lock(&d);
             let exists = crate::agent::block_on_provider(|| async { dp.list().await })
                 .map(|names| names.iter().any(|n| n == &d))
                 .unwrap_or(false);
-            let bare = exists
-                && crate::agent::block_on_provider(|| async { dp.read(&d, &marker).await })
-                    .is_err();
+            // Resolve after listing: a provision completing before this lock
+            // was acquired may have populated the sandbox-home cache.
+            let marker = derived_marker_path(&env.provider, &d);
+            let bare = derived_cleanup_decision(exists, remote_marker_present(&dp, &d, &marker));
             if bare
                 && crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, &d, None).is_ok()
             {
@@ -986,6 +1011,30 @@ pub fn claim_spare(
     // the next ~8s maintainer tick to notice the gap (off-loop, its own thread).
     crate::lifecycle::refill_pool_after_claim(cfg, worktree);
     Some(name)
+}
+
+fn derived_cleanup_decision(exists: bool, marker_present: Option<bool>) -> bool {
+    exists && marker_present == Some(false)
+}
+
+fn remote_marker_present(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    marker: &str,
+) -> Option<bool> {
+    let marker = thegn_core::util::sh_quote(marker);
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        format!("test -e {marker}"),
+    ];
+    match crate::agent::block_on_provider(|| async {
+        provider.run_exec(id, &argv, None, &[]).await
+    }) {
+        Ok((0, _)) => Some(true),
+        Ok((1, _)) => Some(false),
+        _ => None,
+    }
 }
 
 fn restore_claim_rebinds(
@@ -2015,9 +2064,125 @@ mod tests {
         let refusal = deferred_attach_refusal(&cfg, "codex", "/wt", Some(&pending))
             .expect("pending agent is held");
         assert!(refusal.contains("thegn env up --worktree /wt"));
-        assert!(refusal.contains("agentsinstall"));
+        assert!(refusal.contains("(agents install)"));
         assert!(!refusal.contains('\n'));
         assert!(deferred_attach_refusal(&cfg, "codex", "/wt", Some(&failed)).is_none());
+    }
+
+    #[test]
+    fn deferred_attach_refusal_sanitizes_every_interpolated_value() {
+        use thegn_core::config::NamedCommand;
+        use thegn_core::provision_journal::Journal;
+
+        let agent = "codex\u{1b}[2J";
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: agent.into(),
+            command: "codex".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let worktree = format!("/wt/evil\u{1b}]0;pwned\u{7}\nline2{}", "x".repeat(1000));
+        let mut pending = Journal::pending(&worktree, "cloud");
+        pending.step = format!("agents{}", "y".repeat(1000));
+        let refusal = deferred_attach_refusal(&cfg, agent, &worktree, Some(&pending))
+            .expect("pending agent is held");
+        assert!(
+            !refusal.chars().any(char::is_control),
+            "no control bytes survive: {refusal:?}"
+        );
+        assert!(refusal.starts_with("codex[2J is not started yet"));
+        assert!(refusal.contains("Run `thegn env up` from the worktree"));
+        assert!(!refusal.contains("--worktree /wt/evil"));
+        // Each interpolated value is capped, so the whole line stays bounded.
+        assert!(refusal.chars().count() < 800, "{}", refusal.chars().count());
+    }
+
+    #[test]
+    fn deferred_attach_retry_quotes_intact_worktree_path() {
+        use thegn_core::config::NamedCommand;
+        use thegn_core::provision_journal::Journal;
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "codex".into(),
+            command: "codex".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let path = "/work/tree; touch /tmp/pwned";
+        let pending = Journal::pending(path, "cloud");
+        let refusal = deferred_attach_refusal(&cfg, "codex", path, Some(&pending))
+            .expect("pending agent is held");
+        assert!(refusal.contains("--worktree '/work/tree; touch /tmp/pwned'"));
+    }
+
+    #[test]
+    fn derived_marker_path_uses_the_derived_sandboxs_own_home() {
+        // The host crate's guard: the same lock `provider_workdir`'s tests hold.
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        // The claimed spare runs as `nix`; the derived sandbox as root.
+        crate::provider_workdir::cache_home("tg-spare-1", "/home/nix");
+        crate::provider_workdir::cache_home("tg-derived-1", "/root");
+        assert_eq!(
+            derived_marker_path(&pc, "tg-derived-1"),
+            "/root/workspace/.thegn-provisioned"
+        );
+        // An explicit workdir still wins for both.
+        let pinned = thegn_core::config::EnvProviderConfig {
+            workdir: "/srv/code".into(),
+            ..pc
+        };
+        assert_eq!(
+            derived_marker_path(&pinned, "tg-derived-1"),
+            "/srv/code/.thegn-provisioned"
+        );
+    }
+
+    #[test]
+    fn derived_cleanup_rechecks_home_after_listing_and_preserves_indeterminate_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = thegn_core::config::EnvProviderConfig {
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        crate::provider_workdir::cache_home("tg-spare-race", "/home/nix");
+        crate::provider_workdir::cache_home("tg-derived-race", "/workspace");
+
+        // The list operation spans provision completion and its home-cache write.
+        let exists = {
+            crate::provider_workdir::cache_home("tg-derived-race", "/root");
+            true
+        };
+        let marker = derived_marker_path(&pc, "tg-derived-race");
+        assert_eq!(marker, "/root/workspace/.thegn-provisioned");
+        // The marker was found after resolving the post-provision home, so
+        // neither revocation nor destruction may run.
+        assert!(!derived_cleanup_decision(exists, Some(true)));
+        // A failed probe cannot prove absence and also preserves the sandbox.
+        assert!(!derived_cleanup_decision(exists, None));
     }
 
     #[test]
