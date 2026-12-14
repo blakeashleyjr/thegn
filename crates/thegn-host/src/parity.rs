@@ -557,7 +557,8 @@ mod tests {
     use super::{
         CaptureIncoherent, ReplayFailure, ReplayStage, WorktreeFingerprint, autonomous_refusal,
         capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
-        nonempty, random_staging_dir, record_outcome_in, verify_uploaded_artifact,
+        nonempty, private_capture_dir, random_staging_dir, record_outcome_in,
+        verify_uploaded_artifact,
     };
     use thegn_core::db::Db;
 
