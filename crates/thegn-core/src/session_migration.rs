@@ -1289,12 +1289,12 @@ mod tests {
             MigrationUiState {
                 scope: "sidebar".into(),
                 key: "pin:app".into(),
-                value: "1".into(),
+                value: Some("1".into()),
             },
             MigrationUiState {
                 scope: "sidebar".into(),
                 key: "pin:app/feat".into(),
-                value: "1".into(),
+                value: Some("1".into()),
             },
         ];
         assert_eq!(

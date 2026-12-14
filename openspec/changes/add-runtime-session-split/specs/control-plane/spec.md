@@ -34,13 +34,6 @@ mutation MUST stay off the render loop, preserving the ~0%-idle contract.
 - **THEN** the reply is derived from the daemon's session model for that binding,
   and a mutation applied through `session.apply` is visible in it
 
-#### Scenario: A layout remains editable after one pane exits
-
-- **WHEN** a pane listed in a live session's stored layout exits
-- **THEN** the layout remains readable while its binding is live, and the owner
-  can submit an update that removes the exited pane; newly submitted pane ids
-  MUST still belong to the bound workspace's live roster
-
 ### Requirement: Clients apply layout operations over the control API
 
 The control API SHALL expose `session.model` (snapshot), `session.apply` (an

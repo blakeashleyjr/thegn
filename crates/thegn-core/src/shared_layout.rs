@@ -288,10 +288,16 @@ mod tests {
         let snapshot = resolve(seed, "owner", "epoch", workspace.as_str(), &roster).unwrap();
         roster.remove("peer");
 
+        let read_snapshot = read(
+            &snapshot,
+            "owner",
+            false,
+            true,
+            Some(workspace.as_str()),
+        )
+        .unwrap();
         assert_eq!(
-            read(&snapshot, "owner", false, true, Some(workspace.as_str()))
-            .unwrap()
-            .panes,
+            read_snapshot.panes,
             vec!["root".to_string(), "peer".to_string()]
         );
         assert!(matches!(

@@ -1466,13 +1466,23 @@ respect backpressure, and stop when the pane is closed or detached.
 ### Requirement: Shared layouts bind to live authenticated sessions
 
 The daemon SHALL resolve a shared layout against a live registered workspace,
-the live pane roster, and the authenticated pairing that admitted the client
-before serving a layout read or write. Seed paths SHALL equal the registered
-workspace path and every seed pane SHALL identify a live pane in that workspace;
-client-supplied ids or paths SHALL not create authority. Layout snapshots and
-updates SHALL carry the session identity, a daemon epoch, and a monotonic
-sequence. A changed registration, missing owner admission, unknown pane, or
-stale epoch/sequence SHALL be rejected without changing the layout.
+the authenticated pairing that admitted the client, and the binding owner
+before serving a layout read or write. Reads SHALL validate the existing
+snapshot's binding and pane-id shape without requiring every stored pane to
+remain in the live pane roster. Seed paths SHALL equal the registered workspace
+path and every seed pane SHALL identify a live pane in that workspace. Submitted
+update panes SHALL also identify live panes in that workspace; client-supplied
+ids or paths SHALL not create authority. Layout snapshots and updates SHALL
+carry the session identity, a daemon epoch, and a monotonic sequence. A changed
+registration, missing owner admission, unknown pane in a seed or submitted
+update, or stale epoch/sequence SHALL be rejected without changing the layout.
+
+#### Scenario: A stored layout remains editable after one pane exits
+
+- **WHEN** a pane listed in a live session's stored layout exits
+- **THEN** the layout remains readable while its binding is live, and the owner
+  can submit an update that removes the exited pane; newly submitted pane ids
+  MUST still belong to the bound workspace's live roster
 
 #### Scenario: stale peer update
 

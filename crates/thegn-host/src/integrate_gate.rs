@@ -1135,7 +1135,7 @@ impl Workspace {
         let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&shell, command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1317,7 +1317,7 @@ impl NativeWorkspace {
         let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&shell, command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1630,6 +1630,18 @@ fn sealed_command(
     crate::gate_sandbox::scrub_sealed_env(&mut command, &spec.env);
     let scope_wrapped = systemd_scope_argv(&argv);
     Ok((command, false, env_file, scope_wrapped))
+}
+
+fn gate_shell_argv(shell: &str, command: &str) -> Vec<String> {
+    if thegn_core::shellinv::flavor_of(shell) == thegn_core::shellinv::ShellFlavor::Pwsh {
+        let command = format!(
+            "try {{ {command} }} catch \
+             [System.Management.Automation.CommandNotFoundException] {{ exit 127 }}"
+        );
+        thegn_core::shellinv::run_argv(shell, &command)
+    } else {
+        thegn_core::shellinv::run_argv(shell, command)
+    }
 }
 
 /// Run a prepared gate command under the shared capture (timeout and reap).
