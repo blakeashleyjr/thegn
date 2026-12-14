@@ -8352,45 +8352,450 @@ fn network_json(cfg: &Config) -> serde_json::Value {
     })
 }
 
-/// Report user-declared MCP servers and their capability grants (detection
-/// only; grants gate acquisition in `thegn mcp install`).
+/// Report MCP servers from thegn config and pipeline Codex settings.
 fn mcp_servers_report(cfg: &Config) {
-    outln!("MCP servers ([mcp_servers])");
-    if cfg.mcp_servers.is_empty() {
+    outln!("MCP servers (thegn config + pipeline Codex settings)");
+    let servers = mcp_servers(cfg);
+    if servers.is_empty() {
         outln!("  (none declared)");
         return;
     }
-    for (name, srv) in &cfg.mcp_servers {
-        let cmd = thegn_core::mcp::config::launch_argv(srv).join(" ");
-        outln!("  {name:<12} {cmd}");
-        if srv.grants.is_empty() {
-            outln!("               grants: none (acquisition refused)");
+    for (source, name, argv, grants, path) in servers {
+        let cmd = argv.join(" ");
+        outln!("  {name:<12} {cmd} ({source})");
+        if let Some(status) =
+            mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref())
+        {
+            outln!("               binary: {status}");
+        }
+        if let Some(grants) = grants {
+            if grants.is_empty() {
+                outln!("               grants: none (acquisition refused)");
+            } else {
+                outln!("               grants: {}", grants.join(", "));
+            }
         } else {
-            let gs: Vec<String> = srv
-                .grants
-                .iter()
-                .map(|g| format!("{}={}", g.kind, g.scope))
-                .collect();
-            outln!("               grants: {}", gs.join(", "));
+            outln!("               settings: configured in Codex");
         }
     }
 }
 
 fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
-    let servers: Vec<serde_json::Value> = cfg
+    serde_json::Value::Array(
+        mcp_servers(cfg)
+            .into_iter()
+            .map(|(source, name, argv, grants, path)| {
+                let binary_status =
+                    mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref());
+                serde_json::json!({
+                    "source": source,
+                    "name": name,
+                    "command": argv,
+                    "binary_status": binary_status,
+                    "grants": grants,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn mcp_servers(
+    cfg: &Config,
+) -> Vec<(
+    String,
+    String,
+    Vec<String>,
+    Option<Vec<String>>,
+    Option<std::ffi::OsString>,
+)> {
+    let mut servers = cfg
         .mcp_servers
         .iter()
         .map(|(name, srv)| {
-            serde_json::json!({
-                "name": name,
-                "command": thegn_core::mcp::config::launch_argv(srv),
-                "grants": srv.grants.iter().map(|g| serde_json::json!({
-                    "kind": g.kind, "scope": g.scope,
-                })).collect::<Vec<_>>(),
-            })
+            (
+                "thegn config".to_string(),
+                name.clone(),
+                thegn_core::mcp::config::launch_argv(srv),
+                Some(
+                    srv.grants
+                        .iter()
+                        .map(|g| format!("{}={}", g.kind, g.scope))
+                        .collect(),
+                ),
+                srv.env
+                    .get("PATH")
+                    .map(|path| std::ffi::OsString::from(path.as_str())),
+            )
         })
-        .collect();
-    serde_json::Value::Array(servers)
+        .collect::<Vec<_>>();
+    for stage in &cfg.pipeline.stages {
+        let Ok(agent) =
+            thegn_core::agent_task::effective_agent(cfg, &stage.agent, Some(&stage.name))
+        else {
+            continue;
+        };
+        if agent.harness != "codex" {
+            continue;
+        }
+        let env = agent.expanded_env();
+        let stage_path = env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::ffi::OsString::from(value.as_str()));
+        let codex_home = env
+            .iter()
+            .find(|(key, _)| key == "CODEX_HOME")
+            .map(|(_, value)| value);
+        let settings = codex_home
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .map(|path| std::path::PathBuf::from(path.as_str()))
+            .unwrap_or_else(|| thegn_core::util::home().join(".codex"))
+            .join("config.toml");
+        let Ok(text) = std::fs::read_to_string(&settings) else {
+            continue;
+        };
+        let Ok(document) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        let Some(entries) = document.get("mcp_servers").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (name, value) in entries {
+            let command = value
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
+            let args = value
+                .get("args")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned);
+            let argv = command.into_iter().chain(args).collect::<Vec<_>>();
+            let path = value
+                .get("env")
+                .and_then(|env| env.get("PATH"))
+                .and_then(toml::Value::as_str)
+                .map(|path| std::ffi::OsString::from(path))
+                .or_else(|| stage_path.clone());
+            servers.push((
+                format!("pipeline `{}` Codex", stage.name),
+                name.clone(),
+                argv,
+                None,
+                path,
+            ));
+        }
+    }
+    servers
+}
+
+/// Inspect an MCP executable without starting the MCP server. Only a `thegn`
+/// binary in the running install prefix receives a bounded version probe.
+fn mcp_binary_status(command: Option<&str>) -> Option<String> {
+    mcp_binary_status_in_path(command, None)
+}
+
+fn mcp_binary_status_in_path(
+    command: Option<&str>,
+    launch_path: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let Some(command) = command else {
+        return Some("missing (no command configured)".to_string());
+    };
+    let path = if command.contains('/') || command.contains('\\') {
+        std::path::PathBuf::from(command)
+    } else {
+        let system_path = std::env::var_os("PATH");
+        let Some(path) = executable_on_path(command, launch_path.or(system_path.as_deref())) else {
+            return Some(format!("missing ({command} is not on PATH)"));
+        };
+        std::path::PathBuf::from(path)
+    };
+    if !mcp_executable(&path) {
+        return Some(format!("missing ({})", path.display()));
+    }
+    let resolved = std::fs::canonicalize(&path).ok();
+    if is_build_tree(&path) || resolved.as_deref().is_some_and(is_build_tree) {
+        return Some(format!(
+            "inside build tree ({})",
+            resolved.as_deref().unwrap_or(&path).display()
+        ));
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("thegn"))
+        && let Some(resolved) = resolved.as_deref()
+        && verified_thegn_install(resolved)
+    {
+        let mut probe = std::process::Command::new(resolved);
+        probe.arg("--version");
+        let run = doctor_probe(probe);
+        if run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof {
+            let version = String::from_utf8_lossy(&run.stdout.bytes)
+                .split_whitespace()
+                .find(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+                .map(str::to_owned);
+            if let Some(found) = version
+                && let Some(message) = older_binary_diagnostic(&found)
+            {
+                return Some(message);
+            }
+        }
+    }
+    None
+}
+
+fn older_binary_diagnostic(found: &str) -> Option<String> {
+    version_is_older(found, env!("CARGO_PKG_VERSION")).then(|| {
+        format!(
+            "older than running thegn ({found} < {})",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
+fn verified_thegn_install(path: &std::path::Path) -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(candidate_prefix) = crate::completions_health::prefix_of(path) else {
+        return false;
+    };
+    let Some(running_prefix) = std::fs::canonicalize(running)
+        .ok()
+        .and_then(|exe| crate::completions_health::prefix_of(&exe))
+    else {
+        return false;
+    };
+    candidate_prefix == running_prefix
+}
+
+fn is_build_tree(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("target"))
+}
+
+fn mcp_executable(path: &std::path::Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && crate::platform::gate_path::executable_bit(&metadata) != Some(false)
+    })
+}
+
+fn executable_on_path(command: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(command))
+        .find(|candidate| mcp_executable(candidate))
+}
+
+/// Compare the numeric and prerelease parts of the SemVer versions thegn
+/// prints. Build metadata does not affect precedence.
+fn version_is_older(found: &str, running: &str) -> bool {
+    fn parse(version: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+        let version = version.split('+').next()?;
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, None), |(core, pre)| (core, Some(pre)));
+        let core = core
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let prerelease = prerelease.map(|pre| pre.split('.').map(str::to_owned).collect());
+        Some((core, prerelease))
+    }
+    fn prerelease_is_older(found: &[String], running: &[String]) -> bool {
+        for (found_part, running_part) in found.iter().zip(running) {
+            match (found_part.parse::<u64>(), running_part.parse::<u64>()) {
+                (Ok(found), Ok(running)) if found != running => return found < running,
+                (Ok(_), Err(_)) => return true,
+                (Err(_), Ok(_)) => return false,
+                (Err(_), Err(_)) if found_part != running_part => {
+                    return found_part < running_part;
+                }
+                _ => {}
+            }
+        }
+        found.len() < running.len()
+    }
+    let (Some((found_core, found_pre)), Some((running_core, running_pre))) =
+        (parse(found), parse(running))
+    else {
+        return false;
+    };
+    if found_core != running_core {
+        return found_core < running_core;
+    }
+    match (found_pre, running_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(found), Some(running)) => prerelease_is_older(&found, &running),
+        (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod mcp_binary_status_tests {
+    use super::{mcp_binary_status, version_is_older};
+
+    #[test]
+    fn version_check_detects_older_thegn_builds() {
+        assert!(version_is_older("0.1.0-alpha.156", "0.1.0-alpha.159"));
+        assert!(version_is_older("0.1.0-alpha.9", "0.1.0-alpha.10"));
+        assert!(version_is_older("0.1.0-alpha.159", "0.1.0"));
+        assert!(!version_is_older("0.1.0", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.0-alpha.159", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.invalid", "0.1.0"));
+    }
+
+    #[test]
+    fn doctor_flags_mcp_binary_paths_inside_build_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("repo/target/release/thegn");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "binary fixture").unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("inside build tree")));
+    }
+
+    #[test]
+    fn doctor_flags_missing_mcp_binary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("missing/thegn");
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("missing")));
+    }
+
+    #[test]
+    fn doctor_skips_non_executable_path_shadow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let installed = tmp.path().join("installed");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(shadow.join("thegn"), "not executable").unwrap();
+        std::fs::write(installed.join("thegn"), "installed").unwrap();
+        crate::platform::make_shim_executable(&installed.join("thegn")).unwrap();
+        let path = std::env::join_paths([shadow, installed.clone()]).unwrap();
+
+        assert_eq!(
+            super::executable_on_path("thegn", Some(&path)),
+            Some(installed.join("thegn"))
+        );
+    }
+
+    #[test]
+    fn pipeline_codex_mcp_settings_follow_relocated_stage_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let target = tmp.path().join("repo/target/debug/thegn");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[mcp_servers.build]\ncommand = {:?}\n\
+                 [mcp_servers.missing]\ncommand = {:?}\n\
+                 [mcp_servers.old]\ncommand = \"thegn\"\nargs = [\"mcp\", \"serve\"]\n",
+                target.to_string_lossy(),
+                tmp.path().join("absent/thegn").to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "[[agents]]\nname = \"codex-agent\"\ncommand = \"codex\"\nenv = {{ CODEX_HOME = {:?} }}\n\
+             [[pipeline.stages]]\nname = \"coder\"\nagent = \"codex-agent\"\n",
+            home.to_string_lossy(),
+        )).unwrap();
+        assert!(cfg.mcp_servers.is_empty());
+
+        let reported = super::mcp_servers(&cfg);
+        assert_eq!(reported.len(), 3);
+        assert!(
+            reported
+                .iter()
+                .all(|(source, _, _, _, _)| source == "pipeline `coder` Codex")
+        );
+        assert!(reported.iter().any(|(_, name, argv, _, _)| {
+            name == "old"
+                && argv.iter().map(String::as_str).collect::<Vec<_>>()
+                    == vec!["thegn", "mcp", "serve"]
+        }));
+        let json = super::mcp_servers_json(&cfg);
+        assert!(json.as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["source"] == "pipeline `coder` Codex"
+                    && entry["name"] == "old"
+                    && entry["command"] == serde_json::json!(["thegn", "mcp", "serve"])
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "build"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("inside build tree"))
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "missing"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("missing"))
+            })
+        }));
+        assert!(
+            super::mcp_binary_status(Some(target.to_str().unwrap()))
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+        assert!(
+            super::mcp_binary_status(Some(tmp.path().join("absent/thegn").to_str().unwrap()))
+                .is_some_and(|status| status.contains("missing"))
+        );
+        assert!(
+            super::older_binary_diagnostic("0.1.0-alpha.156")
+                .is_some_and(|status| status.contains("older than running thegn"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_never_runs_an_untrusted_thegn_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("invoked");
+        let binary = tmp.path().join("thegn");
+        std::fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            "[mcp_servers.untrusted]\ncommand = [{:?}]\n",
+            binary.to_string_lossy(),
+        ))
+        .unwrap();
+        let report = super::mcp_servers_json(&cfg);
+        assert_eq!(report.as_array().map(Vec::len), Some(1));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_checks_build_tree_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("repo/target/release/thegn");
+        let link = tmp.path().join("external/thegn");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            super::mcp_binary_status(link.to_str())
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+    }
 }
 
 /// The label for a registry entry's key origin.
