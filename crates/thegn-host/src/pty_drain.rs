@@ -1269,21 +1269,16 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 let active_dir = active_cwd(ctx.session);
                 let content =
                     crate::pins::inset1(prospective_corner_rect(&pin, ctx.cols, ctx.rows));
-                let argv = crate::pins::PinSupervisor::argv(&pin);
-                let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                    .into_iter()
-                    .collect();
-                let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) = ctx
-                    .panes
-                    .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
+                match crate::pins::respawn_pin(&pin, ctx.panes, ctx.supervisor, active_dir, content)
                 {
-                    ctx.supervisor.reattach(&name, fresh);
-                    *ctx.corner = Some(fresh);
-                    *ctx.corner_name = Some(name);
-                    // Corner panes parse on the loop (kitty relay feeds
-                    // text pieces at exact cursor positions).
-                    ctx.panes.enter_corner_role(fresh);
+                    Ok(fresh) => {
+                        *ctx.corner = Some(fresh);
+                        *ctx.corner_name = Some(name);
+                        // Corner panes parse on the loop (kitty relay feeds
+                        // text pieces at exact cursor positions).
+                        ctx.panes.enter_corner_role(fresh);
+                    }
+                    Err(notice) => ctx.model.status = notice,
                 }
             }
         }
@@ -1307,18 +1302,16 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .iter()
                     .find(|p| p.name == name)
                     .cloned();
-                if let Some(pin) = pin {
-                    let argv = crate::pins::PinSupervisor::argv(&pin);
-                    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                        .into_iter()
-                        .collect();
-                    let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) =
-                        ctx.panes
-                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
-                    {
-                        ctx.supervisor.reattach(&name, fresh);
-                    }
+                if let Some(pin) = pin
+                    && let Err(notice) = crate::pins::respawn_pin(
+                        &pin,
+                        ctx.panes,
+                        ctx.supervisor,
+                        active_dir,
+                        ctx.chrome_center,
+                    )
+                {
+                    ctx.model.status = notice;
                 }
             }
             crate::pins::RestartDecision::Leave => {}

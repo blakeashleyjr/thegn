@@ -284,6 +284,19 @@ impl PinSupervisor {
         }
     }
 
+    /// Record that the respawn `on_exit` asked for could not be spawned: the
+    /// most-recent down instance of `name` reads as `Failed`, not running.
+    pub fn respawn_failed(&mut self, name: &str) {
+        if let Some(inst) = self
+            .instances
+            .iter_mut()
+            .rev()
+            .find(|i| i.name == name && i.pane.is_none())
+        {
+            inst.health = PinHealth::Failed;
+        }
+    }
+
     /// Rebind an instance to a respawned pane (after `on_exit` → `Respawn`).
     /// Matches the most-recent down instance of `name`.
     pub fn reattach(&mut self, name: &str, pane: u32) {
@@ -459,25 +472,70 @@ pub(crate) fn pin_cwd(
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
+/// Spawn a pin's program into a fresh local pane, without registering it.
+/// Shared by first launch ([`spawn_pin`]) and the exit-respawn path
+/// ([`respawn_pin`]), so both build the same argv/env/cwd.
+fn spawn_pin_pane(
+    pin: &thegn_core::config::Pin,
+    panes: &mut crate::panes::Panes,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+) -> anyhow::Result<u32> {
+    let argv = PinSupervisor::argv(pin);
+    let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
+    let cwd = pin_cwd(pin, active_dir);
+    // Pins are ephemeral chrome — never daemon-routed (see spawn_argv_env_local).
+    panes.spawn_argv_env_local(&argv, Some(&cwd), &env, rect)
+}
+
 /// Spawn a pin's program into a pane and register it with the supervisor.
-/// Sized to the strip body for strip pins, else the center. Returns the pane id.
+/// Sized to the strip body for strip pins, else the center. Returns the pane
+/// id, or the spawn error (logged here with the pin's name) so callers can
+/// show the cause instead of a bare "failed".
 pub(crate) fn spawn_pin(
     pin: &thegn_core::config::Pin,
     panes: &mut crate::panes::Panes,
     supervisor: &mut PinSupervisor,
     active_dir: Option<std::path::PathBuf>,
     center: Rect,
-) -> Option<u32> {
-    let argv = PinSupervisor::argv(pin);
-    let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
-    let cwd = pin_cwd(pin, active_dir);
-    // Pins are ephemeral chrome — never daemon-routed (see spawn_argv_env_local).
-    match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, center) {
+) -> anyhow::Result<u32> {
+    match spawn_pin_pane(pin, panes, active_dir, center) {
         Ok(id) => {
             supervisor.attach(pin, id);
-            Some(id)
+            Ok(id)
         }
-        Err(_) => None,
+        Err(e) => {
+            tracing::warn!(pin = %pin.name, error = %format!("{e:#}"), "pin spawn failed");
+            Err(e)
+        }
+    }
+}
+
+/// Respawn a pin after `on_exit` returned `Respawn`: spawn a fresh pane into
+/// `rect` and rebind the supervisor's down instance to it. On failure the
+/// error is logged, the instance is marked `Failed` (it would otherwise read
+/// as running with no pane), and the returned `Err` is a status notice naming
+/// the pin and the cause.
+pub(crate) fn respawn_pin(
+    pin: &thegn_core::config::Pin,
+    panes: &mut crate::panes::Panes,
+    supervisor: &mut PinSupervisor,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+) -> Result<u32, String> {
+    match spawn_pin_pane(pin, panes, active_dir, rect) {
+        Ok(id) => {
+            supervisor.reattach(&pin.name, id);
+            Ok(id)
+        }
+        Err(e) => {
+            tracing::warn!(pin = %pin.name, error = %format!("{e:#}"), "pin respawn failed");
+            supervisor.respawn_failed(&pin.name);
+            Err(format!(
+                "Pin '{}' exited and failed to restart: {e:#}",
+                pin.display_label()
+            ))
+        }
     }
 }
 
@@ -707,6 +765,77 @@ mod tests {
                 .health,
             PinHealth::Failed
         );
+    }
+
+    #[test]
+    fn respawn_failed_marks_the_down_instance_failed() {
+        // THE-3491: `on_exit` → Respawn flips health to Running "about to
+        // respawn"; a spawn that then fails must not leave it reading as up.
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let mut p = pin("a", PinLocation::Strip);
+        p.restart = PinRestart::Always;
+        sup.attach(&p, 1);
+        assert_eq!(sup.on_exit(1, false), RestartDecision::Respawn);
+        sup.respawn_failed("a");
+        let inst = &sup.instances()[0];
+        assert_eq!(inst.health, PinHealth::Failed);
+        assert_eq!(inst.pane, None);
+    }
+
+    fn panes() -> crate::panes::Panes {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        crate::panes::Panes::new(tx)
+    }
+
+    fn rect() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 5,
+        }
+    }
+
+    fn pin_in_missing_cwd(name: &str) -> (Pin, tempfile::TempDir) {
+        let gone = tempfile::tempdir().unwrap();
+        let mut p = pin(name, PinLocation::Strip);
+        p.command = "true".into();
+        p.args = vec!["true".into()];
+        p.restart = PinRestart::Always;
+        p.cwd = Some(gone.path().join("deleted").to_string_lossy().into_owned());
+        (p, gone)
+    }
+
+    #[test]
+    fn spawn_pin_returns_the_spawn_error() {
+        // THE-3491: the cause must reach the caller, not collapse to `None`.
+        let (p, _dir) = pin_in_missing_cwd("gone");
+        let mut panes = panes();
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let err = spawn_pin(&p, &mut panes, &mut sup, None, rect())
+            .expect_err("a missing cwd cannot spawn");
+        assert!(!format!("{err:#}").is_empty());
+        assert!(sup.instances().is_empty(), "nothing registered on failure");
+    }
+
+    #[test]
+    fn respawn_failure_marks_pin_failed_and_names_it_in_the_notice() {
+        // THE-3491: a respawn whose spawn fails (the pin's cwd was deleted)
+        // used to drop the error: no notice, and the pin read as running.
+        let (p, _dir) = pin_in_missing_cwd("watcher");
+        let mut panes = panes();
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&p, 41);
+        assert_eq!(sup.on_exit(41, false), RestartDecision::Respawn);
+        let notice = respawn_pin(&p, &mut panes, &mut sup, None, rect())
+            .expect_err("a missing cwd cannot respawn");
+        assert!(
+            notice.contains("'watcher'"),
+            "notice names the pin: {notice}"
+        );
+        assert!(notice.contains("failed to restart"), "{notice}");
+        assert_eq!(sup.instances()[0].health, PinHealth::Failed);
+        assert_eq!(sup.instances()[0].pane, None);
     }
 
     #[test]

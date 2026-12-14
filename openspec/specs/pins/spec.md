@@ -37,6 +37,11 @@ A pin keybind SHALL launch the pin if not running or focus it if running, and on
 - **WHEN** a pin with `on_exit = always` exits
 - **THEN** the supervisor restarts it
 
+#### Scenario: Pin restart cannot spawn
+
+- **WHEN** the supervisor restarts an exited pin and the spawn fails (for example its `cwd` was deleted)
+- **THEN** the failure is logged, the status line names the pin and the cause, and the pin reads as failed rather than running
+
 ### Requirement: Pins have scope and location
 
 Each pin SHALL declare a scope (global or workspace) and a location (strip or float), and the supervisor MUST dedupe singletons by name on summon.
