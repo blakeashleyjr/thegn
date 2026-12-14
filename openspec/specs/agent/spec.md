@@ -838,9 +838,10 @@ supervisor can always record a lane disposition or bad outcome.
 thegn SHALL let a supervisor block until a dispatched worker's session exits —
 for one explicit roster row, or for any current worker (`--any`). A row is
 waitable only while its status is `Spawning` or `Running` AND it carries a
-non-empty session id; each unwaitable case MUST be its own named error (no such
-row; row not spawning/running; row has no session; nothing active) so the
-operator message is specific. `WaitingHuman`/`PrOpen` rows MUST NOT be
+session id that is not missing or whitespace-only. Each unwaitable case MUST
+be its own named error (no such row; row not spawning/running; row has no
+session; nothing active) so the operator message is specific.
+`WaitingHuman`/`PrOpen` rows MUST NOT be
 waitable even though they count as active: their worker already finished, so
 including them would make an any-wait return instantly and forever, starving
 the real wait.
@@ -855,7 +856,7 @@ the real wait.
 #### Scenario: An unwaitable row is explained, not guessed
 
 - **WHEN** an explicit row id names a row that does not exist, is not
-  spawning/running, or has no session
+  spawning/running, or has no session id (including one that is whitespace-only)
 - **THEN** the wait is refused with the corresponding named error and the row
   id in operator language
 
