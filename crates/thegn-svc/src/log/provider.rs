@@ -663,7 +663,7 @@ mod tests {
         // The first (and only) batch we receive must be the appended line, never
         // the pre-existing history.
         let batch = loop {
-            let batch = rx.take(100);
+            let (batch, _) = rx.take(100);
             if !batch.is_empty() {
                 break batch;
             }
