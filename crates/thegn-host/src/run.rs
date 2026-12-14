@@ -23349,7 +23349,7 @@ async fn event_loop<T: Terminal>(
                                     &mut model,
                                     arg,
                                     &refresh_tx,
-                                    &waker,
+                                    Some(&waker),
                                 );
                                 dirty = true;
                                 continue;

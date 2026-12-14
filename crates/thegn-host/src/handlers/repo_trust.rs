@@ -550,7 +550,7 @@ fn local_env_admitted(
 #[cfg(test)]
 mod tests {
     use super::{
-        approved_canonical_from, devcontainer_overlay, environment_from_reads,
+        apply_zone, devcontainer_overlay, environment_from_reads,
         local_env_admitted, subst_ctx, surface,
     };
     use thegn_core::config::SandboxConfig;
@@ -707,7 +707,7 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let pending = [thegn_core::config_resolve::GatedRequest {
             key: "sandbox.network".into(),
-            value: serde_json::json!("host").to_owned(),
+            value: serde_json::json!("host"),
             summary: "network access".into(),
         }];
         surface(&db, "/repo", "/worktree", &[], &pending);
@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_repo_trust_table_logs_and_denies_approvals() {
+    fn resolver_logs_missing_repo_trust_table_and_keeps_overlay_gated() {
         use std::io::{self, Write};
         use std::sync::{Arc, Mutex};
 
@@ -798,6 +798,19 @@ mod tests {
             }
         }
 
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork_allow = [\"blocked.example\"]\n",
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE repo_trust")
+            .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let root_path = root.path().to_path_buf();
+        let loc = thegn_core::remote::GitLoc::from_db(&root_path.to_string_lossy(), None);
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -805,13 +818,25 @@ mod tests {
             .with_ansi(false)
             .with_writer(capture.clone())
             .finish();
-        let approved = tracing::subscriber::with_default(subscriber, || {
-            approved_canonical_from(Err(anyhow::anyhow!("table is unreadable")), "/repo")
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve_env_trusted(
+                &cfg,
+                &root_path,
+                &loc,
+                &root_path.to_string_lossy(),
+                &EnvSelection::none(),
+                Some(&db),
+            )
+            .unwrap()
         });
 
-        assert!(approved.is_empty());
+        assert!(!resolved
+            .environment
+            .sandbox
+            .network_allow
+            .contains(&"blocked.example".to_owned()));
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("repo_trust read failed; deny-all"));
-        assert!(log.contains("table is unreadable"));
+        assert!(log.contains("no such table: repo_trust"));
     }
 }

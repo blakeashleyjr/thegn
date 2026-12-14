@@ -257,7 +257,8 @@ mod db_open_memo;
 /// v124: durable lane queue rows and lane event log (THE-2963).
 /// v125: verified failed-job identities retained independently of CI log eviction.
 /// v126: cloud worker ledger and event log (THE-2877). Purely additive new tables.
-pub const SCHEMA_VERSION: i64 = 126;
+/// v127: indexes notification identity lookups used to deduplicate source events.
+pub const SCHEMA_VERSION: i64 = 127;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
