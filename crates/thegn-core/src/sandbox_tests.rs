@@ -3969,6 +3969,8 @@ fn guarded_entry_rejects_invalid_environment_names_and_nul_values_without_echoin
 #[test]
 fn guarded_entry_accepts_leading_underscore_and_digit_after_first_character() {
     let mut sandbox = spec(Backend::Bwrap);
+    sandbox.mounts.clear();
+    sandbox.file_access = FileAccess::None;
     sandbox.env_block.push("_BLOCK2".into());
     sandbox
         .env_overrides
@@ -3995,7 +3997,10 @@ fn override_exports_round_trip_shell_values_after_blocking_inherited_values() {
         .env_overrides
         .insert("QUOTED_VALUE".into(), "it's quoted".into());
     sandbox.init_script = Some(format!(
-        "test \"$BLOCKED_KEY\" = {} && test \"$EMPTY_VALUE\" = {} && test \"$MULTILINE_VALUE\" = {} && test \"$QUOTED_VALUE\" = {} && printf passed",
+        "sh -c {} sh {} {} {} {} && printf passed",
+        crate::util::sh_quote(
+            r#"test "${EMPTY_VALUE+x}" = x && test "$BLOCKED_KEY" = "$1" && test "$EMPTY_VALUE" = "$2" && test "$MULTILINE_VALUE" = "$3" && test "$QUOTED_VALUE" = "$4""#,
+        ),
         crate::util::sh_quote("replacement"),
         crate::util::sh_quote(""),
         crate::util::sh_quote("first line\nsecond line"),
