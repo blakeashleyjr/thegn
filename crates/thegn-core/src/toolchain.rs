@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-use crate::config::{config_enum, config_warn};
+use crate::config::config_enum;
 use crate::envplan::Language;
 use crate::toolchain_activation::ActivationPolicy;
 
@@ -86,26 +86,45 @@ pub struct ToolchainConfig {
 
 const MAX_NIX_ATTR_PATH_BYTES: usize = 128;
 const MAX_NIX_ATTR_SEGMENTS: usize = 8;
+const MAX_SYNTH_PACKAGES_PER_LIST: usize = 256;
 const MAX_SYNTH_PACKAGES: usize = 256;
-const MAX_SYNTH_PACKAGE_SCAN: usize = 512;
+const MAX_SYNTH_INPUT_BYTES: usize = 32_768;
 const MAX_SYNTH_FLAKE_BYTES: usize = 40_000;
-const SYNTH_IDENTITY_SCHEMA: &[u8] = b"thegn-synth-identity-v3";
-const SYNTH_POLICY: &[u8] =
-    b"nix-attr-path-v1;stable-first-seen-package-order;max-packages=256;max-flake-bytes=40000";
-const SYNTH_NIX_INVOCATION: &[u8] = b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
+const SYNTH_IDENTITY_SCHEMA: &[u8] = b"thegn-synth-identity-v4";
+const SYNTH_POLICY: &[u8] = b"nix-attr-path-v2;stable-first-seen-package-order;max-list=256;\
+    max-packages=256;max-input-bytes=32768;max-flake-bytes=40000";
+const SYNTH_NIXPKGS_REFERENCE: &[u8] = b"github:NixOS/nixpkgs/nixos-unstable";
+const SYNTH_SYSTEM_MATRIX: &[u8] =
+    b"x86_64-linux,aarch64-linux,x86_64-darwin,aarch64-darwin";
+const SYNTH_NIX_INVOCATION: &[u8] =
+    b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
+const SYNTH_NIX_FEATURE_SCHEMA: &[u8] = b"flakes+nix-command;schema=1";
 
-/// Parse one bounded nixpkgs attribute path, returning its trimmed form.
-pub fn parse_nix_attr_path(raw: &str) -> Result<String, String> {
-    let path = raw.trim();
-    if path.len() > MAX_NIX_ATTR_PATH_BYTES {
+/// A validated, bounded nixpkgs attribute path that is safe to render after `pkgs.`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NixAttrPath(String);
+
+impl NixAttrPath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// Parse one bounded nixpkgs attribute path without normalizing caller input.
+pub fn parse_nix_attr_path(raw: &str) -> Result<NixAttrPath, String> {
+    if raw.len() > MAX_NIX_ATTR_PATH_BYTES {
         return Err(format!(
             "package path exceeds {MAX_NIX_ATTR_PATH_BYTES} bytes"
         ));
     }
-    if path.is_empty() {
+    if raw.is_empty() {
         return Err("empty package path".to_string());
     }
-    let segments: Vec<&str> = path.split('.').collect();
+    let segments: Vec<&str> = raw.split('.').collect();
     if segments.len() > MAX_NIX_ATTR_SEGMENTS {
         return Err(format!(
             "package path has more than {MAX_NIX_ATTR_SEGMENTS} segments"
@@ -130,7 +149,7 @@ pub fn parse_nix_attr_path(raw: &str) -> Result<String, String> {
             return Err("package path contains a Nix keyword".to_string());
         }
     }
-    Ok(path.to_string())
+    Ok(NixAttrPath(raw.to_string()))
 }
 
 fn push_package_list(
@@ -138,43 +157,35 @@ fn push_package_list(
     values: &[String],
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
-) {
-    let mut warning_sent = false;
-    for raw in values.iter().take(MAX_SYNTH_PACKAGE_SCAN) {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        match parse_nix_attr_path(raw) {
-            Ok(package) => {
-                if !seen.contains(&package) && out.len() == MAX_SYNTH_PACKAGES {
-                    if !warning_sent {
-                        config_warn(&format!(
-                            "toolchain.{name}: package limit of {MAX_SYNTH_PACKAGES} reached; remaining entries ignored"
-                        ));
-                    }
-                    warning_sent = true;
-                    break;
-                }
-                if seen.insert(package.clone()) {
-                    out.push(package);
-                }
-            }
-            Err(reason) => {
-                if !warning_sent {
-                    let shown = raw.chars().take(48).collect::<String>();
-                    config_warn(&format!(
-                        "toolchain.{name}: rejected package value {shown:?}: {reason}"
-                    ));
-                    warning_sent = true;
-                }
-            }
-        }
-    }
-    if values.len() > MAX_SYNTH_PACKAGE_SCAN && !warning_sent {
-        config_warn(&format!(
-            "toolchain.{name}: scanned only the first {MAX_SYNTH_PACKAGE_SCAN} entries"
+) -> Result<usize, String> {
+    if values.len() > MAX_SYNTH_PACKAGES_PER_LIST {
+        return Err(format!(
+            "toolchain.{name}: package list exceeds {MAX_SYNTH_PACKAGES_PER_LIST} entries"
         ));
     }
+    let mut input_bytes = 0usize;
+    for raw in values {
+        input_bytes = input_bytes
+            .checked_add(raw.len())
+            .ok_or_else(|| "synthesized package input size overflow".to_string())?;
+        if input_bytes > MAX_SYNTH_INPUT_BYTES {
+            return Err(format!(
+                "toolchain.{name}: aggregate package input exceeds {MAX_SYNTH_INPUT_BYTES} bytes"
+            ));
+        }
+        let package = parse_nix_attr_path(raw)
+            .map_err(|reason| format!("toolchain.{name}: rejected package value: {reason}"))?;
+        let package = package.into_string();
+        if seen.insert(package.clone()) {
+            if out.len() == MAX_SYNTH_PACKAGES {
+                return Err(format!(
+                    "toolchain.{name}: package count exceeds {MAX_SYNTH_PACKAGES}"
+                ));
+            }
+            out.push(package);
+        }
+    }
+    Ok(input_bytes)
 }
 
 fn language_name(language: &Language) -> &'static str {
@@ -189,29 +200,22 @@ fn language_name(language: &Language) -> &'static str {
     }
 }
 
-fn admit_synth_packages(packages: &[String]) -> Vec<String> {
+fn admit_synth_packages(packages: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(packages.len().min(MAX_SYNTH_PACKAGES));
     let mut seen = HashSet::with_capacity(packages.len().min(MAX_SYNTH_PACKAGES));
-    for raw in packages.iter().take(MAX_SYNTH_PACKAGE_SCAN) {
-        if let Ok(package) = parse_nix_attr_path(raw)
-            && seen.insert(package.clone())
-        {
-            out.push(package);
-            if out.len() == MAX_SYNTH_PACKAGES {
-                break;
-            }
-        }
-    }
-    out
+    push_package_list("request", packages, &mut out, &mut seen)?;
+    Ok(out)
 }
 
 /// The nixpkgs packages to synthesize into the devShell for the detected
 /// `languages` under config `tc`: built-in defaults per language (Rust is empty
 /// — rustup ships in the base image), replaced wholesale by the matching
 /// non-empty override list; deduped, stable order; `extra` appended last.
-pub fn packages_for(languages: &[Language], tc: &ToolchainConfig) -> Vec<String> {
+pub fn packages_for(languages: &[Language], tc: &ToolchainConfig) -> Result<Vec<String>, String> {
+    validate_toolchain_package_config(tc)?;
     let mut out: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
+    let mut input_bytes = 0usize;
     for lang in languages {
         let (defaults, over): (&[&str], &[String]) = match lang {
             Language::Python => (&["python3", "uv"], &tc.python),
@@ -228,22 +232,71 @@ pub fn packages_for(languages: &[Language], tc: &ToolchainConfig) -> Vec<String>
                 .iter()
                 .map(|p| (*p).to_string())
                 .collect::<Vec<_>>();
-            push_package_list(language_name(lang), &defaults, &mut out, &mut seen);
+            input_bytes += push_package_list(language_name(lang), &defaults, &mut out, &mut seen)?;
         } else {
-            push_package_list(language_name(lang), over, &mut out, &mut seen);
+            input_bytes += push_package_list(language_name(lang), over, &mut out, &mut seen)?;
+        }
+        if input_bytes > MAX_SYNTH_INPUT_BYTES {
+            return Err(format!(
+                "synthesized package input exceeds {MAX_SYNTH_INPUT_BYTES} bytes"
+            ));
         }
     }
-    push_package_list("extra", &tc.extra, &mut out, &mut seen);
-    out
+    input_bytes += push_package_list("extra", &tc.extra, &mut out, &mut seen)?;
+    if input_bytes > MAX_SYNTH_INPUT_BYTES {
+        return Err(format!(
+            "synthesized package input exceeds {MAX_SYNTH_INPUT_BYTES} bytes"
+        ));
+    }
+    if rendered_synth_flake_len(&out)? > MAX_SYNTH_FLAKE_BYTES {
+        return Err(format!(
+            "rendered synthesized flake exceeds {MAX_SYNTH_FLAKE_BYTES} bytes"
+        ));
+    }
+    Ok(out)
+}
+
+/// Recheck all configured lists at the synthesis boundary as defense in depth;
+/// authoritative config admission remains tracked by THE-505.
+fn validate_toolchain_package_config(tc: &ToolchainConfig) -> Result<(), String> {
+    let lists = [
+        ("python", &tc.python),
+        ("node", &tc.node),
+        ("deno", &tc.deno),
+        ("jvm", &tc.jvm),
+        ("go", &tc.go),
+        ("ruby", &tc.ruby),
+        ("extra", &tc.extra),
+    ];
+    let mut total_bytes = 0usize;
+    for (name, values) in lists {
+        if values.len() > MAX_SYNTH_PACKAGES_PER_LIST {
+            return Err(format!(
+                "toolchain.{name}: package list exceeds {MAX_SYNTH_PACKAGES_PER_LIST} entries"
+            ));
+        }
+        for value in values {
+            total_bytes = total_bytes
+                .checked_add(value.len())
+                .ok_or_else(|| "synthesized package input size overflow".to_string())?;
+            if total_bytes > MAX_SYNTH_INPUT_BYTES {
+                return Err(format!(
+                    "synthesized package input exceeds {MAX_SYNTH_INPUT_BYTES} bytes"
+                ));
+            }
+            parse_nix_attr_path(value)
+                .map_err(|reason| format!("toolchain.{name}: rejected package value: {reason}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Render the self-contained `flake.nix` exposing `devShells.<system>.default`
 /// = a `mkShell` with `packages`. Deterministic over its input (golden-tested):
 /// the same package list always renders byte-identical output, so the
 /// idempotence `cmp` in [`synth_dir_script`] holds across re-provisions.
-/// Invalid paths and entries beyond the bounded admission limit are omitted.
-pub fn synth_flake(packages: &[String]) -> String {
-    let admitted = admit_synth_packages(packages);
+/// Invalid or over-limit requests are rejected by [`synth_flake`].
+fn render_synth_flake(admitted: &[String]) -> String {
     let list = admitted
         .iter()
         .map(|p| format!("pkgs.{p}"))
@@ -264,29 +317,64 @@ pub fn synth_flake(packages: &[String]) -> String {
              }};\n\
          }}\n"
     );
-    debug_assert!(flake.len() <= MAX_SYNTH_FLAKE_BYTES);
     flake
+}
+
+fn rendered_synth_flake_len(packages: &[String]) -> Result<usize, String> {
+    let mut length = render_synth_flake(&[]).len();
+    for package in packages {
+        length = length
+            .checked_add(package.len())
+            .ok_or_else(|| "rendered synthesized flake size overflow".to_string())?;
+    }
+    if !packages.is_empty() {
+        length = length
+            .checked_add(packages.len() - 1)
+            .ok_or_else(|| "rendered synthesized flake size overflow".to_string())?;
+    }
+    Ok(length)
+}
+
+/// Render the generated flake after validating the complete input request.
+pub fn synth_flake(packages: &[String]) -> Result<String, String> {
+    let admitted = admit_synth_packages(packages)?;
+    if rendered_synth_flake_len(&admitted)? > MAX_SYNTH_FLAKE_BYTES {
+        return Err(format!(
+            "rendered synthesized flake exceeds {MAX_SYNTH_FLAKE_BYTES} bytes"
+        ));
+    }
+    let flake = render_synth_flake(&admitted);
+    Ok(flake)
 }
 
 /// The stable synth directory for this generated flake: a versioned SHA-256
 /// digest of its exact bytes and the policy/invocation inputs at
-/// `$HOME/.thegn/synth/v3-<digest>`. A literal sh string — `$HOME` expands in
+/// `$HOME/.thegn/synth/v4-<digest>`. A literal sh string — `$HOME` expands in
 /// the sandbox (used verbatim by the pane-entry hook). The flake bytes include
-/// the nixpkgs input and system matrix.
-pub fn synth_dir(packages: &[String]) -> String {
-    let admitted = admit_synth_packages(packages);
-    format!("$HOME/.thegn/synth/{}", synth_hash(&admitted))
+/// the configured nixpkgs reference and system matrix.
+pub fn synth_dir(packages: &[String]) -> Result<String, String> {
+    let admitted = admit_synth_packages(packages)?;
+    Ok(format!("$HOME/.thegn/synth/{}", synth_hash(&admitted)))
 }
 
 fn synth_hash(packages: &[String]) -> String {
-    let flake = synth_flake(packages);
+    let flake = render_synth_flake(packages);
+    let canonical_packages = packages.join("\0");
     let mut digest = Sha256::new();
     digest.update(SYNTH_IDENTITY_SCHEMA);
-    for field in [SYNTH_POLICY, SYNTH_NIX_INVOCATION, flake.as_bytes()] {
+    for field in [
+        SYNTH_POLICY,
+        SYNTH_NIXPKGS_REFERENCE,
+        SYNTH_SYSTEM_MATRIX,
+        SYNTH_NIX_INVOCATION,
+        SYNTH_NIX_FEATURE_SCHEMA,
+        canonical_packages.as_bytes(),
+        flake.as_bytes(),
+    ] {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field);
     }
-    format!("v3-{}", crate::util::hex_lower(digest.finalize()))
+    format!("v4-{}", crate::util::hex_lower(digest.finalize()))
 }
 
 /// The in-sandbox `/bin/sh` script that materializes + warms the synthesized
@@ -296,9 +384,27 @@ fn synth_hash(packages: &[String]) -> String {
 /// `nix develop path:<dir> --command true`. Materialization and warm failures
 /// are returned to the provisioning caller as nonzero script outcomes.
 pub fn synth_dir_script(packages: &[String]) -> String {
-    let dir = synth_dir(packages);
-    let flake = synth_flake(packages);
-    let digest = synth_hash(&admit_synth_packages(packages));
+    let admitted = match admit_synth_packages(packages) {
+        Ok(admitted) => admitted,
+        Err(reason) => {
+            return format!(
+                "echo {} >&2; exit 1",
+                crate::util::sh_quote(&format!("thegn-synth: rejected: {reason}"))
+            );
+        }
+    };
+    if !matches!(
+        rendered_synth_flake_len(&admitted),
+        Ok(len) if len <= MAX_SYNTH_FLAKE_BYTES
+    ) {
+        return format!(
+            "echo {} >&2; exit 1",
+            crate::util::sh_quote("thegn-synth: rejected: rendered flake exceeds limit")
+        );
+    }
+    let flake = render_synth_flake(&admitted);
+    let dir = format!("$HOME/.thegn/synth/{}", synth_hash(&admitted));
+    let digest = synth_hash(&admitted);
     format!(
         "{prelude}[ -r \"$HOME/.nix-profile/etc/profile.d/nix.sh\" ] && . \"$HOME/.nix-profile/etc/profile.d/nix.sh\" 2>/dev/null || true; \
          [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; \
@@ -352,16 +458,22 @@ pub fn synth_dir_script(packages: &[String]) -> String {
 /// Shell condition used by pane entry to accept only a completed generation.
 /// No marker (or a different digest) means cold.
 pub fn synth_ready_test(packages: &[String]) -> String {
-    let admitted = admit_synth_packages(packages);
-    let dir = synth_dir(&admitted);
+    let admitted = match admit_synth_packages(packages) {
+        Ok(admitted) => admitted,
+        Err(_) => return "false".to_string(),
+    };
+    let dir = format!("$HOME/.thegn/synth/{}", synth_hash(&admitted));
     let digest = synth_hash(&admitted);
+    let expected_flake = render_synth_flake(&admitted);
+    let expected_flake_hash = crate::util::hex_lower(Sha256::digest(expected_flake.as_bytes()));
     format!(
         "d=\"{dir}\"; \
          thegn_sha256() {{ if command -v sha256sum >/dev/null 2>&1; then hash=$(sha256sum \"$1\") || return 1; elif command -v shasum >/dev/null 2>&1; then hash=$(shasum -a 256 \"$1\") || return 1; else return 1; fi; hash=${{hash%% *}}; [ \"${{#hash}}\" -eq 64 ] || return 1; case \"$hash\" in *[!0123456789abcdefABCDEF]*) return 1;; esac; printf '%s' \"$hash\"; }}; \
          [ -f \"$d/.thegn-ready\" ] && [ ! -L \"$d/.thegn-ready\" ] && \
          [ -f \"$d/flake.nix\" ] && [ ! -L \"$d/flake.nix\" ] && \
          [ -f \"$d/flake.lock\" ] && [ ! -L \"$d/flake.lock\" ] && \
-         [ \"$(cat \"$d/.thegn-ready\")\" = \"{digest} $(thegn_sha256 \"$d/flake.nix\") $(thegn_sha256 \"$d/flake.lock\")\" ]"
+         [ \"$(thegn_sha256 \"$d/flake.nix\")\" = \"{expected_flake_hash}\" ] && \
+         [ \"$(cat \"$d/.thegn-ready\")\" = \"{digest} {expected_flake_hash} $(thegn_sha256 \"$d/flake.lock\")\" ]"
     )
 }
 
@@ -441,19 +553,19 @@ mod tests {
     fn packages_for_default_map_per_language() {
         let tc = ToolchainConfig::default();
         assert_eq!(
-            packages_for(&[Language::Python], &tc),
+            packages_for(&[Language::Python], &tc).unwrap(),
             v(&["python3", "uv"])
         );
-        assert_eq!(packages_for(&[Language::Node], &tc), v(&["nodejs_22"]));
-        assert_eq!(packages_for(&[Language::Deno], &tc), v(&["deno"]));
+        assert_eq!(packages_for(&[Language::Node], &tc).unwrap(), v(&["nodejs_22"]));
+        assert_eq!(packages_for(&[Language::Deno], &tc).unwrap(), v(&["deno"]));
         assert_eq!(
-            packages_for(&[Language::Jvm], &tc),
+            packages_for(&[Language::Jvm], &tc).unwrap(),
             v(&["jdk21", "sbt", "scala-cli"])
         );
-        assert_eq!(packages_for(&[Language::Go], &tc), v(&["go"]));
-        assert_eq!(packages_for(&[Language::Ruby], &tc), v(&["ruby"]));
+        assert_eq!(packages_for(&[Language::Go], &tc).unwrap(), v(&["go"]));
+        assert_eq!(packages_for(&[Language::Ruby], &tc).unwrap(), v(&["ruby"]));
         // Rust ships rustup in the base image — nothing synthesized.
-        assert!(packages_for(&[Language::Rust], &tc).is_empty());
+        assert!(packages_for(&[Language::Rust], &tc).unwrap().is_empty());
     }
 
     #[test]
@@ -462,7 +574,7 @@ mod tests {
             extra: v(&["uv", "just"]), // `uv` dups the python default
             ..Default::default()
         };
-        let got = packages_for(&[Language::Python, Language::Node, Language::Rust], &tc);
+        let got = packages_for(&[Language::Python, Language::Node, Language::Rust], &tc).unwrap();
         assert_eq!(got, v(&["python3", "uv", "nodejs_22", "just"]));
     }
 
@@ -472,37 +584,37 @@ mod tests {
             node: v(&["nodejs_20", "pnpm"]),
             ..Default::default()
         };
-        let got = packages_for(&[Language::Node], &tc);
+        let got = packages_for(&[Language::Node], &tc).unwrap();
         assert_eq!(got, v(&["nodejs_20", "pnpm"]));
         // Other languages keep their defaults alongside the override.
-        let mix = packages_for(&[Language::Node, Language::Go], &tc);
+        let mix = packages_for(&[Language::Node, Language::Go], &tc).unwrap();
         assert_eq!(mix, v(&["nodejs_20", "pnpm", "go"]));
     }
 
     #[test]
-    fn packages_for_skips_blank_entries() {
+    fn packages_for_rejects_whitespace_instead_of_trimming() {
         let tc = ToolchainConfig {
             extra: v(&["", "  ", "just"]),
             ..Default::default()
         };
-        let (packages, warnings, _) =
+        let (result, warnings, _) =
             crate::config_diagnostics::capture_quiet(|| packages_for(&[], &tc));
-        assert_eq!(packages, v(&["just"]));
+        assert!(result.is_err());
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn nix_attr_path_accepts_bounded_package_identifiers_and_dotted_sets() {
         assert_eq!(
-            parse_nix_attr_path("  nodePackages.typescript  ").unwrap(),
+            parse_nix_attr_path("nodePackages.typescript").unwrap().as_str(),
             "nodePackages.typescript"
         );
         assert_eq!(
-            parse_nix_attr_path("python3Packages.pip").unwrap(),
+            parse_nix_attr_path("python3Packages.pip").unwrap().as_str(),
             "python3Packages.pip"
         );
-        assert_eq!(parse_nix_attr_path("scala-cli").unwrap(), "scala-cli");
-        assert_eq!(parse_nix_attr_path("foo'bar_2").unwrap(), "foo'bar_2");
+        assert_eq!(parse_nix_attr_path("scala-cli").unwrap().as_str(), "scala-cli");
+        assert_eq!(parse_nix_attr_path("foo'bar_2").unwrap().as_str(), "foo'bar_2");
         assert!(parse_nix_attr_path("").is_err());
         assert!(parse_nix_attr_path(".a").is_err());
         assert!(parse_nix_attr_path("a.").is_err());
@@ -512,7 +624,7 @@ mod tests {
         assert!(parse_nix_attr_path(&"a".repeat(MAX_NIX_ATTR_PATH_BYTES)).is_ok());
         assert!(parse_nix_attr_path(&"a".repeat(MAX_NIX_ATTR_PATH_BYTES + 1)).is_err());
         let padded = format!("{}a{}", " ".repeat(MAX_NIX_ATTR_PATH_BYTES), " ");
-        assert_eq!(parse_nix_attr_path(&padded).unwrap(), "a");
+        assert!(parse_nix_attr_path(&padded).is_err());
         for keyword in [
             "if", "then", "else", "assert", "with", "let", "in", "rec", "inherit", "or",
         ] {
@@ -548,9 +660,10 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let got = packages_for(&[], &tc);
-        assert_eq!(got, v(&["nodePackages.typescript", "python3Packages.pip"]));
-        let flake = synth_flake(&tc.extra);
+        let got = packages_for(&[], &tc).unwrap_err();
+        assert!(got.contains("rejected"));
+        let valid = v(&["nodePackages.typescript", "python3Packages.pip"]);
+        let flake = synth_flake(&valid).unwrap();
         assert!(flake.contains("pkgs.nodePackages.typescript"));
         assert!(flake.contains("pkgs.python3Packages.pip"));
         for bad in ["pkgs.a b", "pkgs.a;", "pkgs.a${x}", "pkgs.\"a\""] {
@@ -567,35 +680,34 @@ mod tests {
             extra: items.clone(),
             ..Default::default()
         };
-        assert_eq!(packages_for(&[], &config).len(), MAX_SYNTH_PACKAGES);
+        assert_eq!(packages_for(&[], &config).unwrap().len(), MAX_SYNTH_PACKAGES);
         items.push("one_too_many".to_string());
         let config = ToolchainConfig {
             extra: items.clone(),
             ..Default::default()
         };
-        assert_eq!(packages_for(&[], &config).len(), MAX_SYNTH_PACKAGES);
-        assert_eq!(admit_synth_packages(&items).len(), MAX_SYNTH_PACKAGES);
-        let rendered = synth_flake(&items);
-        assert!(rendered.len() <= MAX_SYNTH_FLAKE_BYTES);
-        assert!(rendered.contains("pkgs.pkg_255"));
-        assert!(!rendered.contains("pkgs.one_too_many"));
+        assert!(packages_for(&[], &config).is_err());
+        assert!(admit_synth_packages(&items).is_err());
+        assert!(synth_flake(&items).is_err());
     }
 
     #[test]
-    fn package_scan_stops_at_the_hard_input_bound() {
-        let mut items = vec!["bad;value".to_string(); MAX_SYNTH_PACKAGE_SCAN];
-        items.push("after_scan_limit".to_string());
+    fn invalid_package_request_is_rejected_without_partial_script() {
+        let items = vec!["bad;value".to_string(); MAX_SYNTH_PACKAGES_PER_LIST];
         let config = ToolchainConfig {
             extra: items.clone(),
             ..Default::default()
         };
-        assert!(packages_for(&[], &config).is_empty());
-        assert!(!synth_flake(&items).contains("pkgs.after_scan_limit"));
+        assert!(packages_for(&[], &config).is_err());
+        let script = synth_dir_script(&items);
+        assert!(script.contains("rejected"));
+        assert!(!script.contains("mkdir"));
+        assert!(!script.contains("nix flake lock"));
     }
 
     #[test]
-    fn package_limit_warning_suppresses_scan_warning() {
-        let items = (0..=MAX_SYNTH_PACKAGE_SCAN)
+    fn package_count_one_over_is_rejected() {
+        let items = (0..=MAX_SYNTH_PACKAGES_PER_LIST)
             .map(|i| format!("scan_pkg_{i}"))
             .collect::<Vec<_>>();
         let config = ToolchainConfig {
@@ -604,22 +716,43 @@ mod tests {
         };
         let (admitted, warnings, _) =
             crate::config_diagnostics::capture_quiet(|| packages_for(&[], &config));
-        assert_eq!(admitted.len(), MAX_SYNTH_PACKAGES);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("package limit"));
+        assert!(admitted.is_err());
+        assert!(warnings.is_empty());
     }
 
     #[test]
-    fn synth_directory_and_flake_use_the_same_admitted_package_list() {
+    fn package_bytes_accept_limit_and_reject_one_over_across_config_lists() {
+        let max_value = "a".repeat(MAX_NIX_ATTR_PATH_BYTES);
+        let at_limit = ToolchainConfig {
+            extra: vec![max_value.clone(); MAX_SYNTH_PACKAGES_PER_LIST],
+            ..Default::default()
+        };
+        assert_eq!(packages_for(&[], &at_limit).unwrap(), vec![max_value]);
+
+        let below_half = "a".repeat(MAX_NIX_ATTR_PATH_BYTES);
+        let one_over = ToolchainConfig {
+            python: vec![below_half.clone(); MAX_SYNTH_PACKAGES_PER_LIST / 2],
+            extra: vec![below_half; MAX_SYNTH_PACKAGES_PER_LIST / 2 + 1],
+            ..Default::default()
+        };
+        assert!(packages_for(&[], &one_over).is_err());
+        let script = synth_dir_script(&v(&["bad;value"]));
+        assert!(!script.contains("mkdir"));
+        assert!(!script.contains("nix "));
+    }
+
+    #[test]
+    fn synth_directory_and_flake_reject_invalid_package_lists() {
         let raw = v(&["safe.path", "evil; injected", "safe.path"]);
         let admitted = v(&["safe.path"]);
-        assert_eq!(synth_dir(&raw), synth_dir(&admitted));
-        assert_eq!(synth_flake(&raw), synth_flake(&admitted));
+        assert!(synth_dir(&raw).is_err());
+        assert!(synth_flake(&raw).is_err());
+        assert_eq!(synth_flake(&admitted).unwrap(), render_synth_flake(&admitted));
     }
 
     #[test]
     fn synth_flake_golden() {
-        let flake = synth_flake(&v(&["python3", "uv"]));
+        let flake = synth_flake(&v(&["python3", "uv"])).unwrap();
         assert_eq!(
             flake,
             "{\n  description = \"thegn synthesized toolchain\";\n  \
@@ -632,42 +765,48 @@ mod tests {
              });\n    };\n}\n"
         );
         // Deterministic: same input, identical output.
-        assert_eq!(flake, synth_flake(&v(&["python3", "uv"])));
+        assert_eq!(flake, synth_flake(&v(&["python3", "uv"])).unwrap());
     }
 
     #[test]
     fn synth_flake_empty_packages_is_still_valid_shape() {
-        let flake = synth_flake(&[]);
+        let flake = synth_flake(&[]).unwrap();
         assert!(flake.contains("packages = [  ];"), "{flake}");
         assert!(flake.contains("devShells"));
     }
 
     #[test]
-    fn synth_dir_is_versioned_sha256_of_flake_policy_and_nix_invocation() {
+    fn synth_dir_is_versioned_sha256_of_canonical_identity_fields() {
         let pkgs = v(&["python3", "uv"]);
-        let dir = synth_dir(&pkgs);
+        let dir = synth_dir(&pkgs).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(SYNTH_IDENTITY_SCHEMA);
+        let canonical_packages = pkgs.join("\0");
+        let rendered = synth_flake(&pkgs).unwrap();
         for field in [
             SYNTH_POLICY,
+            SYNTH_NIXPKGS_REFERENCE,
+            SYNTH_SYSTEM_MATRIX,
             SYNTH_NIX_INVOCATION,
-            synth_flake(&pkgs).as_bytes(),
+            SYNTH_NIX_FEATURE_SCHEMA,
+            canonical_packages.as_bytes(),
+            rendered.as_bytes(),
         ] {
             hasher.update((field.len() as u64).to_be_bytes());
             hasher.update(field);
         }
-        let expected = format!("v3-{}", crate::util::hex_lower(hasher.finalize()));
+        let expected = format!("v4-{}", crate::util::hex_lower(hasher.finalize()));
         assert_eq!(dir, format!("$HOME/.thegn/synth/{expected}"));
         let digest = dir.rsplit('/').next().unwrap();
         assert_eq!(digest.len(), 67);
-        assert!(digest.starts_with("v3-"));
+        assert!(digest.starts_with("v4-"));
         assert!(
             digest[3..]
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         );
         // A different set lands in a different dir.
-        assert_ne!(dir, synth_dir(&v(&["go"])));
+        assert_ne!(dir, synth_dir(&v(&["go"])).unwrap());
     }
 
     #[test]
@@ -675,7 +814,7 @@ mod tests {
         let pkgs = v(&["nodejs_22"]);
         let s = synth_dir_script(&pkgs);
         // Targets the hashed synth dir.
-        assert!(s.contains(&synth_dir(&pkgs)), "{s}");
+        assert!(s.contains(&synth_dir(&pkgs).unwrap()), "{s}");
         // Embeds the exact flake via a quoted heredoc (no shell expansion).
         assert!(s.contains("<<'THEGN_SYNTH_FLAKE'"), "{s}");
         assert!(s.contains("pkgs.nodejs_22"), "{s}");
@@ -761,7 +900,7 @@ mod tests {
         let second_test = synth_ready_test(&second);
         assert_ne!(first_test, second_test);
         for (packages, condition) in [(&first, &first_test), (&second, &second_test)] {
-            let dir = synth_dir(packages);
+            let dir = synth_dir(packages).unwrap();
             let script = synth_dir_script(packages);
             let digest = script
                 .split_once("digest=\"")
@@ -790,17 +929,17 @@ mod tests {
     }
 
     #[test]
-    fn synth_ready_test_handles_home_with_spaces_and_rejects_changed_lock() {
+    fn synth_ready_test_handles_home_with_spaces_and_rejects_forged_generation() {
         let packages = v(&["nodejs_22"]);
         let home_root = tempfile::tempdir().expect("temporary parent");
         let home = home_root.path().join("home with spaces");
         let dir = home.join(".thegn/synth").join(synth_hash(&packages));
         std::fs::create_dir_all(&dir).expect("cache directory");
-        let flake = b"{ outputs = {}; }\n";
+        let flake = synth_flake(&packages).unwrap();
         let lock = b"{\"nodes\":{}}\n";
-        std::fs::write(dir.join("flake.nix"), flake).expect("flake");
+        std::fs::write(dir.join("flake.nix"), &flake).expect("flake");
         std::fs::write(dir.join("flake.lock"), lock).expect("lock");
-        let flake_hash = crate::util::hex_lower(Sha256::digest(flake));
+        let flake_hash = crate::util::hex_lower(Sha256::digest(flake.as_bytes()));
         let lock_hash = crate::util::hex_lower(Sha256::digest(lock));
         std::fs::write(
             dir.join(".thegn-ready"),
@@ -819,6 +958,23 @@ mod tests {
                 .success()
         };
         assert!(run(), "valid ready generation should be accepted");
+
+        let forged_flake = b"{ outputs = {}; }\n";
+        std::fs::write(dir.join("flake.nix"), forged_flake).expect("forged flake");
+        let forged_hash = crate::util::hex_lower(Sha256::digest(forged_flake));
+        std::fs::write(
+            dir.join(".thegn-ready"),
+            format!("{} {forged_hash} {lock_hash}", synth_hash(&packages)),
+        )
+        .expect("forged marker");
+        assert!(!run(), "matching hashes cannot authorize unexpected flake bytes");
+
+        std::fs::write(dir.join("flake.nix"), &flake).expect("restore flake");
+        std::fs::write(
+            dir.join(".thegn-ready"),
+            format!("{} {flake_hash} {lock_hash}", synth_hash(&packages)),
+        )
+        .expect("restore marker");
 
         std::fs::write(dir.join("flake.lock"), b"changed\n").expect("change lock");
         assert!(!run(), "changed lock should invalidate readiness");

@@ -1221,21 +1221,10 @@ setup when it declares versions, else a synthesized nix devshell warmed into
 the host's shared /nix volume — with `[toolchain]` config controlling the
 mode and per-language package sets.
 
-Synthesized devshell materialization SHALL acquire an exclusive per-digest
-lease before inspecting or publishing cache contents. Lease acquisition SHALL
-be bounded and portable across supported host shells; a busy, invalid, or
-symlinked lease SHALL fail provisioning rather than permit an unserialized
-build. The lease SHALL be released on normal exit and handled signals.
-The ready marker SHALL bind the exact synthesized `flake.nix` and
-`flake.lock` bytes as well as the content digest. Pane-entry reuse checks SHALL
-fail closed when either file is missing, symlinked, or changed since the
-generation was warmed.
-
-The synthesized-cache identity SHALL be versioned and hash the exact generated
-flake bytes together with the package-admission policy and Nix invocation
-choices. The flake bytes SHALL continue to bind the nixpkgs input and supported
-system matrix. Identity fields SHALL be length-delimited before hashing so
-different field boundaries cannot produce the same encoded input.
+Admission, cache identity, lease, publication, readiness, and retention
+requirements for synthesized devshells are superseded by the
+`Synthesized toolchains use admitted immutable generations` requirement in the
+active `make-synth-toolchain-transactional` change.
 
 #### Scenario: A python repo without nix gets a devshell
 
