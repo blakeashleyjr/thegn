@@ -2787,6 +2787,368 @@ pub(crate) fn native_agent_exec_for_pane(
     native_exec_for(cfg, worktree, Some(cmd))
 }
 
+struct NativePaneCredentialPayload {
+    env: Vec<(String, String)>,
+    account_exports: String,
+}
+
+fn prepare_native_pane_credentials(
+    resolve_grant: impl FnOnce() -> thegn_core::provider_credentials::NativePaneGrant,
+    model_grant: thegn_core::provider_credentials::ModelGrant,
+    passthrough: Vec<(String, String)>,
+    read_account_exports: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<NativePaneCredentialPayload, String> {
+    let grant = resolve_grant();
+    let account_exports = if grant.uploaded_account && model_grant.login_files {
+        read_account_exports()?
+    } else {
+        None
+    };
+    Ok(native_pane_credential_payload(
+        grant,
+        model_grant,
+        passthrough,
+        account_exports,
+    ))
+}
+
+fn native_pane_credential_payload(
+    grant: thegn_core::provider_credentials::NativePaneGrant,
+    model_grant: thegn_core::provider_credentials::ModelGrant,
+    passthrough: Vec<(String, String)>,
+    account_exports: Option<String>,
+) -> NativePaneCredentialPayload {
+    let passthrough = if model_grant.env_keys {
+        passthrough
+    } else {
+        thegn_core::provider_credentials::strip_model_env(passthrough).0
+    };
+    let mut grant = grant;
+    grant.uploaded_account &= model_grant.login_files;
+    let nix_config = if grant.nix_config {
+        passthrough
+            .iter()
+            .find(|(key, value)| (key == "GH_TOKEN" || key == "GITHUB_TOKEN") && !value.is_empty())
+            .map(|(_, token)| format!("access-tokens = github.com={token}"))
+    } else {
+        None
+    };
+    let mut env = if grant.passthrough {
+        passthrough
+    } else {
+        passthrough
+            .into_iter()
+            .filter(|(key, _)| key == "THEGN_DEVSHELL")
+            .collect()
+    };
+    if let Some(value) = nix_config {
+        env.push(("NIX_CONFIG".to_string(), value));
+    }
+    NativePaneCredentialPayload {
+        env,
+        account_exports: if grant.uploaded_account {
+            account_exports.unwrap_or_default()
+        } else {
+            String::new()
+        },
+    }
+}
+
+#[cfg(test)]
+mod native_pane_credential_tests {
+    use super::{native_pane_credential_payload, prepare_native_pane_credentials};
+    use thegn_core::config::{NativePaneCredentialCategory as Category, NativePaneCredentialGrant};
+    use thegn_core::provider_credentials::{ModelGrant, NativePaneGrant, native_pane_grant};
+
+    fn grant_for(provider: &str, account: &str, categories: &[Category]) -> NativePaneGrant {
+        let provider_config = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: categories.to_vec(),
+        }];
+        native_pane_grant(provider, account, &provider_config)
+    }
+
+    fn payload(grant: NativePaneGrant) -> super::NativePaneCredentialPayload {
+        native_pane_credential_payload(
+            grant,
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+            ],
+            Some("export CODEX_HOME=\"$HOME/.thegn/accounts/codex/work\"; ".into()),
+        )
+    }
+
+    fn prepare(
+        trusted_grants: &[NativePaneCredentialGrant],
+        provider: &str,
+        account: &str,
+        categories: &[(String, String)],
+        account_uploads: &std::cell::Cell<usize>,
+    ) -> super::NativePaneCredentialPayload {
+        prepare_native_pane_credentials(
+            || native_pane_grant(provider, account, trusted_grants),
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            categories.to_vec(),
+            || {
+                account_uploads.set(account_uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_pane_without_grant_sends_no_synthetic_credential_or_account_export() {
+        let payload = payload(grant_for("sprites", "WORK_PROVIDER_TOKEN", &[]));
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_correct_grant_sends_only_named_categories() {
+        let payload = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        ));
+        assert!(
+            payload
+                .env
+                .contains(&("GH_TOKEN".into(), "synthetic-token".into()))
+        );
+        assert!(payload.env.iter().any(|(key, value)| {
+            key == "NIX_CONFIG" && value == "access-tokens = github.com=synthetic-token"
+        }));
+        assert!(payload.account_exports.contains("CODEX_HOME"));
+    }
+
+    #[test]
+    fn native_pane_categories_are_independent() {
+        let passthrough = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::Passthrough],
+        ));
+        assert_eq!(passthrough.env.len(), 1);
+        assert!(passthrough.account_exports.is_empty());
+
+        let nix_config = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::NixConfig],
+        ));
+        assert_eq!(nix_config.env.len(), 1);
+        assert_eq!(nix_config.env[0].0, "NIX_CONFIG");
+        assert!(nix_config.account_exports.is_empty());
+
+        let uploaded_account = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::UploadedAccount],
+        ));
+        assert!(uploaded_account.env.is_empty());
+        assert!(uploaded_account.account_exports.contains("CODEX_HOME"));
+    }
+
+    #[test]
+    fn native_pane_grant_for_another_account_sends_nothing() {
+        let payload = payload(grant_for(
+            "sprites",
+            "OTHER_PROVIDER_TOKEN",
+            &[Category::Passthrough],
+        ));
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_model_denial_withholds_model_keys_and_accounts_despite_matching_grant() {
+        let grant = grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::Passthrough, Category::UploadedAccount],
+        );
+        let payload = native_pane_credential_payload(
+            grant,
+            ModelGrant {
+                env_keys: false,
+                login_files: false,
+            },
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+            ],
+            Some("export CODEX_HOME=synthetic-account; ".into()),
+        );
+        assert!(payload.env.iter().any(|(key, _)| key == "GH_TOKEN"));
+        assert!(
+            !payload
+                .env
+                .iter()
+                .any(|(key, _)| key == "ANTHROPIC_API_KEY")
+        );
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_denial_preserves_devshell_selector() {
+        let payload = native_pane_credential_payload(
+            NativePaneGrant::default(),
+            ModelGrant {
+                env_keys: false,
+                login_files: false,
+            },
+            vec![("THEGN_DEVSHELL".into(), "lean".into())],
+            None,
+        );
+        assert_eq!(payload.env, vec![("THEGN_DEVSHELL".into(), "lean".into())]);
+    }
+
+    #[test]
+    fn revoking_native_pane_grant_removes_all_credential_payloads() {
+        let active = grant_for("sprites", "WORK_PROVIDER_TOKEN", &[Category::Passthrough]);
+        let revoked = NativePaneGrant::default();
+        assert!(!payload(active).env.is_empty());
+        let payload = payload(revoked);
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn production_preparation_path_sends_no_payload_without_a_grant() {
+        let uploads = std::cell::Cell::new(0);
+        let prepared = prepare(
+            &[],
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_resolves_categories_per_account() {
+        let uploads = std::cell::Cell::new(0);
+        let trusted = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        let prepared = prepare(
+            &trusted,
+            "sprites",
+            "OTHER_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_ignores_untrusted_overlay_grants() {
+        let uploads = std::cell::Cell::new(0);
+        let untrusted_overlay = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        // The production resolver receives only trusted provider config. The
+        // overlay fixture is intentionally not passed into that resolver.
+        let prepared = prepare(
+            &[],
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert_eq!(untrusted_overlay[0].provider, "sprites");
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_observes_revocation_on_second_resolution() {
+        let uploads = std::cell::Cell::new(0);
+        let trusted = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        let resolutions = std::cell::Cell::new(0);
+        let inputs = vec![("GH_TOKEN".into(), "synthetic-token".into())];
+        let active = prepare_native_pane_credentials(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &trusted)
+            },
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            inputs.clone(),
+            || {
+                uploads.set(uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap();
+        assert!(active.env.iter().any(|(key, _)| key == "GH_TOKEN"));
+        assert!(!active.account_exports.is_empty());
+
+        let revoked = prepare_native_pane_credentials(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &[])
+            },
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            inputs,
+            || {
+                uploads.set(uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap();
+        assert!(revoked.env.is_empty());
+        assert!(revoked.account_exports.is_empty());
+        assert_eq!(uploads.get(), 1);
+        assert_eq!(resolutions.get(), 2);
+    }
+}
+
 /// Shared body: build a [`NativeShell`] for a native-exec provider worktree. With
 /// `agent_cmd = None` the inner command is the login shell; with `Some(cmd)` it's
 /// that agent command (run via the same `cd workdir; <cmd>` wrapper).
@@ -2808,17 +3170,12 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         return PaneNativeExec::Unavailable;
     };
     let pc = &env_cfg.provider;
-    let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
-    // The pane path runs on the event loop, so it reads the in-process memo only.
-    // Provisioning (which always precedes the first pane launch) populates it.
-    let mode = if kind == thegn_core::config::EnvProviderKind::Sprites
-        && !pc.model_credentials_is_explicit()
-    {
-        sprites_credential_mode(memo_model_credential_consent_get(&pc.provider, worktree))
-    } else {
-        pc.model_credentials
-    };
-    let grant = thegn_core::provider_credentials::model_grant(kind, mode);
+    let account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &account,
+        &pc.native_pane_credential_grants,
+    );
     if let Some(request) =
         thegn_core::sandbox_floor::provider_explicit_request(&environment.sandbox)
     {
@@ -2853,39 +3210,42 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         None if sb_shell.is_empty() => shell_inner(true),
         None => shell_inner_override(&sb_shell),
     };
+    let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
+    let model_mode = if kind == thegn_core::config::EnvProviderKind::Sprites
+        && !pc.model_credentials_is_explicit()
+    {
+        sprites_credential_mode(memo_model_credential_consent_get(&pc.provider, worktree))
+    } else {
+        pc.model_credentials
+    };
+    let model_grant = thegn_core::provider_credentials::model_grant(kind, model_mode);
     // Point each agent CLI at the ACTIVE account's uploaded credential home.
-    let exports = match crate::agent_configs::account_exports_or_refuse(
-        crate::agent_configs::account_pane_env_exports(cfg, worktree),
+    let credentials = match prepare_native_pane_credentials(
+        || grant,
+        model_grant,
+        environment.sandbox.passthrough_env_remote(),
+        || {
+            crate::agent_configs::account_exports_or_refuse(
+                crate::agent_configs::account_pane_env_exports(cfg, worktree),
+            )
+            .map(Some)
+        },
     ) {
-        Ok(exports) => exports,
+        Ok(credentials) => credentials,
         Err(reason) => return PaneNativeExec::AccountReadRefused(reason),
     };
     let inner = format!(
-        "{}{exports}{inner}",
-        crate::remote_enqueue_auth::source_prefix(worktree)
+        "{}{}{inner}",
+        crate::remote_enqueue_auth::source_prefix(worktree),
+        credentials.account_exports,
     );
     // Carry the host's passthrough secrets (GH_TOKEN, ANTHROPIC_API_KEY, …) into
     // the provider exec so the in-sprite shell + any agent it spawns (pi, claude
     // code, hermes) work like local. Remote-safe filter drops host-local socket
     // vars (SSH_AUTH_SOCK/GPG_*) that would dangle in the VM. THEGN_* win.
-    let mut env = environment.sandbox.passthrough_env_remote();
-    if !grant.env_keys {
-        env = thegn_core::provider_credentials::strip_model_env(env).0;
-    }
-    // Let an in-sandbox `nix develop` / direnv `use flake` fetch PRIVATE flake
-    // inputs: nix's fetcher ignores git's credential helper, so without a
-    // `github.com` access-token a private `github:org/repo` flake input 404s even
-    // though the repo clone authenticated. Derive NIX_CONFIG from the token we
-    // already carry in (runtime-only; never persisted to nix.conf/checkpoint).
-    if let Some((_, tok)) = env
-        .iter()
-        .find(|(k, v)| (k == "GH_TOKEN" || k == "GITHUB_TOKEN") && !v.is_empty())
-    {
-        env.push((
-            "NIX_CONFIG".to_string(),
-            format!("access-tokens = github.com={tok}"),
-        ));
-    }
+    // Nix's fetcher ignores git's credential helper. A separate grant is
+    // required before deriving a runtime-only NIX_CONFIG from GitHub tokens.
+    let mut env = credentials.env;
     let host_locale = crate::remote_term::host_locale(&|k| std::env::var(k).ok());
     crate::remote_term::apply(
         &mut env,
@@ -3829,6 +4189,14 @@ fn provision_provider_env_inner_run(
     };
     let pc = &env.provider;
     let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
+    // Resolve the trusted native-pane categories before this provisioning run
+    // can create a sandbox or send any provider payload.
+    let account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let native_grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &account,
+        &pc.native_pane_credential_grants,
+    );
     // Host-local repository membership is needed both by provisioning and by
     // the post-checkpoint return-credential policy.
     let repo_root: PathBuf = Db::open()
@@ -3944,6 +4312,7 @@ fn provision_provider_env_inner_run(
         pc.model_credentials
     };
     let grant = thegn_core::provider_credentials::model_grant(kind, credential_mode);
+    let allow_account_uploads = native_grant.uploaded_account && grant.login_files;
     let loc = GitLoc::for_worktree_op(Path::new(worktree), "provider provisioning")
         .map_err(anyhow::Error::msg)?;
     // Prompt-first fast path: a pane opened during the deferred phase never waits on sandbox_lock (D-pf-c).
@@ -4357,7 +4726,8 @@ fn provision_provider_env_inner_run(
     // A credential-free kind never gets a git token, and its provisioning
     // commands carry no host passthrough secret (only terminal/locale/devshell).
     let git_token = repo_sandbox.git.admits_git_token() && !credential_free;
-    let mut exec_env = repo_sandbox.passthrough_env_remote();
+    let mut exec_env =
+        native_provision_exec_env(repo_sandbox.passthrough_env_remote(), native_grant);
     if credential_free {
         exec_env = credential_free_exec_env(exec_env);
     }
@@ -4367,7 +4737,7 @@ fn provision_provider_env_inner_run(
         exec_env = kept;
         withheld.extend(names);
     }
-    if !grant.login_files {
+    if !allow_account_uploads {
         withheld.push("agent logins".to_string());
     }
     // Only an unanswered unset key gets the hint; a remembered "never" is not
@@ -4824,7 +5194,7 @@ fn provision_provider_env_inner_run(
             }
             StepKind::Dotfiles(files) => upload_dotfiles(&provider, &id, &sprite_home, files),
             StepKind::AgentConfigs(agents) => {
-                let synced = if !grant.login_files {
+                let synced = if !allow_account_uploads {
                     Ok(())
                 } else {
                     let account_failures = crate::agent_configs::upload_agent_accounts(
@@ -5800,11 +6170,95 @@ fn credential_free_exec_env(env: Vec<(String, String)>) -> Vec<(String, String)>
         .collect()
 }
 
+/// Apply the trusted native-pane categories before provisioning payloads are
+/// sent. Callers then apply the legacy model-credential policy. Nix's
+/// provisioning prelude derives `NIX_CONFIG` from GH_TOKEN, so those token
+/// names also need the separate Nix category. Keep the configured devShell
+/// selector even when credentials are denied.
+fn native_provision_exec_env(
+    env: Vec<(String, String)>,
+    grant: thegn_core::provider_credentials::NativePaneGrant,
+) -> Vec<(String, String)> {
+    let nix_config = grant.nix_config.then(|| {
+        env.iter()
+            .find(|(key, value)| (key == "GH_TOKEN" || key == "GITHUB_TOKEN") && !value.is_empty())
+            .map(|(_, token)| format!("access-tokens = github.com={token}"))
+    });
+    let mut env: Vec<_> = env
+        .into_iter()
+        .filter(|(key, _)| {
+            if key == "THEGN_DEVSHELL" {
+                return true;
+            }
+            if key == "NIX_CONFIG" {
+                return grant.nix_config;
+            }
+            if !grant.passthrough {
+                return matches!(
+                    key.as_str(),
+                    "TERM" | "COLORTERM" | "LANG" | "LC_ALL" | "LC_CTYPE"
+                );
+            }
+            grant.nix_config || (key != "GH_TOKEN" && key != "GITHUB_TOKEN")
+        })
+        .collect();
+    if let Some(Some(value)) = nix_config {
+        env.push(("NIX_CONFIG".to_string(), value));
+    }
+    env
+}
+
 #[cfg(test)]
 mod credential_policy_tests {
     use super::*;
     use thegn_core::config::EnvProviderKind;
     use thegn_core::envplan::{ProvisionStep, StepKind};
+
+    #[test]
+    fn native_provision_denial_keeps_devshell_and_sends_no_credentials() {
+        let env = native_provision_exec_env(
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+                ("TERM".into(), "xterm-256color".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ],
+            thegn_core::provider_credentials::NativePaneGrant::default(),
+        );
+        let env = thegn_core::provider_credentials::strip_model_env(env).0;
+        assert_eq!(
+            env,
+            vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_provision_model_denial_keeps_other_granted_passthrough() {
+        let env = native_provision_exec_env(
+            vec![
+                ("CUSTOM_SECRET".into(), "synthetic-custom".into()),
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ],
+            thegn_core::provider_credentials::NativePaneGrant {
+                passthrough: true,
+                nix_config: false,
+                uploaded_account: false,
+            },
+        );
+        let env = thegn_core::provider_credentials::strip_model_env(env).0;
+        assert_eq!(
+            env,
+            vec![
+                ("CUSTOM_SECRET".into(), "synthetic-custom".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ]
+        );
+    }
 
     #[test]
     fn vercel_forces_bundle_and_strips() {
@@ -6391,7 +6845,16 @@ fn provision_provider_repo(
         pc.model_credentials
     };
     let grant = thegn_core::provider_credentials::model_grant(kind, mode);
-    let exec_env = cfg.repo_sandbox(repo_root).passthrough_env_remote();
+    let native_account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let native_grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &native_account,
+        &pc.native_pane_credential_grants,
+    );
+    let exec_env = native_provision_exec_env(
+        cfg.repo_sandbox(repo_root).passthrough_env_remote(),
+        native_grant,
+    );
     let exec_env = if grant.env_keys {
         exec_env
     } else {

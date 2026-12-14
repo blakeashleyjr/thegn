@@ -767,6 +767,28 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_repo_overlay_cannot_grant_native_pane_credentials() {
+        let diagnostics = validate_repo_overlay(
+            r#"
+                [env.sprites.provider]
+                provider = "sprites"
+                api_key_env = "SPRITES_TOKEN"
+                [[env.sprites.provider.native_pane_credential_grants]]
+                provider = "sprites"
+                account = "SPRITES_TOKEN"
+                categories = ["passthrough", "nix-config", "uploaded-account"]
+            "#,
+            OverlayFormat::Toml,
+        );
+        assert!(!diagnostics.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.path.contains("env") || d.message.contains("unknown"))
+        );
+    }
+
+    #[test]
     fn discovery_retains_unreadable_candidates_and_selects_lower_readable_file() {
         let dir = tempfile::tempdir().unwrap();
         // A directory at the candidate path reliably exercises a read failure

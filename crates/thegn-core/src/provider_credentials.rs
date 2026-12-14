@@ -7,6 +7,44 @@
 
 use crate::envplan::{EnvPlan, StepKind};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativePaneGrant {
+    pub passthrough: bool,
+    pub nix_config: bool,
+    pub uploaded_account: bool,
+}
+
+/// Resolve the native-pane credential categories granted to one provider
+/// account. The caller supplies the provider factory's effective token
+/// reference, including provider defaults and trimming. An empty
+/// provider/account or absent grant always denies.
+pub fn native_pane_grant(
+    provider: &str,
+    account: &str,
+    grants: &[crate::config::NativePaneCredentialGrant],
+) -> NativePaneGrant {
+    use crate::config::NativePaneCredentialCategory as Category;
+
+    if provider.trim().is_empty() || account.trim().is_empty() {
+        return NativePaneGrant::default();
+    }
+    let mut result = NativePaneGrant::default();
+    for grant in grants
+        .iter()
+        .filter(|grant| grant.provider == provider && grant.account == account)
+    {
+        for category in &grant.categories {
+            match category {
+                Category::None => {}
+                Category::Passthrough => result.passthrough = true,
+                Category::NixConfig => result.nix_config = true,
+                Category::UploadedAccount => result.uploaded_account = true,
+            }
+        }
+    }
+    result
+}
+
 /// Host env names that carry a model credential. Fixed list; user-added
 /// passthrough names are not in it.
 pub const MODEL_CREDENTIAL_ENV: &[&str] = &[
@@ -178,6 +216,42 @@ mod tests {
         ] {
             assert_eq!(model_grant(kind, mode), expected, "{kind:?} {mode}");
         }
+    }
+
+    #[test]
+    fn native_pane_grants_are_account_scoped_and_revocable() {
+        use crate::config::{NativePaneCredentialCategory as Category, NativePaneCredentialGrant};
+
+        let configured = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![Category::Passthrough, Category::NixConfig],
+        }];
+        assert_eq!(
+            native_pane_grant("sprites", "", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "OTHER_PROVIDER_TOKEN", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("fly", "WORK_PROVIDER_TOKEN", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &configured),
+            NativePaneGrant {
+                passthrough: true,
+                nix_config: true,
+                uploaded_account: false,
+            }
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &[]),
+            NativePaneGrant::default(),
+            "removing the trusted grant revokes all native-pane categories"
+        );
     }
 
     #[test]

@@ -2855,7 +2855,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Conservatively refuse native panes with active hostname rules; provider capability attestation and explicit credential grants remain open."
+      "summary": "Conservatively refuse native panes with active hostname rules and gate provider credential categories on trusted account grants; capability attestation and visible pane labeling remain open."
     },
     {
       "change": "provision-overlap-repo-and-nix",

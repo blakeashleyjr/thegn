@@ -12,6 +12,17 @@ effective egress policy. A provider-managed placement SHALL never be reported as
 a passed isolation floor. When doctor has no launch evidence, it SHALL report
 the provider trust state as `provider-managed (unverified)`.
 
+Native pane credential categories SHALL be denied by default. A trusted
+`[env.<name>.provider]` config MAY grant `passthrough`, `nix-config`, and
+`uploaded-account` separately, scoped to the exact provider id, the effective
+token reference (including provider defaults and trimming), and the native pane
+purpose. These grants supplement the existing model-credential policy: a grant
+SHALL NOT override an explicit or remembered Sprites refusal for model keys or
+agent login uploads. Credential checks SHALL run before provider setup execs
+and account uploads as well as before pane attach. An untrusted repo overlay
+SHALL NOT add or widen those grants. Removing a grant SHALL revoke the
+corresponding category on the next resolution.
+
 #### Scenario: Native pane requests offline networking without support
 
 - **WHEN** a provider-native pane resolves `network = "none"`
@@ -31,6 +42,35 @@ the provider trust state as `provider-managed (unverified)`.
   or lacks a required network, hidden-home, or floor control
 - **THEN** the pane refuses before account exports or credential environment
   values are assembled
+
+#### Scenario: Native pane has no credential grant
+
+- **WHEN** native pane resolution has no matching trusted provider-account grant
+- **THEN** it sends no passthrough credentials, token-derived `NIX_CONFIG`, or
+  uploaded-account export
+
+#### Scenario: Native pane grant names another provider account
+
+- **WHEN** a trusted grant names a different `api_key_env` account reference
+- **THEN** it sends none of the grant's credential categories
+
+#### Scenario: Native pane grant is revoked
+
+- **WHEN** the matching grant is removed from trusted provider config
+- **THEN** the next resolution sends none of the previously granted categories
+
+#### Scenario: Native pane grant does not override model credential refusal
+
+- **WHEN** a matching trusted grant allows passthrough and uploaded accounts but
+  Sprites model credentials are explicitly or remembered as `none`
+- **THEN** provider exec receives no fixed model API keys and no agent login
+  account upload
+
+#### Scenario: Untrusted overlay cannot grant native pane credentials
+
+- **WHEN** a repo overlay contains a complete provider-account grant
+- **THEN** the overlay is rejected and provider exec receives no synthetic
+  credential or account upload
 
 #### Scenario: Native pane requests hostname filtering
 

@@ -2533,9 +2533,11 @@ mod tests {
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
         // per-capability consent policy.
+        // 116 → 117 (THE-801-S1): `[env.<name>.provider]` native pane credential
+        // categories — trusted, per-provider-account grants for the native pane.
         assert_eq!(
             defs.len(),
-            118,
+            119,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
