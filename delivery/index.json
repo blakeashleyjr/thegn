@@ -4047,7 +4047,7 @@
           "project": "Alpha Reliability & State Compatibility"
         }
       ],
-      "summary": "Isolate undo and redo provenance by host worktree identity; per-reset event records remain a separate schema follow-up."
+      "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
     },
     {
       "change": "update-available-notice",
