@@ -959,6 +959,18 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
         let provider_kind = crate::config::EnvProviderKind::of(env.provider.provider.trim());
+        if crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+            == crate::config_env_tables::EnvProviderKind::ClaudeCloud
+            && !matches!(
+                env.placement,
+                crate::config::PlacementMode::Local | crate::config::PlacementMode::AgentOnly
+            )
+        {
+            errs.push(format!(
+                "env.{name}.placement for claude-cloud must be omitted or set to \"agent-only\""
+            ));
+            stop!();
+        }
         if env.placement == crate::config::PlacementMode::AgentOnly
             && provider_kind != crate::config::EnvProviderKind::ClaudeManaged
         {

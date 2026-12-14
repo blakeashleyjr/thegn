@@ -631,6 +631,7 @@ config_enum! {
         Machine0 = "machine0",
         Vercel = "vercel",
         ClaudeManaged = "claude-managed",
+        ClaudeCloud = "claude-cloud",
     } default = Custom;
 }
 
@@ -688,10 +689,29 @@ impl EnvProviderKind {
         matches!(self, Self::Sprites | Self::Vercel)
     }
 
+    /// Capabilities exposed by this kind's agent-only worker adapter.
+    pub fn worker_caps(self) -> Option<crate::worker::WorkerCaps> {
+        if self != Self::ClaudeCloud {
+            return None;
+        }
+        use crate::worker::WorkerCaps;
+        Some(
+            WorkerCaps::SPAWN
+                .union(WorkerCaps::SEND_MESSAGE)
+                .union(WorkerCaps::BUNDLE_INPUT)
+                .union(WorkerCaps::BRANCH_OUTPUT),
+        )
+    }
+
+    /// Billing class for this kind's worker requests.
+    pub fn worker_billing(self) -> Option<crate::worker::BillingClass> {
+        (self == Self::ClaudeCloud).then_some(crate::worker::BillingClass::Included)
+    }
+
     /// Self-suspends on idle without thegn's help (the warm-pool policy's
     /// "don't also age it out" case).
     pub fn self_suspends(self) -> bool {
-        matches!(self, Self::Sprites | Self::Vercel)
+        matches!(self, Self::Sprites | Self::Vercel | Self::ClaudeCloud)
     }
 
     /// Whether a reaper enforces `max_lifetime_secs` for this kind
@@ -1567,6 +1587,7 @@ mod tests {
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
+            EnvProviderKind::ClaudeCloud,
         ] {
             match kind {
                 EnvProviderKind::Fly
@@ -1579,7 +1600,8 @@ mod tests {
                 | EnvProviderKind::Daytona
                 | EnvProviderKind::Sprites
                 | EnvProviderKind::Machine0
-                | EnvProviderKind::ClaudeManaged => {
+                | EnvProviderKind::ClaudeManaged
+                | EnvProviderKind::ClaudeCloud => {
                     assert!(!kind.lifetime_reaped(), "{kind:?} has no lifetime reaper");
                 }
             }
@@ -1598,6 +1620,7 @@ mod tests {
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
+            EnvProviderKind::ClaudeCloud,
         ] {
             match kind {
                 EnvProviderKind::Hetzner | EnvProviderKind::Daytona | EnvProviderKind::Vercel => {
@@ -1608,7 +1631,8 @@ mod tests {
                 | EnvProviderKind::DigitalOcean
                 | EnvProviderKind::Fly
                 | EnvProviderKind::Machine0
-                | EnvProviderKind::ClaudeManaged => {
+                | EnvProviderKind::ClaudeManaged
+                | EnvProviderKind::ClaudeCloud => {
                     assert!(!kind.live_unverified(), "{kind:?} is not live-unverified");
                 }
             }
@@ -1638,6 +1662,7 @@ mod tests {
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
+            EnvProviderKind::ClaudeCloud,
         ] {
             let paid = matches!(kind, EnvProviderKind::Vercel | EnvProviderKind::Sprites);
             assert_eq!(kind.eager_create_enabled(), !paid, "{kind:?}");
@@ -1745,6 +1770,7 @@ mod tests {
             (EnvProviderKind::Machine0, false, true, true),
             (EnvProviderKind::Vercel, true, false, true),
             (EnvProviderKind::ClaudeManaged, false, false, false),
+            (EnvProviderKind::ClaudeCloud, false, false, false),
         ];
         assert_eq!(
             table.len(),
@@ -1761,6 +1787,7 @@ mod tests {
             EnvProviderKind::Machine0,
             EnvProviderKind::Vercel,
             EnvProviderKind::ClaudeManaged,
+            EnvProviderKind::ClaudeCloud,
         ] {
             let row = table
                 .iter()
@@ -1770,5 +1797,28 @@ mod tests {
             assert_eq!(kind.checkpoints(), row.2, "{kind:?} checkpoints");
             assert_eq!(kind.files(), row.3, "{kind:?} files");
         }
+    }
+
+    #[test]
+    fn claude_cloud_is_an_included_agent_only_worker_kind() {
+        use crate::worker::{BillingClass, WorkerCaps};
+
+        let kind = EnvProviderKind::of("claude-cloud");
+        assert_eq!(kind, EnvProviderKind::ClaudeCloud);
+        assert!(!kind.stable_channel());
+        assert!(kind.self_suspends());
+        assert!(!kind.lifetime_reaped());
+        assert!(!kind.live_unverified());
+
+        let caps = kind.worker_caps().expect("claude-cloud has worker caps");
+        assert!(caps.contains(WorkerCaps::SPAWN));
+        assert!(caps.contains(WorkerCaps::SEND_MESSAGE));
+        assert!(caps.contains(WorkerCaps::BUNDLE_INPUT));
+        assert!(caps.contains(WorkerCaps::BRANCH_OUTPUT));
+        assert!(!caps.contains(WorkerCaps::STATUS));
+        assert!(!caps.contains(WorkerCaps::CANCEL));
+        assert!(!caps.contains(WorkerCaps::RESULTS));
+        assert_eq!(kind.worker_billing(), Some(BillingClass::Included));
+        assert_eq!(EnvProviderKind::Sprites.worker_caps(), None);
     }
 }
