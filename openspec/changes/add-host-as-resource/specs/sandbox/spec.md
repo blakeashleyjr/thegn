@@ -99,6 +99,13 @@ boots from it; a mismatch refuses to boot.
   transport reference as intact arguments, preserving local-image staging
   before registry fallbacks
 
+#### Scenario: Concurrent local archive staging publishes one complete cache pair
+
+- **WHEN** concurrent deliveries stage the same image digest into the local
+  OCI cache
+- **THEN** staging serializes by digest, publishes an archive with its matching
+  SHA-256 record, and removes only temporary files from a failed attempt
+
 #### Scenario: Digest mismatch refuses to boot
 
 - **WHEN** a delivered image's digest does not match the resolved per-arch
