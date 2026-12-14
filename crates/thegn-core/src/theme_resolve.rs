@@ -175,6 +175,9 @@ fn required_rgb(value: &str) -> String {
 /// Parse `#rgb` or `#rrggbb` into the palette's truecolor fragment.
 pub(crate) fn parse_hex_rgb(hex: &str) -> Option<String> {
     let h = hex.trim().strip_prefix('#')?;
+    if !h.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     let h = match h.len() {
         3 => h.chars().flat_map(|c| [c, c]).collect::<String>(),
         6 => h.to_string(),
@@ -428,6 +431,7 @@ mod tests {
     fn hex_helpers_normalize_short_and_reject_bad_values() {
         assert_eq!(parse_hex_rgb("#abc"), Some("170;187;204".into()));
         assert_eq!(normalize_hex("#ABC"), Some("#aabbcc".into()));
+        assert!(parse_hex_rgb("#+12345").is_none());
         assert!(parse_hex_rgb("#12zz00").is_none());
         assert!(parse_hex_rgb("12ff00").is_none());
     }
