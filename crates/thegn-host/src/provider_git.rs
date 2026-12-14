@@ -2273,17 +2273,62 @@ mod tests {
     fn ssh_worktree_removal_reports_removed_and_absent_directories() {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
-        let _state = IsolatedState::with_env(&[("PATH", &path)]);
-        let remote = root.path().join("remote");
+        let state = IsolatedState::with_env(&[("PATH", &path)]);
+        // The fake ssh runs locally, so the remote `$HOME` is the isolated one.
+        let remote = state.root().join("thegn-worktrees/app/feat-0123abcd");
         std::fs::create_dir_all(&remote).unwrap();
         std::fs::write(remote.join("work.txt"), "preserve until pull\n").unwrap();
         let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
         let transport = crate::ssh_seed::SshSeed::new(ssh);
+        use crate::ssh_seed::WorktreeRemoval;
 
-        assert!(transport.remove_worktree(remote.to_str().unwrap()).unwrap());
+        assert_eq!(
+            transport.remove_worktree(remote.to_str().unwrap()).unwrap(),
+            WorktreeRemoval::Removed
+        );
         assert!(!remote.exists());
-        assert!(!transport.remove_worktree(remote.to_str().unwrap()).unwrap());
-        assert!(transport.remove_worktree("/").is_err());
+        assert_eq!(
+            transport.remove_worktree(remote.to_str().unwrap()).unwrap(),
+            WorktreeRemoval::Absent
+        );
+        assert_eq!(
+            transport.remove_worktree("/").unwrap(),
+            WorktreeRemoval::NotSeeded
+        );
+    }
+
+    /// THE-3477: `env down` passes whatever path the location row records. A
+    /// directory the seeder did not create (wrong shape, or the right shape
+    /// outside the host's `$HOME`) must survive; only the row is cleared.
+    #[test]
+    #[cfg(unix)]
+    fn ssh_worktree_removal_keeps_directories_the_seeder_did_not_create() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = IsolatedState::with_env(&[("PATH", &path)]);
+        let ssh = thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false);
+        let transport = crate::ssh_seed::SshSeed::new(ssh);
+        let hand = state.root().join("srv/repo");
+        let sync = state.root().join("thegn-worktrees/sync-slug");
+        let elsewhere = root.path().join("other/thegn-worktrees/app/feat-0123abcd");
+        for dir in [&hand, &sync, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("keep.txt"), "not ours\n").unwrap();
+            assert_eq!(
+                transport.remove_worktree(dir.to_str().unwrap()).unwrap(),
+                crate::ssh_seed::WorktreeRemoval::NotSeeded,
+                "{}",
+                dir.display()
+            );
+            assert!(dir.join("keep.txt").exists(), "{}", dir.display());
+        }
+        assert_eq!(
+            transport
+                .remove_worktree(state.root().to_str().unwrap())
+                .unwrap(),
+            crate::ssh_seed::WorktreeRemoval::NotSeeded
+        );
+        assert!(state.root().exists());
     }
 
     #[test]

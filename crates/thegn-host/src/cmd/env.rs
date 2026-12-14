@@ -1201,8 +1201,9 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
     Ok(())
 }
 
-/// Pull an SSH worktree's commits back, then remove its remote directory and
-/// clear the recorded location so the next `env up` can seed it again.
+/// Pull an SSH worktree's commits back, then remove its remote directory (only
+/// when thegn's seeder created it) and clear the recorded location so the next
+/// `env up` can seed it again.
 fn down_ssh(
     cfg: &Config,
     env: &thegn_core::env::Environment,
@@ -1239,7 +1240,7 @@ fn down_ssh(
         ));
     }
     let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
-    let removed = transport.remove_worktree(path)?;
+    let removal = transport.remove_worktree(path)?;
     let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
     db.set_worktree_location(wt, "local")
         .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
@@ -1248,11 +1249,14 @@ fn down_ssh(
         recorded.as_deref() == Some("local"),
         "env down: removed {path}, but could not record {wt} as local"
     );
-    outln!(
-        "env {} is down; remote worktree directory {}",
-        env.name,
-        if removed { "removed" } else { "already absent" }
-    );
+    let outcome = match removal {
+        crate::ssh_seed::WorktreeRemoval::Removed => "remote worktree directory removed",
+        crate::ssh_seed::WorktreeRemoval::Absent => "remote worktree directory already absent",
+        crate::ssh_seed::WorktreeRemoval::NotSeeded => {
+            "remote worktree directory kept (thegn did not seed it); location cleared"
+        }
+    };
+    outln!("env {} is down; {outcome}", env.name);
     Ok(())
 }
 

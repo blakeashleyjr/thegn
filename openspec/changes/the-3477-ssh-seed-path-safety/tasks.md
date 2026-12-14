@@ -1,0 +1,3 @@
+- [x] Add a stable hash of the local worktree path to the seeded leaf name.
+- [x] Remove only `$HOME/thegn-worktrees/<repo>/<worktree>` paths on `env down`.
+- [x] Unit and fake-ssh tests for both.
