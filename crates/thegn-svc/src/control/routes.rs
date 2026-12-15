@@ -427,7 +427,7 @@ fn api_strict_query_fields(cap: &str) -> &'static [&'static str] {
 /// JSON text representation as one value; an empty query value remains
 /// `name=`. Recognized optional query fields with JSON `null` are omitted;
 /// unknown fields on strict query routes retain their value for handler
-/// validation. Path placeholders accept strings, numbers and booleans, but
+/// validation (`issues.list` rejects unknown filters here, before routing). Path placeholders accept strings, numbers and booleans, but
 /// reject `null`, arrays and objects. `Err` names the problem
 /// (unknown/unrouted cap, streaming cap, missing, null, structured or unsafe
 /// placeholder).
@@ -1107,20 +1107,30 @@ mod tests {
     }
 
     #[test]
-    fn build_call_preserves_unknown_null_query_fields_on_strict_issue_routes() {
+    fn build_call_preserves_unknown_null_query_fields_on_strict_routes() {
         let params = serde_json::json!({"team": null})
             .as_object()
             .cloned()
             .unwrap();
-        let (_, path, _) = build_call("issues.list", params).unwrap();
-        assert_eq!(path, "/v1/issues?team=null");
+        let (_, path, _) = build_call("zones.list", params).unwrap();
+        assert_eq!(path, "/v1/zones?team=null");
 
-        let params = serde_json::json!({"limit": null})
+        let params = serde_json::json!({"repo": null})
             .as_object()
             .cloned()
             .unwrap();
-        let (_, path, _) = build_call("issues.list", params).unwrap();
-        assert_eq!(path, "/v1/issues");
+        let (_, path, _) = build_call("zones.list", params).unwrap();
+        assert_eq!(path, "/v1/zones");
+
+        // issues.list validates its filters before routing and fails closed.
+        let params = serde_json::json!({"team": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            build_call("issues.list", params).unwrap_err(),
+            "unknown issues.list filter `team`"
+        );
     }
 
     #[test]

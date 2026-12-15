@@ -38,7 +38,7 @@ pub fn palette_with_catalog(
                 .resolve_user(preset_name)
                 .ok()
                 .flatten()
-                .and_then(|theme| palette_from_user_theme(theme).ok())
+                .and_then(|theme| palette_from_user_theme_base(theme).ok())
         })
         .unwrap_or_default();
     apply_config_overrides(&mut palette, colors, hues, accent, focus);

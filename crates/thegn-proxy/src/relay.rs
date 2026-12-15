@@ -792,7 +792,7 @@ mod tests {
             first.resize(1024, b' ');
             let expected_len = first.len() + suffix.len();
             let url = chunked_upstream(vec![first, suffix]).await;
-            let response = reqwest::Client::new().get(url).send().await.unwrap();
+            let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
             let cfg = RelayConfig {
                 first_byte: Duration::from_secs(1),
                 idle: Duration::from_secs(1),
