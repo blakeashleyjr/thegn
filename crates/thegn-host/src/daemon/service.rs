@@ -15227,6 +15227,67 @@ mod tests {
             "refused PTY child {child_pid} survived the spawn refusal"
         );
     }
+
+    /// A fork whose registration is refused by a concurrent shutdown never
+    /// runs its actor, so the actor's teardown cannot remove the handoff file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawn_refused_after_open_removes_the_fork_handoff() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-refused-handoff-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private spawn fixture directory");
+        let handoff = temp.path().join("handoff.txt");
+        std::fs::write(&handoff, "scrollback context").expect("handoff fixture");
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let (svc, _events) = service(0);
+        let sessions = svc.sessions.lock().await;
+        let spawn = crate::daemon::fork::spawn_session(
+            &svc,
+            crate::daemon::fork::SpawnRequest {
+                id: "refused-fork".into(),
+                argv: vec![sh, "-c".into(), "echo $$ > c.pid; exec sleep 30".into()],
+                cwd: Some(temp.path().to_string_lossy().into_owned()),
+                env: Vec::new(),
+                rows: 24,
+                cols: 80,
+                worktree: None,
+                program: "sh".into(),
+                recipe: None,
+                forked_from: Some("source".into()),
+                handoff: Some(handoff.clone()),
+            },
+        );
+        let child_pid_file = temp.path().join("c.pid");
+        let wait_for_child = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Ok(contents) = std::fs::read_to_string(&child_pid_file)
+                    && let Ok(pid) = contents.trim().parse::<i64>()
+                {
+                    svc.accepting
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    drop(sessions);
+                    return pid;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "spawned child did not publish its pid"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let (spawn_result, child_pid) = tokio::join!(spawn, wait_for_child);
+        assert!(matches!(spawn_result, Err(ControlError::Conflict(_))));
+        assert!(awaited_process_death(child_pid).await);
+        assert!(
+            !handoff.exists(),
+            "a refused fork left its scrollback handoff behind"
+        );
+    }
 }
 
 #[cfg(test)]

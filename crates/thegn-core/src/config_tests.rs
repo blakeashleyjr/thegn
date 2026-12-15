@@ -5081,6 +5081,25 @@ fn strftime_needs_seconds_distinguishes_minute_from_second_clocks() {
     assert!(strftime_needs_seconds("%r"));
     assert!(strftime_needs_seconds("%X"));
     assert!(strftime_needs_seconds("%s"));
+    // Offset rendering is timezone-aware data, not sub-minute clock data.
+    assert!(!strftime_needs_seconds("%H:%M %z"));
+}
+
+#[test]
+fn post_process_keeps_timezone_offset_in_a_world_clock_format() {
+    let mut cfg = Config {
+        calendar: CalendarConfig {
+            clocks: vec![WorldClock {
+                zone: "Europe/Rome".into(),
+                format: "%H:%M %z".into(),
+                ..Default::default()
+            }],
+            ..CalendarConfig::default()
+        },
+        ..Config::default()
+    };
+    cfg.post_process();
+    assert_eq!(cfg.calendar.clocks[0].format, "%H:%M %z");
 }
 
 #[test]
