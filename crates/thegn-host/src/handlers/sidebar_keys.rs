@@ -167,7 +167,7 @@ fn gone_paths_for_repo(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NewWorktreeTarget {
     /// The cursor row's repo resolved — open the wizard there.
-    Root(String),
+    Root(std::path::PathBuf),
     /// The cursor row names a workspace/worktree/folder but its repo is
     /// unresolvable (a live fallback whose registry heal also failed).
     /// Refuse — NEVER silently build in another workspace's repo.
@@ -226,11 +226,25 @@ impl SidebarState {
             // lock would freeze the whole UI (event-loop-blocking invariant).
             // Fall back to `main_worktree` only when the model has no workspace
             // row for this slug (a live worktree with no persisted workspace).
+            // The DB worktree registry is consulted before git too
+            // (`resolve_repo_root`): a live-fallback workspace has no path yet,
+            // but its worktrees' DB rows already name the repo.
             crate::sidebar::RowKind::Worktree | crate::sidebar::RowKind::PipelineWorktree => {
                 Self::workspace_repo_path(model, &row.workspace_slug).or_else(|| {
                     row.worktree_path.as_deref().and_then(|p| {
-                        thegn_core::repo::main_worktree(std::path::Path::new(p))
-                            .map(|p| p.to_string_lossy().into_owned())
+                        match model_repo_root_for_row(
+                            model,
+                            p,
+                            &row.workspace_slug,
+                            row.branch.as_deref(),
+                        ) {
+                            ModelRepoRoot::Git(root) => Some(root.to_string_lossy().into_owned()),
+                            ModelRepoRoot::NotGit => None,
+                            ModelRepoRoot::Unknown => thegn_core::repo::main_worktree(
+                                std::path::Path::new(p),
+                            )
+                            .map(|p| p.to_string_lossy().into_owned()),
+                        }
                     })
                 })
             }
@@ -275,9 +289,22 @@ impl SidebarState {
 
     /// Whether the cursor row lives in the TERMINALS region (the banner, a host
     /// group, a terminal leaf, or the empty hint).
+    ///
+    /// The row kind is checked as well as the slug: repo slugs are the
+    /// slugified basename with no reserved names, so a project checked out
+    /// as `terminals/` carries the slug `terminals` on all its rows.
     pub(crate) fn cursor_in_terminals(&self, model: &FrameModel) -> bool {
+        use crate::sidebar::RowKind;
         self.selected_row(model)
-            .map(|r| r.workspace_slug == "terminals" || r.workspace_slug.starts_with("terminals/"))
+            .map(|r| {
+                matches!(
+                    r.kind,
+                    RowKind::SectionHeading
+                        | RowKind::EmptyHint
+                        | RowKind::TerminalHost
+                        | RowKind::Terminal
+                ) && (r.workspace_slug == "terminals" || r.workspace_slug.starts_with("terminals/"))
+            })
             .unwrap_or(false)
     }
 
@@ -294,7 +321,15 @@ impl SidebarState {
             return NewWorktreeTarget::ActiveFallback;
         }
         match self.cursor_repo_root(model) {
-            Some(root) => NewWorktreeTarget::Root(root),
+            Some(root)
+                if model
+                    .sidebar_workspaces
+                    .iter()
+                    .any(|(_, _, kind, workspace_path)| workspace_path == &root && kind == "dir") =>
+            {
+                NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL)
+            }
+            Some(root) => NewWorktreeTarget::Root(std::path::PathBuf::from(root)),
             None => NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL),
         }
     }
@@ -344,7 +379,17 @@ impl SidebarState {
         let visible: Vec<&crate::sidebar::SidebarRow> =
             model.sidebar_rows.iter().filter(|r| r.visible).collect();
         let row = *visible.get(self.cursor)?;
-        if row.workspace_slug.is_empty() {
+        // Banners, hints and terminal rows belong to no project, even when
+        // their slug (`terminals`, `lead`) equals a project's slug.
+        if row.workspace_slug.is_empty()
+            || matches!(
+                row.kind,
+                RowKind::SectionHeading
+                    | RowKind::EmptyHint
+                    | RowKind::TerminalHost
+                    | RowKind::Terminal
+            )
+        {
             return None;
         }
         let project = visible[..=self.cursor]
@@ -683,6 +728,7 @@ impl SidebarState {
         Some(crate::sidebar_view::RowMenu {
             anchor: self.cursor,
             target_pin_key: row.pin_key.clone(),
+            target_slug: row.workspace_slug.clone(),
             entries,
             cursor,
         })
@@ -760,7 +806,8 @@ impl SidebarState {
                 }
                 KeyCode::Enter => {
                     let id = menu.entries.get(menu.cursor).map(|e| e.id.clone());
-                    let target_key = menu.target_pin_key.clone();
+                    let target_pin_key = menu.target_pin_key.clone();
+                    let target_slug = menu.target_slug.clone();
                     self.menu = None;
                     if let Some(id) = id.filter(|id| !id.is_empty()) {
                         // The action runs against the row the menu was OPENED
@@ -772,7 +819,9 @@ impl SidebarState {
                             .sidebar_rows
                             .iter()
                             .filter(|r| r.visible)
-                            .position(|r| r.pin_key == target_key)
+                            .position(|r| {
+                                r.pin_key == target_pin_key && r.workspace_slug == target_slug
+                            })
                         else {
                             model.status = "That row is gone — menu closed".into();
                             self.sync(model);
@@ -1087,11 +1136,25 @@ impl SidebarState {
         // Prefer the workspace's already-hydrated repo path over a loop-side
         // `git rev-parse` (see `cursor_repo_root`: a no-timeout subprocess on
         // the compositor loop can freeze the UI on a stalled mount). Fall back
-        // to `main_worktree`, then the row's own path.
+        // to the DB worktree registry, then `main_worktree`, then the row's
+        // own path.
         let repo_root = Self::workspace_repo_path(model, &row.workspace_slug)
             .or_else(|| {
-                thegn_core::repo::main_worktree(std::path::Path::new(&path))
-                    .map(|p| p.to_string_lossy().into_owned())
+                match model_repo_root_for_row(
+                    model,
+                    &path,
+                    &row.workspace_slug,
+                    row.branch.as_deref(),
+                ) {
+                    ModelRepoRoot::Git(root) => Some(root),
+                    // A plain-directory workspace has no main checkout to
+                    // resolve; the row's own path stands (as before).
+                    ModelRepoRoot::NotGit => None,
+                    ModelRepoRoot::Unknown => {
+                        thegn_core::repo::main_worktree(std::path::Path::new(&path))
+                    }
+                }
+                .map(|p| p.to_string_lossy().into_owned())
             })
             .unwrap_or(path);
         Some(SidebarOutcome::Fork {
@@ -1780,6 +1843,41 @@ pub(crate) fn model_repo_root(model: &FrameModel, path: &str) -> ModelRepoRoot {
     ModelRepoRoot::Unknown
 }
 
+/// Resolve a selected row's registered worktree only when the registry's
+/// workspace and tab identity agree with the row. A stale entry at the same
+/// filesystem path must not redirect an action into another project.
+fn model_repo_root_for_row(
+    model: &FrameModel,
+    path: &str,
+    workspace_slug: &str,
+    branch: Option<&str>,
+) -> ModelRepoRoot {
+    let Some(worktree) = model
+        .sidebar_db_worktrees
+        .iter()
+        .find(|worktree| worktree.path == path && !worktree.repo_path.is_empty())
+    else {
+        return model_repo_root(model, path);
+    };
+    if worktree.slug != workspace_slug
+        || branch.is_some_and(|branch| worktree.tab_name != format!("{workspace_slug}/{branch}"))
+    {
+        return ModelRepoRoot::NotGit;
+    }
+    model
+        .sidebar_workspaces
+        .iter()
+        .find(|(_, _, _, workspace_path)| workspace_path == &worktree.repo_path)
+        .map(|(_, _, kind, workspace_path)| {
+            if kind == "dir" {
+                ModelRepoRoot::NotGit
+            } else {
+                ModelRepoRoot::Git(std::path::PathBuf::from(workspace_path))
+            }
+        })
+        .unwrap_or_else(|| ModelRepoRoot::Git(std::path::PathBuf::from(&worktree.repo_path)))
+}
+
 /// Resolve from hydrated state, falling back to git only for unknown paths.
 pub(crate) fn resolve_repo_root(
     model: &FrameModel,
@@ -2046,6 +2144,50 @@ mod tests {
     }
 
     #[test]
+    fn selected_live_fallback_row_rejects_registry_path_owned_by_another_project() {
+        use crate::sidebar::{DbWorktree, RowKind, SidebarRow};
+        let row = SidebarRow {
+            worktree_path: Some("/work/topic".into()),
+            branch: Some("topic".into()),
+            ..SidebarRow::base(RowKind::Worktree, 1, "topic", "alpha")
+        };
+        let model = FrameModel {
+            sidebar_workspaces: vec![(
+                "alpha".into(),
+                "alpha".into(),
+                "git".into(),
+                String::new(),
+            )],
+            sidebar_db_worktrees: vec![DbWorktree {
+                slug: "beta".into(),
+                branch: "topic".into(),
+                repo_path: "/repos/beta".into(),
+                tab_name: "beta/topic".into(),
+                path: "/work/topic".into(),
+                folder_id: None,
+                sandbox_backend: None,
+                env_name: None,
+                env_degraded: false,
+                sandbox_profile: None,
+                external: false,
+                folder_gone: false,
+            }],
+            sidebar_rows: vec![row],
+            ..FrameModel::default()
+        };
+        let sb = SidebarState::default();
+
+        assert!(matches!(
+            sb.new_worktree_target(&model, true),
+            NewWorktreeTarget::Refuse(_)
+        ));
+        assert!(matches!(
+            sb.fork_outcome(&model),
+            Some(SidebarOutcome::Fork { ref repo_root, .. }) if repo_root == "/work/topic"
+        ));
+    }
+
+    #[test]
     fn resolve_repo_root_falls_back_to_git_only_for_unknown_paths() {
         let model = FrameModel::default();
         let git_calls = std::cell::Cell::new(0);
@@ -2127,6 +2269,11 @@ mod tests {
             "repo root must come from the hydrated workspace, not a git subprocess \
              on the loop (old code would return the git-resolved main worktree)",
         );
+        assert_eq!(
+            sb.new_worktree_target(&model, true),
+            NewWorktreeTarget::Root(std::path::PathBuf::from("/hydrated/root")),
+            "dispatch receives the resolved registry root and need not probe it again",
+        );
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -2162,6 +2309,58 @@ mod tests {
                     repo_root, "/hydrated/root",
                     "fork repo root must come from the hydrated workspace, not git",
                 );
+            }
+            _ => panic!("expected Fork outcome"),
+        }
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    /// A live-fallback workspace (empty repo path) whose worktree the DB
+    /// registry already knows: the repo root comes from that DB row, not a
+    /// loop-side `git rev-parse`. `worktree_path` is a REAL repo, so the old
+    /// code (workspace list, then straight to git) returned the git answer.
+    #[test]
+    fn repo_root_prefers_the_db_worktree_row_over_git_for_a_live_fallback() {
+        use crate::sidebar::{DbWorktree, RowKind, SidebarRow};
+        let repo = temp_git_repo("dbwt");
+        let path = repo.to_string_lossy().into_owned();
+        let mut row = SidebarRow::base(RowKind::Worktree, 1, "feature", "myrepo");
+        row.worktree_path = Some(path.clone());
+        row.branch = Some("feature".to_string());
+        let model = FrameModel {
+            sidebar_workspaces: vec![(
+                "myrepo".into(),
+                "myrepo".into(),
+                "git".into(),
+                String::new(),
+            )],
+            sidebar_db_worktrees: vec![DbWorktree {
+                slug: "myrepo".into(),
+                branch: "feature".into(),
+                repo_path: "/hydrated/root".into(),
+                tab_name: "myrepo/feature".into(),
+                path,
+                folder_id: None,
+                sandbox_backend: None,
+                env_name: None,
+                env_degraded: false,
+                sandbox_profile: None,
+                external: false,
+                folder_gone: false,
+            }],
+            sidebar_rows: vec![row],
+            ..FrameModel::default()
+        };
+
+        let sb = SidebarState::default();
+        assert_eq!(
+            sb.cursor_repo_root(&model),
+            Some("/hydrated/root".to_string()),
+            "new-worktree repo root must come from the DB row, not git",
+        );
+        match sb.fork_outcome(&model) {
+            Some(SidebarOutcome::Fork { repo_root, .. }) => {
+                assert_eq!(repo_root, "/hydrated/root", "fork repo root, likewise");
             }
             _ => panic!("expected Fork outcome"),
         }
@@ -2314,7 +2513,7 @@ mod tests {
         let sb = SidebarState::default();
         match sb.new_worktree_target(&model, true) {
             crate::handlers::sidebar_keys::NewWorktreeTarget::Root(p) => {
-                assert_eq!(p, "/repo");
+                assert_eq!(p, std::path::PathBuf::from("/repo"));
             }
             other => panic!("expected Root for focused resolvable workspace, got {other:?}"),
         }
@@ -2361,6 +2560,72 @@ mod tests {
         match sb.new_worktree_target(&model_terms, true) {
             crate::handlers::sidebar_keys::NewWorktreeTarget::ActiveFallback => {}
             other => panic!("expected ActiveFallback for terminals row, got {other:?}"),
+        }
+    }
+
+    /// A project whose checkout directory is `terminals/` gets the repo slug
+    /// `terminals`. Its rows are project rows, not the TERMINALS region: `n`
+    /// must open the worktree wizard in that repo, not add a terminal, and
+    /// `Alt-w` must not fall back to the active tab's (other) repo.
+    #[test]
+    fn a_project_slugged_terminals_is_not_the_terminals_region() {
+        use crate::sidebar::{RowKind, SidebarRow};
+        let mut model = FrameModel {
+            sidebar_workspaces: vec![(
+                "terminals".into(),
+                "terminals".into(),
+                "git".into(),
+                "/src/terminals".into(),
+            )],
+            sidebar_rows: vec![
+                SidebarRow {
+                    worktree_path: Some("/src/terminals".into()),
+                    pin_key: "terminals".into(),
+                    ..SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals")
+                },
+                SidebarRow {
+                    worktree_path: Some("/src/terminals-wt/feat".into()),
+                    pin_key: "terminals/feat".into(),
+                    ..SidebarRow::base(RowKind::Worktree, 1, "feat", "terminals")
+                },
+                SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+                SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
+            ],
+            ..Default::default()
+        };
+        // The real TERMINALS banner and hint below it still are the region,
+        // and belong to no project: "Remove project" must not resolve them
+        // to the `terminals` project above.
+        for cursor in [2, 3] {
+            let sb = SidebarState {
+                cursor,
+                ..Default::default()
+            };
+            assert!(sb.cursor_in_terminals(&model), "row {cursor}");
+            assert!(
+                sb.selected_project_removal(&model).is_none(),
+                "row {cursor}"
+            );
+        }
+        for cursor in [0, 1] {
+            let sb = SidebarState {
+                cursor,
+                ..Default::default()
+            };
+            assert!(!sb.cursor_in_terminals(&model), "row {cursor}");
+            assert_eq!(
+                sb.new_worktree_target(&model, true),
+                NewWorktreeTarget::Root(std::path::PathBuf::from("/src/terminals")),
+                "row {cursor}"
+            );
+            assert!(
+                matches!(
+                    sb.new_worktree_outcome(&mut model),
+                    SidebarOutcome::NewWorktreeIn { ref repo_root, .. }
+                        if repo_root == "/src/terminals"
+                ),
+                "row {cursor}"
+            );
         }
     }
 
@@ -2842,6 +3107,49 @@ mod tests {
             .map(|e| e.id.as_str())
             .collect();
         assert_eq!(ids, vec!["toggle"]);
+    }
+
+    /// Terminal-host headers and section headings both carry an empty
+    /// `pin_key`. The menu's Enter re-lands the cursor on the row it was
+    /// opened for, and used to match on `pin_key` alone — so "Collapse /
+    /// expand" on a host header landed on the TERMINALS heading above it
+    /// and collapsed that instead.
+    #[test]
+    fn menu_enter_on_a_terminal_host_acts_on_that_host_not_the_heading() {
+        use crate::sidebar::{RowKind, SidebarRow};
+        let _state = crate::testenv::IsolatedState::new();
+        let session = crate::session::Session::default();
+        let mut model = FrameModel {
+            sidebar_rows: vec![
+                SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+                SidebarRow::base(
+                    RowKind::TerminalHost,
+                    1,
+                    "build-host-1",
+                    "terminals/host:b1",
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut sb = SidebarState {
+            focused: true,
+            cursor: 1,
+            ..Default::default()
+        };
+        sb.menu = sb.menu_for_cursor(&model, &session);
+        let menu = sb.menu.as_ref().expect("terminal host menu");
+        assert_eq!(menu.entries[menu.cursor].id, "toggle");
+
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        assert!(
+            sb.view.collapsed.contains("terminals/host:b1"),
+            "the host the menu was opened on collapses: {:?}",
+            sb.view.collapsed
+        );
+        assert!(
+            !sb.view.collapsed.contains("terminals"),
+            "the TERMINALS heading must not be the target"
+        );
     }
 }
 

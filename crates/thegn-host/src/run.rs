@@ -301,6 +301,14 @@ fn delete_workspace_slug(
     })
 }
 
+fn focused_sidebar_project_removal(
+    sb: &crate::handlers::sidebar_persist::SidebarState,
+    model: &FrameModel,
+) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
+    sb.focused
+        .then(|| sb.selected_project_removal(model).ok_or(()))
+}
+
 /// Rebuild the host keymap for the session's focused workspace (profile +
 /// global + per-workspace + repo-root layers).
 fn rebuild_keymap(
@@ -29390,40 +29398,20 @@ async fn event_loop<T: Terminal>(
                                             // (never silently crosses workspaces).
                                             match sb.new_worktree_target(&model, focus.sidebar()) {
                                                 NewWorktreeTarget::Root(root) => {
-                                                    let repo_root =
-                                                        crate::handlers::sidebar_keys::resolve_repo_root(
-                                                            &model,
-                                                            &root,
-                                                            thegn_core::repo::main_worktree,
-                                                        );
-                                                    if let Some(root) = repo_root {
-                                                        begin_worktree_preset(
-                                                            root,
-                                                            name,
-                                                            sandbox,
-                                                            agent,
-                                                            base,
-                                                            keymap.config(),
-                                                            &mut create_gen,
-                                                            &create_tx,
-                                                            &waker,
-                                                            &mut inflight,
-                                                            &mut wizard_ui,
-                                                            &mut model,
-                                                        );
-                                                    } else {
-                                                        let message =
-                                                            "new-worktree: not inside a git repository";
-                                                        thegn_core::msg::warn(message);
-                                                        toasts.push(
-                                                            crate::toast::priority_color(
-                                                                thegn_core::notification::Priority::Alert,
-                                                            ),
-                                                            message,
-                                                            std::time::Instant::now(),
-                                                            crate::toast::DEFAULT_TTL,
-                                                        );
-                                                    }
+                                                    begin_worktree_preset(
+                                                        root,
+                                                        name,
+                                                        sandbox,
+                                                        agent,
+                                                        base,
+                                                        keymap.config(),
+                                                        &mut create_gen,
+                                                        &create_tx,
+                                                        &waker,
+                                                        &mut inflight,
+                                                        &mut wizard_ui,
+                                                        &mut model,
+                                                    );
                                                 }
                                                 NewWorktreeTarget::Refuse(msg) => {
                                                     model.status = msg.into();
@@ -31496,13 +31484,7 @@ async fn event_loop<T: Terminal>(
                                 // workspace, not a CD-relative convenience.
                                 match sb.new_worktree_target(&model, focus.sidebar()) {
                                     NewWorktreeTarget::Root(root) => {
-                                        let repo_root =
-                                            crate::handlers::sidebar_keys::resolve_repo_root(
-                                                &model,
-                                                &root,
-                                                thegn_core::repo::main_worktree,
-                                            )
-                                            .map(|p| p.to_string_lossy().into_owned());
+                                        let repo_root = Some(root.to_string_lossy().into_owned());
                                         match (names.is_empty(), repo_root) {
                                             (true, _) => {
                                                 model.status =
@@ -32062,11 +32044,16 @@ async fn event_loop<T: Terminal>(
                                 // the sidebar's own remove path; the palette keeps
                                 // sidebar focus, so this is what "Remove project"
                                 // from Ctrl+Space means there.
-                                if sb.focused
-                                    && let Some(out) = sb.selected_project_removal(&model)
-                                {
-                                    let mut synth: Option<crate::keymap::Action> = None;
-                                    dispatch_sidebar_outcome!(out, &mut synth);
+                                if let Some(target) = focused_sidebar_project_removal(&sb, &model) {
+                                    match target {
+                                        Ok(out) => {
+                                            let mut synth: Option<crate::keymap::Action> = None;
+                                            dispatch_sidebar_outcome!(out, &mut synth);
+                                        }
+                                        Err(()) => {
+                                            model.status = "Select a project to remove".into();
+                                        }
+                                    }
                                     dirty = true;
                                     continue;
                                 }
@@ -32251,39 +32238,19 @@ async fn event_loop<T: Terminal>(
                                 // silently cross workspaces.
                                 match sb.new_worktree_target(&model, focus.sidebar()) {
                                     NewWorktreeTarget::Root(root) => {
-                                        let repo_root =
-                                            crate::handlers::sidebar_keys::resolve_repo_root(
-                                                &model,
-                                                &root,
-                                                thegn_core::repo::main_worktree,
-                                            );
-                                        if let Some(root) = repo_root {
-                                            begin_worktree_wizard(
-                                                root,
-                                                None,
-                                                None,
-                                                keymap.config(),
-                                                &mut create_gen,
-                                                &create_tx,
-                                                &waker,
-                                                &mut inflight,
-                                                &mut wizard_cmd_tx,
-                                                &mut wizard_ui,
-                                                &mut model,
-                                            );
-                                        } else {
-                                            let message =
-                                                "new-worktree: not inside a git repository";
-                                            thegn_core::msg::warn(message);
-                                            toasts.push(
-                                                crate::toast::priority_color(
-                                                    thegn_core::notification::Priority::Alert,
-                                                ),
-                                                message,
-                                                std::time::Instant::now(),
-                                                crate::toast::DEFAULT_TTL,
-                                            );
-                                        }
+                                        begin_worktree_wizard(
+                                            root,
+                                            None,
+                                            None,
+                                            keymap.config(),
+                                            &mut create_gen,
+                                            &create_tx,
+                                            &waker,
+                                            &mut inflight,
+                                            &mut wizard_cmd_tx,
+                                            &mut wizard_ui,
+                                            &mut model,
+                                        );
                                     }
                                     NewWorktreeTarget::Refuse(msg) => {
                                         model.status = msg.into();
