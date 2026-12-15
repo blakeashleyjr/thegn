@@ -199,6 +199,58 @@ mod tests {
         }
     }
 
+    /// A `sessions.open` / `lead.wake` rule at `propose` still opens a
+    /// session (the executor ignores the ceiling for those caps), so its
+    /// runs must count as spawns; only a `pipeline.start` at `propose`
+    /// (which stores a proposal) is free.
+    #[test]
+    fn admit_planned_counts_session_spawns_at_propose() {
+        use thegn_core::store::NewAutomationRun;
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 1_763_337_600_000;
+        let now = now_ms / 1000;
+        let run = |event: &str, cap: &str| NewAutomationRun {
+            rule_id: "r".into(),
+            event_id: event.into(),
+            event_key: event.into(),
+            trigger_kind: "notification".into(),
+            event_summary: String::new(),
+            action_cap: cap.into(),
+            action_summary: String::new(),
+            started_at: now - 60,
+            autonomy: Some("propose".into()),
+        };
+        let earlier = db
+            .start_automation_run(&run("earlier", "sessions.open"))
+            .unwrap();
+        db.finish_automation_run(earlier, "succeeded", None, None, now - 50)
+            .unwrap();
+        // A proposing pipeline.start spawns nothing and is not counted.
+        let proposal = db
+            .start_automation_run(&run("proposal", "pipeline.start"))
+            .unwrap();
+        db.finish_automation_run(proposal, "succeeded", None, None, now - 50)
+            .unwrap();
+        // The planned run's own started row.
+        db.start_automation_run(&run("own", "lead.wake")).unwrap();
+        let one_a_day = Budgets {
+            max_concurrent_lanes: 2,
+            max_spawns_per_day: 1,
+        };
+        assert_eq!(
+            admit_planned_at(&db, &one_a_day, now_ms, SpawnKind::Session),
+            Err(BudgetRefusal::SpawnsPerDay { limit: 1, used: 1 })
+        );
+        let two_a_day = Budgets {
+            max_spawns_per_day: 2,
+            ..one_a_day
+        };
+        assert_eq!(
+            admit_planned_at(&db, &two_a_day, now_ms, SpawnKind::Session),
+            Ok(())
+        );
+    }
+
     #[test]
     fn decide_applies_the_core_policy_to_a_good_read() {
         let full = BudgetUsage {

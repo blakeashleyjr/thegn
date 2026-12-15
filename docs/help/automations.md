@@ -217,7 +217,9 @@ the API, MCP or the Lead's tool surface except by authoring a rule.
 ## Autonomy
 
 `autonomy = "propose" | "review" | "merge"` (default `review`) is the ceiling a
-rule runs at. `propose` starts nothing: it raises an approval request instead.
+rule runs at. `pipeline.start` at `propose` starts nothing and raises an
+approval request instead. Other spawn actions that run at `propose` count
+against the shared spawn and lane budgets as applicable.
 `review` and `merge` both start the pipeline today; the difference is the
 recorded ceiling, which the stage executor enforces at land. Unattended
 `merge` autonomy is **not yet enabled in this release**. Keep every `merge`
@@ -272,9 +274,10 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   count; autopilot runs and the Lead's manual spawns do.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
-  run may still have started something; a `propose` start is not a spawn: it
-  starts nothing, but approving the proposal records its start as a
-  `pipeline.start` spawn of the proposal's rule), plus each stage the executor advances an automation lane
+  run may still have started something; a `pipeline.start` at `propose` is
+  not a spawn: it starts nothing, but approving the proposal records its start
+  as a `pipeline.start` spawn of the proposal's rule. The other actions open a
+  session at any autonomy, so they count at `propose` too), plus each stage the executor advances an automation lane
   to. Several rules firing on one event share the budget: each takes a slot
   in turn, and the ones past the limit are skipped. Audit pruning never drops
   a spawn inside the 24 h window.
