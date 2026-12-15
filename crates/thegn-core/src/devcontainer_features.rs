@@ -225,7 +225,7 @@ else
   if [ -z "$_tg_dig" ]; then echo "devcontainer feature $_tg_name: no layer digest in manifest for $_tg_ref" >&2; exit 1; fi
   curl -fsSL -H "$_tg_auth" "https://$_tg_reg/v2/$_tg_repo/blobs/$_tg_dig" -o feature.tgz
 fi
-tar xzf ./*.tgz 2>/dev/null || tar xzf ./*.tar 2>/dev/null
+tar xzf ./*.tgz 2>/dev/null || tar xzf ./*.tar 2>/dev/null || { echo "devcontainer feature $_tg_name: no install.sh in $_tg_ref (no archive could be extracted)" >&2; exit 1; }
 chmod +x ./install.sh 2>/dev/null || true
 if [ ! -f ./install.sh ]; then echo "devcontainer feature $_tg_name: no install.sh in $_tg_ref" >&2; exit 1; fi
 ./install.sh
@@ -504,10 +504,7 @@ mod tests {
             .output()
             .expect("run sh");
         assert!(!out.status.success());
-        assert_eq!(
-            std::fs::read_dir(child.join("scratch")).unwrap().count(),
-            0
-        );
+        assert_eq!(std::fs::read_dir(child.join("scratch")).unwrap().count(), 0);
     }
 
     #[test]
@@ -530,7 +527,11 @@ mod tests {
         if !crate::testenv::set_executable(&oras).unwrap() {
             return;
         }
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let feature = Feature {
             id: "ghcr.io/x/demo:1".into(),
             options: BTreeMap::new(),
@@ -559,7 +560,7 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         // Give the script only the commands it needs, excluding any host oras
         // or curl binary so the fallback and its stub are deterministic.
-        for name in ["mktemp", "rm", "sed", "grep", "tail", "tar", "chmod"] {
+        for name in ["sh", "mktemp", "rm", "sed", "grep", "tail", "tar", "chmod"] {
             let source = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .map(|p| p.join(name))
                 .find(|p| p.is_file())
@@ -600,11 +601,9 @@ esac
             return;
         }
 
-        for (mode, expected_blob_calls) in [
-            ("manifest-http", 0),
-            ("digestless", 0),
-            ("blob-http", 1),
-        ] {
+        for (mode, expected_blob_calls) in
+            [("manifest-http", 0), ("digestless", 0), ("blob-http", 1)]
+        {
             let tmp = root.path().join(format!("tmp-{mode}"));
             std::fs::create_dir(&tmp).unwrap();
             let calls = root.path().join(format!("calls-{mode}"));

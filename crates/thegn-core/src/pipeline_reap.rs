@@ -520,7 +520,7 @@ mod tests {
         };
         assert!(matches!(
             classify(&row(1, S::Running), &facts),
-            ReapVerdict::MarkFailed { why } if why.contains("not committed")
+            ReapVerdict::MarkFailed { why } if why.contains("NOT committed")
         ));
     }
 

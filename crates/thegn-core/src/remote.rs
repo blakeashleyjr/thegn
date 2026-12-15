@@ -962,12 +962,12 @@ impl GitLoc {
             _ => self.git_out_raw_path(&args),
         }
         .map_err(|error| match error {
-            util::GitPathError::Empty => std::io::Error::other(format!(
-                "git rev-parse --git-path {rel:?} returned no path"
-            )),
-            error => std::io::Error::other(format!(
-                "git rev-parse --git-path {rel:?} failed: {error}"
-            )),
+            util::GitPathError::Empty => {
+                std::io::Error::other(format!("git rev-parse --git-path {rel:?} returned no path"))
+            }
+            error => {
+                std::io::Error::other(format!("git rev-parse --git-path {rel:?} failed: {error}"))
+            }
         })?;
         // rev-parse may answer relative to the worktree; anchor it.
         Ok(match self {
@@ -1005,9 +1005,9 @@ impl GitLoc {
                 util::GitPathError::Empty => {
                     std::io::Error::other("git rev-parse --git-common-dir returned no path")
                 }
-                error => std::io::Error::other(format!(
-                    "git rev-parse --git-common-dir failed: {error}"
-                )),
+                error => {
+                    std::io::Error::other(format!("git rev-parse --git-common-dir failed: {error}"))
+                }
             })?;
         Ok(match self {
             GitLoc::Local(worktree) if !common_dir.is_absolute() => worktree.join(common_dir),
@@ -1529,10 +1529,7 @@ fn remote_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, util::GitPathError> {
 /// Decode one `rev-parse --git-path` result. Unlike the general path decoder,
 /// this accepts embedded newlines because Git emits the path followed by one
 /// final line terminator, and a directory component may itself contain `\n`.
-fn git_path_from_single_output(
-    bytes: &[u8],
-    remote: bool,
-) -> Result<PathBuf, util::GitPathError> {
+fn git_path_from_single_output(bytes: &[u8], remote: bool) -> Result<PathBuf, util::GitPathError> {
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let body = if body.len() != bytes.len() {
         body.strip_suffix(b"\r").unwrap_or(body)
@@ -1909,7 +1906,7 @@ mod tests {
             "/r'q",
             "/r\\q",
             "/r\tq",
-            "/srv//home/blake/run",
+            "/srv//home/user/run",
             "/srv/~/run",
             "/srv/${HOME}/run",
         ] {
@@ -2060,14 +2057,12 @@ mod tests {
         let lock = remote_join_path("/repo/common", "thegn-git.lock");
         assert_eq!(marker.to_string_lossy(), "/workspace/.git/BISECT_LOG");
         assert_eq!(lock.to_string_lossy(), "/repo/common/thegn-git.lock");
-        let script = cas_git_path_write_script(
-            &marker.to_string_lossy(),
-            0,
-            &lock.to_string_lossy(),
-            1
-        );
-        assert!(script.contains("p='/workspace/.git/BISECT_LOG'"), "{script}");
-        assert!(script.contains("l='/repo/common/thegn-git.lock'"), "{script}");
+        let script =
+            cas_git_path_write_script(&marker.to_string_lossy(), 0, &lock.to_string_lossy(), 1);
+        let p = format!("p={};", util::sh_quote("/workspace/.git/BISECT_LOG"));
+        let l = format!("l={};", util::sh_quote("/repo/common/thegn-git.lock"));
+        assert!(script.contains(&p), "{script}");
+        assert!(script.contains(&l), "{script}");
     }
 
     #[cfg(unix)]
@@ -2079,19 +2074,28 @@ mod tests {
         let main = dir.path().join("repo\nname");
         let linked = dir.path().join("linked");
         init_gitloc_fixture(&main);
-        assert!(util::git_cmd(&main)
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"])
-            .args(["commit", "--allow-empty", "-m", "fixture"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(util::git_cmd(&main)
-            .args(["worktree", "add", "-q", "--detach"])
-            .arg(&linked)
-            .arg("HEAD")
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            util::git_cmd(&main)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test"
+                ])
+                .args(["commit", "--allow-empty", "-m", "fixture"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&main)
+                .args(["worktree", "add", "-q", "--detach"])
+                .arg(&linked)
+                .arg("HEAD")
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let loc = GitLoc::Local(linked);
         let resolved = loc.resolve_git_path("BISECT_LOG").unwrap();
@@ -2814,7 +2818,10 @@ mod tests {
 
         loc.remove_remote_dir().unwrap();
         assert!(sibling.is_dir(), "the unspaced sibling must remain");
-        assert!(!recorded.exists(), "the exact recorded path must be removed");
+        assert!(
+            !recorded.exists(),
+            "the exact recorded path must be removed"
+        );
     }
 
     #[cfg(unix)]

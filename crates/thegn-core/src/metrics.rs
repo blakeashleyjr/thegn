@@ -49,9 +49,7 @@ fn split_sample(s: &str) -> Option<(&str, &str)> {
     let ws = s.find(char::is_whitespace);
     let open = s.find('{');
     let idx = match open {
-        Some(open)
-            if ws.is_none_or(|ws| open <= ws || s[ws..open].trim().is_empty()) =>
-        {
+        Some(open) if ws.is_none_or(|ws| open <= ws || s[ws..open].trim().is_empty()) => {
             let close = open + 1 + label_set_end(&s[open + 1..])?;
             close + 1
         }
@@ -89,7 +87,7 @@ fn parse_name_and_labels(s: &str) -> Option<(String, BTreeMap<String, String>)> 
     let Some(open) = s.find('{') else {
         return valid_metric_name(s).then(|| (s.to_string(), BTreeMap::new()));
     };
-    let name = &s[..open];
+    let name = s[..open].trim_end();
     if !valid_metric_name(name) || !s.ends_with('}') {
         return None;
     }

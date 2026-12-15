@@ -145,6 +145,7 @@ pub fn register(
             }
         } else if promote
             && lifecycle == "delivered-awaiting-archive"
+            && current == "delivered-awaiting-archive"
             && existing.get("delivered_at").is_none()
         {
             // An explicit delivery retry repairs a previously delivered entry

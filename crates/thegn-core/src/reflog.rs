@@ -366,9 +366,12 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
             ReflogAction::Checkout { .. } => Step::User,
             // Check movement before persisted mark polarity: older versions
             // could mark a reset to the current tip, which must stay noise.
-            _ if entries
-                .get(i + 1)
-                .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
+            // Rebase phases keep their step: a finished rebase is folded into
+            // one undo below, and its `finish` repeats the last pick's sha.
+            _ if rebase_phase(&entries[i].raw).is_none()
+                && entries
+                    .get(i + 1)
+                    .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
             {
                 Step::Noise
             }
@@ -1128,8 +1131,8 @@ mod tests {
 
     #[test]
     fn undo_skips_entries_that_did_not_move_head() {
-        // `rebase (finish)` repeats the last pick's sha; undoing it would be
-        // a no-op reset. Undo must target the newest entry that moved HEAD.
+        // `rebase (finish)` repeats the last pick's sha, but a finished rebase
+        // is undone as one step, back to before its start.
         let entries = vec![
             entry("ccc3", "rebase (finish): returning to refs/heads/main"),
             entry("ccc3", "rebase (pick): three"),
@@ -1139,7 +1142,7 @@ mod tests {
         ];
         assert_eq!(
             plan_undo(&entries, &OurMarks::default()),
-            hard_reset("bbb2", "rebase (pick): three")
+            hard_reset("zzz9", "rebase (finish): returning to refs/heads/main")
         );
         // A user `reset --hard HEAD` is equally transparent.
         let mut entries = base();
@@ -1171,12 +1174,13 @@ mod tests {
             entry("ccc3", "rebase (pick): three"),
             entry("bbb2", "rebase (pick): two"),
             entry("aaa1", "rebase (start): checkout HEAD~2"),
+            entry("zzz9", "commit: three"),
         ];
         let persisted = marks(&["ccc3"]);
 
         assert_eq!(
             plan_undo(&entries, &persisted),
-            hard_reset("bbb2", "rebase (pick): three")
+            hard_reset("zzz9", "rebase (finish): returning to refs/heads/main")
         );
         assert_eq!(plan_redo(&entries, &persisted), UndoPlan::Nothing);
     }

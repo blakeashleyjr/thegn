@@ -259,10 +259,33 @@ fn is_supported_key(key: &str) -> bool {
     }
     matches!(
         lower.as_str(),
-        "space" | "leader" | "enter" | "return" | "escape" | "esc" | "backspace" | "bs"
-            | "tab" | "left" | "leftarrow" | "right" | "rightarrow" | "up" | "uparrow"
-            | "down" | "downarrow" | "delete" | "del" | "insert" | "ins" | "pageup"
-            | "pgup" | "pagedown" | "pgdn" | "home" | "end"
+        "space"
+            | "leader"
+            | "enter"
+            | "return"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "bs"
+            | "tab"
+            | "left"
+            | "leftarrow"
+            | "right"
+            | "rightarrow"
+            | "up"
+            | "uparrow"
+            | "down"
+            | "downarrow"
+            | "delete"
+            | "del"
+            | "insert"
+            | "ins"
+            | "pageup"
+            | "pgup"
+            | "pagedown"
+            | "pgdn"
+            | "home"
+            | "end"
     )
 }
 
@@ -849,7 +872,9 @@ pub fn effective_with_keybind_layers(
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding")),
+                    Err(e) => {
+                        crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding"))
+                    }
                 }
             }
         }
@@ -1137,9 +1162,28 @@ pub fn splice_managed_region(existing: &str, generated: &str) -> String {
 
 /// If a KDL string or comment starts at `i`, the index just past it. Covers
 /// `// line` comments (ends AT the newline), nested `/* block */` comments,
-/// `"…"` strings with backslash escapes, and `r"…"` / `r#"…"#` raw strings.
+/// `"…"` strings with backslash escapes, `r"…"` / `r#"…"#` raw strings, and
+/// KDL v2 `#"…"#` raw strings (no escapes, so a trailing `\` is literal).
 fn skip_kdl_trivia(b: &[u8], i: usize) -> Option<usize> {
     match b.get(i)? {
+        b'#' if i == 0 || b[i - 1] != b'#' => {
+            let mut j = i;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                return None;
+            }
+            let hashes = j - i;
+            j += 1;
+            while j < b.len() {
+                if b[j] == b'"' && b[j + 1..].iter().take_while(|c| **c == b'#').count() >= hashes {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(b.len())
+        }
         b'/' if b.get(i + 1) == Some(&b'/') => {
             let mut j = i;
             while j < b.len() && b[j] != b'\n' {
@@ -1891,10 +1935,19 @@ mod tests {
             &format!("{disabled}keybinds \\\n{{ bind y {{ Quit; }} }}\ntail {{ z }}\n"),
             &generated,
         );
-        assert!(out.contains(disabled), "disabled node must remain intact: {out}");
+        assert!(
+            out.contains(disabled),
+            "disabled node must remain intact: {out}"
+        );
         assert!(out.contains("tail { z }"), "following node survives: {out}");
-        assert!(out.contains(BEGIN), "generated region replaces the continued node");
-        assert!(!out.contains("bind y"), "continued keybinds node was replaced");
+        assert!(
+            out.contains(BEGIN),
+            "generated region replaces the continued node"
+        );
+        assert!(
+            !out.contains("bind y"),
+            "continued keybinds node was replaced"
+        );
     }
 
     #[test]

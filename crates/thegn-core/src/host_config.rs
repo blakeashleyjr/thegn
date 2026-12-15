@@ -460,8 +460,8 @@ pub fn parse_host_target(
         let name = format!("iroh-{}", &host_authority_digest(&hc)[..32]);
         return Ok((name, hc));
     }
-    // user@host[:port], user@[v6addr][:port], or user@v6addr (no port: an
-    // unbracketed IPv6 literal's last group is part of the address).
+    // user@host[:port], user@[v6addr][:port], or user@v6addr[:port] (an
+    // unbracketed IPv6 port splits only when the prefix is itself an address).
     let (user_prefix, host_part) = match t.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
         None => (None, t),
@@ -471,7 +471,9 @@ pub fn parse_host_target(
             return Err(format!("bad ssh target {t:?} (unclosed '[')"));
         };
         if addr.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(format!("bad ssh target {t:?} (brackets require an IPv6 address)"));
+            return Err(format!(
+                "bad ssh target {t:?} (brackets require an IPv6 address)"
+            ));
         }
         let port = match after {
             "" => 22,
@@ -485,8 +487,12 @@ pub fn parse_host_target(
         (addr, port)
     } else {
         match host_part.rsplit_once(':') {
+            // A final numeric component is a port for DNS/IPv4 hosts, and for
+            // unbracketed IPv6 only when the prefix parses as an IPv6 address.
             Some((h, p))
-                if !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) =>
+                if (!h.contains(':') || h.parse::<std::net::Ipv6Addr>().is_ok())
+                    && !p.is_empty()
+                    && p.chars().all(|c| c.is_ascii_digit()) =>
             {
                 (h, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)
             }
@@ -1244,8 +1250,7 @@ mod tests {
         legacy.ssh.host = "me@[2001:db8::7]".into();
 
         assert_eq!(
-            default_host_alias(&derived, &parsed, &[("saved".into(), legacy)], &|_| false)
-                .unwrap(),
+            default_host_alias(&derived, &parsed, &[("saved".into(), legacy)], &|_| false).unwrap(),
             "saved"
         );
     }

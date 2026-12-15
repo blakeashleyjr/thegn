@@ -326,19 +326,22 @@ mod spec {
     fn ambiguous_local_timestamp_keeps_brand_attribution() {
         use chrono::{NaiveDateTime, TimeZone};
 
-        let naive = NaiveDateTime::parse_from_str(
-            "2026-10-25T02:30:00",
-            "%Y-%m-%dT%H:%M:%S",
-        )
-        .unwrap();
-        assert!(chrono_tz::Europe::Rome.from_local_datetime(&naive).single().is_none());
+        let naive =
+            NaiveDateTime::parse_from_str("2026-10-25T02:30:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        assert!(
+            chrono_tz::Europe::Rome
+                .from_local_datetime(&naive)
+                .single()
+                .is_none()
+        );
 
         let parsed = parse_log(
             "2026-10-25T02:30:00  WARN  thegn::git  proc=host run=r1 wt=target-tab panic",
         );
         assert_eq!(parsed.target.as_deref(), Some("thegn::git"));
         assert_eq!(parsed.worktree.as_deref(), Some("target-tab"));
-        assert_eq!(parsed.message, "panic");
+        // Text lines keep the target as the message head (text_line_carries_target).
+        assert_eq!(parsed.message, "thegn::git panic");
     }
 
     #[test]
@@ -371,15 +374,14 @@ mod spec {
     fn ambiguous_local_brand_timestamp_keeps_error_level_and_target() {
         use chrono::NaiveDateTime;
 
-        let naive = NaiveDateTime::parse_from_str(
-            "2026-10-25T02:30:00",
-            "%Y-%m-%dT%H:%M:%S",
-        )
-        .unwrap();
-        assert!(naive
-            .and_local_timezone(chrono_tz::Europe::Rome)
-            .single()
-            .is_none());
+        let naive =
+            NaiveDateTime::parse_from_str("2026-10-25T02:30:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        assert!(
+            naive
+                .and_local_timezone(chrono_tz::Europe::Rome)
+                .single()
+                .is_none()
+        );
         assert!(is_text_timestamp("2026-10-25T02:30:00"));
 
         let parsed = parse_log("2026-10-25T02:30:00  ERROR  thegn::host  failed");

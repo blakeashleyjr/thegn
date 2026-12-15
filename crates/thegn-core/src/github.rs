@@ -1222,7 +1222,7 @@ mod bounded_probe_tests {
             GhError::NotInstalled
         );
         assert_eq!(
-            super::classify("ssh: Could not resolve hostname buildcd: Name or service not known"),
+            super::classify("ssh: could not resolve hostname buildcd: name or service not known"),
             GhError::Offline
         );
     }

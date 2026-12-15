@@ -196,7 +196,8 @@ mod tests {
         let (k, r) = classify_response(429, br#"{"error":{"message":"slow down"}}"#);
         assert_eq!(k, FailKind::Exhausted);
         assert!(r.contains("rate limit"));
-        assert!(r.contains("slow down"));
+        // Upstream body text never reaches the reason (it is shown on /healthz).
+        assert!(!r.contains("slow down"));
         let (k, _) = classify_response(402, b"");
         assert_eq!(k, FailKind::Exhausted);
     }

@@ -179,23 +179,37 @@ fn remote_identity(
     repo_identity_from_remote_url(url.trim()).ok_or(ForgeError::NotConfigured(what.into()))
 }
 
-/// Ask Git to apply the same URL rewrite rules it uses for a configured remote.
-/// Direct URLs in branch push configuration are not remotes, so expose the URL
-/// to `remote get-url` through a temporary command-line remote definition.
+/// Apply the URL rewrite rules Git uses for a direct (non-remote) URL. A push
+/// takes the longest matching `url.<base>.pushInsteadOf` first; otherwise (and
+/// for fetch) `ls-remote --get-url` applies `insteadOf`. `remote get-url`
+/// cannot be used: Git ignores a remote defined only by `-c`.
 fn direct_remote_url(
     loc: &GitLoc,
     url: &str,
     push: bool,
     transient: &std::cell::Cell<bool>,
 ) -> Option<String> {
-    let remote = "thegn-direct-url-rewrite";
-    let definition = format!("remote.{remote}.url={url}");
-    let mut args = vec!["-c", definition.as_str(), "remote", "get-url"];
-    if push {
-        args.push("--push");
+    if push
+        && let Some(rules) = out(
+            loc,
+            &["config", "--get-regexp", r"^url\..*\.pushinsteadof$"],
+            transient,
+        )
+    {
+        let best = rules
+            .lines()
+            .filter_map(|line| {
+                let (key, prefix) = line.split_once(' ')?;
+                let base = key.strip_prefix("url.")?.strip_suffix(".pushinsteadof")?;
+                let rest = url.strip_prefix(prefix)?;
+                Some((prefix.len(), format!("{base}{rest}")))
+            })
+            .max_by_key(|(len, _)| *len);
+        if let Some((_, rewritten)) = best {
+            return Some(rewritten);
+        }
     }
-    args.push(remote);
-    out(loc, &args, transient)
+    out(loc, &["ls-remote", "--get-url", url], transient)
 }
 
 fn has_control(value: &str) -> bool {

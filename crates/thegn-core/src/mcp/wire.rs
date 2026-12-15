@@ -711,6 +711,14 @@ pub fn apply_yaml(
             "`{container}` is not a block mapping — refusing to rewrite it; edit it by hand"
         ));
     }
+    // A compact sequence (`key:\n- a`) sits at indent zero, so
+    // `yaml_body_end` reads it as an empty mapping and the entry would be
+    // spliced in above it, corrupting the file.
+    if let Some(first) = lines[hdr + 1..].iter().find(|l| !yaml_blank_or_comment(l)) {
+        if first == "-" || first.starts_with("- ") || first.starts_with("-\t") {
+            return Err(format!("`{container}` is a sequence — refusing to edit"));
+        }
+    }
     let end = yaml_body_end(&lines, hdr);
     let content: Vec<usize> = (hdr + 1..end)
         .filter(|i| !yaml_blank_or_comment(&lines[*i]))
@@ -719,14 +727,11 @@ pub fn apply_yaml(
         return Err("tab indentation — refusing to edit".into());
     }
     let child = content.first().map_or(2, |i| yaml_indent(&lines[*i]));
-    if content
-        .iter()
-        .any(|i| {
-            let item = lines[*i].trim_start_matches(' ');
-            yaml_indent(&lines[*i]) == child
-                && (item == "-" || item.starts_with("- ") || item.starts_with("-\t"))
-        })
-    {
+    if content.iter().any(|i| {
+        let item = lines[*i].trim_start_matches(' ');
+        yaml_indent(&lines[*i]) == child
+            && (item == "-" || item.starts_with("- ") || item.starts_with("-\t"))
+    }) {
         return Err(format!("`{container}` is a sequence — refusing to edit"));
     }
     let mut found: Option<usize> = None;

@@ -797,7 +797,7 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
         if in_header && let Some(index_line) = line.strip_prefix("index ") {
             if index_line
                 .split_whitespace()
-                .nth(2)
+                .nth(1)
                 .is_some_and(|mode| mode.parse::<u32>().is_ok())
                 && let Some(known) = mode_info.last_mut()
             {
@@ -963,13 +963,19 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
         .iter()
         .filter_map(review_from_node)
         .collect();
-    let thread_nodes = pr.pointer("/reviewThreads/nodes").and_then(|n| n.as_array());
+    let thread_nodes = pr
+        .pointer("/reviewThreads/nodes")
+        .and_then(|n| n.as_array());
     let valid_thread_list = thread_nodes.is_some_and(|nodes| {
         nodes.iter().all(|node| {
             node.is_object()
-                && node.pointer("/id").and_then(serde_json::Value::as_str)
+                && node
+                    .pointer("/id")
+                    .and_then(serde_json::Value::as_str)
                     .is_some_and(|id| !id.trim().is_empty())
-                && node.pointer("/comments/nodes").and_then(|comments| comments.as_array())
+                && node
+                    .pointer("/comments/nodes")
+                    .and_then(|comments| comments.as_array())
                     .is_some_and(|comments| comments.iter().all(serde_json::Value::is_object))
         })
     });

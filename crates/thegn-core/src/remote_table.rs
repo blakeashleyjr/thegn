@@ -138,15 +138,23 @@ impl RowState {
     /// Map a provider state word. Only known running words are `Run`; an
     /// unrecognised word is `Unknown`, never assumed live.
     pub fn from_provider(state: Option<&str>) -> Self {
+        // Failure words come first: fleet cost counts a Vercel `failed`
+        // sandbox as stopped (it no longer bills), but the table must still
+        // show it as failed.
         match state.map(|s| s.trim().to_ascii_lowercase()) {
             None => Self::Unknown,
+            Some(s)
+                if matches!(
+                    s.as_str(),
+                    "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy"
+                ) =>
+            {
+                Self::Failed
+            }
             Some(_) if fleet_cost::is_stopped_state(state) => Self::Asleep,
             Some(s) => match s.as_str() {
                 "starting" | "creating" | "booting" | "pending" => Self::Booting,
                 "running" | "started" | "active" => Self::Run,
-                "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy" => {
-                    Self::Failed
-                }
                 _ => Self::Unknown,
             },
         }
