@@ -415,9 +415,10 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// Deterministic pipe name for a daemon socket path. Its SHA-256 digest is
 /// domain-separated with `thegn/daemon-pipe/v2\0` and truncated to 128 bits.
-/// Valid UTF-8 paths use normalized Windows spelling and Unicode lowercase;
-/// non-UTF-8 paths retain their raw encoded bytes. Display strings are
-/// diagnostic only and are never identity keys.
+/// Valid UTF-8 paths use the supported Windows alias normalization and Unicode
+/// lowercase; non-UTF-8 paths retain their raw encoded bytes without
+/// normalization. Display strings are diagnostic only and are never identity
+/// keys.
 pub fn pipe_name_for_path(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -428,26 +429,125 @@ pub fn pipe_name_for_path(path: &Path) -> String {
     format!("{PIPE_PREFIX}thegn-v2-{hex}")
 }
 
+/// Pipe name used by the v2 implementation before Windows path aliases were
+/// normalized. Kept only so a new daemon can retain its old singleton lock
+/// while a pre-normalization daemon may still be running.
+fn legacy_pipe_name_for_path(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = path.as_os_str().as_encoded_bytes();
+    let identity = match std::str::from_utf8(encoded) {
+        Ok(path) => {
+            let path = path.replace('/', "\\");
+            let path = if let Some(verbatim_path) = path.strip_prefix(r"\\?\") {
+                let bytes = verbatim_path.as_bytes();
+                if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\'
+                {
+                    format!(r"\\{}", &verbatim_path[4..])
+                } else {
+                    verbatim_path.to_owned()
+                }
+            } else {
+                path
+            };
+            path.to_lowercase().into_bytes()
+        }
+        Err(_) => encoded.to_vec(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn/daemon-pipe/v2\0");
+    hasher.update(identity);
+    let digest = hasher.finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(r"{PIPE_PREFIX}thegn-v2-{hex}")
+}
+
 /// Lossless identity bytes with Windows path spelling normalized where the
-/// encoded path is valid UTF-8. Raw encoded bytes preserve non-UTF-8 identities.
+/// encoded path is valid UTF-8: supported device-prefix aliases, separators,
+/// repeated separators, `.` / `..` components and case. Raw encoded bytes
+/// preserve non-UTF-8 identities without normalization.
 fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     let encoded = path.as_os_str().as_encoded_bytes();
     let Ok(path) = std::str::from_utf8(encoded) else {
         return encoded.to_vec();
     };
 
-    let path = path.replace('/', "\\");
-    let path = if let Some(verbatim_path) = path.strip_prefix(r"\\?\") {
-        let bytes = verbatim_path.as_bytes();
-        if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
-            format!(r"\\{}", &verbatim_path[4..])
-        } else {
-            verbatim_path.to_owned()
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if !rest.contains('/')
+            && is_unc_device_path(rest)
+            && !has_verbatim_sensitive_spelling(&rest[4..])
+        {
+            return format!(r"\\{}", &rest[4..]).to_lowercase().into_bytes();
         }
-    } else {
-        path
+        if !rest.contains('/') && is_drive_rooted(rest) && !has_verbatim_sensitive_spelling(rest) {
+            return rest.to_lowercase().into_bytes();
+        }
+        // Win32 does not resolve dot components or repeated separators in a
+        // verbatim path. Keep the namespace so it cannot collide with a
+        // current-directory-relative spelling.
+        return path.to_lowercase().into_bytes();
+    }
+
+    let path = path.replace('/', "\\");
+    let path = match path.strip_prefix(r"\\.\") {
+        Some(rest) if is_unc_device_path(rest) => format!(r"\\{}", &rest[4..]),
+        Some(rest) if is_drive_rooted(rest) => rest.to_owned(),
+        Some(_) => path.clone(),
+        None => path,
     };
-    path.to_lowercase().into_bytes()
+
+    // Keep the path kind and root while folding ordinary Win32 aliases.
+    let (root, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+        (r"\\", rest)
+    } else if is_drive_rooted(&path) {
+        (&path[..3], &path[3..])
+    } else if let Some(rest) = path.strip_prefix('\\') {
+        ("\\", rest)
+    } else if path.as_bytes().get(1) == Some(&b':') {
+        (&path[..2], &path[2..])
+    } else {
+        ("", path.as_str())
+    };
+    let trailing_separator = path.ends_with('\\');
+    let protected_root_components = if root == r"\\" { 2 } else { 0 };
+    let mut components: Vec<&str> = Vec::new();
+    for component in rest.split('\\') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.len() > protected_root_components
+                    && components.last().is_some_and(|last| *last != "..")
+                {
+                    components.pop();
+                } else if root.is_empty() || (root.len() == 2 && root.ends_with(':')) {
+                    components.push(component);
+                }
+            }
+            _ => components.push(component),
+        }
+    }
+    let mut normalized = format!("{root}{}", components.join("\\"));
+    if trailing_separator && !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    normalized.to_lowercase().into_bytes()
+}
+
+fn is_drive_rooted(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+fn is_unc_device_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\'
+}
+
+fn has_dot_components(path: &str) -> bool {
+    path.split('\\').any(|part| part == "." || part == "..")
+}
+
+fn has_verbatim_sensitive_spelling(path: &str) -> bool {
+    has_dot_components(path) || path.contains(r"\\") || path.ends_with('\\')
 }
 
 /// Where local daemon IPC lives.
@@ -457,6 +557,9 @@ pub enum IpcEndpoint {
     Unix(PathBuf),
     /// Windows named pipe (`\\.\pipe\…`).
     Pipe(String),
+    /// A pipe derived from a Windows socket path, retaining its source so the
+    /// pre-normalization pipe name can remain reserved during upgrades.
+    WindowsPath { name: String, legacy_name: String },
 }
 
 impl IpcEndpoint {
@@ -475,7 +578,10 @@ impl IpcEndpoint {
         if s.starts_with(PIPE_PREFIX) {
             IpcEndpoint::Pipe(s.into_owned())
         } else if windows {
-            IpcEndpoint::Pipe(pipe_name_for_path(path))
+            IpcEndpoint::WindowsPath {
+                name: pipe_name_for_path(path),
+                legacy_name: legacy_pipe_name_for_path(path),
+            }
         } else {
             IpcEndpoint::Unix(path.to_path_buf())
         }
@@ -487,6 +593,7 @@ impl IpcEndpoint {
         match self {
             IpcEndpoint::Unix(p) => p.to_string_lossy().into_owned(),
             IpcEndpoint::Pipe(name) => name.clone(),
+            IpcEndpoint::WindowsPath { name, .. } => name.clone(),
         }
     }
 }
@@ -608,7 +715,7 @@ pub async fn connect(ep: &IpcEndpoint) -> io::Result<IpcStream> {
                 Err(unsupported("unix-socket IPC on a non-unix host"))
             }
         }
-        IpcEndpoint::Pipe(name) => {
+        IpcEndpoint::Pipe(name) | IpcEndpoint::WindowsPath { name, .. } => {
             #[cfg(windows)]
             {
                 connect_pipe_with(name, |handle| {
@@ -1374,6 +1481,7 @@ pub enum IpcListener {
     #[cfg(windows)]
     Pipe {
         name: String,
+        _legacy_guard: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
         incoming: tokio::sync::mpsc::Receiver<io::Result<(IpcStream, IpcConnectInfo)>>,
         worker: tokio::task::JoinHandle<()>,
     },
@@ -1518,67 +1626,109 @@ impl IpcListener {
             IpcEndpoint::Pipe(name) => {
                 #[cfg(windows)]
                 {
-                    // ERROR_ACCESS_DENIED (5): an instance of the name already
-                    // exists. Usually that means a live daemon owns it — but
-                    // not always, so retry briefly before concluding it.
-                    //
-                    // Windows keeps the name reserved for a moment after the
-                    // last handle closes, if any of its instances ever carried
-                    // a connection. Measured on the runner: a bind right after
-                    // the previous owner drops its handles needs ONE ~5ms retry
-                    // when there was a client, and zero when there wasn't. A
-                    // daemon restarting into that window (`thegn daemon`
-                    // straight after the old one exits) would otherwise decide
-                    // a rival owned the pipe and exit, leaving no daemon at all.
-                    //
-                    // Deliberately NOT probed by connecting, unlike the unix
-                    // arm. A unix probe connect is free — the listener's
-                    // backlog absorbs it. A pipe probe is destructive: it
-                    // consumes the one free instance the listener pre-created,
-                    // and Windows then wants an explicit DisconnectNamedPipe
-                    // before that instance can serve anyone else, so the next
-                    // `accept_stream` hands out a corpse whose first read fails
-                    // with "early eof". Also measured, the hard way.
-                    // ~122ms total. Only ever paid on daemon startup, and only
-                    // when the name is taken — a losing racer is exiting anyway.
-                    const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
-                    let mut backoff = REBIND_BACKOFF_MS.iter();
-                    loop {
-                        match create_owner_pipe(name, true) {
-                            Ok(server) => {
-                                let (sender, incoming) = tokio::sync::mpsc::channel(32);
-                                let worker = tokio::spawn(accept_pipe_connections(
-                                    name.clone(),
-                                    server,
-                                    sender,
-                                ));
-                                return Ok(BindOutcome::Bound(IpcListener::Pipe {
-                                    name: name.clone(),
-                                    incoming,
-                                    worker,
-                                }));
-                            }
-                            Err(e) if pipe_bind_access_denied(&e) => {
-                                match backoff.next() {
-                                    Some(ms) => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(*ms))
-                                            .await;
-                                    }
-                                    // Still held after the whole budget: a real
-                                    // daemon. Refusing to start is recoverable;
-                                    // stealing a live daemon's pipe is not.
-                                    None => return Ok(BindOutcome::AlreadyRunning),
-                                }
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    Self::bind_pipe(name, None).await
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = name; // best-effort: non-Result discard — param unused in this stub
+                    let _ = name;
                     Err(unsupported("named-pipe IPC on a non-Windows host"))
                 }
+            }
+            IpcEndpoint::WindowsPath { name, legacy_name } => {
+                #[cfg(windows)]
+                {
+                    let legacy_guard = if legacy_name == name {
+                        None
+                    } else {
+                        match Self::bind_pipe_guard(legacy_name).await? {
+                            Some(server) => Some(server),
+                            None => return Ok(BindOutcome::AlreadyRunning),
+                        }
+                    };
+                    Self::bind_pipe(name, legacy_guard).await
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (name, legacy_name);
+                    Err(unsupported("named-pipe IPC on a non-Windows host"))
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn bind_pipe(
+        name: &str,
+        legacy_guard: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    ) -> io::Result<BindOutcome> {
+        // ERROR_ACCESS_DENIED (5): an instance of the name already
+        // exists. Usually that means a live daemon owns it — but
+        // not always, so retry briefly before concluding it.
+        //
+        // Windows keeps the name reserved for a moment after the
+        // last handle closes, if any of its instances ever carried
+        // a connection. Measured on the runner: a bind right after
+        // the previous owner drops its handles needs ONE ~5ms retry
+        // when there was a client, and zero when there wasn't. A
+        // daemon restarting into that window (`thegn daemon`
+        // straight after the old one exits) would otherwise decide
+        // a rival owned the pipe and exit, leaving no daemon at all.
+        //
+        // Deliberately NOT probed by connecting, unlike the unix
+        // arm. A unix probe connect is free — the listener's
+        // backlog absorbs it. A pipe probe is destructive: it
+        // consumes the one free instance the listener pre-created,
+        // and Windows then wants an explicit DisconnectNamedPipe
+        // before that instance can serve anyone else, so the next
+        // `accept_stream` hands out a corpse whose first read fails
+        // with "early eof". Also measured, the hard way.
+        // ~122ms total. Only ever paid on daemon startup, and only
+        // when the name is taken — a losing racer is exiting anyway.
+        const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
+        let mut backoff = REBIND_BACKOFF_MS.iter();
+        loop {
+            match create_owner_pipe(name, true) {
+                Ok(server) => {
+                    let (sender, incoming) = tokio::sync::mpsc::channel(32);
+                    let worker =
+                        tokio::spawn(accept_pipe_connections(name.to_owned(), server, sender));
+                    return Ok(BindOutcome::Bound(IpcListener::Pipe {
+                        name: name.to_owned(),
+                        _legacy_guard: legacy_guard,
+                        incoming,
+                        worker,
+                    }));
+                }
+                Err(e) if pipe_bind_access_denied(&e) => {
+                    match backoff.next() {
+                        Some(ms) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+                        }
+                        // Still held after the whole budget: a real
+                        // daemon. Refusing to start is recoverable;
+                        // stealing a live daemon's pipe is not.
+                        None => return Ok(BindOutcome::AlreadyRunning),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn bind_pipe_guard(
+        name: &str,
+    ) -> io::Result<Option<tokio::net::windows::named_pipe::NamedPipeServer>> {
+        const REBIND_BACKOFF_MS: [u64; 5] = [2, 5, 15, 40, 60];
+        let mut backoff = REBIND_BACKOFF_MS.iter();
+        loop {
+            match create_owner_pipe(name, true) {
+                Ok(server) => return Ok(Some(server)),
+                Err(error) if pipe_bind_access_denied(&error) => match backoff.next() {
+                    Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
+                    None => return Ok(None),
+                },
+                Err(error) => return Err(error),
             }
         }
     }
@@ -2487,6 +2637,73 @@ mod tests {
         }
     }
 
+    /// Win32 resolves repeated separators, `.` components and the `\\.\`
+    /// device prefix to the same file, so they must not mint a second pipe
+    /// (a second daemon) for one state directory.
+    #[test]
+    fn pipe_name_collapses_repeated_separators_dot_components_and_device_prefix() {
+        let expected = pipe_name_for_path(Path::new(r"C:\Users\U\AppData\Local\thegn\daemon.sock"));
+        for spelling in [
+            r"C:\Users\\U\AppData\Local\thegn\daemon.sock",
+            r"C:\Users\U\.\AppData\Local\thegn\daemon.sock",
+            "C:/Users//U/./AppData/Local/thegn//daemon.sock",
+            r"\\.\C:\Users\U\AppData\Local\thegn\daemon.sock",
+            r"\\?\C:\Users\U\AppData\Local\thegn\daemon.sock",
+        ] {
+            assert_eq!(
+                pipe_name_for_path(Path::new(spelling)),
+                expected,
+                "{spelling} names the same file"
+            );
+        }
+        let unc = pipe_name_for_path(Path::new(r"\\server\share\thegn\daemon.sock"));
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\server\\share\.\thegn\daemon.sock")),
+            unc
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\.\UNC\server\share\thegn\daemon.sock")),
+            unc
+        );
+        // Roots and relative spellings stay distinct.
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"\thegn\daemon.sock")),
+            pipe_name_for_path(Path::new(r"thegn\daemon.sock"))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"C:\")),
+            pipe_name_for_path(Path::new("C:"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"C:\.")),
+            pipe_name_for_path(Path::new(r"C:\"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"C:\thegn\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"C:\thegn\daemon.sock"))
+        );
+        assert_eq!(
+            pipe_name_for_path(Path::new(r"\\server\share\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"\\server\share\daemon.sock"))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(
+                r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock"
+            )),
+            pipe_name_for_path(Path::new(
+                r"Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock"
+            ))
+        );
+        assert_ne!(
+            pipe_name_for_path(Path::new(r"\\?\C:\thegn\run\..\daemon.sock")),
+            pipe_name_for_path(Path::new(r"C:\thegn\daemon.sock"))
+        );
+        assert_ne!(
+            unc,
+            pipe_name_for_path(Path::new(r"\server\share\thegn\daemon.sock"))
+        );
+    }
+
     #[test]
     fn pipe_name_unc_verbatim_prefix_matches_plain_unc() {
         let verbatim = pipe_name_for_path(Path::new(r"\\?\UNC\server\share\thegn\daemon.sock"));
@@ -2524,7 +2741,10 @@ mod tests {
         );
         assert_eq!(
             IpcEndpoint::classify(sock, true),
-            IpcEndpoint::Pipe(pipe_name_for_path(sock))
+            IpcEndpoint::WindowsPath {
+                name: pipe_name_for_path(sock),
+                legacy_name: legacy_pipe_name_for_path(sock),
+            }
         );
         // A stored pipe name (DaemonRow.endpoint from a Windows daemon) is
         // recognized as-is on either platform — discovery round-trips.
@@ -2535,6 +2755,22 @@ mod tests {
                 IpcEndpoint::Pipe(pipe.to_string_lossy().into_owned())
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn normalized_pipe_startup_preserves_the_pre_normalization_lock() {
+        let socket = PathBuf::from(format!(r"C:\thegn\.\daemon-{}.sock", std::process::id()));
+        let old_name = legacy_pipe_name_for_path(&socket);
+        let _pre_change_endpoint =
+            create_owner_pipe(&old_name, true).expect("pre-change daemon pipe name should bind");
+
+        assert!(matches!(
+            IpcListener::bind_exclusive(&IpcEndpoint::classify(&socket, true))
+                .await
+                .unwrap(),
+            BindOutcome::AlreadyRunning
+        ));
     }
 
     #[cfg(unix)]
