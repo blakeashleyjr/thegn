@@ -632,8 +632,10 @@ pub struct TestsLite {
     pub failed: usize,
     pub skipped: usize,
     pub error: Option<String>,
-    /// `(name, location)` of failing tests, capped.
-    pub failures: Vec<(String, String)>,
+    /// `(name, location, display)` of failing tests, capped. Keep the optional
+    /// typed location separate from message text so Enter never guesses a path
+    /// from a failure message.
+    pub failures: Vec<(String, Option<TestLocation>, String)>,
     /// Recent runs, newest first.
     pub history: Vec<crate::testkit::model::TestRunRec>,
 }
@@ -1895,7 +1897,7 @@ fn diff_from_state(
 pub fn tests_lite(cache: &crate::testkit::model::TestCache) -> TestsLite {
     let failures = crate::testkit::model::failing_tests(cache.nodes.iter())
         .map(|n| {
-            let at = n
+            let display = n
                 .location
                 .as_ref()
                 .map(|l| format!("{}:{}", l.path, l.line))
@@ -1905,7 +1907,7 @@ pub fn tests_lite(cache: &crate::testkit::model::TestCache) -> TestsLite {
                         .map(|m| m.lines().next().unwrap_or("").to_string())
                 })
                 .unwrap_or_default();
-            (n.label.clone(), at)
+            (n.label.clone(), n.location.clone(), display)
         })
         .collect();
     TestsLite {
@@ -2498,10 +2500,60 @@ mod tests {
         let lite = tests_lite(&cache);
         assert_eq!((lite.passed, lite.failed, lite.skipped), (124, 2, 4));
         assert_eq!(lite.failures.len(), 2);
-        assert_eq!(lite.failures[0], ("b::fails".into(), "tabs.rs:412".into()));
+        assert_eq!(
+            lite.failures[0],
+            (
+                "b::fails".into(),
+                Some(TestLocation {
+                    path: "tabs.rs".into(),
+                    line: 412,
+                    column: None,
+                }),
+                "tabs.rs:412".into(),
+            )
+        );
         // No location falls back to the first message line.
-        assert_eq!(lite.failures[1].1, "expected EPERM, got Ok(())");
+        assert_eq!(lite.failures[1].1, None);
+        assert_eq!(lite.failures[1].2, "expected EPERM, got Ok(())");
         assert_eq!(lite.history.len(), 1);
+    }
+
+    #[test]
+    fn compact_test_editor_target_uses_only_typed_locations() {
+        use crate::testkit::model::{TestCache, TestLocation, TestNode, TestNodeKind, TestState};
+
+        let node = |id: &str, location, message: &str| TestNode {
+            id: id.into(),
+            label: id.into(),
+            depth: 0,
+            kind: TestNodeKind::Test,
+            state: TestState::Fail,
+            location,
+            message: Some(message.into()),
+            placeholder: false,
+        };
+        let cache = TestCache {
+            nodes: vec![
+                node("without-location", None, "expected:3"),
+                node(
+                    "trailing-space-path",
+                    Some(TestLocation {
+                        path: "path with trailing space ".into(),
+                        line: 9,
+                        column: None,
+                    }),
+                    "failure",
+                ),
+            ],
+            ..Default::default()
+        };
+        let tests = tests_lite(&cache);
+
+        assert_eq!(crate::panel_util::compact_test_target(&tests, 0), None);
+        assert_eq!(
+            crate::panel_util::compact_test_target(&tests, 1),
+            Some(("path with trailing space ".to_string(), 9))
+        );
     }
 
     #[test]

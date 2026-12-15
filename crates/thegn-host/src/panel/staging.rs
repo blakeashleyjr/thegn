@@ -291,12 +291,31 @@ fn num(n: Option<u32>) -> String {
     }
 }
 
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max).collect()
+/// Display form of one diff body line, clipped to `max` chars. Tabs and a
+/// literal carriage return on a no-newline row get visible markers; ordinary
+/// CRLF carriage returns are hidden while remaining intact in the patch model.
+fn clip(s: &str, max: usize, show_cr: bool) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let has_cr = s.ends_with('\r');
+    let body = if has_cr { s.strip_suffix('\r').unwrap_or(s) } else { s };
+    let content_max = max.saturating_sub(if show_cr && has_cr { 1 } else { 0 });
+    for ch in body.chars() {
+        let (piece, w) = if ch == '\t' { ("⇥", 1) } else { ("", 1) };
+        if used + w > content_max {
+            break;
+        }
+        if piece.is_empty() {
+            out.push(ch);
+        } else {
+            out.push_str(piece);
+        }
+        used += w;
     }
+    if show_cr && has_cr && max > 0 {
+        out.push('␍');
+    }
+    out
 }
 
 /// Render the doc as panel rows: `±` gutter (green/red), dim old/new line
@@ -348,7 +367,10 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
                 LineKind::NoNewlineOld | LineKind::NoNewlineNew => ("\\", g2()),
             };
             segs.push(seg(tok, format!("{glyph} ")));
-            segs.push(seg(tok, clip(&l.text, text_w)));
+            let followed_by_no_newline = doc.lines.get(i + 1).is_some_and(|next| {
+                matches!(next.kind, LineKind::NoNewlineOld | LineKind::NoNewlineNew)
+            });
+            segs.push(seg(tok, clip(&l.text, text_w, followed_by_no_newline)));
         }
         let mut row = PanelRow::plain(Line::segs(segs));
         let in_sel = opts.sel.as_ref().is_some_and(|r| r.contains(&i));
@@ -745,6 +767,63 @@ mod tests {
         );
         assert_eq!(rows[2].bg, Some(Tok::Sel(Hue::Blue, 10)));
         assert_eq!(rows[3].bg, None);
+    }
+
+    /// Tabs and literal CR bytes must be visible, while ordinary CRLF endings
+    /// stay clean in the staging rows.
+    #[test]
+    fn rows_mark_tabs_and_literal_cr_but_hide_crlf_endings() {
+        let doc = build(
+            "Makefile",
+            &diff(&[
+                "diff --git a/Makefile b/Makefile",
+                "--- a/Makefile",
+                "+++ b/Makefile",
+                "@@ -1,3 +1,3 @@",
+                " all:\r",
+                "-\tcc -o a a.c\r",
+                "+    cc -o a a.c\r",
+                "-literal-cr\r",
+                "\\ No newline at end of file",
+                "+literal-cr",
+                "\\ No newline at end of file",
+            ]),
+        );
+        let (rows, _) = rows(
+            &doc,
+            &RenderOpts {
+                cursor: 1,
+                sel: None,
+                marks: None,
+                focused: true,
+                cols: 80,
+            },
+        );
+        for row in &rows[1..] {
+            let t = text(row);
+            assert!(!t.contains('\u{FFFD}'), "replacement glyph in {t:?}");
+        }
+        assert!(
+            text(&rows[2]).ends_with("− ⇥cc -o a a.c"),
+            "{:?}",
+            text(&rows[2])
+        );
+        assert!(
+            text(&rows[3]).ends_with("+    cc -o a a.c"),
+            "{:?}",
+            text(&rows[3])
+        );
+        assert!(
+            text(&rows[4]).ends_with("− literal-cr␍"),
+            "{:?}",
+            text(&rows[4])
+        );
+        assert!(text(&rows[1]).ends_with("all:"), "{:?}", text(&rows[1]));
+        assert!(!text(&rows[1]).contains('␍'));
+        // The parse itself keeps the raw bytes for the apply path.
+        assert_eq!(doc.lines[2].text, "\tcc -o a a.c\r");
+        assert_eq!(doc.lines[4].text, "literal-cr\r");
+        assert_eq!(doc.lines[6].text, "literal-cr");
     }
 
     #[test]
