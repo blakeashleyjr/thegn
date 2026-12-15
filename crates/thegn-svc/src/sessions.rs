@@ -127,7 +127,17 @@ fn discover_bounded(
         // A summary parse is best-effort — a session with an unreadable or
         // still-being-written head is listed with an empty summary, not dropped.
         let summary = read_transcript_head(&path)
-            .and_then(|bytes| h.parse_session_summary(&bytes))
+            .and_then(|bytes| {
+                let parsed = h.parse_session_summary(&bytes).unwrap_or_default();
+                if parsed.cwd.is_none() && h.id() == "claude" {
+                    let cwd = claude_cwd_from_cut_record(&bytes);
+                    return Some(thegn_core::harness::SessionSummary {
+                        cwd,
+                        ..parsed
+                    });
+                }
+                Some(parsed)
+            })
             .unwrap_or_default();
         let worktree = summary.cwd.filter(|c| !c.is_empty());
         if let Some(want) = filter.worktree
@@ -163,7 +173,28 @@ fn read_transcript_head(path: &Path) -> Option<Vec<u8>> {
     file.take(MAX_TRANSCRIPT_HEAD_BYTES as u64)
         .read_to_end(&mut bytes)
         .ok()?;
+    // A cut that splits a UTF-8 sequence is trimmed back to the last whole
+    // character so parsers still see complete records from the head.
+    if let Err(error) = std::str::from_utf8(&bytes)
+        && error.error_len().is_none()
+    {
+        bytes.truncate(error.valid_up_to());
+    }
     Some(bytes)
+}
+
+/// Recover attribution when the bounded head cuts through Claude's first
+/// record after its top-level `cwd` but before the oversized `message` closes.
+/// The cwd prefix is itself complete JSON once the message tail is omitted.
+fn claude_cwd_from_cut_record(bytes: &[u8]) -> Option<String> {
+    let first_line = bytes.split(|byte| *byte == b'\n').next()?;
+    let message = b",\"message\":";
+    let message_at = first_line
+        .windows(message.len())
+        .position(|window| window == message)?;
+    let mut prefix = first_line[..message_at].to_vec();
+    prefix.push(b'}');
+    thegn_core::harness::parse_claude_session_summary(&prefix)?.cwd
 }
 
 /// Recursively collect a layout's transcript files (with mtimes) under `store`.
@@ -185,6 +216,8 @@ fn collect_session_files(
                 stack.push(path);
                 continue;
             }
+            // Only regular files are transcripts; a FIFO named `*.jsonl` would
+            // block the read below and a symlink could point anywhere.
             if !ft.is_file() {
                 continue;
             }
@@ -442,6 +475,83 @@ mod tests {
         assert_eq!(recs[0].id, "1199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
         assert_eq!(recs[0].summary, "Revised active turn");
 
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    const CLAUDE_HEAD: &str = concat!(
+        r#"{"type":"user","cwd":"/home/u/code/thegn","message":{"role":"user","content":"Fix the bug"}}"#,
+        "\n",
+    );
+
+    #[test]
+    fn a_non_utf8_byte_past_the_head_keeps_the_summary_and_worktree() {
+        // A long transcript whose body (past the head cap) holds one invalid
+        // UTF-8 byte: reading the whole file made the parser reject it, so the
+        // session lost its summary and cwd and fell out of a worktree filter.
+        let home = tmpdir("claude-tail");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut body = CLAUDE_HEAD.as_bytes().to_vec();
+        body.extend(std::iter::repeat_n(b'x', MAX_TRANSCRIPT_HEAD_BYTES));
+        body.extend_from_slice(b"\n\xff\n");
+        std::fs::write(proj.join("tail-uuid.jsonl"), &body).unwrap();
+
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/home/u/code/thegn"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].summary, "Fix the bug");
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn oversized_first_claude_record_keeps_worktree_attribution() {
+        let home = tmpdir("claude-large-first-record");
+        let proj = home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        let mut record = String::from(
+            r#"{"type":"user","cwd":"/home/u/code/thegn","message":{"role":"user","content":""#,
+        );
+        record.push_str(&"p".repeat(MAX_TRANSCRIPT_HEAD_BYTES));
+        record.push_str(r#""}}"#);
+        std::fs::write(proj.join("large-uuid.jsonl"), record).unwrap();
+
+        let cfg = cfg_for("claude", &home);
+        let recs = discover(
+            &cfg,
+            &SessionFilter {
+                worktree: Some("/home/u/code/thegn"),
+                ..Default::default()
+            },
+            &HashSet::new(),
+        );
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].worktree.as_deref(), Some("/home/u/code/thegn"));
+        std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
+    }
+
+    #[test]
+    fn a_head_cut_inside_a_multibyte_character_stays_parseable() {
+        let home = tmpdir("claude-cut");
+        let path = home.join("cut.jsonl");
+        // Pad so the cap lands on the second byte of a two-byte `é`.
+        let mut body = CLAUDE_HEAD.as_bytes().to_vec();
+        let pad = MAX_TRANSCRIPT_HEAD_BYTES - body.len() - 1;
+        body.extend(std::iter::repeat_n(b'x', pad));
+        body.extend("éé\n".as_bytes());
+        std::fs::write(&path, &body).unwrap();
+
+        let head = read_transcript_head(&path).unwrap();
+        assert_eq!(head.len(), MAX_TRANSCRIPT_HEAD_BYTES - 1);
+        assert!(std::str::from_utf8(&head).is_ok());
+        let summary = thegn_core::harness::parse_claude_session_summary(&head).unwrap();
+        assert_eq!(summary.summary, "Fix the bug");
         std::fs::remove_dir_all(&home).ok(); // best-effort: test tmp cleanup
     }
 

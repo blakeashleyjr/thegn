@@ -367,18 +367,11 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
             match a.provider {
                 CalendarProviderKind::None => ProbeReport::new("calendar", id, Availability::Ready),
-                CalendarProviderKind::Ics => {
-                    let ok = !a.path.trim().is_empty() && std::path::Path::new(&a.path).exists();
-                    ProbeReport::new(
-                        "calendar",
-                        id,
-                        if ok {
-                            Availability::Ready
-                        } else {
-                            Availability::Unavailable(format!("ics file not found: {}", a.path))
-                        },
-                    )
-                }
+                CalendarProviderKind::Ics => ProbeReport::new(
+                    "calendar",
+                    id,
+                    ics_availability(&a.path, &thegn_core::util::home()),
+                ),
                 CalendarProviderKind::IcsUrl | CalendarProviderKind::CalDav => {
                     ProbeReport::new("calendar", id, Availability::Ready)
                         .note("network provider; not probed offline")
@@ -401,6 +394,22 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
         })
         .collect()
+}
+
+/// An `ics` account's path as the backend reads it: a leading `~` expands
+/// against `home` (the backend's `expand_tilde`), so `path = "~/cal.ics"` is
+/// not reported missing while the calendar itself loads fine.
+fn ics_availability(path: &str, home: &std::path::Path) -> Availability {
+    let expanded = thegn_core::util::expand_tilde_in(path, home);
+    let is_file_or_dir = std::fs::symlink_metadata(&expanded).is_ok_and(|metadata| {
+        let kind = metadata.file_type();
+        kind.is_file() || kind.is_dir()
+    });
+    if !path.trim().is_empty() && is_file_or_dir {
+        Availability::Ready
+    } else {
+        Availability::Unavailable(format!("ics file not found: {path}"))
+    }
 }
 
 /// The weather seam. Nothing is reported while `[weather] enabled = false` —
@@ -990,6 +999,55 @@ mod tests {
         let r = reports.iter().find(|r| r.seam == "weather").unwrap();
         assert_eq!(r.id, "open_meteo");
         assert!(matches!(&r.availability, Availability::Unavailable(w) if w.contains("reserved")));
+    }
+
+    #[test]
+    fn configured_ics_probe_expands_home_and_rejects_symlink_sources() {
+        use thegn_core::config_calendar::{CalendarAccount, CalendarProviderKind};
+
+        let home = thegn_core::util::home();
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-ics-probe-")
+            .tempdir_in(&home)
+            .expect("temporary directory inside the configured home");
+        std::fs::write(temp.path().join("cal.ics"), "BEGIN:VCALENDAR\n")
+            .expect("calendar fixture");
+        let target = temp.path().join("target.ics");
+        std::fs::write(&target, "BEGIN:VCALENDAR\n").expect("symlink target fixture");
+        let link = temp.path().join("linked.ics");
+        thegn_core::fsperm::create_symlink(&target, &link, false)
+            .expect("symlink fixture");
+        let relative_home_path = temp
+            .path()
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .join("cal.ics");
+        let symlink_home_path = link
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .to_string_lossy()
+            .into_owned();
+        let mut cfg = hermetic_config();
+        cfg.calendar.accounts = vec![
+            CalendarAccount {
+                name: "valid".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{}", relative_home_path.display()),
+                ..Default::default()
+            },
+            CalendarAccount {
+                name: "linked".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{symlink_home_path}"),
+                ..Default::default()
+            },
+        ];
+
+        let reports = calendar_probes(&cfg);
+        let valid = reports.iter().find(|r| r.id == "ics:valid").unwrap();
+        assert!(valid.availability.is_ready(), "{valid:?}");
+        let linked = reports.iter().find(|r| r.id == "ics:linked").unwrap();
+        assert!(linked.availability.is_unavailable(), "{linked:?}");
     }
 
     #[test]
