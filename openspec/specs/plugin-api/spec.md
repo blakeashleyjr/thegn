@@ -24,6 +24,26 @@ The plugin API contract (`plugin_api`) SHALL carry `API_VERSION`, and a committe
 
 Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message. `Frame::parse_line` MUST reject a response line that carries both or neither of `result` and `error` (a present `"result": null` counts as a result; `"error": null` does not count as an error).
 
+The native SDK's frame writer SHALL emit each validated frame and its newline
+with one `write_all` call and become unusable after any output error. Encoding
+errors caused by invalid JSON data SHALL be distinguishable from its size
+budget. A late response SHALL leave its request pending until `expire` reports
+the request ID. Stopped sessions SHALL receive a distinct denial from a
+different-session denial. The SDK's private-state names SHALL reject its
+filesystem helper's temporary-file prefix and Windows-invalid filename
+characters and device names. Browser opener reaping SHALL log wait failures,
+and failure to start the reaper SHALL be returned without launching an opener.
+
+#### Scenario: A partial frame write cannot corrupt the next frame
+
+- **WHEN** the output stream fails after writing part of a frame
+- **THEN** the SDK reports the write error and refuses later frames on that writer
+
+#### Scenario: An expired response remains observable
+
+- **WHEN** a response arrives at or after its request deadline before `expire`
+- **THEN** completion ignores the response and `expire` later reports the request ID
+
 #### Scenario: Response line decodes
 
 - **WHEN** the line `{"id":7,"result":{"ok":true}}` is decoded as a `Frame`

@@ -39,8 +39,12 @@ impl RequestTracker {
         self.pending.remove(&id).is_some()
     }
     pub fn complete(&mut self, response: RpcResponse, now: Instant) -> Option<RpcResponse> {
-        let deadline = self.pending.remove(&response.id)?;
-        (deadline > now).then_some(response)
+        let deadline = *self.pending.get(&response.id)?;
+        if deadline <= now {
+            return None;
+        }
+        self.pending.remove(&response.id);
+        Some(response)
     }
     pub fn expire(&mut self, now: Instant) -> Vec<u64> {
         let expired = self
@@ -110,13 +114,12 @@ mod tests {
         let last = t.begin(now + Duration::from_secs(2)).unwrap();
         assert_eq!(t.expire(now + Duration::from_secs(1)).len(), 31);
         assert_eq!(t.next_deadline(), Some(now + Duration::from_secs(2)));
-        assert!(
-            t.complete(
-                RpcResponse::ok(last, serde_json::Value::Null),
-                now + Duration::from_secs(2)
-            )
-            .is_none()
-        );
+        let deadline = now + Duration::from_secs(2);
+        assert!(t
+            .complete(RpcResponse::ok(last, serde_json::Value::Null), deadline)
+            .is_none());
+        assert_eq!(t.next_deadline(), Some(deadline));
+        assert_eq!(t.expire(deadline), vec![last]);
         assert!(t.next_deadline().is_none());
     }
     #[test]
