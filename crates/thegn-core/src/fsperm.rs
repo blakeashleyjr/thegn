@@ -193,10 +193,12 @@ fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::Fi
             Mode::empty(),
         )
         .map_err(|error| {
-            if error == nix::errno::Errno::ELOOP {
+            // ELOOP is ambiguous for a no-follow open: the leaf may be a
+            // symlink, or an intermediate symlink may form a loop.
+            if nofollow && error == nix::errno::Errno::ELOOP {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("{} is a symlink, not a regular file", path.display()),
+                    format!("could not resolve {} without following symlinks", path.display()),
                 )
             } else {
                 std::io::Error::from_raw_os_error(error as i32)
@@ -868,18 +870,36 @@ pub fn hard_linked_files(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    hard_linked_paths(paths, hard_link_entry_extra)
+}
+
+fn hard_linked_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    mut entry_extra: impl FnMut(&Path) -> std::io::Result<Option<u64>>,
+) -> std::io::Result<Vec<(PathBuf, u64)>> {
     let mut linked = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        let extra = extra_hard_links(&metadata);
-        if extra > 0 {
+    for path in paths {
+        if let Some(extra) = entry_extra(&path)?
+            && extra > 0
+        {
             linked.push((path, extra));
         }
     }
     linked.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(linked)
+}
+
+/// Extra hard links of one scanned directory entry, read without following
+/// symlinks. An entry unlinked between the listing and this read is `None`.
+fn hard_link_entry_extra(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(extra_hard_links(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Carry an existing config's permissions to its replacement while limiting
@@ -1882,9 +1902,12 @@ fn single_component(name: &str) -> std::io::Result<&Path> {
 
 fn single_component_os(name: &std::ffi::OsStr) -> std::io::Result<&Path> {
     let path = Path::new(name);
+    // `components()` silently drops a trailing separator or `/.`, but the
+    // kernel resolves `link/` and `link/.` through a leaf symlink even with
+    // O_NOFOLLOW / AT_SYMLINK_NOFOLLOW, so the component must be the whole name.
     if matches!(
         path.components().collect::<Vec<_>>().as_slice(),
-        [Component::Normal(_)]
+        [Component::Normal(component)] if *component == path.as_os_str()
     ) {
         Ok(path)
     } else {
@@ -5282,5 +5305,100 @@ mod tests {
             rooted.open_child_dir("link"),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput
         ));
+    }
+
+    #[test]
+    fn single_component_names_with_a_trailing_separator_or_dot_never_follow_a_leaf_symlink() {
+        // `Path::components` drops a trailing `/` or `/.`, but the kernel
+        // resolves `link/` and `link/.` THROUGH the symlink, defeating
+        // O_NOFOLLOW / AT_SYMLINK_NOFOLLOW.
+        let (root, private, pinned) = pinned_private_fixture();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sentinel = victim.join("sentinel");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        create_symlink(&victim, &private.join("link"), true).unwrap();
+        for name in ["link/", "link/.", "link//", "link/./"] {
+            assert!(single_component(name).is_err(), "{name:?} accepted");
+            assert!(pinned.open_child_nofollow(name).is_err(), "{name:?} opened");
+            assert!(pinned.metadata_nofollow(name).is_err(), "{name:?} stat");
+            assert!(
+                pinned.entry_exists_nofollow(name).is_err(),
+                "{name:?} exists"
+            );
+        }
+        let rooted = open_rooted_dir(&private).unwrap();
+        assert!(rooted.open_child_dir("link/").is_err());
+        assert!(rooted.ensure_child_dir("link/.").is_err());
+        assert!(rooted.remove_child_tree("link/").is_err());
+        assert!(victim.is_dir());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        // Plain single names keep working.
+        assert!(single_component("link").is_ok());
+        assert!(single_component(".hidden").is_ok());
+    }
+
+    #[test]
+    fn following_secret_open_reports_a_symlink_loop_not_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        create_symlink(&b, &a, false).unwrap();
+        create_symlink(&a, &b, false).unwrap();
+        let error = open_regular_file_following(&a).unwrap_err();
+        assert!(
+            !error
+                .to_string()
+                .contains("is a symlink, not a regular file"),
+            "{error}"
+        );
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ELOOP));
+        let SecretFileError::Refused(reason) = read_owner_only_secret_file(&a, 64).unwrap_err()
+        else {
+            panic!("a symlink loop is not a missing file");
+        };
+        assert!(
+            !reason.contains("is a symlink, not a regular file"),
+            "{reason}"
+        );
+        // The no-follow open still names the leaf symlink.
+        let error = open_regular_file_nofollow(&a).unwrap_err();
+        assert!(
+            error.to_string().contains("could not resolve")
+        );
+    }
+
+    #[test]
+    fn nofollow_open_reports_intermediate_symlink_loop_as_path_resolution_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let loop_dir = root.path().join("loop");
+        create_symlink(&loop_dir, &loop_dir, false).unwrap();
+
+        let path = loop_dir.join("config");
+        let error = open_regular_file_nofollow(&path).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("could not resolve"), "{error}");
+        assert!(!error.to_string().contains("is a symlink, not a regular file"));
+    }
+
+    #[test]
+    fn hard_link_scan_skips_an_entry_removed_mid_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        let linked = root.path().join("linked");
+        let outside = root.path().join("outside");
+        std::fs::write(&gone, b"vanished").unwrap();
+        std::fs::write(&linked, b"still here").unwrap();
+        std::fs::hard_link(&linked, &outside).unwrap();
+        // The scan has listed both names, then the first disappears before
+        // its metadata lookup. The later hard-linked entry must still report.
+        std::fs::remove_file(&gone).unwrap();
+
+        assert_eq!(
+            hard_linked_paths(vec![gone, linked.clone()], hard_link_entry_extra).unwrap(),
+            vec![(linked, 1)]
+        );
     }
 }

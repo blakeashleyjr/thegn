@@ -85,6 +85,13 @@ operation.
   shown as reserved) and, per configured secret field, its backend and a
   presence-only resolves/missing status — never a value
 
+#### Scenario: Doctor continues scanning hard-linked files after an entry vanishes
+
+- **WHEN** a file disappears after Doctor lists its directory but before its
+  metadata is read, and a later entry remains hard-linked
+- **THEN** the vanished entry is skipped and Doctor still reports the
+  surviving hard-linked file
+
 #### Scenario: Headless host degrades instead of wedging
 
 - **WHEN** a `keyring:` ref is resolved on a host with no usable credential
@@ -92,6 +99,12 @@ operation.
 - **THEN** the broker reports it unavailable within the bounded probe deadline
   and the caller surfaces an actionable error, without hanging or resolving a
   different backend than the configured ref
+
+#### Scenario: A file reference reports a symlink-loop path resolution failure
+
+- **WHEN** a `file:` reference resolves through a symlink loop
+- **THEN** resolution is refused with a path-resolution diagnostic and does
+  not claim that the reference's leaf path itself is a symlink
 
 #### Scenario: A timed-out keyring read remains explicitly uncertain
 
