@@ -26586,9 +26586,15 @@ async fn event_loop<T: Terminal>(
                                                 .map(|g| (g.path.clone(), g.active_tab))
                                                 .collect();
                                             let active_path = active_tab_path(&session);
+                                            let checked_home_repos: Vec<String> = model
+                                                .sidebar_workspaces
+                                                .iter()
+                                                .map(|(_, _, _, root)| root.clone())
+                                                .collect();
                                             let active_repo =
                                                 crate::handlers::take_me_there::active_repo_path(
                                                     &active_path.to_string_lossy(),
+                                                    &checked_home_repos,
                                                     &model.sidebar_db_worktrees,
                                                 );
                                             match crate::handlers::take_me_there::pr_row_at(
@@ -26618,12 +26624,12 @@ async fn event_loop<T: Terminal>(
                                                 ) => {
                                                     let p = p.clone();
                                                     let linked = active_repo
+                                                        .as_deref()
                                                         .and_then(|repo| {
-                                                            model.sidebar_db_worktrees.iter().find(
-                                                                |w| {
-                                                                    w.branch == p.head_ref
-                                                                        && w.repo_path == repo
-                                                                },
+                                                            crate::handlers::take_me_there::linked_worktree_for_branch(
+                                                                &p.head_ref,
+                                                                repo,
+                                                                &model.sidebar_db_worktrees,
                                                             )
                                                         })
                                                         .and_then(|w| {
@@ -26775,9 +26781,15 @@ async fn event_loop<T: Terminal>(
                                                 .collect();
                                             let active_path = active_tab_path(&session);
                                             let active_path_text = active_path.to_string_lossy();
+                                            let checked_home_repos: Vec<String> = model
+                                                .sidebar_workspaces
+                                                .iter()
+                                                .map(|(_, _, _, root)| root.clone())
+                                                .collect();
                                             let active_repo =
                                                 crate::handlers::take_me_there::active_repo_path(
                                                     active_path_text.as_ref(),
+                                                    &checked_home_repos,
                                                     &model.sidebar_db_worktrees,
                                                 );
                                             if let Some(row) = rows.get(panel_ui.cursor) {
@@ -27520,8 +27532,14 @@ async fn event_loop<T: Terminal>(
                                 .map(|g| (g.path.clone(), g.active_tab))
                                 .collect();
                             let active_path = active_tab_path(&session);
+                            let checked_home_repos: Vec<String> = model
+                                .sidebar_workspaces
+                                .iter()
+                                .map(|(_, _, _, root)| root.clone())
+                                .collect();
                             let active_repo = crate::handlers::take_me_there::active_repo_path(
                                 &active_path.to_string_lossy(),
+                                &checked_home_repos,
                                 &model.sidebar_db_worktrees,
                             );
                             match crate::handlers::take_me_there::pr_row_at(
@@ -27532,10 +27550,13 @@ async fn event_loop<T: Terminal>(
                                 Some(crate::handlers::take_me_there::PrRow::OpenPr(p)) => {
                                     let p = p.clone();
                                     let linked = active_repo
+                                        .as_deref()
                                         .and_then(|repo| {
-                                            model.sidebar_db_worktrees.iter().find(|w| {
-                                                w.branch == p.head_ref && w.repo_path == repo
-                                            })
+                                            crate::handlers::take_me_there::linked_worktree_for_branch(
+                                                &p.head_ref,
+                                                repo,
+                                                &model.sidebar_db_worktrees,
+                                            )
                                         })
                                         .and_then(|w| {
                                             crate::nav::worktree_row_target(
