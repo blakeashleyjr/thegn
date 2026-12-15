@@ -256,6 +256,9 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
     let _ = conn.busy_timeout(std::time::Duration::from_millis(250)); // best-effort: restore the busy timeout after the probe; failure doesn't affect the probe
     let old_prefix = format!("{old_root}/");
     let new_prefix = format!("{new_root}/");
+    // SQLite `substr` on TEXT counts characters, not bytes, so a home path with
+    // multi-byte characters needs the character count here.
+    let old_prefix_chars = old_prefix.chars().count() as i64;
     for (table, col) in PATH_COLUMNS {
         let exists: bool = conn
             .query_row(
@@ -274,8 +277,8 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
             &sql,
             rusqlite::params![
                 new_prefix,
-                old_prefix.len() as i64,
-                old_prefix.len() as i64 + 1,
+                old_prefix_chars,
+                old_prefix_chars + 1,
                 old_prefix
             ],
         );
@@ -291,8 +294,10 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
 fn worktree_main_repo(wt: &Path) -> Option<PathBuf> {
     let gitfile = std::fs::read_to_string(wt.join(".git")).ok()?;
     let gitdir = gitfile.strip_prefix("gitdir:")?.trim();
-    // …/<repo>/.git/worktrees/<id> → <repo>
-    let p = Path::new(gitdir);
+    // …/<repo>/.git/worktrees/<id> → <repo>. A relative gitdir
+    // (`worktree.useRelativePaths`) is relative to the worktree, not our cwd;
+    // joining an absolute gitdir leaves it unchanged.
+    let p = wt.join(gitdir);
     let id_dir = p.parent()?; // …/.git/worktrees
     if id_dir.file_name()? != "worktrees" {
         return None;
@@ -740,6 +745,72 @@ mod tests {
         assert!(
             repo.contains("code/repo") && !repo.contains(".thegn"),
             "non-app-home repo path untouched: {repo}"
+        );
+    }
+
+    #[test]
+    fn db_path_prefixes_rewritten_under_non_ascii_home() {
+        // SQLite `substr` counts characters, not bytes: a home path with
+        // multi-byte characters must still match its own prefix.
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("hømé-José");
+        let state = t.path().join("st");
+        let old_db = state.join("superzej/superzej.db");
+        std::fs::create_dir_all(old_db.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&old_db).unwrap();
+            conn.execute_batch("CREATE TABLE worktrees (worktree TEXT PRIMARY KEY);")
+                .unwrap();
+            let wt = home.join(".superzej/worktrees/repo/wt-a");
+            conn.execute(
+                "INSERT INTO worktrees (worktree) VALUES (?1)",
+                [wt.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        touch(&home.join(".superzej/worktrees/repo/wt-a/marker"));
+
+        let report = migrate_at(&state, &t.path().join("cf"), &home, true);
+        assert!(report.migrated_anything(), "{:?}", report.warnings);
+
+        let conn = rusqlite::Connection::open(state.join("thegn/thegn.db")).unwrap();
+        let wt: String = conn
+            .query_row("SELECT worktree FROM worktrees", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            wt,
+            home.join(".thegn/worktrees/repo/wt-a")
+                .to_string_lossy()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn worktree_main_repo_resolves_relative_gitdir() {
+        // `worktree.useRelativePaths` writes a gitdir relative to the worktree;
+        // the main repo must resolve against the worktree, not the process cwd.
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("hm/.thegn/worktrees/repo/wt-a");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            "gitdir: ../../../../code/repo/.git/worktrees/wt-a\n",
+        )
+        .unwrap();
+        let main = worktree_main_repo(&wt).expect("main repo resolves");
+        assert!(main.is_absolute(), "{}", main.display());
+        assert_eq!(main, wt.join("../../../../code/repo"));
+
+        let main_repo = t.path().join("main-repo");
+        let absolute_gitdir = main_repo.join(".git/worktrees/wt-a");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", absolute_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            worktree_main_repo(&wt).as_deref(),
+            Some(main_repo.as_path())
         );
     }
 
