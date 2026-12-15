@@ -1359,8 +1359,13 @@ impl Config {
                 // Worker routing defaults do not start provider work on their own.
                 Feature::CloudWorkers => {
                     let env_count = self.env.len();
-                    self.env
-                        .retain(|_, env| env.placement != crate::config::PlacementMode::AgentOnly);
+                    // A claude-cloud env is agent-only whatever its placement
+                    // says (see `build_env_placement`), so it is clamped too.
+                    self.env.retain(|_, env| {
+                        env.placement != crate::config::PlacementMode::AgentOnly
+                            && crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+                                != crate::config_env_tables::EnvProviderKind::ClaudeCloud
+                    });
                     self.env.len() != env_count
                 }
             };

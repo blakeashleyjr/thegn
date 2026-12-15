@@ -1,6 +1,6 @@
 //! In-process supervisor for automatic port forwards (`[forward]`).
 //!
-//! The *outbound-localhost* sibling of [`crate::share`]. A single background
+//! The *outbound-localhost* sibling of `crate::share`. A single background
 //! detector thread polls the **active** worktree's sandbox for newly-bound
 //! listening ports (via `thegn_svc::forward`) and reports them on a tokio
 //! mpsc channel, pulsing the `TerminalWaker` exactly like the config/LSP/share

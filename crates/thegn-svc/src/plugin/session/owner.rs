@@ -259,6 +259,14 @@ async fn write(
     std::future::pending().await
 }
 
+async fn descendant_refresh_tick(timer: &mut Option<tokio::time::Interval>) {
+    if let Some(timer) = timer {
+        timer.tick().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn running(
     process: &mut Process,
     shared: &Shared,
@@ -274,6 +282,7 @@ async fn running(
     let mut stderr_live = true;
     let mut active: Option<(Vec<u8>, usize, Instant)> = None;
     let mut stdin_closed = false;
+    let mut escapee_refresh = super::super::platform::resident_refresh_timer();
     loop {
         // Register before inspecting the latch/queue to avoid losing a close or
         // first frame between inspecting state and going to sleep.
@@ -317,6 +326,9 @@ async fn running(
             biased;
             _ = &mut wake => {}
             _ = expired => return CloseReason::WriteTimeout,
+            _ = descendant_refresh_tick(&mut escapee_refresh) => {
+                super::super::platform::refresh_descendants(&mut process.leader);
+            }
             ready = process.leader.wait_ready() => {
                 if let Err(error) = ready { process.errors.push(format!("leader observation: {error}")); }
                 return CloseReason::ProcessExit;
@@ -344,7 +356,7 @@ async fn running(
             },
         }
         // Sustained output must not monopolize an executor worker. This is
-        // useful-work yielding; resident idle has no timer.
+        // useful-work yielding; only Linux adds periodic descendant refreshes.
         tokio::task::yield_now().await;
     }
 }
@@ -394,6 +406,11 @@ async fn cleanup(
             }
         }
     };
+    if !super::super::platform::cleanup_descendants(&mut process.leader, deadline).await {
+        process
+            .errors
+            .push("tracked descendant termination deadline elapsed".into());
+    }
     // Drain already written output after leader exit (without losing the final
     // response), but bound inherited-pipe drainage independently of reaping.
     let drain_until = (Instant::now() + Duration::from_millis(100)).min(deadline);

@@ -466,31 +466,31 @@ impl Control for GrpcControl {
             let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
             expiry_check.tick().await;
             if live {
-            loop {
-                tokio::select! {
-                    // The client hung up: notice it now, not on the next
-                    // frame an idle session may never produce.
-                    () = tx.closed() => break,
-                    _ = expiry_check.tick() => {
-                        if !pairing_is_live(store.clone(), &ctx).await {
-                            let _ = tx
-                                .send(Err(Status::permission_denied(
-                                    "pairing revoked or expired",
-                                )))
-                                .await;
-                            break;
-                        }
-                    }
-                    frame = frames.recv() => match frame {
-                        Some(frame) => {
-                            if tx.send(Ok(frame_to_proto(&frame))).await.is_err() {
+                loop {
+                    tokio::select! {
+                        // The client hung up: notice it now, not on the next
+                        // frame an idle session may never produce.
+                        () = tx.closed() => break,
+                        _ = expiry_check.tick() => {
+                            if !pairing_is_live(store.clone(), &ctx).await {
+                                let _ = tx
+                                    .send(Err(Status::permission_denied(
+                                        "pairing revoked or expired",
+                                    )))
+                                    .await;
                                 break;
                             }
                         }
-                        None => break, // session ended / subscriber dropped
+                        frame = frames.recv() => match frame {
+                            Some(frame) => {
+                                if tx.send(Ok(frame_to_proto(&frame))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break, // session ended / subscriber dropped
+                        }
                     }
                 }
-            }
             }
             // As the WebSocket adapter does: unregister the client on the way
             // out, or it keeps counting as attached (holding off the relay
@@ -920,26 +920,6 @@ impl Control for GrpcControl {
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
     }
 
-    async fn calendar_ingest(
-        &self,
-        req: Request<proto::CalendarIngestRequest>,
-    ) -> Result<Response<proto::CalendarIngestReply>, Status> {
-        self.authed(&req, Verb::CalendarIngest)?;
-        let r = req.into_inner();
-        let events: Vec<thegn_core::calendar::CalEvent> = serde_json::from_str(&r.events_json)
-            .map_err(|_| {
-                Status::invalid_argument("events_json is invalid; check the event fields and retry")
-            })?;
-        let stored = self
-            .api
-            .calendar_ingest(&r.account, events)
-            .await
-            .map_err(Status::from)?;
-        Ok(Response::new(proto::CalendarIngestReply {
-            stored: stored as u64,
-        }))
-    }
-
     type EventsStream = EventStream;
 
     async fn events(
@@ -1089,6 +1069,9 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::IssuesListReply>, Status> {
         self.authed(&req, Verb::IssuesList)?;
         let request = req.into_inner();
+        if request.cursor.as_deref() == Some("") {
+            return Err(Status::invalid_argument("cursor must not be empty"));
+        }
         let statuses = request
             .status
             .iter()
@@ -1103,6 +1086,7 @@ impl Control for GrpcControl {
             project_id: (!request.project.is_empty()).then_some(request.project),
             query: (!request.query.is_empty()).then_some(request.query),
             limit: request.limit as usize,
+            cursor: request.cursor,
             ..Default::default()
         };
         let listing = self
@@ -1496,7 +1480,6 @@ pub const GRPC_CAPS: &[&str] = &[
     "merge.clear",
     "calendar.events",
     "calendar.clocks",
-    "calendar.ingest",
     "events.subscribe",
     "leases.list",
     "me",

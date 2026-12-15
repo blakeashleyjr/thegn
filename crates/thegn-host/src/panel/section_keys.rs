@@ -1,7 +1,7 @@
 //! The panel's per-section key tables — one declaration of the action keys
 //! each section handles in row mode, feeding the statusbar hint strip.
 //!
-//! Sibling of [`crate::sidebar_keytable`] and of
+//! Sibling of `crate::sidebar_keytable` and of
 //! [`crate::panel::gitui::context_keys`] (which the git-family sections use,
 //! and which additionally drives their dispatch).
 //!

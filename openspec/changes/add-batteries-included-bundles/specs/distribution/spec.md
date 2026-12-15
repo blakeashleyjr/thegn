@@ -58,6 +58,16 @@ uninstall behavior.
 - **THEN** installation documentation does not advertise it as a supported
   batteries path
 
+#### Scenario: Release batteries inputs are verified before assembly
+
+- **WHEN** the standalone installer or release-only Nix entry consumes a
+  release binary
+- **THEN** it requires metadata emitted after archive attestation verification,
+  binds that metadata to the staged binary digest, and refuses missing or
+  mismatched inputs before replacing installed files or producing an artifact
+- **AND** the ordinary `.#batteries` development flake path continues to use
+  the source-built Thegn package
+
 ### Requirement: Diagnostics cover the complete launch chain
 
 For each supported path, startup and `thegn doctor` SHALL distinguish missing

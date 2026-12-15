@@ -102,6 +102,11 @@ pub(crate) fn retain_valid_env_durations(
     };
     integer!(overlay.pr_ttl_secs, "pr_ttl_secs", MAX_DURATION_SECS);
     integer!(
+        overlay.worktree_auto_suspend_secs,
+        "worktree.auto_suspend_secs",
+        MAX_DURATION_SECS
+    );
+    integer!(
         overlay.watch_pr_interval_secs,
         "watch_pr_interval_secs",
         MAX_CADENCE_SECS
@@ -377,6 +382,7 @@ mod tests {
             let extra = u64::from(invalid);
             let mut overlay = ConfigOverlay {
                 pr_ttl_secs: Some(MAX_DURATION_SECS + extra),
+                worktree_auto_suspend_secs: Some(MAX_DURATION_SECS + extra),
                 watch_pr_interval_secs: Some(MAX_CADENCE_SECS + extra),
                 metrics_interval_secs: Some((MAX_CADENCE_SECS + extra) as f64),
                 metrics_timeout_ms: Some(MAX_DURATION_MILLIS + extra),
@@ -394,7 +400,7 @@ mod tests {
             let mut cfg = Config::default();
             overlay.apply(&mut cfg);
             let full = errors_for_config(&cfg);
-            assert_eq!(direct.len(), if invalid { 12 } else { 0 });
+            assert_eq!(direct.len(), if invalid { 13 } else { 0 });
             assert_eq!(direct.len(), full.len());
         }
         for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0] {

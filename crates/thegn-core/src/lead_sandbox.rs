@@ -52,6 +52,7 @@ pub fn seatbelt_profile(
     aliases: &LeadSeatbeltAliases,
     home: Option<&Path>,
     guarded_roots: &[PathBuf],
+    deny_login_keychain: bool,
 ) -> Result<String, SbplError> {
     if net.control_port == 0 {
         return Err(SbplError::BadLiteral("localhost:0".to_owned()));
@@ -192,9 +193,20 @@ pub fn seatbelt_profile(
     };
     push(Action::Allow, vec![Op::Default], Vec::new());
     push(Action::Deny, vec![Op::FileWriteAll], Vec::new());
+    let is_keychain = |path: &&PathBuf| path.ends_with("Library/Keychains");
+    let keychain_masks = if deny_login_keychain {
+        plan.masked
+            .iter()
+            .filter(is_keychain)
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let masks: Vec<PathBuf> = plan
         .masked
         .iter()
+        .filter(|path| !deny_login_keychain || !path.ends_with("Library/Keychains"))
         .chain(&plan.state_masked)
         .cloned()
         .collect();
@@ -267,11 +279,27 @@ pub fn seatbelt_profile(
             vec![Filter::RemoteIp(IpHost::Localhost(port))],
         );
     }
+    if !keychain_masks.is_empty() {
+        push(
+            Action::Deny,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            subpaths(&keychain_masks)?,
+        );
+    }
     push(
         Action::Deny,
         vec![Op::MachLookup],
         vec![Filter::GlobalName("com.apple.dnssd.service".to_owned())],
     );
+    if deny_login_keychain {
+        for service in ["com.apple.SecurityServer", "com.apple.securityd"] {
+            push(
+                Action::Deny,
+                vec![Op::MachLookup],
+                vec![Filter::GlobalName(service.to_owned())],
+            );
+        }
+    }
     push(
         Action::Deny,
         vec![Op::NetworkOutbound],

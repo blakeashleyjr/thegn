@@ -1232,6 +1232,50 @@ fn load_or_seed_session_registers_bootstrap_workspace() {
 }
 
 #[test]
+fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() {
+    use thegn_core::store::WorkspaceStore;
+
+    let state_home = tempfile::tempdir().unwrap();
+    let source_workspace = tempfile::tempdir().unwrap();
+    let target_workspace = tempfile::tempdir().unwrap();
+    let source_path = source_workspace.path().to_string_lossy().into_owned();
+    let target_path = target_workspace.path().to_string_lossy().into_owned();
+    let target_state = state_home.path().to_str().unwrap();
+
+    // The profile-switch child uses this exact scrubber before it starts. A
+    // source session selector must be treated like the other source-profile
+    // selectors so target startup can consult its own DB pointer.
+    let clear = thegn_core::profile::switch_env_vars_to_clear(
+        ["THEGN_SESSION".to_string()],
+    );
+    assert!(clear.iter().any(|name| name == "THEGN_SESSION"));
+    let mut child = std::process::Command::new("thegn");
+    child.env("THEGN_SESSION", &source_path);
+    for name in clear {
+        child.env_remove(name);
+    }
+    assert!(child.get_envs().any(|(name, value)| {
+        name == std::ffi::OsStr::new("THEGN_SESSION") && value.is_none()
+    }));
+
+    std::fs::create_dir_all(state_home.path().join("thegn")).unwrap();
+    let target_db =
+        thegn_core::db::Db::open_at(&state_home.path().join("thegn/thegn.db")).unwrap();
+    target_db.set_active_workspace(&target_path).unwrap();
+    drop(target_db);
+
+    // Model the child environment after run.rs removes the listed selector.
+    let _env = crate::testenv::EnvVarGuard::set_and_unset(
+        &[("XDG_STATE_HOME", target_state)],
+        &["THEGN_SESSION"],
+    );
+    let (session, _seeded) = load_or_seed_session(source_workspace.path(), &Default::default());
+
+    assert_eq!(session.id, target_path);
+    assert!(crate::db_task::flush(std::time::Duration::from_secs(10)));
+}
+
+#[test]
 fn load_or_seed_session_does_not_block_on_startup_cache_writes() {
     use std::time::{Duration, Instant};
     use thegn_core::store::WorkspaceStore;
@@ -4149,4 +4193,41 @@ fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
         "RELEASE-2026"
     ));
     assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
+}
+#[test]
+fn forget_requires_confirmed_absence_and_accepts_git_listed_remnants() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let remnant = root.path().join("remnant");
+    std::fs::create_dir(&remnant).expect("create remnant");
+    assert!(crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(true),
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        None,
+    ));
+
+    let live = root.path().join("live");
+    std::fs::create_dir(&live).expect("create live checkout");
+    std::fs::write(live.join(".git"), "gitdir: ../.git/worktrees/live").expect("git marker");
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        live.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(false),
+    ));
+
+    let missing = root.path().join("missing");
+    let missing = missing.to_str().expect("utf8 path");
+    let repo = root.path().to_str().expect("utf8 root");
+    assert!(crate::hydrate::confirmed_gone_forget(missing, repo, Some(false)));
+    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, Some(true)));
+    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, None));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        "/bad\0path",
+        repo,
+        Some(false)
+    ));
 }

@@ -249,12 +249,10 @@ fn tidy_report_locked(
     let worktrees = match db {
         Some(db) => match db.orphaned_worktree_rows() {
             Err(error) if error.to_string().contains("no such table: worktrees") => {
-                return Err(crate::public_refusal(
-                    concat!(
-                        "the checkpointed state database has no worktree schema; open thegn once ",
-                        "to recover the database before previewing tidy"
-                    ),
-                ));
+                return Err(crate::public_refusal(concat!(
+                    "the checkpointed state database has no worktree schema; open thegn once ",
+                    "to recover the database before previewing tidy"
+                )));
             }
             result => result?,
         },
@@ -344,7 +342,8 @@ fn remove_backup_candidate(
         return Ok(false);
     }
     after_metadata();
-    let contains_alias = match crate::platform::contains_live_state_alias(&path, &backup.directory) {
+    let contains_alias = match crate::platform::contains_live_state_alias(&path, &backup.directory)
+    {
         Ok(contains_alias) => contains_alias,
         Err(error) if candidate_gone_after_not_found(&path, &error)? => return Ok(false),
         Err(error) => {
@@ -526,7 +525,7 @@ fn db_room(db: &Db) -> HostRoom {
 
 /// Execute or preview the selected maintenance action and return its emitted report.
 /// A real run first takes the shared maintenance lock (waiting at most
-/// [`LOCK_WAIT`]) so it never overlaps a UI's automatic pass.
+/// `LOCK_WAIT`) so it never overlaps a UI's automatic pass.
 pub fn vacuum_report(db: &Db, dry_run: bool) -> Result<VacuumReport> {
     vacuum_report_with(
         db,
@@ -963,11 +962,13 @@ mod tests {
                 .write(true)
                 .open(&path)
                 .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(if name.ends_with("z.bak") {
-                    old_time + StdDuration::from_secs(1)
-                } else {
-                    old_time
-                }))
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(if name.ends_with("z.bak") {
+                        old_time + StdDuration::from_secs(1)
+                    } else {
+                        old_time
+                    }),
+                )
                 .unwrap();
         }
         let candidates = tidy_backup_candidates(&state_dir, 1_800_000_000).unwrap();
@@ -982,7 +983,10 @@ mod tests {
         assert!(failed.is_empty(), "a vanished candidate is skipped");
         assert!(!state_dir.join(names[0]).exists());
         assert!(!state_dir.join(names[1]).exists());
-        assert!(state_dir.join(names[2]).exists(), "newest copy is preserved");
+        assert!(
+            state_dir.join(names[2]).exists(),
+            "newest copy is preserved"
+        );
     }
 
     #[test]

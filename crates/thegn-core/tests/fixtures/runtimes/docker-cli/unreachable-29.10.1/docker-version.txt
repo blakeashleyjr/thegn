@@ -1,0 +1,13 @@
+$ docker --context default version
+WARNING: Error loading config file: open <HOME>/.docker/config.json: permission denied
+Client:
+ Version:           29.10.1
+ API version:       1.57
+ Go version:        go1.27.4
+ Git commit:        v29.10.1
+ Built:             Thu Jan  1 00:00:00 1970
+ OS/Arch:           linux/amd64
+ Context:           default
+failed to connect to the docker API at unix:///run/user/1000/podman/podman.sock; check if the path is correct and if the daemon is running: dial unix /run/user/1000/podman/podman.sock: connect: no such file or directory
+
+[rc=1]

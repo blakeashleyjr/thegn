@@ -178,32 +178,46 @@ pub fn mint(
 /// rejection identically (malformed, unknown id, revoked, expired, wrong kind,
 /// hash mismatch) so callers have one 401 path.
 pub fn verify(store: &dyn ControlStore, token: &str, now_ms: i64) -> Option<AuthCtx> {
-    let (kind, parts) = parse_token(token)?;
+    verify_checked(store, token, now_ms).ok().flatten()
+}
+
+/// Verify a control bearer while preserving storage failures for lifecycle
+/// decisions that must not treat an unavailable database as invalid auth.
+pub fn verify_checked(
+    store: &dyn ControlStore,
+    token: &str,
+    now_ms: i64,
+) -> anyhow::Result<Option<AuthCtx>> {
+    let Some((kind, parts)) = parse_token(token) else {
+        return Ok(None);
+    };
     if kind != TokenKind::Control {
-        return None; // a pairing code is not a bearer credential
+        return Ok(None); // a pairing code is not a bearer credential
     }
-    let row = store.pairing_for_auth(&parts.id, now_ms).ok()??;
+    let Some(row) = store.pairing_for_auth(&parts.id, now_ms)? else {
+        return Ok(None);
+    };
     // Older redeemed rows may predate the redeem-time reserved-label check.
     // Host-minted credentials have no pairing parent, so preserve their
     // reserved labels while refusing labels claimed through pairing codes.
     if row.parent_id.is_some() && is_host_reserved_label(&row.label) {
-        return None;
+        return Ok(None);
     }
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
-        return None;
+        return Ok(None);
     }
     // Reject reserved labels on rows redeemed from a pairing code, including
     // rows minted before redemption began enforcing this rule. Host-minted
     // Lead and route-to-host tokens have no parent and remain valid.
     if row.parent_id.is_some() && is_reserved_label(&row.label) {
-        return None;
+        return Ok(None);
     }
-    Some(AuthCtx {
+    Ok(Some(AuthCtx {
         lead_confined: thegn_core::lead_confine::is_lead_label(&row.label),
         pairing_id: row.pairing_id,
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
-    })
+    }))
 }
 
 pub(super) fn is_host_reserved_label(label: &str) -> bool {
@@ -494,6 +508,20 @@ mod tests {
     struct NoScanStore(Db);
 
     impl ControlStore for NoScanStore {
+        fn put_route_credential_rotation(
+            &self,
+            row: &thegn_core::store::RouteCredentialRotation,
+        ) -> anyhow::Result<()> {
+            self.0.put_route_credential_rotation(row)
+        }
+        fn route_credential_rotations(
+            &self,
+        ) -> anyhow::Result<Vec<thegn_core::store::RouteCredentialRotation>> {
+            self.0.route_credential_rotations()
+        }
+        fn delete_route_credential_rotation(&self, operation_id: &str) -> anyhow::Result<()> {
+            self.0.delete_route_credential_rotation(operation_id)
+        }
         fn put_daemon(&self, row: &thegn_core::store::DaemonRow) -> anyhow::Result<()> {
             self.0.put_daemon(row)
         }

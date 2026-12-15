@@ -25,7 +25,7 @@
 //!
 //! Both PTY owners share this: the compositor's local panes
 //! ([`crate::pane::PtyPane`]) and the pane daemon's session actor
-//! ([`crate::daemon::session`]) — one implementation, one test suite, two
+//! (`crate::daemon::session`) — one implementation, one test suite, two
 //! transports.
 
 use std::io::Write;

@@ -12,12 +12,11 @@
 - **THEN** no further automatic re-queries occur until resumed, and no refresh
   ticker remains active
 
-#### Scenario: Buffered results from an older time range are ignored
+#### Scenario: Zero refresh period uses the safe fallback
 
-- **WHEN** a result for the previous time range is already buffered when the
-  global time range changes
-- **THEN** Observe ignores that result so it cannot replace the last displayed
-  panel state, which may still show the previous window while the new query runs
+- **WHEN** an Observe engine is configured with a zero refresh period
+- **THEN** the initial query runs immediately, and subsequent automatic refreshes
+  use a one-second cadence
 
 ### Requirement: Keyboard time navigation
 

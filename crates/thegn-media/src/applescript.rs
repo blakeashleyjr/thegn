@@ -201,10 +201,10 @@ async fn osascript_with_command(script: &str, mut cmd: Command) -> Result<String
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
-        let fallback = format!("osascript exited with {}", out.status);
-        Err(MediaError::Backend(crate::helper::backend_failure_message(
+        Err(MediaError::Backend(crate::helper::exit_diagnostic(
+            "osascript",
+            out.status.code(),
             &out.stderr,
-            fallback,
         )))
     }
 }
@@ -228,7 +228,7 @@ mod tests {
             osascript_with_command("ignored", Command::new(helper))
                 .await,
             Err(crate::MediaError::Backend(message))
-                if message == "osascript exited with exit status: 7"
+                if message == "osascript exited with status 7"
         ));
     }
 }

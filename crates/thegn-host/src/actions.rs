@@ -2237,15 +2237,21 @@ pub(crate) fn apply_pr_view_delivery(view: Option<&mut PrView>, data: PrViewData
 }
 
 /// Fetch the worktree's branch-point diff (the `thegn diff` range, incl.
-/// uncommitted work) off the loop and deliver it over `tx`. Single-flight via
-/// `generation`; a failed read delivers an unavailable notice rather than
-/// guessing at a diff range.
+/// uncommitted work), or compare it with an explicitly selected branch tip,
+/// off the loop and deliver it over `tx`. Single-flight via `generation`; a
+/// failed read delivers an unavailable notice rather than guessing at a range.
 pub(crate) fn spawn_diff_view_fetch(
     session: Session,
     generation: u64,
     tx: &UnboundedSender<DiffViewData>,
     waker: &TerminalWaker,
     structural: Option<(String, crate::structural_diff::CaptureOpts)>,
+    compare_tip: Option<String>,
+    structural_request: Option<(
+        thegn_core::config::Config,
+        thegn_core::config::StructuralDiff,
+        crate::structural_diff::CaptureOpts,
+    )>,
 ) {
     let tx = tx.clone();
     let waker = waker.clone();
@@ -2264,21 +2270,25 @@ pub(crate) fn spawn_diff_view_fetch(
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         };
-        let base = match crate::cmd::diff::default_branch_checked(&loc) {
-            Ok(base) => base,
+        let target = match compare_tip {
+            Some(tip) => Ok(tip),
+            None => crate::cmd::diff::default_branch_checked(&loc).and_then(|base| {
+                crate::cmd::diff::resolve_target(&loc, &base).map_err(|error| error.to_string())
+            }),
+        };
+        let target = match target {
+            Ok(target) => target,
             Err(error) => {
                 send_unavailable(error);
                 return;
             }
         };
-        let target = match crate::cmd::diff::resolve_target(&loc, &base) {
-            Ok(target) => target,
-            Err(error) => {
-                send_unavailable(error.to_string());
-                return;
-            }
-        };
-        let raw = match loc.git_text(&["diff", "--no-color", &target]) {
+        let structural = structural.or_else(|| {
+            structural_request.and_then(|(cfg, mode, opts)| {
+                crate::structural_diff::choose(&cfg, mode).map(|difft| (difft, opts))
+            })
+        });
+        let raw = match crate::cmd::diff::fetch_worktree_comparison(&loc, &target) {
             Ok(raw) => raw,
             Err(error) => {
                 send_unavailable(format!("git diff failed: {error}"));
@@ -2337,7 +2347,7 @@ pub(crate) fn open_diff_view(
         (difft, opts)
     });
     let want_structural = structural.is_some();
-    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural);
+    spawn_diff_view_fetch(session.clone(), *gen_ctr, tx, waker, structural, None, None);
     let mut view = DiffView::with_structural(title, *gen_ctr, want_structural);
     let review = model
         .panel
@@ -2346,6 +2356,42 @@ pub(crate) fn open_diff_view(
         .filter(|snapshot| review_snapshot_matches_panel(&model.panel, snapshot));
     view.set_review(review, model.panel.review_snapshot_status.clone());
     view
+}
+
+/// Open the read-only diff viewer against an exact ref selected in Branches.
+pub(crate) fn open_diff_view_against_ref(
+    cfg: &thegn_core::config::Config,
+    branch: String,
+    tip: String,
+    session: &Session,
+    gen_ctr: &mut u64,
+    tx: &UnboundedSender<DiffViewData>,
+    waker: &TerminalWaker,
+) -> DiffView {
+    *gen_ctr += 1;
+    let title = format!("working tree · {branch}");
+    let mode = session.repo_root().map_or(cfg.git.structural_diff, |root| {
+        cfg.repo_git(root).structural_diff
+    });
+    let light_bg = thegn_core::theme::relative_luminance(&cfg.palette().bg0) > 0.5;
+    let opts = crate::structural_diff::CaptureOpts {
+        light_bg,
+        ..crate::structural_diff::CaptureOpts::default()
+    };
+    spawn_diff_view_fetch(
+        session.clone(),
+        *gen_ctr,
+        tx,
+        waker,
+        None,
+        Some(tip),
+        Some((cfg.clone(), mode, opts)),
+    );
+    DiffView::with_structural(
+        title,
+        *gen_ctr,
+        mode != thegn_core::config::StructuralDiff::Off,
+    )
 }
 
 /// Check that a cached deep review belongs to the panel's current PR identity.
@@ -2431,6 +2477,20 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
         return true;
     }
     false
+}
+
+/// Pager argv for the raw log. Build structured argv so the path remains one
+/// literal argument regardless of the host shell's quoting rules.
+fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
+    let mut argv: Vec<String> = pager
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("less")
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    argv.push("+G".to_owned());
+    argv.push(path.to_string_lossy().into_owned());
+    argv
 }
 
 /// A transient status line for a CI mutation about to be spawned.
@@ -2771,19 +2831,20 @@ impl CiActionCtx<'_> {
     /// Open the raw thegn.log in a pager pane (`$PAGER`, else `less`), scrolled
     /// to the end — fuller scrollback than the modal's bounded tail.
     fn open_log_pager(&mut self) {
-        let path = thegn_core::util::xdg_state_home().join("thegn/logs/thegn.log");
-        let cmd = format!("${{PAGER:-less}} +G \"{}\"", path.display());
+        let path = thegn_core::log_view::log_file_path(&self.cfg.log);
+        let pager = std::env::var("PAGER").ok();
+        let argv = log_pager_argv(pager.as_deref(), &path);
         let focused = self
             .session
             .active_tab()
             .map(|t| t.focused_pane)
             .unwrap_or(0);
         let cwd = crate::run::active_cwd(self.session);
-        open_command_pane(
+        open_argv_pane(
             self.session,
             self.panes,
             focused,
-            &cmd,
+            &argv,
             cwd.as_deref(),
             self.center,
         );
@@ -2907,6 +2968,51 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_pager_argv_keeps_hostile_path_as_one_literal_argument() {
+        let path = std::path::Path::new("/tmp/log dir;$(touch nope)'s/thegn.log");
+        let argv = log_pager_argv(Some("pager-tool --quiet"), path);
+        assert_eq!(
+            argv.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "pager-tool",
+                "--quiet",
+                "+G",
+                "/tmp/log dir;$(touch nope)'s/thegn.log"
+            ]
+        );
+    }
+
+    #[test]
+    fn log_pager_argv_uses_less_for_unset_or_empty_pager() {
+        let path = std::path::Path::new("/tmp/log dir/thegn.log");
+        for pager in [None, Some(""), Some(" \t ")] {
+            assert_eq!(
+                log_pager_argv(pager, path)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["less", "+G", "/tmp/log dir/thegn.log"]
+            );
+        }
+    }
+
+    #[test]
+    fn log_pager_path_uses_configured_log_directory() {
+        let cfg = thegn_core::config::LogConfig {
+            dir: "/tmp/custom logs".to_owned(),
+            ..Default::default()
+        };
+        let path = thegn_core::log_view::log_file_path(&cfg);
+        assert_eq!(path, std::path::PathBuf::from("/tmp/custom logs/thegn.log"));
+        assert_eq!(
+            log_pager_argv(Some("less"), &path)
+                .last()
+                .map(String::as_str),
+            Some("/tmp/custom logs/thegn.log")
+        );
+    }
 
     #[test]
     fn explicit_argv_split_target_is_preserved_when_another_pane_is_focused() {

@@ -81,9 +81,13 @@ pub struct HostSnapshot {
 pub fn headroom_line(h: &Headroom) -> String {
     const GIB: f64 = (1024 * 1024 * 1024) as f64;
     format!(
-        "{} cpu · load {:.1} · mem {:.1}/{:.1} GiB · disk {:.0} GiB free · {} running",
+        "{} cpu · load {} · mem {:.1}/{:.1} GiB · disk {:.0} GiB free · {} running",
         h.cpus,
-        f64::from(h.load1_milli) / 1000.0,
+        if h.load1_available {
+            format!("{:.1}", f64::from(h.load1_milli) / 1000.0)
+        } else {
+            "unavailable".to_string()
+        },
         h.mem_available_kb as f64 * 1024.0 / GIB,
         h.mem_total_kb as f64 * 1024.0 / GIB,
         h.disk_free_bytes as f64 / GIB,
@@ -841,5 +845,22 @@ mod tests {
             headroom_line(&sample),
             "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running"
         );
+    }
+
+    #[test]
+    fn headroom_line_keeps_missing_load_distinct_from_measured_zero() {
+        let mut sample = Headroom {
+            cpus: 4,
+            mem_total_kb: 8 * 1024 * 1024,
+            mem_available_kb: 4 * 1024 * 1024,
+            load1_milli: 0,
+            load1_available: false,
+            disk_free_bytes: 0,
+            containers_running: 0,
+        };
+        assert!(headroom_line(&sample).contains("load unavailable"));
+
+        sample.load1_available = true;
+        assert!(headroom_line(&sample).contains("load 0.0"));
     }
 }

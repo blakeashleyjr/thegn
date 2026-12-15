@@ -721,7 +721,25 @@ it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
 satisfy the remote control confidentiality policy. A serving-daemon registry
 row is live only when its heartbeat is not in the future and is within the
-heartbeat freshness window.
+heartbeat freshness window. Rotation progress SHALL persist secret-free
+pending, verified, active, and retiring states. On restart, a pending successor
+that is authenticated by remote read-back SHALL resume through the normal
+retirement lifecycle. A remote credential generation SHALL be staged and
+verified before a fenced activation can replace the active generation. The
+predecessor SHALL remain reachable until the successor is verified, and an
+ambiguous activation SHALL retain enough durable state to finish or roll back
+without revoking the only known-good grant. Recovery SHALL bind read-back to
+the expected origin, exact `MergeAdd` scope, owner, worktree, and remote
+generation, and SHALL preserve storage errors as retryable failures rather than
+treating them as invalid credentials.
+
+Cleanup SHALL name the exact remote generation being retired. A stale cleanup
+MUST NOT remove a newer generation, and its ledger record and target identity
+SHALL remain until fenced removal confirms that generation is gone or provider
+teardown confirms the resource is gone. Lifecycle entry points SHALL return
+secret-free, generation-scoped status and typed refresh and cleanup outcomes
+that distinguish reuse, rotation, recovery, deferral, completed cleanup, and
+cleanup requiring retry.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -742,6 +760,27 @@ heartbeat freshness window.
   protocol marker and a valid credential payload after it
 - **THEN** the credential is parsed and reused, while malformed or non-UTF-8
   credential payloads are rejected
+
+#### Scenario: Restart recovers a published successor
+
+- **WHEN** a process restarts after remote publication but before recording the
+  active state
+- **THEN** authenticated read-back promotes that successor and the old grant is
+  retired only after the successor is verified
+
+#### Scenario: Restart discards an unpublished successor
+
+- **WHEN** a process restarts with a pending successor that is absent from the
+  remote credential file
+- **THEN** only the successor grant is revoked and the predecessor remains
+  usable
+
+#### Scenario: Stale cleanup preserves a successor generation
+
+- **WHEN** cleanup for a retiring generation races with activation of a newer
+  generation
+- **THEN** the cleanup removes only the retiring generation and retains the
+  successor credential and its active status
 
 ### Requirement: Host enqueue resolves registered remote metadata
 
@@ -764,6 +803,43 @@ serving host, observe the row only in the host DB, ingest the remote tip during
 drain, and verify final disposition. Documentation SHALL cover configuration,
 serving/TLS prerequisites, token boundary/recovery, explicit failures, and the
 push alternative.
+
+Route credential storage SHALL bind each operation to canonical controller,
+remote target, repository and worktree generations. The host lock root and
+remote credential root SHALL be private, and publication or deletion SHALL be
+conditional on the operation generation. Credential reads and lifecycle locks
+SHALL have explicit resource bounds; interrupted locks SHALL be recoverable.
+
+#### Scenario: Identity replacement retires the old slot
+
+- **WHEN** a controller alias resolves to an already-bound controller and
+  repository, or a target instance or registered worktree is replaced at the
+  same display ID or path
+- **THEN** aliases select the same credential slot and replacement generations
+  select a new slot
+- **AND** the old generation cannot be reused by the replacement
+
+#### Scenario: Stale publication and cleanup are rejected
+
+- **WHEN** a delayed publisher or cleanup reaches the remote root after a
+  successor generation has been published
+- **THEN** the remote root compares and mutates under one serialized operation
+  using the captured generation
+- **AND** the stale operation leaves the successor's credential and lock intact
+
+#### Scenario: Interrupted lifecycle operation recovers
+
+- **WHEN** an operation exits or expires while holding a lifecycle lock
+- **THEN** a later operation can recover within the configured bound
+- **AND** live lock contention remains serialized without deleting or replacing
+  the live owner's lock inode
+
+#### Scenario: Credential reads reject substituted entries and overflow
+
+- **WHEN** a credential directory or leaf is replaced by a symlink, FIFO, or
+  non-owner-only file, or the credential exceeds its byte limit
+- **THEN** both provider and SSH transports reject the entry without following
+  it, blocking on it, or capturing output beyond the configured limit
 
 #### Scenario: Full route-to-host lifecycle
 

@@ -1073,10 +1073,8 @@ pub(crate) struct Panes {
     pub(crate) active_request_id: Option<crate::perf_timing::PaneRequestId>,
     /// Current materialize owner for each group/tab key; stale workers cannot
     /// release a newer retry's in-flight reservation.
-    pub(crate) materialize_owners: std::collections::HashMap<
-        (String, usize),
-        Option<crate::perf_timing::PaneRequestId>,
-    >,
+    pub(crate) materialize_owners:
+        std::collections::HashMap<(String, usize), Option<crate::perf_timing::PaneRequestId>>,
     /// Request IDs allocated when user gestures reserve their pane leaves.
     pub(crate) leaf_request_ids: std::collections::HashMap<u32, crate::perf_timing::PaneRequestId>,
     tx: tokio_mpsc::Sender<PaneEvent>,
@@ -1419,11 +1417,7 @@ impl Panes {
         let (argv, env, _admission) = admit_scrubbed_open(argv, env, root)?;
         if self.daemon_cfg.is_some() {
             if let Some(request_id) = self.active_request_id {
-                crate::perf_timing::pane_request_phase(
-                    request_id,
-                    "pane_spawn_transport",
-                    None,
-                );
+                crate::perf_timing::pane_request_phase(request_id, "pane_spawn_transport", None);
             }
             match self.spawn_daemon_backed(argv, cwd, root, &env, center, None, None) {
                 Ok(id) => return Ok(id),
@@ -1571,7 +1565,9 @@ impl Panes {
             cfg: dcfg,
             control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
-            pane_request_id: self.active_request_id.map(crate::perf_timing::PaneRequestId::value),
+            pane_request_id: self
+                .active_request_id
+                .map(crate::perf_timing::PaneRequestId::value),
             admission_root: admission_root.map(std::path::Path::to_path_buf),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
@@ -1833,7 +1829,7 @@ impl Panes {
     /// this half is openpty+exec only, safe on the loop. `worktree` is the
     /// owning group's dir (tabs spawn their shells there). `remembered_agent`
     /// is that worktree's `worktrees.agent` row, read off-thread with the specs
-    /// ([`crate::handlers::provision::remembered_agent_row`]): a state-DB read,
+    /// (`crate::handlers::provision::remembered_agent_row`): a state-DB read,
     /// so this loop must not make it — it used to open the DB once per leaf.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -1897,24 +1893,18 @@ impl Panes {
         // longer in the tree: spawning for its departed id would orphan the
         // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
-        let spawn_phase = tab_key
-            .and(self.active_request_id)
-            .map_or_else(
-                || crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch"),
-                |request_id| {
-                    crate::perf_timing::LaunchPhase::start_for(
-                        request_id,
-                        "pane.materialize_host_spawn_batch",
-                    )
-                },
-            );
+        let spawn_phase = tab_key.and(self.active_request_id).map_or_else(
+            || crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch"),
+            |request_id| {
+                crate::perf_timing::LaunchPhase::start_for(
+                    request_id,
+                    "pane.materialize_host_spawn_batch",
+                )
+            },
+        );
         let batch_request_id = self.active_request_id;
         for (old, spec) in specs {
-            self.active_request_id = self
-                .leaf_request_ids
-                .get(old)
-                .copied()
-                .or(batch_request_id);
+            self.active_request_id = self.leaf_request_ids.get(old).copied().or(batch_request_id);
             if !leaves.contains(old) {
                 tracing::debug!(
                     target: "thegn::startup",
@@ -3347,7 +3337,11 @@ mod tests {
             refusal_ran.load(std::sync::atomic::Ordering::SeqCst),
             "materialization must reach the second leaf's refusal hook"
         );
-        assert_eq!(err.to_string(), "spawn child", "the forced shell exec failed");
+        assert_eq!(
+            err.to_string(),
+            "spawn child",
+            "the forced shell exec failed"
+        );
 
         assert_eq!(tab.center.pane_ids(), vec![first, second]);
         assert_eq!(tab.focused_pane, first, "focus is not remapped");

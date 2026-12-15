@@ -64,7 +64,7 @@ pub struct WireRenderer {
     /// Force the next attribute emission (start of stream / after reset).
     dirty: bool,
     /// The outer terminal's color depth, refreshed once per frame from the
-    /// installed [`crate::caps`]. Colors are quantized to it in [`color_spec`].
+    /// installed `crate::caps`. Colors are quantized to it in [`color_spec`].
     depth: ColorDepth,
 }
 
@@ -122,7 +122,7 @@ impl WireRenderer {
         self.dirty = true;
     }
 
-    /// Set the outer terminal's color depth (from [`crate::caps`]); if it
+    /// Set the outer terminal's color depth (from `crate::caps`); if it
     /// changed (config reload / async probe upgrade) force a re-emit so
     /// on-screen colors are re-quantized to the new depth.
     pub fn set_depth(&mut self, depth: ColorDepth) {

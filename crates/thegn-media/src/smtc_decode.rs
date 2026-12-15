@@ -1,5 +1,5 @@
 //! Pure decoders for Windows SMTC values — no `windows` dependency, so they
-//! compile and unit-test on a Linux CI box. [`smtc`](crate::smtc) (Windows only)
+//! compile and unit-test on a Linux CI box. The Windows-only `smtc` backend
 //! passes the raw WinRT enum discriminants + `TimeSpan` tick counts in here.
 
 use std::time::Duration;
@@ -30,7 +30,9 @@ pub(crate) fn decode_metadata(
 ) -> MediaState {
     let player = crate::helper::clip_field(player);
     let kind = match playback_type {
-        Some(3) => MediaKind::Video,
+        // MediaPlaybackType: Unknown=0, Music=1, Video=2, Image=3.
+        Some(0 | 3) => MediaKind::Unknown,
+        Some(2) => MediaKind::Video,
         Some(1) => MediaKind::Audio,
         _ => MediaKind::from_hints(&player, None, None),
     };
@@ -168,14 +170,17 @@ pub(crate) fn base_caps() -> MediaCaps {
     }
 }
 
-/// Decode timeline ticks, dropping a corrupt position beyond a known end.
+/// Decode timeline ticks, preserving zero position and dropping a corrupt
+/// position beyond a known end.
 pub(crate) fn timeline(
     position_ticks: Option<i64>,
     end_ticks: Option<i64>,
 ) -> (Option<Duration>, Option<Duration>) {
     let length = end_ticks.and_then(duration_from_ticks);
+    // Position zero is the valid start of a track, unlike a zero length.
     let position = position_ticks
-        .and_then(duration_from_ticks)
+        .filter(|ticks| *ticks >= 0)
+        .map(|ticks| duration_from_valid_ticks(ticks as u64))
         .filter(|position| length.is_none_or(|length| *position <= length));
     (position, length)
 }
@@ -244,7 +249,7 @@ pub(crate) fn playback_state_from_status(raw: i32) -> PlaybackState {
     }
 }
 
-/// Map a `MediaPlaybackAutoRepeatMode` discriminant onto [`LoopMode`].
+/// Map a `MediaPlaybackAutoRepeatMode` discriminant onto `LoopMode`.
 /// WinRT values: None=0, Track=1, List=2.
 pub(crate) fn loop_from_repeat(raw: i32) -> LoopMode {
     match raw {
@@ -254,7 +259,7 @@ pub(crate) fn loop_from_repeat(raw: i32) -> LoopMode {
     }
 }
 
-/// The `MediaPlaybackAutoRepeatMode` discriminant for a [`LoopMode`].
+/// The `MediaPlaybackAutoRepeatMode` discriminant for a `LoopMode`.
 pub(crate) fn loop_to_repeat(mode: LoopMode) -> i32 {
     match mode {
         LoopMode::None => 0,
@@ -263,13 +268,47 @@ pub(crate) fn loop_to_repeat(mode: LoopMode) -> i32 {
     }
 }
 
-/// A WinRT `TimeSpan` is a count of 100-nanosecond ticks. `None` for a
-/// non-positive span (no position / unknown length).
+/// Convert a positive WinRT `TimeSpan` length to a duration. A zero length is
+/// treated as unknown; position decoding separately preserves a reported zero.
 pub(crate) fn duration_from_ticks(ticks: i64) -> Option<Duration> {
     if ticks > 0 {
-        Some(Duration::from_nanos((ticks as u64).saturating_mul(100)))
+        Some(duration_from_valid_ticks(ticks as u64))
     } else {
         None
+    }
+}
+
+/// Convert nonnegative 100-nanosecond ticks without overflowing nanoseconds.
+fn duration_from_valid_ticks(ticks: u64) -> Duration {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    Duration::new(
+        ticks / TICKS_PER_SECOND,
+        ((ticks % TICKS_PER_SECOND) * 100) as u32,
+    )
+}
+
+/// Register the manager change handler before reading and binding its current
+/// session, and remove the handler if initial binding fails.
+pub(crate) fn register_before_initialize<T, E: std::fmt::Display>(
+    register: impl FnOnce() -> Result<T, E>,
+    initialize: impl FnOnce() -> Result<(), MediaError>,
+    unregister: impl FnOnce(T) -> Result<(), E>,
+    cleanup: impl FnOnce(),
+) -> Result<T, MediaError> {
+    let token = register().map_err(|error| {
+        MediaError::Backend(format!("smtc manager handler registration failed: {error}"))
+    })?;
+    match initialize() {
+        Ok(()) => Ok(token),
+        Err(error) => {
+            cleanup();
+            match unregister(token) {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(MediaError::Backend(format!(
+                    "{error}; smtc manager handler cleanup failed: {cleanup_error}"
+                ))),
+            }
+        }
     }
 }
 
@@ -279,6 +318,30 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Advance the current-session generation and post one non-blocking wake.
+/// Repeated callbacks may be coalesced because the generation retains the
+/// latest state while the capacity-one channel retains a pending notification.
+pub(crate) fn notify_session_change(
+    generation: &std::sync::atomic::AtomicU64,
+    wake: &tokio::sync::mpsc::Sender<()>,
+) {
+    generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    notify_wake(wake);
+}
+
+/// Post one coalesced wake; a full mailbox already represents pending work.
+pub(crate) fn notify_wake(wake: &tokio::sync::mpsc::Sender<()>) {
+    match wake.try_send(()) {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {}
+    }
+}
+
+/// A generation remains pending until the watcher acknowledges delivery.
+pub(crate) fn pending_generation(latest: u64, acknowledged: u64) -> Option<u64> {
+    (latest != acknowledged).then_some(latest)
 }
 
 /// Generation fence for external bindings. Callers take bindings out under
@@ -301,12 +364,12 @@ impl<B> Default for BindState<B> {
 }
 
 impl<B> BindState<B> {
-    pub(crate) fn begin(&mut self) -> Option<(u64, Option<B>)> {
-        if self.closed {
+    pub(crate) fn begin(&mut self, generation: u64) -> Option<Option<B>> {
+        if self.closed || generation < self.generation {
             return None;
         }
-        self.generation = self.generation.wrapping_add(1);
-        Some((self.generation, self.bound.take()))
+        self.generation = generation;
+        Some(self.bound.take())
     }
 
     pub(crate) fn install(&mut self, generation: u64, bound: B) -> Result<(), B> {
@@ -413,13 +476,29 @@ mod tests {
         assert_eq!(*lock_unpoisoned(&mutex), 7);
     }
 
+    #[tokio::test]
+    async fn session_change_notifications_coalesce_while_preserving_latest_generation() {
+        let generation = std::sync::atomic::AtomicU64::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        notify_session_change(&generation, &tx);
+        notify_session_change(&generation, &tx);
+        notify_session_change(&generation, &tx);
+
+        assert_eq!(generation.load(std::sync::atomic::Ordering::Acquire), 3);
+        assert_eq!(rx.recv().await, Some(()));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn bind_state_begin_hands_back_the_old_binding_and_bumps_generation() {
         let mut state = BindState::default();
-        let (first_generation, old) = state.begin().unwrap();
+        let first_generation = 1;
+        let old = state.begin(first_generation).unwrap();
         assert!(old.is_none());
         state.install(first_generation, "first").unwrap();
-        let (second_generation, old) = state.begin().unwrap();
+        let second_generation = 2;
+        let old = state.begin(second_generation).unwrap();
         assert!(second_generation > first_generation);
         assert_eq!(old, Some("first"));
     }
@@ -427,20 +506,33 @@ mod tests {
     #[test]
     fn bind_state_install_refuses_a_stale_generation() {
         let mut state = BindState::default();
-        let (first, _) = state.begin().unwrap();
-        let (second, _) = state.begin().unwrap();
+        let first = 1;
+        let second = 2;
+        state.begin(first).unwrap();
+        state.begin(second).unwrap();
         assert_eq!(state.install(first, "stale"), Err("stale"));
         assert_eq!(state.install(second, "current"), Ok(()));
-        assert_eq!(state.begin(), Some((second + 1, Some("current"))));
+        assert_eq!(state.begin(second + 1), Some(Some("current")));
+    }
+
+    #[test]
+    fn canceled_refresh_poll_leaves_generation_pending_until_delivery() {
+        let latest = 7;
+        let acknowledged = 6;
+        assert_eq!(pending_generation(latest, acknowledged), Some(7));
+        // Dropping a changed() future does not advance the acknowledged value.
+        assert_eq!(pending_generation(latest, acknowledged), Some(7));
+        assert_eq!(pending_generation(latest, latest), None);
     }
 
     #[test]
     fn bind_state_close_refuses_later_begin_and_install() {
         let mut state = BindState::default();
-        let (generation, _) = state.begin().unwrap();
+        let generation = 1;
+        state.begin(generation).unwrap();
         state.install(generation, "bound").unwrap();
         assert_eq!(state.close(), Some("bound"));
-        assert!(state.begin().is_none());
+        assert!(state.begin(generation + 1).is_none());
         assert_eq!(state.install(generation, "late"), Err("late"));
     }
 
@@ -746,6 +838,54 @@ mod tests {
     }
 
     #[test]
+    fn timeline_keeps_a_zero_position_at_track_start() {
+        assert_eq!(
+            timeline(Some(0), Some(10)),
+            (Some(Duration::ZERO), Some(Duration::from_nanos(1_000)))
+        );
+        assert_eq!(timeline(Some(0), None), (Some(Duration::ZERO), None));
+    }
+
+    #[test]
+    fn timeline_preserves_large_tick_spans_without_nanosecond_saturation() {
+        let end_ticks = 184_467_440_737_095_517;
+        assert_eq!(
+            duration_from_ticks(end_ticks),
+            Some(Duration::new(18_446_744_073, 709_551_700))
+        );
+        assert_eq!(
+            timeline(Some(end_ticks + 1), Some(end_ticks)),
+            (None, Some(Duration::new(18_446_744_073, 709_551_700)))
+        );
+    }
+
+    #[test]
+    fn playback_type_uses_winrt_media_playback_type_values() {
+        let kind = |player, playback_type| {
+            decode_metadata(
+                player,
+                "t",
+                "a",
+                "b",
+                PlaybackState::Playing,
+                None,
+                None,
+                None,
+                None,
+                SessionCaps::default(),
+                playback_type,
+            )
+            .kind
+        };
+        assert_eq!(kind("player", Some(2)), MediaKind::Video);
+        assert_eq!(kind("player", Some(1)), MediaKind::Audio);
+        assert_eq!(kind("vlc.exe", Some(0)), MediaKind::Unknown); // Explicit Unknown.
+        assert_eq!(kind("vlc.exe", Some(3)), MediaKind::Unknown); // Image overrides source hints.
+        assert_eq!(kind("vlc.exe", None), MediaKind::Video); // Missing type keeps the heuristic.
+        assert_eq!(kind("vlc.exe", Some(4)), MediaKind::Video); // Unrecognized type keeps it too.
+    }
+
+    #[test]
     fn manager_failure_is_unavailable_not_no_player() {
         assert!(matches!(
             manager_unavailable("x"),
@@ -784,5 +924,56 @@ mod tests {
         assert!(state.title.contains('\r'));
         assert!(state.title.contains('\n'));
         assert!(state.title.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn watcher_startup_registers_before_binding_and_cleans_up_on_failure() {
+        use std::cell::RefCell;
+
+        let current_session = RefCell::new("A");
+        let events = RefCell::new(Vec::new());
+        let token = register_before_initialize(
+            || {
+                events.borrow_mut().push("registered");
+                // Model a current-session handoff in the old bind-before-watch gap.
+                *current_session.borrow_mut() = "B";
+                Ok::<_, &'static str>(7_i64)
+            },
+            || {
+                assert_eq!(*current_session.borrow(), "B");
+                events.borrow_mut().push("bound B");
+                Ok(())
+            },
+            |_| Ok::<_, &'static str>(()),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(token, 7);
+        assert_eq!(*events.borrow(), ["registered", "bound B"]);
+
+        let events = RefCell::new(Vec::new());
+        let mut binding = BindState::<i32>::default();
+        let generation = 1;
+        binding.begin(generation).unwrap();
+        binding.install(generation, 1).unwrap();
+        let result = register_before_initialize(
+            || Ok::<_, &'static str>(9_i64),
+            || Err(MediaError::Backend("initial bind failed".into())),
+            |token| {
+                assert_eq!(token, 9);
+                events.borrow_mut().push("manager removed");
+                Ok::<_, &'static str>(())
+            },
+            || {
+                assert!(binding.close().is_some());
+                events.borrow_mut().push("session closed");
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(MediaError::Backend(message)) if message == "initial bind failed"
+        ));
+        assert_eq!(*events.borrow(), ["session closed", "manager removed"]);
+        assert!(binding.begin(generation + 1).is_none());
     }
 }

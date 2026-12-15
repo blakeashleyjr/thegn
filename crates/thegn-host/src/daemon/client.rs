@@ -1,5 +1,5 @@
 //! Client side of the pane daemon: discovery / lazy spawn, and the
-//! [`ExecSource`] adapter that lets a compositor pane be daemon-backed through
+//! `ExecSource` adapter that lets a compositor pane be daemon-backed through
 //! the exact machinery provider panes already use (`PaneIo::Stream` +
 //! `relay_exec`'s reconnect ladder).
 
@@ -515,10 +515,7 @@ pub(crate) async fn verify_local_daemon(
 
 /// Verify that an already reached daemon belongs to one of the expected
 /// state scopes. Unknown scope endpoints remain valid for pre-upgrade daemons.
-pub(crate) async fn verify_daemon_scope(
-    client: &ControlClient,
-    scopes: &[String],
-) -> Result<()> {
+pub(crate) async fn verify_daemon_scope(client: &ControlClient, scopes: &[String]) -> Result<()> {
     match check_daemon_scope(client, scopes).await {
         ScopeCheck::Match | ScopeCheck::Unknown => Ok(()),
         ScopeCheck::Mismatch(actual) => {
@@ -824,14 +821,14 @@ fn start_error_state_bridge(client: &ControlClient) {
 }
 
 /// A daemon-backed exec source for one worktree's panes. `sandbox_id` on the
-/// [`ExecSource`] contract maps to the daemon session id; persistence reuses
+/// `ExecSource` contract maps to the daemon session id; persistence reuses
 /// the existing `pane_sessions` capture verbatim with `provider = "daemon"`.
 pub(crate) struct DaemonSource {
     pub client: ControlClient,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
     pub pane_request_id: Option<u64>,
-    /// Shared with the [`LazyDaemonSource`] that built this (see [`HistoryOnce`]).
+    /// Shared with the `LazyDaemonSource` that built this (see `HistoryOnce`).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
     pub gap_tracker: GapTracker,
@@ -867,9 +864,9 @@ pub(crate) fn pane_client_id() -> String {
 /// precisely the one that needs it, being a brand-new `PtyPane` with an empty
 /// emulator (a re-materialize after a workspace eviction, or a terminal restored
 /// from its persisted layout). Its screen came up blank, which reads exactly
-/// like the shell having restarted. One cell per pane: [`LazyDaemonSource`] is
+/// like the shell having restarted. One cell per pane: `LazyDaemonSource` is
 /// built per pane in `Panes::spawn_daemon_backed` and hands a clone to each
-/// short-lived [`DaemonSource`] it makes.
+/// short-lived `DaemonSource` it makes.
 pub(crate) type HistoryOnce = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 const GAP_BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -1286,7 +1283,7 @@ pub(crate) struct LazyDaemonSource {
     /// Owning worktree root used to hold cleanup admission through fresh
     /// session creation, including an attach or reconnect fallback.
     pub admission_root: Option<std::path::PathBuf>,
-    /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
+    /// This pane's history-tail cell — see `HistoryOnce`. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
     /// Per-pane sequence-gap policy, shared with every short-lived source.
@@ -1365,16 +1362,11 @@ impl LazyDaemonSource {
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
-            let _admission = crate::worktree_admission::admit_pane_open(
-                self.admission_root.as_deref(),
-            )
-            .map_err(anyhow::Error::msg)?;
+            let _admission =
+                crate::worktree_admission::admit_pane_open(self.admission_root.as_deref())
+                    .map_err(anyhow::Error::msg)?;
             let phase = self.pane_request_id.map_or_else(
-                || {
-                    crate::perf_timing::LaunchPhase::start(
-                        "pane.daemon_discovery_and_session_open",
-                    )
-                },
+                || crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open"),
                 |value| {
                     crate::perf_timing::LaunchPhase::start_for(
                         crate::perf_timing::PaneRequestId::from_value(value),
@@ -1456,7 +1448,10 @@ mod tests {
             Err(error) => error,
         };
 
-        assert_eq!(error.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert_eq!(
+            error.to_string(),
+            crate::worktree_admission::REMOVING_MESSAGE
+        );
         assert!(
             source.last_client.lock().unwrap().is_none(),
             "admission is checked before daemon discovery or session creation"

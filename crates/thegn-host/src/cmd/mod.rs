@@ -16,6 +16,7 @@ pub mod attach;
 pub mod automations;
 pub mod autopilot;
 pub mod batteries_doctor;
+pub mod builder;
 pub mod bundle;
 pub mod ci;
 pub mod config;
@@ -30,6 +31,7 @@ pub mod dispatch_commit;
 pub mod doctor;
 pub(crate) mod doctor_exposure;
 pub(crate) mod doctor_lead;
+pub(crate) mod doctor_placement;
 pub mod doctor_remote;
 pub(crate) mod doctor_share;
 pub mod env;
@@ -54,6 +56,7 @@ pub(crate) mod integrate_order;
 pub mod issue;
 pub mod issue_tracker;
 pub mod job;
+pub mod job_failures;
 pub mod job_shim;
 pub mod kaneo;
 pub mod keys;
@@ -80,6 +83,7 @@ pub mod repos;
 pub mod sandbox;
 pub mod sandbox_containers;
 pub mod sandbox_profile;
+pub mod scrub;
 pub mod search;
 pub mod secret;
 pub mod session;
@@ -91,6 +95,7 @@ pub mod session_track;
 pub mod share;
 pub mod skills;
 pub mod skills_doctor;
+pub mod stop;
 pub mod supervise;
 pub mod target;
 pub mod theme;
@@ -198,11 +203,7 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
         (Some(top), Some(env)) => {
             let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             let (top_c, env_c) = (canon(&top), canon(&env));
-            if top_c == env_c {
-                env
-            } else {
-                top
-            }
+            if top_c == env_c { env } else { top }
         }
         (Some(top), None) => top,
         (None, Some(env)) => env,

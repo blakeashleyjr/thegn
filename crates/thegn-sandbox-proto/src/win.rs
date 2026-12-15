@@ -41,6 +41,7 @@ pub struct WinSandboxRequest {
     pub cwd: String,
     /// Explicit workload environment; Unicode only.
     pub env: Vec<(String, String)>,
+    #[serde(deserialize_with = "deserialize_request_job_limits")]
     pub job: WinJobLimits,
     /// `Some` iff `mode == WinMode::Mxc`.
     pub mxc: Option<WinMxcPolicy>,
@@ -107,8 +108,54 @@ pub struct WinUiRestrictions {
     pub handles: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestWinJobLimits {
+    cpu_rate: Option<u16>,
+    job_commit_bytes: Option<u64>,
+    active_processes: Option<u32>,
+    ui: RequestWinUiRestrictions,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestWinUiRestrictions {
+    read_clipboard: bool,
+    write_clipboard: bool,
+    desktop: bool,
+    display_settings: bool,
+    exit_windows: bool,
+    global_atoms: bool,
+    system_parameters: bool,
+    handles: bool,
+}
+
+fn deserialize_request_job_limits<'de, D>(deserializer: D) -> Result<WinJobLimits, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limits = RequestWinJobLimits::deserialize(deserializer)?;
+    let ui = limits.ui;
+    Ok(WinJobLimits {
+        cpu_rate: limits.cpu_rate,
+        job_commit_bytes: limits.job_commit_bytes,
+        active_processes: limits.active_processes,
+        ui: WinUiRestrictions {
+            read_clipboard: ui.read_clipboard,
+            write_clipboard: ui.write_clipboard,
+            desktop: ui.desktop,
+            display_settings: ui.display_settings,
+            exit_windows: ui.exit_windows,
+            global_atoms: ui.global_atoms,
+            system_parameters: ui.system_parameters,
+            handles: ui.handles,
+        },
+    })
+}
+
 /// AppContainer/PSEC policy for a `WinMode::Mxc` launch.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinMxcPolicy {
     pub fs: WinFsPolicy,
     pub net: WinNetPolicy,
@@ -118,6 +165,7 @@ pub struct WinMxcPolicy {
 
 /// PSEC filesystem policy. Paths are absolute Windows paths.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WinFsPolicy {
     pub read_write: Vec<String>,
     pub read_only: Vec<String>,
@@ -127,7 +175,8 @@ pub struct WinFsPolicy {
 }
 
 /// PSEC network policy, tagged by `kind` so an unknown policy fails closed.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// Deserialization checks fields per variant, including unit variants.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WinNetPolicy {
     /// Egress deny, ingress deny, host loopback deny.
@@ -146,6 +195,76 @@ pub enum WinNetPolicy {
         proxy_url: String,
         peer: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for WinNetPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut fields = match value {
+            serde_json::Value::Object(fields) => fields,
+            _ => return Err(D::Error::custom("network policy must be an object")),
+        };
+        let kind = fields
+            .remove("kind")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(|| D::Error::custom("network policy kind is missing or invalid"))?;
+
+        let allowed = match kind.as_str() {
+            "none" | "open" => &[][..],
+            "outbound" => &["deny", "host_loopback"][..],
+            "proxy-only" => &["proxy_url", "peer"][..],
+            _ => return Err(D::Error::custom("unknown network policy kind")),
+        };
+        if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err(D::Error::custom("unknown network policy field"));
+        }
+
+        match kind.as_str() {
+            "none" => Ok(Self::None),
+            "open" => Ok(Self::Open),
+            "outbound" => {
+                let deny = serde_json::from_value(take_network_field(&mut fields, "deny")?)
+                    .map_err(D::Error::custom)?;
+                let host_loopback =
+                    serde_json::from_value(take_network_field(&mut fields, "host_loopback")?)
+                        .map_err(D::Error::custom)?;
+                Ok(Self::Outbound {
+                    deny,
+                    host_loopback,
+                })
+            }
+            "proxy-only" => {
+                let proxy_url =
+                    serde_json::from_value(take_network_field(&mut fields, "proxy_url")?)
+                        .map_err(D::Error::custom)?;
+                let peer = fields
+                    .remove("peer")
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(D::Error::custom)?
+                    .unwrap_or(None);
+                Ok(Self::ProxyOnly { proxy_url, peer })
+            }
+            _ => Err(D::Error::custom("unknown network policy kind")),
+        }
+    }
+}
+
+fn take_network_field<E>(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<serde_json::Value, E>
+where
+    E: serde::de::Error,
+{
+    fields
+        .remove(key)
+        .ok_or_else(|| E::custom(format!("network policy field {key} is missing")))
 }
 
 /// What the helper's capability probe found on this machine.
@@ -325,6 +444,10 @@ pub fn decode_request_env(
 
     let mut numbered = Vec::with_capacity(chunks.len());
     for (suffix, value) in chunks {
+        // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProtoError::InvalidChunkKey);
+        }
         let index = suffix
             .parse::<usize>()
             .map_err(|_| ProtoError::InvalidChunkKey)?;
@@ -512,6 +635,44 @@ mod tests {
     }
 
     #[test]
+    fn request_env_rejects_signed_chunk_index() {
+        let mut env = encode_request_env(&fixture()).unwrap();
+        assert_eq!(env.len(), 1);
+        env[0].0 = format!("{REQ_ENV_PREFIX}+0");
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::InvalidChunkKey)
+        );
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn nested_unknown_fields_fail_closed() {
+        for path in [
+            &["job"][..],
+            &["job", "ui"],
+            &["mxc"],
+            &["mxc", "fs"],
+            &["mxc", "net"],
+        ] {
+            let mut value = serde_json::to_value(fixture()).unwrap();
+            let mut node = &mut value;
+            for key in path {
+                node = node.get_mut(*key).unwrap();
+            }
+            node.as_object_mut()
+                .unwrap()
+                .insert("added_later".to_owned(), true.into());
+            let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidJson),
+                "unknown field under {path:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn request_env_rejects_an_oversized_request() {
         let mut request = fixture();
         request.env = vec![("BIG".to_owned(), "x".repeat(REQ_MAX_BYTES))];
@@ -575,7 +736,10 @@ mod tests {
         mxc_without_policy["mxc"] = serde_json::Value::Null;
 
         let mut mxc_with_missing_policy = serde_json::to_value(fixture()).unwrap();
-        mxc_with_missing_policy.as_object_mut().unwrap().remove("mxc");
+        mxc_with_missing_policy
+            .as_object_mut()
+            .unwrap()
+            .remove("mxc");
 
         let mut job_with_policy = serde_json::to_value(fixture()).unwrap();
         job_with_policy["mode"] = serde_json::json!("job");
@@ -583,7 +747,10 @@ mod tests {
         for value in [mxc_without_policy, mxc_with_missing_policy, job_with_policy] {
             let json = serde_json::to_string(&value).unwrap();
             let mut env = chunk_json(&json);
-            assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidRequest));
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
             assert!(env.is_empty());
         }
     }
@@ -595,7 +762,10 @@ mod tests {
             value["job"]["cpu_rate"] = serde_json::json!(cpu_rate);
             let json = serde_json::to_string(&value).unwrap();
             let mut env = chunk_json(&json);
-            assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidRequest));
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
             assert!(env.is_empty());
         }
     }
@@ -608,6 +778,28 @@ mod tests {
             let mut env = encode_request_env(&request).unwrap();
             assert_eq!(decode_request_env(&mut env), Ok(request));
         }
+    }
+
+    #[test]
+    fn request_rejects_unknown_fields_on_none_network_policy() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["mxc"]["net"] = serde_json::json!({
+            "kind": "none",
+            "deny": ["10.0.0.0/8"],
+        });
+        let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+        assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidJson));
+    }
+
+    #[test]
+    fn request_rejects_unknown_fields_on_open_network_policy() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["mxc"]["net"] = serde_json::json!({
+            "kind": "open",
+            "deny": ["10.0.0.0/8"],
+        });
+        let mut env = chunk_json(&serde_json::to_string(&value).unwrap());
+        assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidJson));
     }
 
     #[test]
@@ -684,6 +876,20 @@ mod tests {
         };
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<HelperStatus>(&json).unwrap(), status);
+
+        let mut status_value = serde_json::to_value(&status).unwrap();
+        status_value["applied"]
+            .as_object_mut()
+            .unwrap()
+            .insert("new_limit".to_owned(), true.into());
+        status_value["applied"]["ui"]
+            .as_object_mut()
+            .unwrap()
+            .insert("new_ui_limit".to_owned(), true.into());
+        assert_eq!(
+            serde_json::from_value::<HelperStatus>(status_value).unwrap(),
+            status
+        );
 
         let probe = WinProbeReport {
             version: WIN_PROTO_VERSION,

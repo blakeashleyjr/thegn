@@ -1,0 +1,8 @@
+ls: cannot access '/var/run/docker.sock': No such file or directory
+ls: cannot access '/run/user/1000/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.docker/desktop/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.docker/run/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.colima/default/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.orbstack/run/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.rd/docker.sock': No such file or directory
+ls: cannot access '<HOME>/.lima/docker/sock/docker.sock': No such file or directory

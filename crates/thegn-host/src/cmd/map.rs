@@ -4,7 +4,7 @@
 //! outside the interactive Symbols panel — over the CLI here, and over MCP
 //! (`semantic.map`).
 //!
-//! Reads the worktree entity index (`repo_index`); when it is empty and
+//! Reads the worktree entity index (`crate::repo_index`); when it is empty and
 //! no compositor has crawled the worktree, the verb builds a capped index inline
 //! (its own process's time). Pure rendering lives in
 //! [`thegn_core::repo_map`] — this shell only resolves the worktree, reads the

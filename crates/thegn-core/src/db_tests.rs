@@ -7,6 +7,19 @@ use crate::store::{
 use rusqlite::params;
 
 #[test]
+fn peer_connection_shares_the_in_memory_state_store() {
+    let db = Db::open_memory().unwrap();
+    db.set_ui_state("parity_degraded", "/wt/p", "x").unwrap();
+
+    let peer = db.open_peer().unwrap();
+
+    assert_eq!(
+        peer.get_ui_state("parity_degraded", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");
@@ -1131,8 +1144,9 @@ fn shares_upsert_list_and_delete() {
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 2);
 
-    // Upsert updates state + url in place (no duplicate row).
-    db.upsert_share("/wt/a", 8080, 3, "bore", Some("http://bore.pub:2"), "up")
+    // Upsert updates state + url in place (no duplicate row). THE-341: only
+    // the generation that owns the row may write it.
+    db.upsert_share("/wt/a", 8080, 2, "bore", Some("http://bore.pub:2"), "up")
         .unwrap();
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 2);
@@ -1143,7 +1157,7 @@ fn shares_upsert_list_and_delete() {
     assert_eq!(updated.public_url.as_deref(), Some("http://bore.pub:2"));
     assert_eq!(updated.state, "up");
     assert_eq!(updated.provider, "bore");
-    assert_eq!(updated.generation, 3);
+    assert_eq!(updated.generation, 2);
 
     db.delete_share("/wt/a", 3000).unwrap();
     let rows = db.list_shares().unwrap();
@@ -1163,6 +1177,13 @@ fn share_delete_is_fenced_on_generation() {
 
     db.upsert_share("/wt/a", 3000, 7, "bore", None, "up")
         .unwrap();
+    // THE-341: another generation cannot claim a live key until the owner
+    // generation's row is gone.
+    assert!(
+        db.upsert_share("/wt/a", 3000, 9, "tailscale", None, "up")
+            .is_err()
+    );
+    assert!(db.delete_share_generation("/wt/a", 3000, 7).unwrap());
     db.upsert_share("/wt/a", 3000, 9, "tailscale", None, "up")
         .unwrap();
     let maxish = u64::MAX - 3;
@@ -1194,8 +1215,9 @@ fn share_delete_is_fenced_on_generation() {
             [],
         )
         .unwrap();
-    assert!(db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    // THE-341: a stale generation cannot delete the legacy (generation 0) row.
     assert!(!db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    assert!(db.delete_share_generation("/wt/legacy", 3000, 0).unwrap());
 
     assert!(!db.rebind_share_generation("/wt/a", 3000, 7, 11).unwrap());
     assert_eq!(
@@ -1240,6 +1262,12 @@ fn share_owner_is_fenced_on_generation_and_cleared_on_takeover() {
     );
     assert_eq!(db.list_shares().unwrap()[0].owner, None);
     assert!(db.set_share_owner("/wt/owner", 3000, 11, owner).unwrap());
+    // THE-341: a takeover first retires the owning generation's row.
+    assert!(
+        db.upsert_share("/wt/owner", 3000, 12, "frp", None, "starting")
+            .is_err()
+    );
+    assert!(db.delete_share_generation("/wt/owner", 3000, 11).unwrap());
     db.upsert_share("/wt/owner", 3000, 12, "frp", None, "starting")
         .unwrap();
     assert_eq!(db.list_shares().unwrap()[0].owner, None);
@@ -1796,14 +1824,14 @@ fn accounts_crud_roundtrips() {
 }
 
 #[test]
-fn list_accounts_skips_an_undecodable_row_and_keeps_readable_ones() {
+fn list_accounts_fails_closed_on_an_undecodable_row() {
     let db = db();
     db.put_account("codex", "work", "/creds/work", true, 10)
         .unwrap();
     db.put_account("codex", "bad", "/creds/bad", true, 10)
         .unwrap();
-    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, while the
-    // list logs and skips that row so the readable account stays usable.
+    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, and the
+    // list fails closed (THE-509-S2) rather than hiding an unreadable owner.
     db.conn()
         .execute(
             "UPDATE accounts SET dir=X'FF00' WHERE provider='codex' AND name='bad'",
@@ -1811,13 +1839,7 @@ fn list_accounts_skips_an_undecodable_row_and_keeps_readable_ones() {
         )
         .unwrap();
     assert!(db.account_dir("codex", "bad").is_err());
-    let names: Vec<String> = db
-        .list_accounts("codex")
-        .unwrap()
-        .into_iter()
-        .map(|(name, _, _)| name)
-        .collect();
-    assert_eq!(names, ["work"]);
+    assert!(db.list_accounts("codex").is_err());
 }
 
 #[test]

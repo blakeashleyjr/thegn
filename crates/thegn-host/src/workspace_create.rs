@@ -1977,7 +1977,7 @@ pub(crate) fn apply_clone_event(
     }
 }
 
-/// Map a [`crate::workspace_picker::PickerOutcome`] onto the shared workspace
+/// Map a `crate::workspace_picker::PickerOutcome` onto the shared workspace
 /// flows: cancel, queue a workspace open/create, clone, or offer new-project
 /// creation. Owns the picker's lifecycle through a clone or invalid input.
 #[allow(clippy::too_many_arguments)]

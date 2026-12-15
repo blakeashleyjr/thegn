@@ -628,7 +628,7 @@ mod tests {
         }"#;
         AnthropicUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 request,
                 DispatchDeadlines {
@@ -673,7 +673,7 @@ mod tests {
 
         let result = AnthropicUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 request,
                 DispatchDeadlines {
@@ -802,8 +802,9 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        let client = thegn_svc::reqwest_client();
         let response = AzureOpenAiUpstream
-            .open_stream(&reqwest::Client::new(), &backend, b"{}")
+            .open_stream(&client, &backend, b"{}")
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -813,7 +814,7 @@ mod tests {
         );
         let dispatched = AzureOpenAiUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &client,
                 &backend,
                 b"{}",
                 DispatchDeadlines {
@@ -946,7 +947,7 @@ mod tests {
             let error = upstreams
                 .for_backend(&backend)
                 .dispatch(
-                    &reqwest::Client::new(),
+                    &thegn_svc::reqwest_client(),
                     &backend,
                     br#"{"model":"m","messages":[]}"#,
                     quick_deadlines(),
@@ -972,7 +973,7 @@ mod tests {
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
-            .dispatch(&reqwest::Client::new(), &backend, b"{}", quick_deadlines())
+            .dispatch(&thegn_svc::reqwest_client(), &backend, b"{}", quick_deadlines())
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);
@@ -988,7 +989,7 @@ mod tests {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             OpenAiCompatUpstream.dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &backend,
                 b"{}",
                 quick_deadlines(),
@@ -1011,7 +1012,7 @@ mod tests {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             OpenAiCompatUpstream.dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &backend,
                 b"{}",
                 quick_deadlines(),
@@ -1044,8 +1045,9 @@ mod tests {
             inflight_cap: 0,
             pool: None,
         };
+        let client = thegn_svc::reqwest_client();
         let error = azure_openai_request(
-            &reqwest::Client::new(),
+            &client,
             &backend,
             "https://resource.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-10-21",
             b"{}",

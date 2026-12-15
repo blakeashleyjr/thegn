@@ -204,6 +204,7 @@ impl Collector for NetWifiCollector {
                 // The interface vanished between the interface dump and its
                 // station dump: skip it rather than fail every other row.
                 Err(error) if error.raw_os_error() == Some(libc::ENODEV) => continue,
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => continue,
                 Err(error) => return Err(collect_io_error(error)),
             };
             let Some(station) = station else {

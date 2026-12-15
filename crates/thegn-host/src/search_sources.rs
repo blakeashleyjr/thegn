@@ -150,6 +150,8 @@ pub(crate) fn build_search_sources(
                 }
             }
         }
+        // A closed pane has no live emulator history to snapshot here.
+        SearchScope::Past => {}
     }
     out
 }

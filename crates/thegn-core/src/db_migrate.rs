@@ -42,7 +42,7 @@ impl crate::db::Db {
 /// Classify the on-disk `user_version` against `current` (this build's
 /// [`crate::db::SCHEMA_VERSION`]): `Some(on_disk)` when the DB was written by a
 /// newer-schema build (a different branch sharing the file), else `None`.
-/// Pure classifier — the caller (e.g. [`crate::db::Db::init`]) is responsible
+/// Pure classifier — the caller (e.g. `crate::db::Db::init`) is responsible
 /// for emitting the once-per-process warning.
 pub(crate) fn detect_newer_schema(on_disk: i64, current: i64) -> Option<i64> {
     (on_disk > current).then_some(on_disk)
@@ -228,6 +228,17 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"CREATE INDEX IF NOT EXISTS idx_notifications_kind_issue_id
            ON notifications (kind, issue_id)"#,
+    )?;
+    // v134: local cache of PR file review progress. GitHub remains the shared
+    // authority when available; an empty table preserves the pre-feature view.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_file_views (
+           worktree TEXT NOT NULL,
+           pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+           file_path TEXT NOT NULL,
+           viewed_at INTEGER NOT NULL,
+           PRIMARY KEY (worktree, pr_number, file_path)
+         );",
     )?;
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
@@ -3560,6 +3571,57 @@ pub(crate) fn verify_v130_schema(conn: &Connection) -> Result<()> {
         if present.is_none() {
             bail!("warm-spare migration did not add {trigger}");
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v134_schema(conn: &Connection) -> Result<()> {
+    let columns = {
+        let mut statement = conn.prepare("PRAGMA table_info(pr_file_views)")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let expected = [
+        ("worktree", "TEXT", 1, 1),
+        ("pr_number", "INTEGER", 1, 2),
+        ("file_path", "TEXT", 1, 3),
+        ("viewed_at", "INTEGER", 1, 0),
+    ];
+    if columns.len() != expected.len()
+        || columns.iter().zip(expected).any(|(actual, expected)| {
+            actual.0.as_str() != expected.0
+                || !actual.1.eq_ignore_ascii_case(expected.1)
+                || actual.2 != expected.2
+                || actual.3 != expected.3
+        })
+    {
+        anyhow::bail!("schema v134 pr_file_views table has an incompatible shape or primary key");
+    }
+    Ok(())
+}
+
+/// v132: retain why a warm-pool spare was quarantined so `thegn doctor` can
+/// distinguish a missing provider resource from a provider/API failure.
+pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        conn.execute(
+            "ALTER TABLE pool_spares ADD COLUMN quarantine_reason TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        bail!("pool_spares.quarantine_reason is missing");
     }
     Ok(())
 }
@@ -8691,5 +8753,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(group_a_active, 0, "group a's active tab is its first tab");
+    }
+
+    #[test]
+    fn v132_adds_pool_quarantine_reason_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE pool_spares (sandbox_name TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+
+        assert!(super::verify_v132_schema(&conn).is_err());
+        super::migrate_v132(&conn).unwrap();
+        super::migrate_v132(&conn).unwrap();
+        super::verify_v132_schema(&conn).unwrap();
     }
 }

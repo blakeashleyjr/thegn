@@ -296,7 +296,7 @@ pub(crate) fn queue_host_add_from_input(
 }
 
 /// A System ▸ Hosts section key press. `p`/`r`/`c`/`x` act on the cursor host
-/// (delegated to [`crate::host_ui::panel_key`]); `m` opens the discoverable
+/// (delegated to `crate::host_ui::panel_key`); `m` opens the discoverable
 /// action menu; `n` opens the add-host text input. Returns whether the key was
 /// claimed (so the loop can mark the frame dirty).
 #[allow(clippy::too_many_arguments)]

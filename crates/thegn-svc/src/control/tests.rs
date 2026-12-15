@@ -54,6 +54,7 @@ struct FakeApi {
     calls: Mutex<Vec<String>>,
     active_attachments: Mutex<usize>,
     active_layout_admissions: Mutex<usize>,
+    issue_filters: Mutex<Vec<thegn_core::issue::IssueFilter>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     fail_send_input: std::sync::atomic::AtomicBool,
@@ -97,9 +98,10 @@ impl FakeApi {
 impl ControlApi for FakeApi {
     fn issues_list<'a>(
         &'a self,
-        _filter: &'a thegn_core::issue::IssueFilter,
+        filter: &'a thegn_core::issue::IssueFilter,
         repo: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<super::IssueListing>> {
+        self.issue_filters.lock().unwrap().push(filter.clone());
         self.record(&repo.map_or_else(
             || "issues_list".to_string(),
             |repo| format!("issues_list:repo={repo}"),
@@ -137,6 +139,43 @@ impl ControlApi for FakeApi {
         Box::pin(async {
             Err(super::ControlError::Unimplemented(
                 "recording issue fixture",
+            ))
+        })
+    }
+
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.record(&format!(
+            "issues_create:{}:repo={}:account={}",
+            draft.title,
+            repo.unwrap_or(""),
+            account.unwrap_or("")
+        ));
+        Box::pin(async {
+            Err(super::ControlError::Unimplemented(
+                "recording issue fixture",
+            ))
+        })
+    }
+
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        _repo: Option<&'a str>,
+        _account: Option<&'a str>,
+        caller: super::LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.record(&format!(
+            "issues_create_confined:{}:{}",
+            draft.title, caller.label
+        ));
+        Box::pin(async {
+            Err(super::ControlError::Unimplemented(
+                "recording confined issue fixture",
             ))
         })
     }
@@ -901,6 +940,48 @@ impl ControlApi for FakeApi {
     }
 }
 
+#[tokio::test]
+async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/issues?status=todo&limit=2&project=project-1&query=needle&cursor=page-2")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let filters = r.api.issue_filters.lock().unwrap();
+    assert_eq!(filters.len(), 1);
+    assert_eq!(filters[0].statuses, [thegn_core::issue::IssueStatus::Todo]);
+    assert_eq!(filters[0].limit, 2);
+    assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
+    assert_eq!(filters[0].query.as_deref(), Some("needle"));
+    assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
+}
+
+#[tokio::test]
+async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    for query in ["unknown=value", "limit=abc", "cursor="] {
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/issues?{query}"))
+            .header("authorization", format!("Bearer {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router(r.state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "bad_request", "{query}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
 struct Rig {
     api: Arc<FakeApi>,
     state: ControlState,
@@ -1588,6 +1669,25 @@ async fn control_unknown_route_404() {
 }
 
 #[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn retired_calendar_ingest_route_returns_control_not_found() {
+    let r = rig(false);
+    let admin = token(&r, "read,write,git,admin");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/calendar/sources/fixture/events")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"events":[]}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+
+    assert_eq!(
+        error_code(response).await,
+        (StatusCode::NOT_FOUND, super::ControlErrorCode::NotFound)
+    );
+}
+
 #[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);
@@ -2384,6 +2484,7 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
         project: "project-1".into(),
         query: "needle".into(),
         repo: "/tmp/repo".into(),
+        cursor: Some("page-2".into()),
     });
     list_request
         .metadata_mut()
@@ -2412,6 +2513,12 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
             "issues_get:linear:ABC-1:repo=/tmp/repo:account=work"
         ]
     );
+    let filters = r.api.issue_filters.lock().unwrap();
+    assert_eq!(filters[0].statuses, [thegn_core::issue::IssueStatus::Todo]);
+    assert_eq!(filters[0].limit, 3);
+    assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
+    assert_eq!(filters[0].query.as_deref(), Some("needle"));
+    assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
 }
 
 #[cfg(feature = "control-grpc")]
@@ -4734,6 +4841,7 @@ fn ci_logs_reply_carries_redaction_changed_and_older_replies_decode() {
 fn issue_listing_serializes_issues_complete_and_incomplete() {
     let encoded = serde_json::to_value(super::IssueListing {
         issues: vec![],
+        cursor: Some("page-2".into()),
         complete: false,
         incomplete: vec![super::IssueListGap {
             account: "work".into(),
@@ -4754,6 +4862,13 @@ fn issue_listing_serializes_issues_complete_and_incomplete() {
         Some(&serde_json::Value::Bool(false))
     );
     assert_eq!(encoded["incomplete"][0]["kind"], "partial");
+    assert_eq!(encoded["cursor"], "page-2");
+    let old_reply: super::IssueListing = serde_json::from_value(serde_json::json!({
+        "issues": [], "complete": true, "incomplete": []
+    }))
+    .unwrap();
+    assert_eq!(old_reply.cursor, None);
+    assert!(serde_json::from_value::<super::IssueListing>(serde_json::json!({})).is_err());
 }
 
 #[test]
@@ -5099,6 +5214,58 @@ async fn lead_confined_issue_comment_routes_to_the_confined_method() {
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert!(r.api.issue_patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn issues_create_requires_write_scope_before_the_api_call() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let draft = serde_json::json!({ "title": "Follow-up", "body": "details" });
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues?account=repo-linear&repo=%2Frepo",
+        &read,
+        draft.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        r.api.calls().is_empty(),
+        "read-only refusal must happen before tracker routing"
+    );
+
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues?account=repo-linear&repo=%2Frepo",
+        &write,
+        draft,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_IMPLEMENTED,
+        "the fake API records granted writes"
+    );
+    assert_eq!(
+        r.api.calls(),
+        ["issues_create:Follow-up:repo=/repo:account=repo-linear"]
+    );
+
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let (status, _) = post_json(
+        &r,
+        "/v1/issues",
+        &lead,
+        serde_json::json!({ "title": "Lead follow-up" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let calls = r.api.calls();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some(format!("issues_create_confined:Lead follow-up:{LEAD_LABEL}").as_str())
+    );
 }
 
 /// b155: a Lead-confined `sessions.snapshot` has token shapes redacted; an
@@ -5893,6 +6060,20 @@ async fn the_default_confined_input_fails_closed() {
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
+}
+
+#[tokio::test]
+async fn default_session_facts_fails_closed() {
+    let api = PluginsStatusApi {
+        reply: super::PluginsStatusReply::default(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let err = api.session_facts("s1").await.unwrap_err();
+    assert!(matches!(
+        &err,
+        super::ControlError::FailedPrecondition(message)
+            if message == "session facts unavailable"
+    ));
 }
 
 /// `dispatches.put` from the Lead may record a row but never bind a session.

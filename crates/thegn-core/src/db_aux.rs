@@ -34,6 +34,10 @@ mod merge_status_tests;
 #[path = "db_merge_candidate_tests.rs"]
 mod merge_candidate_tests;
 
+#[cfg(test)]
+#[path = "db_pr_review_viewed_tests.rs"]
+mod pr_review_viewed_tests;
+
 fn ensure_known_merge_status(status: &str) -> Result<()> {
     anyhow::ensure!(
         MqStatus::parse(status).is_some(),
@@ -437,6 +441,79 @@ fn write_merge_status_claimed(
 }
 
 impl Db {
+    /// Mark a PR file as viewed for one worktree, replacing its timestamp.
+    pub fn put_pr_file_viewed(
+        &self,
+        worktree: &str,
+        pr_number: u64,
+        file_path: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        self.conn().execute(
+            "INSERT INTO pr_file_views(worktree, pr_number, file_path, viewed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(worktree, pr_number, file_path)
+             DO UPDATE SET viewed_at=excluded.viewed_at",
+            params![worktree, pr_number as i64, file_path, util::now()],
+        )?;
+        Ok(())
+    }
+
+    /// List viewed file paths for one worktree and PR in stable path order.
+    pub fn get_pr_files_viewed(&self, worktree: &str, pr_number: u64) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        let mut stmt = self.conn().prepare(
+            "SELECT file_path FROM pr_file_views
+             WHERE worktree=?1 AND pr_number=?2 ORDER BY file_path",
+        )?;
+        let rows = stmt.query_map(params![worktree, pr_number as i64], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Clear one file's viewed state, or all viewed files for a PR when
+    /// `file_path` is `None`.
+    pub fn clear_pr_file_viewed(
+        &self,
+        worktree: &str,
+        pr_number: u64,
+        file_path: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        if let Some(file_path) = file_path {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2 AND file_path=?3",
+                params![worktree, pr_number as i64, file_path],
+            )?;
+        } else {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2",
+                params![worktree, pr_number as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read merge queue rows for one exact worktree path.
+    pub fn merge_queue_for_worktree(&self, worktree: &str) -> Result<Vec<MergeQueueRow>> {
+        let mut statement = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated
+               FROM merge_queue WHERE worktree=?1 ORDER BY queued_at"#,
+        )?;
+        let rows = statement.query_map([worktree], merge_queue_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     fn admit_merge_claim_tx(
         &self,
         request: &MergeClaimRequest,
@@ -736,9 +813,9 @@ impl WorktreeAuxStore for Db {
     }
 
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
-    /// Insert or update the share record for `(worktree, local_port)`. Known lifecycle states
-    /// may only follow `ShareState::may_become` within the same generation; restarts and
-    /// unknown legacy/new state text remain unrestricted.
+    /// Atomically insert a share reservation or transition the row owned by the same generation.
+    /// An existing row owned by another generation retains the canonical key; callers must not
+    /// use an upsert to take over a row that another lifecycle may still own.
     fn upsert_share(
         &self,
         worktree: &str,
@@ -761,9 +838,7 @@ impl WorktreeAuxStore for Db {
                     .map(|state| format!("'{}'", state.as_str()))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!(
-                    " WHERE shares.generation != excluded.generation OR shares.state NOT IN ({all}) OR shares.state IN ({allowed})"
-                )
+                format!(" AND (shares.state NOT IN ({all}) OR shares.state IN ({allowed}))")
             }
             None => String::new(),
         };
@@ -776,7 +851,8 @@ impl WorktreeAuxStore for Db {
                state=excluded.state,
                generation=excluded.generation,
                owner_pid=CASE WHEN shares.generation=excluded.generation THEN shares.owner_pid ELSE NULL END,
-               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END{}",
+               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END
+             WHERE shares.generation=excluded.generation{}",
             guard
         );
         let changed = self.conn().execute(
@@ -838,8 +914,12 @@ impl WorktreeAuxStore for Db {
         generation: u64,
     ) -> Result<bool> {
         let changed = self.conn().execute(
-            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND (generation=?3 OR generation=0)",
-            params![worktree, local_port as i64, encode_share_generation(generation)],
+            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![
+                worktree,
+                local_port as i64,
+                encode_share_generation(generation)
+            ],
         )?;
         Ok(changed > 0)
     }

@@ -67,7 +67,7 @@ struct CellStyle {
 /// Catppuccin Mocha outside (`#1e1e2e`) against the prism `bg0` chrome field
 /// (`#0b0e16`), a visibly lighter hole in the middle of the UI.
 ///
-/// thegn already *claims* this pair — [`crate::queries`] answers a pane's
+/// thegn already *claims* this pair — `crate::queries` answers a pane's
 /// OSC 10/11 "what are your colors?" with exactly these tokens, so programs
 /// inside a pane theme themselves against a background thegn was not painting.
 /// Resolving here makes the answer true, and makes a pane look the same in
@@ -87,7 +87,7 @@ fn default_pair() -> (CellColor, CellColor) {
 }
 
 /// The same pair as sRGB triples, for callers outside the compose loop —
-/// notably [`crate::queries`], so OSC 10/11 report what we actually paint.
+/// notably `crate::queries`, so OSC 10/11 report what we actually paint.
 pub fn pane_colors() -> ((u8, u8, u8), (u8, u8, u8)) {
     (
         crate::chrome::col_rgb(crate::chrome::S::Text),

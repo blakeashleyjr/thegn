@@ -2,4 +2,11 @@
 - [x] Add regression coverage for a worker naming a colliding active sibling.
 - [x] Update the agent-orchestration specification and record remaining gaps.
 - [x] Treat the integrated `landed` terminal state as a successful prerequisite.
+- [x] Resolve canonical chunk paths independently and preserve unique basename aliases.
+- [x] Reject self-dependencies through canonical paths or basename aliases.
+- [x] Add a regression for distinct path and extension identities sharing a stem.
+- [ ] Persist immutable chunk/run identity and bind dependencies to a DAG generation.
+- [ ] Bind overlap approvals to exact chunk pairs, scopes, generation, actor, reason, and timestamp.
+- [ ] Apply the same dependency and authority checks to resume/retry and public claim surfaces.
+- [ ] Add transactional claim, migration, restart, race, authorization, and parity regressions.
 - [ ] Run the focused core test and core clippy through the Mac build bridge.

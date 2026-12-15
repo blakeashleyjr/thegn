@@ -6,7 +6,7 @@
 //! `now_ms`. That is the whole point: the rules that can be wrong in ways a
 //! screenshot won't show (column precedence, the columns↔stacked boundary, edge
 //! classification, the stall predicate) live in a function with unit tests, and
-//! [`super::view`] only turns the answer into glyphs.
+//! `super::view` only turns the answer into glyphs.
 //!
 //! # Doctrine
 //!
@@ -172,7 +172,7 @@ pub(crate) fn stalled(row: &PipelineRow, timeout_secs: u64, now_ms: i64) -> bool
 
 /// Lay the folded roster rows out as stage columns.
 ///
-/// `rows` must be [`crate::monitor_pipeline::ordered_rows`]' output (it carries
+/// `rows` must be `crate::monitor_pipeline::ordered_rows`' output (it carries
 /// the fold's grouping and depth); `stages` is `[[pipeline.stages]]` in
 /// declaration order — the column order. `hide_finished` drops terminal rows
 /// AFTER the header counts are taken, so a stage still reports how many rows it

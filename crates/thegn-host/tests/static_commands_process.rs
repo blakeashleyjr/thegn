@@ -231,14 +231,7 @@ fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
     let mut fixture = Fixture::new();
     for args in [
         &["session", "fork", "s1", "--cwd", "src"][..],
-        &[
-            "session",
-            "fork",
-            "s1",
-            "--cwd",
-            "src",
-            "--fork-worktree",
-        ][..],
+        &["session", "fork", "s1", "--cwd", "src", "--fork-worktree"][..],
     ] {
         let output = fixture.run(args, None, false);
         assert!(!output.status.success(), "unexpected success: {args:?}");
@@ -248,8 +241,7 @@ fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
             output.stderr
         );
         assert!(
-            !output.stderr.contains("no daemon")
-                && !output.stderr.contains("could not complete"),
+            !output.stderr.contains("no daemon") && !output.stderr.contains("could not complete"),
             "the CLI reached daemon connection or hid the refusal for {args:?}: {}",
             output.stderr
         );
@@ -352,7 +344,9 @@ fn config_validate_omits_absent_main_layer_and_reports_admission_refusal() {
         "invalid environment value was accepted"
     );
     assert!(
-        output.stderr.contains("startup would refuse this configuration"),
+        output
+            .stderr
+            .contains("startup would refuse this configuration"),
         "missing admission diagnostic: {}",
         output.stderr
     );
@@ -671,6 +665,7 @@ fn doctor_json_schema() {
         [
             "agents",
             "batteries",
+            "builders",
             "calendar_diagnostics",
             "channel",
             "compiler_cache",
@@ -682,6 +677,7 @@ fn doctor_json_schema() {
             "detected",
             "devcontainer",
             "env",
+            "execution_placement",
             "harnesses",
             "headless_agent_handoff",
             "host_execution",
@@ -732,6 +728,7 @@ fn doctor_json_schema() {
             "vercel",
             "voice",
             "warm_pool",
+            "worker_readiness",
             "workers",
             "worktree_identity",
             "worktree_sandbox_pins",
@@ -882,7 +879,14 @@ fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
     let root_arg = root.to_string_lossy().into_owned();
     let output = fixture.run(
         &[
-            "search", "foo", "--replace", "bar", "--apply", "--max", "1", "--path",
+            "search",
+            "foo",
+            "--replace",
+            "bar",
+            "--apply",
+            "--max",
+            "1",
+            "--path",
             &root_arg,
         ],
         Some(&config),

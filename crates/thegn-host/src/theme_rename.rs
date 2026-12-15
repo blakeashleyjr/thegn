@@ -56,7 +56,14 @@ where
         ));
     };
 
-    if active.map(crate::theme_store::identity_slug) == Some(old_slug.clone()) {
+    let active_matches = active.is_some_and(|selection| {
+        if let Some(id) = thegn_core::theme_identity::ThemeId::parse(selection) {
+            found.id() == id
+        } else {
+            crate::theme_store::identity_slug(selection) == old_slug
+        }
+    });
+    if active_matches {
         return Err(format!(
             "theme `{old}` is the active theme; select another with `thegn theme set <name>` first (nothing was written)"
         ));
@@ -68,7 +75,9 @@ where
     }
 
     let mut renamed = found.clone();
+    renamed.meta.id = Some(found.id());
     renamed.meta.name = new.to_owned();
+    renamed.ensure_identity();
     crate::theme_store::write_theme(dir, &renamed).map_err(with_nothing_written_note)?;
 
     let expected = hashes.get(&old_slug).copied();
@@ -158,6 +167,7 @@ mod tests {
         let (themes, _) = crate::theme_store::scan_dir(dir, None);
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].meta.name, "New Name");
+        assert_eq!(themes[0].id(), original.id());
         assert_eq!(themes[0].palette().unwrap(), original.palette().unwrap());
     }
 
@@ -166,18 +176,12 @@ mod tests {
         let temp = private_temp_dir();
         save(temp.path(), "Old Name");
 
-        let outcome = rename_theme_with_remover(
-            temp.path(),
-            "Old Name",
-            "New Name",
-            None,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "read-only themes directory",
-                ))
-            },
-        )
+        let outcome = rename_theme_with_remover(temp.path(), "Old Name", "New Name", None, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only themes directory",
+            ))
+        })
         .unwrap();
 
         assert_eq!(
@@ -186,6 +190,67 @@ mod tests {
         );
         assert!(temp.path().join("old-name.toml").exists());
         assert!(temp.path().join("new-name.toml").exists());
+    }
+
+    #[test]
+    fn rename_upgrades_a_legacy_theme_and_preserves_its_migration_id() {
+        let temp = private_temp_dir();
+        let dir = temp.path();
+        let original = theme("Legacy Theme");
+        let legacy = original
+            .to_toml()
+            .unwrap()
+            .replace("version = 2", "version = 1")
+            .lines()
+            .filter(|line| !line.starts_with("id = "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("legacy-theme.toml"), legacy).unwrap();
+        let migration_id = thegn_core::theme_identity::ThemeId::for_name("Legacy Theme");
+
+        let outcome = rename_theme(dir, "Legacy Theme", "Renamed Theme", Some("prism")).unwrap();
+
+        assert_eq!(outcome.old_removal, OldFileRemoval::Removed);
+        assert!(!dir.join("legacy-theme.toml").exists());
+        let renamed =
+            UserTheme::from_toml(&std::fs::read_to_string(dir.join("renamed-theme.toml")).unwrap())
+                .unwrap();
+        assert_eq!(renamed.version, thegn_core::theme_user::USER_THEME_VERSION);
+        assert_eq!(renamed.id(), migration_id);
+    }
+
+    #[test]
+    fn rename_allows_reusing_the_old_name_with_a_distinct_id() {
+        let temp = private_temp_dir();
+        let dir = temp.path();
+        let original = theme("Before");
+        crate::theme_store::write_theme(dir, &original).unwrap();
+        rename_theme(dir, "Before", "After", Some("prism")).unwrap();
+
+        let replacement = theme("Before");
+        crate::theme_store::write_theme(dir, &replacement).unwrap();
+        let (themes, _) = crate::theme_store::scan_dir(dir, None);
+        let catalog = thegn_core::theme_identity::ThemeCatalog::new(&themes);
+
+        assert_ne!(original.id(), replacement.id());
+        assert_eq!(
+            catalog
+                .resolve_user(original.id().as_str())
+                .unwrap()
+                .unwrap()
+                .meta
+                .name,
+            "After"
+        );
+        assert_eq!(
+            catalog
+                .resolve_user(replacement.id().as_str())
+                .unwrap()
+                .unwrap()
+                .meta
+                .name,
+            "Before"
+        );
     }
 
     #[test]
@@ -203,6 +268,14 @@ mod tests {
             assert_eq!(std::fs::read(dir.join("old-name.toml")).unwrap(), old_bytes);
             assert!(!dir.join("new-name.toml").exists());
         }
+        let temp = private_temp_dir();
+        let dir = temp.path();
+        save(dir, "Old Name");
+        let (themes, _) = crate::theme_store::scan_dir(dir, None);
+        let active_id = themes[0].id().to_string();
+        let error = rename_theme(dir, "Old Name", "New Name", Some(&active_id)).unwrap_err();
+        assert!(error.contains("active theme"));
+        assert!(!dir.join("new-name.toml").exists());
     }
 
     #[test]
@@ -246,7 +319,8 @@ mod tests {
 
         let error = rename_theme(dir, "Old Name", "Taken", None).unwrap_err();
 
-        assert!(error.contains("already exists on disk"), "{error}");
+        // Independent theme IDs (THE-511-S3) refuse on the ID check first.
+        assert!(error.contains("it was not overwritten"), "{error}");
         assert!(error.ends_with("(nothing was written)"));
         assert_eq!(std::fs::read(dir.join("old-name.toml")).unwrap(), old_bytes);
         assert_eq!(std::fs::read(dir.join("taken.toml")).unwrap(), taken_bytes);
@@ -318,11 +392,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"changed");
         assert_eq!(
-            remove_if_unchanged(
-                &temp.path().join("missing.toml"),
-                expected,
-                |_| Ok(()),
-            ),
+            remove_if_unchanged(&temp.path().join("missing.toml"), expected, |_| Ok(()),),
             OldFileRemoval::Changed
         );
     }

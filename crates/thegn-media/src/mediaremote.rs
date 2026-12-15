@@ -66,9 +66,10 @@ impl MediaRemote {
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
-            Err(MediaError::Backend(helper::backend_failure_message(
+            Err(MediaError::Backend(helper::exit_diagnostic(
+                "mediaremote adapter",
+                out.status.code(),
                 &out.stderr,
-                format!("mediaremote adapter exited with {}", out.status),
             )))
         }
     }
@@ -237,22 +238,28 @@ fn discover_argv() -> Vec<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::MediaRemote;
-    use crate::MediaBackend;
+    use super::{MAX_RECORD, MediaRemote};
+    use crate::model::PlaybackState;
+    use crate::{MediaBackend, MediaError};
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    fn fake_helper(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+        let helper = dir.join("mediaremote-adapter");
+        std::fs::write(&helper, script).unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+        helper
+    }
 
     #[tokio::test]
     async fn fake_get_helper_does_not_advertise_unreported_skip_capabilities() {
         let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("mediaremote-adapter");
-        std::fs::write(
-            &helper,
+        let helper = fake_helper(
+            dir.path(),
             "#!/bin/sh\ntest \"$1\" = get || exit 2\nprintf '%s\\n' '{\"title\":\"Track\",\"playing\":true}'\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&helper, permissions).unwrap();
+        );
 
         let backend = MediaRemote {
             argv: vec![helper.to_string_lossy().into_owned()],
@@ -277,7 +284,151 @@ mod tests {
         assert!(matches!(
             backend.run(&["get"]).await,
             Err(crate::MediaError::Backend(message))
-                if message == "mediaremote adapter exited with exit status: 7"
+                if message == "mediaremote adapter exited with status 7"
         ));
+    }
+
+    #[tokio::test]
+    async fn fake_stream_starts_through_backend_trait_and_reports_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = fake_helper(
+            dir.path(),
+            "#!/bin/sh\ntest \"$1\" = stream || exit 2\nprintf '%s\\n' '{\"title\":\"Track\"}'\n",
+        );
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+
+        let watch = MediaBackend::watch(&backend).await.unwrap();
+        assert!(watch.is_some());
+
+        let missing = MediaRemote {
+            argv: vec![
+                dir.path()
+                    .join("missing-mediaremote-adapter")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        };
+        assert!(matches!(
+            MediaBackend::watch(&missing).await,
+            Err(MediaError::Unavailable(_))
+        ));
+
+        let mut watch = watch.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_stream_accepts_limit_record_then_ends_on_oversized_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_record_len = b"{\"title\":\"\"}".len();
+        let valid_title_len = MAX_RECORD as usize - base_record_len - 1;
+        let limit_record = format!("{{\"title\":\"{}\"}}", "x".repeat(valid_title_len));
+        let oversized_record = format!("{{\"title\":\"{}\"}}", "x".repeat(valid_title_len + 1));
+        let script = format!(
+            "#!/bin/sh\ntest \"$1\" = stream || exit 2\nprintf '%s\\n' '{}' '{}'\nsleep 30\n",
+            limit_record, oversized_record
+        );
+        let helper = fake_helper(dir.path(), &script);
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+
+        let mut watch = MediaBackend::watch(&backend).await.unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_watch_notification_refreshes_active_session_and_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        let trigger = dir.path().join("trigger");
+        std::fs::create_dir(&trigger).unwrap();
+        std::fs::write(
+            &session,
+            r#"{"title":"First","player":"Music","playing":true}"#,
+        )
+        .unwrap();
+        let helper = fake_helper(
+            dir.path(),
+            r#"#!/bin/sh
+if [ "$3" = get ]; then
+    cat "$1"
+elif [ "$3" = stream ]; then
+    while [ ! -e "$2/first" ]; do sleep 0.01; done
+    printf '%s\n' '{"title":"notification one"}'
+    while [ ! -e "$2/second" ]; do sleep 0.01; done
+    printf '%s\n' '{"title":"notification two"}'
+    sleep 30
+else
+    exit 2
+fi
+"#,
+        );
+        let backend = MediaRemote {
+            argv: vec![
+                helper.to_string_lossy().into_owned(),
+                session.to_string_lossy().into_owned(),
+                trigger.to_string_lossy().into_owned(),
+            ],
+        };
+
+        let mut watch = MediaBackend::watch(&backend).await.unwrap().unwrap();
+        std::fs::write(trigger.join("first"), "").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+        let first = MediaBackend::snapshot_with_caps(&backend)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.state.title, "First");
+        assert_eq!(first.state.player, "Music");
+        assert_eq!(first.state.state, PlaybackState::Playing);
+        assert!(!first.state.can_go_next);
+        assert!(!first.state.can_go_previous);
+
+        std::fs::write(
+            &session,
+            r#"{"title":"Second","player":"VLC","playing":false}"#,
+        )
+        .unwrap();
+        std::fs::write(trigger.join("second"), "").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .unwrap()
+        );
+        let second = MediaBackend::snapshot_with_caps(&backend)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.state.title, "Second");
+        assert_eq!(second.state.player, "VLC");
+        assert_eq!(second.state.state, PlaybackState::Paused);
+        assert!(!second.state.can_go_next);
+        assert!(!second.state.can_go_previous);
+        assert_eq!(second.caps, backend.caps());
     }
 }

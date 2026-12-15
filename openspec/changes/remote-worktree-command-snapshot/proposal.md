@@ -15,7 +15,8 @@ modes while refusing paths or inputs that cannot safely be replayed elsewhere.
   deletions.
 - Entry names are UTF-8 repository-relative paths. Absolute paths, parent
   traversal, protected credential paths, and symlinks that cannot be replayed
-  within the reconstructed tree are refused.
+  within the reconstructed tree are refused. Credential matching for
+  `.cargo/credentials*` and `.config/gh` is ASCII case-insensitive.
 - Regular file bytes are captured through a no-follow filesystem handle rooted
   at the opened worktree. File and aggregate byte budgets bound memory use.
 - Symlink target bytes are preserved exactly when supported; unsupported target

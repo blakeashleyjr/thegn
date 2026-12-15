@@ -76,6 +76,7 @@ pub(crate) fn delete_worktree_cache_rows(db: &Db, wt: &str) -> Result<()> {
         "test_cache",
         "diff_cache",
         "undo_marks",
+        "pr_file_views",
     ] {
         let column = if matches!(table, "attention_acks" | "session_attention") {
             "worktree_path"
@@ -140,6 +141,7 @@ impl Db {
             "SELECT worktree FROM test_cache",
             "SELECT worktree FROM diff_cache",
             "SELECT worktree FROM undo_marks",
+            "SELECT worktree FROM pr_file_views",
         ];
         if table_exists(conn, "glyph_cache")? {
             cache_queries.push("SELECT worktree FROM glyph_cache");
@@ -755,6 +757,35 @@ impl WorkspaceStore for Db {
         retire_worktree_rows(self, wt, OrphanEvents::Drop)
     }
 
+    fn forget_worktree_record_if_unchanged(&self, row: &WorktreeRow) -> Result<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM worktrees WHERE worktree=?1 AND COALESCE(branch,'')=?2 \
+             AND COALESCE(agent,'')=?3 AND COALESCE(created_at,0)=?4 \
+             AND COALESCE(repo_path,'')=?5 AND COALESCE(tab_name,'')=?6 \
+             AND COALESCE(session_name,'')=?7 AND COALESCE(location,'')=?8 \
+             AND COALESCE(position,0)=?9 AND sandbox_backend IS ?10 \
+             AND observed_backend IS ?11 AND folder_id IS ?12 AND env_name IS ?13 \
+             AND sandbox_profile IS ?14",
+            params![
+                row.worktree,
+                row.branch,
+                row.agent,
+                row.created_at,
+                row.repo_root,
+                row.tab_name,
+                row.session_name,
+                row.location,
+                row.position,
+                row.sandbox_backend,
+                row.observed_backend,
+                row.folder_id,
+                row.env_name,
+                row.sandbox_profile,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Forget every registry worktree row owned by a repo (no disk side
     /// effects). Pairs with [`Self::del_workspace`] so a removed workspace's
     /// cross-workspace rows neither re-render nor resurrect on the next launch.
@@ -785,6 +816,16 @@ impl WorkspaceStore for Db {
         conn.execute(
             "UPDATE worktrees SET worktree=?2, tab_name=?3, branch=?4 WHERE worktree=?1",
             params![old_path, new_path, new_tab, new_branch],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO pr_file_views(worktree, pr_number, file_path, viewed_at)
+             SELECT ?2, pr_number, file_path, viewed_at
+             FROM pr_file_views WHERE worktree=?1",
+            params![old_path, new_path],
+        )?;
+        conn.execute(
+            "DELETE FROM pr_file_views WHERE worktree=?1",
+            params![old_path],
         )?;
         // Audit events follow their queue row, so keep them while the row is keyed at the old path.
         conn.execute(
@@ -2515,6 +2556,34 @@ mod tests {
     }
 
     #[test]
+    fn forget_worktree_record_is_identity_guarded_and_registry_only() {
+        use crate::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/topic", "/repo", "/gone/topic", "topic", None, None)
+            .unwrap();
+        let notice = db
+            .put_notification("process_failed", "test", "still unread", "/gone/topic")
+            .unwrap();
+        let observed = db.worktree_record("/gone/topic").unwrap().unwrap();
+        db.set_worktree_location("/gone/topic", "remote-descriptor")
+            .unwrap();
+
+        assert!(!db.forget_worktree_record_if_unchanged(&observed).unwrap());
+        let updated = db.worktree_record("/gone/topic").unwrap().unwrap();
+        assert_eq!(updated.location, "remote-descriptor");
+
+        assert!(db.forget_worktree_record_if_unchanged(&updated).unwrap());
+        assert!(db.worktree_record("/gone/topic").unwrap().is_none());
+        assert!(
+            db.get_all_notifications(10)
+                .unwrap()
+                .iter()
+                .find(|notification| notification.id == notice)
+                .is_some_and(|notification| !notification.read)
+        );
+    }
+
+    #[test]
     fn del_worktree_cascades_to_semantic_entities_and_path_caches() {
         use crate::semantic::EntityKind;
         use crate::store::SemanticStore;
@@ -2862,6 +2931,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(marks, 0);
+    }
+
+    #[test]
+    fn deleting_worktree_clears_only_its_pr_file_views() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/one", "one", None, None)
+            .unwrap();
+        db.put_worktree("tab", "/repo", "/wt/two", "two", None, None)
+            .unwrap();
+        db.put_pr_file_viewed("/wt/one", 17, "src/one.rs").unwrap();
+        db.put_pr_file_viewed("/wt/two", 17, "src/two.rs").unwrap();
+
+        db.del_worktree("/wt/one").unwrap();
+
+        assert!(db.get_pr_files_viewed("/wt/one", 17).unwrap().is_empty());
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/two", 17).unwrap(),
+            vec!["src/two.rs"]
+        );
+    }
+
+    #[test]
+    fn renaming_worktree_moves_only_its_pr_file_views() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/old", "old", None, None)
+            .unwrap();
+        db.put_worktree("tab", "/repo", "/wt/other", "other", None, None)
+            .unwrap();
+        db.put_pr_file_viewed("/wt/old", 17, "src/old.rs").unwrap();
+        db.put_pr_file_viewed("/wt/other", 17, "src/other.rs")
+            .unwrap();
+
+        db.rename_worktree("/wt/old", "/wt/new", "new", "new")
+            .unwrap();
+
+        assert!(db.get_pr_files_viewed("/wt/old", 17).unwrap().is_empty());
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/new", 17).unwrap(),
+            vec!["src/old.rs"]
+        );
+        assert_eq!(
+            db.get_pr_files_viewed("/wt/other", 17).unwrap(),
+            vec!["src/other.rs"]
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
     GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
-    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionInfo,
+    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionFacts, SessionInfo,
     SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
     TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
     check_pty_size,
@@ -1158,7 +1158,7 @@ pub(crate) fn fresh_id() -> String {
 }
 
 /// Map a folder-assignment failure onto the control taxonomy by downcasting the
-/// typed [`crate::cmd::wt::FolderAssignError`]; anything untyped is internal.
+/// typed `crate::cmd::wt::FolderAssignError`; anything untyped is internal.
 fn map_folder_assign_error(error: anyhow::Error) -> ControlError {
     use crate::cmd::wt::FolderAssignError;
     match error.downcast_ref::<FolderAssignError>() {
@@ -1297,6 +1297,14 @@ fn map_with_db_error(error: anyhow::Error) -> ControlError {
         return ControlError::FailedPrecondition(error.to_string());
     }
     ControlError::Internal(error)
+}
+
+/// Resolution errors can contain paths, SQL, or provider details. Keep the
+/// public control error internal and expose a stable recovery hint only.
+fn map_launch_resolution_error(_: anyhow::Error) -> ControlError {
+    ControlError::Internal(anyhow::anyhow!(
+        "agent launch could not be resolved; check daemon logs and retry"
+    ))
 }
 
 /// Branch inventory for a creation door. Fails closed: when git cannot list
@@ -1970,6 +1978,16 @@ fn merge_issue_accounts(
                 });
             }
             Err(error) => {
+                if matches!(
+                    &error,
+                    thegn_svc::issue::IssueError::Unsupported(_)
+                        | thegn_svc::issue::IssueError::UnsupportedPatchFields(_)
+                        | thegn_svc::issue::IssueError::EmptyPatch
+                        | thegn_svc::issue::IssueError::Parse(_)
+                        | thegn_svc::issue::IssueError::UnknownAccount { .. }
+                ) {
+                    return Err(issue_router_control_error("list", "filters", error));
+                }
                 let reason = error.to_string();
                 tracing::warn!(account = %account, provider, error = %reason, "issues.list account failed");
                 failed.push(format!("{provider}/{account}: {reason}"));
@@ -1994,6 +2012,7 @@ fn merge_issue_accounts(
     Ok(IssueListing {
         complete: incomplete.is_empty(),
         issues,
+        cursor: None,
         incomplete,
     })
 }
@@ -2391,7 +2410,25 @@ impl DaemonService {
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
                             .await;
-                    self.with_db(move |db| {
+                    if require_roster {
+                        let roster_spec = spec2.clone();
+                        // A roster refusal is a generic conflict, as it was
+                        // before the check moved ahead of the peer connection.
+                        self.with_db(move |db| validate_confined_agent_roster(db, &roster_spec))
+                            .await
+                            .map_err(|e| ControlError::Conflict(e.to_string()))?;
+                    }
+                    let shared_db = self.db.clone();
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                        // Open a peer while holding the shared handle briefly,
+                        // then release the mutex before config, Git and sandbox
+                        // resolution can block.
+                        let db = {
+                            let db = shared_db
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("daemon db lock poisoned"))?;
+                            db.open_peer()?
+                        };
                         // Per-request config: a `[[agents]]` entry added or
                         // retuned since the daemon started is honoured now,
                         // not after a restart. The snapshot is the fallback
@@ -2400,9 +2437,6 @@ impl DaemonService {
                         let fresh = crate::config_source::fresh(&snapshot)
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                        if require_roster {
-                            validate_confined_agent_roster(db, &spec2)?;
-                        }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
@@ -2415,11 +2449,16 @@ impl DaemonService {
                             });
                         let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
                         let resolved =
-                            super::agent_open::resolve(cfg, db, &spec2, &launch, branch)?;
+                            super::agent_open::resolve(cfg, &db, &spec2, &launch, branch)?;
                         Ok((recipe, Some(resolved), assigned))
                     })
                     .await
-                    .map_err(|e| ControlError::Conflict(e.to_string()))?
+                    .map_err(|_| {
+                        ControlError::Internal(anyhow::anyhow!(
+                            "agent launch resolution task failed"
+                        ))
+                    })?
+                    .map_err(map_launch_resolution_error)?
                 }
                 None => (
                     Some(thegn_core::session_fork::DaemonRecipe::Raw(
@@ -2450,7 +2489,7 @@ impl DaemonService {
             // The resolved argv is already sandbox-wrapped AND CPU-capped by
             // `enter_argv`; a raw caller's argv is capped here, unless it says
             // it already did so itself (the compositor does).
-            let (argv, cwd_s, env_pairs, worktree) = match &resolved {
+            let (mut argv, cwd_s, env_pairs, worktree) = match &resolved {
                 Some(r) => (
                     r.argv.clone(),
                     r.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2458,10 +2497,7 @@ impl DaemonService {
                     spec.worktree.clone().or_else(|| spec.cwd.clone()),
                 ),
                 None => (
-                    thegn_core::sandbox_cpucap::wrap_control_argv(
-                        spec.argv.clone(),
-                        spec.already_capped,
-                    ),
+                    spec.argv.clone(),
                     spec.cwd.clone(),
                     Vec::new(),
                     spec.worktree.clone(),
@@ -2543,6 +2579,21 @@ impl DaemonService {
             let mut env = env_pairs;
             env.extend(spec.env.iter().cloned());
             let env = session_identity_env(&id, &self.endpoint, &env);
+            if resolved.is_none() {
+                let raw_argv = std::mem::take(&mut argv);
+                let launch_env = env.clone();
+                let already_capped = spec.already_capped;
+                let (wrapped, _, _) = tokio::task::spawn_blocking(move || {
+                    thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
+                        raw_argv,
+                        already_capped,
+                        &launch_env,
+                    )
+                })
+                .await
+                .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))?;
+                argv = wrapped;
+            }
             let program = match &spec.agent {
                 Some(a) => a.agent.clone(),
                 None => crate::pane::program_name(&argv),
@@ -3464,6 +3515,37 @@ impl ControlApi for DaemonService {
             tx.send(SessionMsg::Resize { rows, cols })
                 .await
                 .map_err(|_| Self::not_found(session))
+        })
+    }
+
+    fn session_facts<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<SessionFacts>> {
+        Box::pin(async move {
+            // During teardown an id may briefly exist in both maps; the live
+            // entry is the fresher answer.
+            let live = self
+                .sessions
+                .lock()
+                .await
+                .get(session)
+                .map(|entry| (entry.meta.worktree.clone(), entry.meta.program.clone()));
+            let (worktree, program, live) = match live {
+                Some((worktree, program)) => (worktree, program, true),
+                None => {
+                    let tombs = self.tombs.lock().await;
+                    match tombs.get(session, now_ms()) {
+                        Some(tomb) => {
+                            (tomb.meta.worktree.clone(), tomb.meta.program.clone(), false)
+                        }
+                        None => return Err(Self::not_found(session)),
+                    }
+                }
+            };
+            let is_agent_pane = super::session::is_agent_program(&program, &self.config);
+            Ok(SessionFacts {
+                worktree,
+                is_agent_pane,
+                live,
+            })
         })
     }
 
@@ -4852,6 +4934,21 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "draft": draft, "repo": repo, "account": account });
+            super::lead_caps::outward::gate(self, "issues.create", "tracker", body, &caller)
+                .await?;
+            self.issues_create(draft, repo, account).await
+        })
+    }
+
     fn issues_comment_confined<'a>(
         &'a self,
         id: &'a str,
@@ -4922,6 +5019,16 @@ impl ControlApi for DaemonService {
         repo: Option<&'a str>,
     ) -> BoxFuture<'a, ControlResult<IssueListing>> {
         Box::pin(async move {
+            if filter.assignee_me || filter.repo.is_some() {
+                return Err(ControlError::InvalidArgument(
+                    "issues.list does not support assignee_me or the IssueFilter repository field; use the separate repo argument for configuration scope".into(),
+                ));
+            }
+            if filter.cursor.as_deref() == Some("") {
+                return Err(ControlError::InvalidArgument(
+                    "issues.list cursor must not be empty".into(),
+                ));
+            }
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {
@@ -4980,6 +5087,24 @@ impl ControlApi for DaemonService {
                 None => router.update_issue(id, patch).await,
             }
             .map_err(|e| issue_router_control_error("update", &shown_id, e))
+        })
+    }
+
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        Box::pin(async move {
+            let issues_cfg = self.issue_config_for_repo(repo).await?;
+            let (router, target) =
+                thegn_svc::issue::IssueRouter::for_create(&issues_cfg, None, "linear", account)
+                    .map_err(|error| issue_router_control_error("create", "tracker", error))?;
+            router
+                .create_issue_on(&target, draft)
+                .await
+                .map_err(|error| issue_router_control_error("create", "tracker", error))
         })
     }
 
@@ -5994,6 +6119,88 @@ mod tests {
                 "source history arrived"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn launch_resolution_errors_are_internal_and_redacted() {
+        let error = map_launch_resolution_error(anyhow::anyhow!(
+            "could not open /private/state/thegn.db: SQL detail"
+        ));
+        assert_eq!(error.code(), thegn_svc::control::ControlErrorCode::Internal);
+        assert!(matches!(error, ControlError::Internal(_)));
+        assert!(!error.to_string().contains("/private/state/thegn.db"));
+        assert!(!error.to_string().contains("SQL detail"));
+        assert!(error.to_string().contains("check daemon health"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn daemon_agent_open_reads_the_service_database() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let mut config = thegn_core::config::Config::default();
+        config.sandbox.enabled = false;
+        config.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            drawer_scope: Default::default(),
+            drawer_cwd: Default::default(),
+            name: "worker".into(),
+            command: "sh".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+        });
+        let (svc, _events) = service_with_config(0, config);
+        let path = worktree.path().to_string_lossy().into_owned();
+        svc.with_db(move |db| {
+            thegn_core::store::WorkspaceStore::set_ui_state(db, "parity_degraded", &path, "x")?;
+            Ok(())
+        })
+        .await
+        .expect("mark service store degraded");
+
+        let opened = svc
+            .open(OpenSpec {
+                cwd: Some(worktree.path().to_string_lossy().into_owned()),
+                worktree: Some(worktree.path().to_string_lossy().into_owned()),
+                rows: 24,
+                cols: 80,
+                agent: Some(thegn_svc::control::AgentLaunch {
+                    agent: "worker".into(),
+                    backend: None,
+                    prompt: "do it".into(),
+                    headless: Some(true),
+                    bind_worktree: false,
+                    resume: None,
+                    continue_last: false,
+                    stage: None,
+                    permissions: Vec::new(),
+                    widen_permissions: false,
+                    fork: false,
+                    native_session_id: None,
+                }),
+                ..Default::default()
+            })
+            .await;
+        match opened {
+            Err(error) => {
+                assert_eq!(error.code(), thegn_svc::control::ControlErrorCode::Internal);
+                assert!(
+                    !error
+                        .to_string()
+                        .contains(&worktree.path().display().to_string())
+                );
+            }
+            Ok(session) => {
+                let _ = svc.kill(&session.id).await;
+                panic!("service-store parity marker must refuse autonomous launch");
+            }
         }
     }
 
@@ -11166,6 +11373,63 @@ mod tests {
             .unwrap();
         assert_eq!(miss.condition, "exited");
         assert_eq!(miss.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn session_facts_reports_worktree_and_agent_for_live_agent_session() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.meta.worktree = Some("/wt/a".into());
+        entry.meta.program = "claude".into();
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let facts = svc.session_facts("s1").await.unwrap();
+        assert_eq!(
+            facts,
+            SessionFacts {
+                worktree: Some("/wt/a".into()),
+                is_agent_pane: true,
+                live: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_facts_reports_non_agent_for_shell() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, _msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.meta.worktree = Some("/wt/shell".into());
+        entry.meta.program = "bash".into();
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let facts = svc.session_facts("s1").await.unwrap();
+        assert_eq!(facts.worktree.as_deref(), Some("/wt/shell"));
+        assert!(!facts.is_agent_pane);
+        assert!(facts.live);
+    }
+
+    #[tokio::test]
+    async fn session_facts_reads_tombstone_after_exit() {
+        let (svc, _rx) = service(0);
+        let mut tomb = super::super::tombstone::tests::tomb("t1", Some(0));
+        tomb.exited_at_ms = now_ms();
+        svc.tombs.lock().await.insert("t1".into(), tomb, now_ms());
+
+        let facts = svc.session_facts("t1").await.unwrap();
+        assert_eq!(facts.worktree.as_deref(), Some("/wt/a"));
+        assert!(facts.is_agent_pane);
+        assert!(!facts.live);
+    }
+
+    #[tokio::test]
+    async fn session_facts_unknown_session_is_not_found() {
+        let (svc, _rx) = service(0);
+        let facts_error = svc.session_facts("nope").await.unwrap_err();
+        let snapshot_error = svc.snapshot("nope").await.unwrap_err();
+        assert!(matches!(&facts_error, ControlError::NotFound(_)));
+        assert_eq!(facts_error.to_string(), snapshot_error.to_string());
     }
 
     /// `snapshot` on a corpse serves its final screen rather than 404ing — the

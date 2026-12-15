@@ -135,9 +135,7 @@ fn parse_osc133(payload: &[u8]) -> Option<Osc133Mark> {
         b"A" | b"N" => fields[2..].iter().all(|field| {
             if field.starts_with(b"k=") {
                 let kind = &field[2..];
-                if has_kind
-                    || !(kind == b"i" || kind == b"s" || kind == b"c" || kind == b"r")
-                {
+                if has_kind || !(kind == b"i" || kind == b"s" || kind == b"c" || kind == b"r") {
                     return false;
                 }
                 has_kind = true;
@@ -224,7 +222,10 @@ fn decode_edited_command(bytes: &[u8]) -> String {
                 index += 1;
             }
             b'\r' => {
-                let line_start = output.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
+                let line_start = output
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1);
                 output.truncate(line_start);
             }
             byte => output.push(byte),
@@ -260,7 +261,7 @@ mod pty_drop_witness;
 /// How a pane talks to its process: a local PTY, or a provider exec session.
 enum PaneIo {
     /// A local child on a pseudo-terminal. `stdin` is the bounded queue to the
-    /// pane's dedicated writer thread (see [`crate::pane_writer`]): the raw
+    /// pane's dedicated writer thread (see `crate::pane_writer`): the raw
     /// PTY writer blocks once the child stops draining stdin, so it never
     /// lives on the event loop. `master` stays available for resize — an ioctl
     /// on a different channel, needing no ordering with stdin — until pane
@@ -306,7 +307,8 @@ pub enum ExecFallback {
     #[allow(dead_code)]
     Deferred(
         Box<
-            dyn FnOnce() -> futures::future::BoxFuture<'static, Result<thegn_svc::provider::ExecSpec>>
+            dyn FnOnce()
+                    -> futures::future::BoxFuture<'static, Result<thegn_svc::provider::ExecSpec>>
                 + Send,
         >,
     ),
@@ -372,7 +374,7 @@ pub struct PtyPane {
     command_integration_seen: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
-    /// [`crate::platform::proc::cwd_of`]) at persist time so a resurrected pane
+    /// `crate::platform::proc::cwd_of`) at persist time so a resurrected pane
     /// can respawn where it was.
     pid: Option<u32>,
     /// The PTY child's shared process/group owner. `None` for Stream panes.
@@ -694,7 +696,7 @@ impl PtyPane {
 
     /// Spawn a `Stream` pane backed by an exec-session source — a managed
     /// sandbox's native exec API, or the pane daemon (see
-    /// [`crate::pane_source::ExecSource`]). Non-blocking: a relay task runs on
+    /// `crate::pane_source::ExecSource`). Non-blocking: a relay task runs on
     /// `rt` that opens the session (`open` ⇒ `source.open`, or a reattach), pumps
     /// its output into `tx` as [`PaneEvent`]s (pulsing `waker`), forwards
     /// stdin/resize from the pane's control channel, and publishes the provider
@@ -811,7 +813,7 @@ impl PtyPane {
     }
 
     /// The pane's current working directory, read live from the OS (see
-    /// [`crate::platform::proc`]). `None` when the pid is unknown, the process is
+    /// `crate::platform::proc`). `None` when the pid is unknown, the process is
     /// gone, or the cwd isn't resolvable — e.g. a sandbox runtime whose cwd isn't
     /// host-meaningful (the caller gates capture on the host backend regardless),
     /// or a platform with no implementation.
@@ -823,7 +825,7 @@ impl PtyPane {
     /// The pane's live foreground command (argv + cwd): the shell's foreground
     /// child job, when it is a real non-shell program. `None` for an idle shell
     /// prompt, a nested shell, a sandbox/remote runtime child, an unknown pid, or
-    /// a platform [`crate::platform::proc`] has no implementation for. Captured
+    /// a platform `crate::platform::proc` has no implementation for. Captured
     /// at persist time so a resurrected or crashed pane can offer to relaunch
     /// what was running.
     ///
@@ -1036,10 +1038,15 @@ impl PtyPane {
             while index < bytes.len() {
                 let byte = bytes[index];
                 if byte == b'\x08' || byte == b'\x7f' {
-                    if capture.bytes.last().is_some_and(|previous| *previous != b'\n') {
+                    if capture
+                        .bytes
+                        .last()
+                        .is_some_and(|previous| *previous != b'\n')
+                    {
                         capture.bytes.pop();
                     }
-                    if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08') {
+                    if bytes.get(index + 1) == Some(&b' ') && bytes.get(index + 2) == Some(&b'\x08')
+                    {
                         index += 2;
                     }
                     index += 1;
@@ -1248,7 +1255,7 @@ impl PtyPane {
     }
 
     /// [`Self::write_input`] taking ownership of the buffer — the paste path
-    /// builds one large chunk ([`crate::pane_writer::build_paste_bytes`]) and
+    /// builds one large chunk (`crate::pane_writer::build_paste_bytes`) and
     /// must not copy it a second time on the way into the queue.
     pub fn write_input_owned(&mut self, bytes: Vec<u8>) -> Result<(), StdinSendError> {
         let now = std::time::Instant::now();
@@ -1944,7 +1951,8 @@ async fn relay_exec_owned(
                     //    shell process; fs/cwd preserved). This is the
                     //    "suspend-idle, recover-on-return" path so a backgrounded
                     //    remote pane never becomes a permanently dead shell.
-                    if may_reopen && reopen_spec.is_none()
+                    if may_reopen
+                        && reopen_spec.is_none()
                         && let Some(resolve) = deferred_fallback.take()
                     {
                         match crate::pane_recovery::cancellable(resolve(), &ctrl_rx).await {
@@ -2607,7 +2615,10 @@ mod tests {
         pane.feed(b"\x1b]133;B\x07");
         pane.feed(&vec![b'x'; MAX_CAPTURED_COMMAND_BYTES + 128]);
         pane.feed(b"\x1b]133;C\x07");
-        assert_eq!(pane.command_history()[0].command.len(), MAX_CAPTURED_COMMAND_BYTES);
+        assert_eq!(
+            pane.command_history()[0].command.len(),
+            MAX_CAPTURED_COMMAND_BYTES
+        );
         assert!(pane.command_history()[0].truncated);
         assert!(!pane.history.is_empty());
         assert!(pane.command_history()[0].history_position >= pane.history.oldest_line_position());
@@ -3061,7 +3072,7 @@ mod tests {
         );
     }
 
-    /// A hand-built [`crate::pane_source::ExecSource`] for relay tests:
+    /// A hand-built `crate::pane_source::ExecSource` for relay tests:
     /// `attach` always fails (a reaped/expired session), `open` hands out the
     /// stashed session once, and `kill_session` records what it was asked to
     /// kill.
@@ -3076,8 +3087,7 @@ mod tests {
             &'a self,
             _spec: &'a thegn_svc::provider::ExecSpec,
         ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
-            self.opens
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 self.session
                     .lock()
@@ -3501,8 +3511,14 @@ mod tests {
 
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Output(5, _))));
-        assert!(matches!(event_rx.recv().await, Some(PaneEvent::Exit(5, Some(1)))));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PaneEvent::Output(5, _))
+        ));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PaneEvent::Exit(5, Some(1)))
+        ));
     }
 
     #[tokio::test]
@@ -3538,9 +3554,9 @@ mod tests {
                 fallback: ExecFallback::Deferred(Box::new(move || {
                     resolver_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     started.notify_one();
-                    Box::pin(std::future::pending::<anyhow::Result<
-                        thegn_svc::provider::ExecSpec,
-                    >>())
+                    Box::pin(std::future::pending::<
+                        anyhow::Result<thegn_svc::provider::ExecSpec>,
+                    >())
                 })),
             },
             events,
@@ -3739,17 +3755,20 @@ mod tests {
             Some(PaneEvent::Output(8, bytes)) if bytes == b"replayed"
         ));
         controls
-            .send(ExecControl::Resize { cols: 101, rows: 37 })
+            .send(ExecControl::Resize {
+                cols: 101,
+                rows: 37,
+            })
             .await
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                replay_control_rx.recv(),
-            )
-            .await
-            .unwrap(),
-            Some(ExecControl::Resize { cols: 101, rows: 37 })
+            tokio::time::timeout(std::time::Duration::from_secs(1), replay_control_rx.recv(),)
+                .await
+                .unwrap(),
+            Some(ExecControl::Resize {
+                cols: 101,
+                rows: 37
+            })
         );
         drop(replay_tx);
         assert!(matches!(

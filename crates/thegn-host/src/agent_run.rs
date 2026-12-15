@@ -521,13 +521,16 @@ impl AgentRunVerdict {
     }
 }
 
-/// Give each queue agent a thegn-owned OCI name derived from its full worktree
-/// path, so same-basename worktrees cannot collide.
+/// Give each queue agent a distinct role-bound OCI name derived from its exact
+/// worktree path, so it cannot collide with the main sandbox or another queue agent.
 fn scope_agent_spec(
     mut spec: thegn_core::sandbox::SandboxSpec,
     worktree: &str,
 ) -> thegn_core::sandbox::SandboxSpec {
-    spec.name = thegn_core::sandbox::container_name(&format!("agent-{worktree}"));
+    spec.name = thegn_core::sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some("queue-agent"),
+    );
     credential_free_spec(spec)
 }
 
@@ -1421,7 +1424,7 @@ pub(crate) fn run_outcome_cancellable(
     }
     if task.credential_free {
         cmd.env_clear();
-        for (key, value) in credential_free_env(std::env::vars()) {
+        for (key, value) in credential_free_env_os(std::env::vars_os()) {
             cmd.env(key, value);
         }
         for (key, value) in AGENT_GIT_CONFIG {
@@ -2316,6 +2319,18 @@ where
         .collect()
 }
 
+/// Keep allowlisted inherited environment names while preserving their original
+/// values, including non-UTF-8 bytes accepted by `Command::env`.
+#[cfg(unix)]
+fn credential_free_env_os<I>(vars: I) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .filter(|(key, _)| key.to_str().is_some_and(credential_free_key))
+        .collect()
+}
+
 fn credential_free_sandbox(
     mut sb: thegn_core::config::SandboxConfig,
 ) -> thegn_core::config::SandboxConfig {
@@ -2472,9 +2487,7 @@ fn lock_prompt_shared(file: std::fs::File) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn lock_prompt_exclusive(
-    file: &std::fs::File,
-) -> Result<(), std::fs::TryLockError> {
+fn lock_prompt_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
     #[cfg(all(test, unix))]
     if take_prompt_lock_fault(PromptLockFault::Exclusive) {
         return Err(std::fs::TryLockError::Error(std::io::Error::other(
@@ -2729,7 +2742,10 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
         let mut body = String::from("[sandbox\n");
-        body.push_str(&format!("#{}\n", "x".repeat(thegn_core::config_budget::MAX_SOURCE_BYTES)));
+        body.push_str(&format!(
+            "#{}\n",
+            "x".repeat(thegn_core::config_budget::MAX_SOURCE_BYTES)
+        ));
         std::fs::write(repo.path().join(".thegn.toml"), body).unwrap();
         std::fs::write(repo.path().join(".thegn.json"), "{}").unwrap();
         let full = thegn_core::config::Config::default();
@@ -3002,7 +3018,10 @@ mod tests {
         assert!(spec.name.starts_with(thegn_core::sandbox::CONTAINER_PREFIX));
         assert_eq!(
             spec.name,
-            thegn_core::sandbox::container_name("agent-/wt/api")
+            thegn_core::sandbox::container_name_for_path_with_profile(
+                std::path::Path::new("/wt/api"),
+                Some("queue-agent")
+            )
         );
     }
 
@@ -3881,6 +3900,71 @@ mod tests {
             .expect("bounded rendered prompt should fit the command transport");
         assert!(command.len() <= MAX_RENDERED_COMMAND_BYTES);
         const { assert!(MAX_RENDERED_COMMAND_BYTES < 128 * 1024) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_free_environment_preserves_raw_allowlisted_values() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let raw_path = OsString::from_vec(b"/usr/bin:/tmp/\xff-bin".to_vec());
+        let vars = vec![
+            (OsString::from("PATH"), raw_path.clone()),
+            (OsString::from_vec(vec![b'B', 0xff]), OsString::from("x")),
+            (OsString::from("GH_TOKEN"), OsString::from("secret")),
+        ];
+        let kept = credential_free_env_os(vars);
+        assert_eq!(kept, vec![(OsString::from("PATH"), raw_path)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "re-exec this test to supply a non-UTF-8 environment entry without mutating the parent"
+    )]
+    fn credential_free_run_starts_with_non_utf8_inherited_environment() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        const TEST_PATH: &str =
+            "agent_run::tests::credential_free_run_starts_with_non_utf8_inherited_environment";
+        const CHILD_MARKER: &str = "THEGN_CREDENTIAL_FREE_ENV_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let mut raw_path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin".into());
+            raw_path.push(OsString::from_vec(b":/tmp/\xff-bin".to_vec()));
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                    .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
+                    .env(CHILD_MARKER, "1")
+                    .env("PATH", raw_path)
+                    .env("GH_TOKEN", "must-not-reach-agent")
+                    .output()
+                    .expect("re-exec isolated credential-free environment test");
+            assert!(
+                output.status.success(),
+                "isolated test failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let worktree = tempfile::tempdir().expect("agent working directory");
+        let vars = vars();
+        let task = AgentTaskRun {
+            worktree: worktree.path().to_str().expect("temporary path is UTF-8"),
+            // `{...}` is template syntax, so test the value rather than `${VAR+x}`.
+            command_template: "test -z \"$GH_TOKEN\" && printf started > agent-started",
+            credential_free: true,
+            ..task(TaskKind::MergeConflict, &vars)
+        };
+        assert_eq!(run_outcome(&task), AgentRunVerdict::Exited(Some(0)));
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("agent-started"))
+                .expect("agent start marker"),
+            "started"
+        );
     }
 
     #[test]

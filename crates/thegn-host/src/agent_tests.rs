@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn mount_drift_refusal_is_terminal_for_auto_backend_fallback() {
+    let drift = anyhow::Error::new(thegn_core::sandbox::Refusal {
+        class: thegn_core::sandbox::RefusalClass::MountDrift,
+        backend: "docker".into(),
+        path: Some("/worktree/src".into()),
+        message: "sandbox mount drift after create".into(),
+    });
+    let other = anyhow::Error::new(thegn_core::sandbox::Refusal {
+        class: thegn_core::sandbox::RefusalClass::ContainerOwner,
+        backend: "docker".into(),
+        path: None,
+        message: "container owner mismatch".into(),
+    });
+
+    assert!(is_mount_drift_refusal(&drift));
+    assert!(!is_mount_drift_refusal(&other));
+}
+
+#[test]
 fn missing_local_ssh_client_produces_typed_install_halt_only_for_ssh_placements() {
     let halt = missing_ssh_client_halt("remote", "ssh:example-host", true, false)
         .expect("an SSH launch without its local client must halt");
@@ -29,8 +48,8 @@ fn missing_git_for_remote_sync_produces_typed_install_halt() {
 
 #[test]
 fn missing_nix_spawn_error_has_an_actionable_optional_operation_hint() {
-    let error = nix_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
-    assert!(error.to_string().contains("`nix` is missing"));
+    let error = HomeClosurePushError::NixMissing;
+    assert!(error.to_string().contains("nix is missing"));
     assert!(error.to_string().contains("install Nix"));
 }
 
@@ -692,8 +711,8 @@ fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback
     cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
     let worktree = "/wt/non-utf8-home";
     let key = crate::sandbox_fallback_memo::Key::new("dev", "local", worktree);
-    let generation = crate::config_startup::display()
-        .map_or(0, |admitted| admitted.revision().generation);
+    let generation =
+        crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
     crate::sandbox_fallback_memo::remember_failure(
         generation,
         key,
@@ -847,6 +866,65 @@ exec_command = ["fixture-exec", "{id}", "--"]
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&worktree.to_string()),
             "refused provider launch must not attempt the worktree upload"
+        );
+    });
+}
+
+#[test]
+fn provider_isolation_floor_refusal_precedes_sync_upload_on_real_launch_route() {
+    with_temp_state("provider-sync-floor-refused", || {
+        let cfg: Config = toml::from_str(
+            r#"
+[sandbox]
+backend = "none"
+profile = "standard"
+isolation_floor = "shared-kernel"
+on_floor_miss = "fail"
+
+[env.provider]
+placement = "provider"
+data = "sync"
+[env.provider.provider]
+provider = "custom"
+id = "fixture"
+exec_command = ["fixture-exec", "{id}", "--"]
+"#,
+        )
+        .unwrap();
+        let worktree = "/wt/provider-sync-floor-refused";
+        let loc = GitLoc::from_db(worktree, None);
+
+        let result = prepare_sandbox_env(
+            &cfg,
+            Path::new("/repo"),
+            worktree,
+            &loc,
+            None,
+            false,
+            Some("provider"),
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(error)
+                    if error
+                        .downcast_ref::<thegn_core::sandbox_floor::ProviderRefusal>()
+                        .is_some_and(|refusal| {
+                            refusal.request
+                                == thegn_core::sandbox_floor::ExplicitIsolation::FailClosedFloor(
+                                    thegn_core::config::IsolationFloor::SharedKernel,
+                                )
+                        })
+            ),
+            "provider placement must be refused for the explicit fail-closed floor: {result:?}"
+        );
+        assert!(
+            !super::provider_sync_attempts_for_test()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&worktree.to_string()),
+            "a real launch-route floor refusal must happen before provider sync"
         );
     });
 }
@@ -1951,6 +2029,33 @@ fn final_systemd_mount_gate_blocks_provider_upload_callback() {
 }
 
 #[test]
+fn final_launch_gate_blocks_control_socket_mount_before_effects() {
+    let control_dir = tempfile::tempdir().unwrap();
+    let control_path = control_dir.path().to_path_buf();
+    thegn_core::sandbox_control_guard::publish_control_socket_dir(control_path.clone());
+    let mut spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::Podman,
+        placement: thegn_core::placement::Placement::Local,
+        mounts: vec![thegn_core::sandbox::Mount {
+            host: control_path.to_string_lossy().into_owned(),
+            dest: "/run/thegn".into(),
+            ro: true,
+            cache: false,
+        }],
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let mut effects = 0;
+
+    let result = admit_final_sandbox_spec_then(&mut spec, |_| {
+        effects += 1;
+        Ok(())
+    });
+
+    assert!(result.is_err(), "OCI control socket mounts must be refused");
+    assert_eq!(effects, 0, "no launch effect may follow refusal");
+}
+
+#[test]
 fn unsupported_fail_vpn_plan_is_refused_before_data_effects() {
     let vpn_config = thegn_core::config::VpnConfig {
         provider: thegn_core::config::VpnProviderKind::Tailscale,
@@ -2701,6 +2806,29 @@ fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
 }
 
 #[test]
+fn native_open_spec_quotes_a_workdir_with_spaces_and_metacharacters() {
+    // Regression: the workdir was spliced into `cd <workdir>` unquoted, so a
+    // configured `workdir` with a space (or `;`) split the cd and ran the rest.
+    let n = NativeShell {
+        provider: thegn_svc::provider::Provider::Sprites(
+            thegn_svc::provider::SpritesProvider::new("", "t", "s"),
+        ),
+        provider_name: "sprites".into(),
+        sandbox_id: "s".into(),
+        inner: "exec sh -l".into(),
+        workdir: "/work space/a;b".into(),
+        env: vec![],
+    };
+    for spec in [n.open_spec(80, 24), n.open_spec_clean(80, 24)] {
+        let script = spec.argv.last().cloned().unwrap_or_default();
+        assert!(
+            script.starts_with("cd '/work space/a;b' 2>/dev/null; "),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn clean_shell_inner_is_rc_free_with_sh_fallback() {
     let clean = clean_shell_inner();
     // Plain bash is the requested fallback and must skip every startup file.
@@ -3360,8 +3488,7 @@ fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
         permissions: vec![],
         route_via_proxy: false,
     };
-    eff.env
-        .insert("CODEX_HOME".into(), "~/.codex-work".into());
+    eff.env.insert("CODEX_HOME".into(), "~/.codex-work".into());
 
     let expanded = thegn_core::util::expand_tilde("~/.codex-work");
     assert_eq!(
@@ -3408,8 +3535,12 @@ fn provider_home_creation_plan_and_agent_export_share_the_expanded_path() {
     let argv = thegn_core::sandbox::enter_argv(&spec, "codex").unwrap();
     let command = argv.join(" ");
     let export = format!("export CODEX_HOME='{value}'");
-    let export_at = command.find(&export).expect("provider home export in OCI command");
-    let agent_at = command.find("exec codex").expect("agent exec in OCI command");
+    let export_at = command
+        .find(&export)
+        .expect("provider home export in OCI command");
+    let agent_at = command
+        .find("exec codex")
+        .expect("agent exec in OCI command");
     assert!(
         export_at < agent_at,
         "the container shell exports the provider home before executing the agent"
@@ -4439,13 +4570,13 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
     // profile all read through ONE handle (was four to five opens).
     let provider_cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
     let before = thegn_core::db_open_stats::total_opens();
-    let _ = native_exec_for(&provider_cfg, &wt, None);
+    let _ = native_exec_for(&provider_cfg, &wt, None, None);
     assert_eq!(thegn_core::db_open_stats::total_opens() - before, 1);
 
     // No provider env: the config-only fast path opens nothing.
     let plain_cfg = cfg_with_envs(&[("box", PlacementMode::Ssh)]);
     let before = thegn_core::db_open_stats::total_opens();
-    let _ = native_exec_for(&plain_cfg, &wt, None);
+    let _ = native_exec_for(&plain_cfg, &wt, None, None);
     let _ = provider_proxy_target(&plain_cfg, &wt);
     let _ = sprite_ssh_connect(&plain_cfg, &wt);
     assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
@@ -4729,16 +4860,15 @@ fn provider_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
         "build-host-1".into(),
         "--".into(),
     ];
-    spec.placement = thegn_core::placement::Placement::Provider(
-        thegn_core::placement::ProviderPlacement {
+    spec.placement =
+        thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
             provider: "sprites".into(),
             id: "build-host-1".into(),
             interactive_prefix: bridge.clone(),
             control_prefix: bridge,
             up_command: Vec::new(),
             down_command: Vec::new(),
-        },
-    );
+        });
     spec
 }
 
@@ -4814,9 +4944,7 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
         environment: "agent-only".into(),
     };
     let agent_only = outcome_for(Some(agent_only_spec), true, None);
-    assert!(
-        compose_spec(&cfg, "/wt/x", None, "codex", &loc, &agent_only, explicit).is_err()
-    );
+    assert!(compose_spec(&cfg, "/wt/x", None, "codex", &loc, &agent_only, explicit).is_err());
 
     let mut fallback = outcome_for(None, false, None);
     fallback.degraded_from_provider = true;

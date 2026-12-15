@@ -22,6 +22,7 @@ pub mod doctor;
 pub mod driver;
 pub mod events;
 pub mod fake;
+pub mod landing;
 pub mod ledger;
 pub mod observe;
 pub mod reap;
@@ -251,7 +252,10 @@ pub enum WorkerOpError {
     /// A completed worker must be collected before it is archived.
     CollectFirst(String),
     /// The selected approval request is no longer open for this worker.
-    ApprovalNotPending { worker: String, request_id: String },
+    ApprovalNotPending {
+        worker: String,
+        request_id: String,
+    },
     /// The worker is not in a state this verb accepts.
     WrongState {
         id: String,
@@ -271,7 +275,10 @@ impl std::fmt::Display for WorkerOpError {
             Self::Unrecorded(id) => write!(f, "{id} is not in the worker ledger; refusing"),
             Self::CollectFirst(id) => write!(f, "worker {id} must be collected before archive"),
             Self::ApprovalNotPending { worker, request_id } => {
-                write!(f, "approval {request_id} is not pending for worker {worker}")
+                write!(
+                    f,
+                    "approval {request_id} is not pending for worker {worker}"
+                )
             }
             Self::WrongState { id, state, verb } => {
                 write!(f, "worker {id} is {}; cannot {verb}", state.as_str())

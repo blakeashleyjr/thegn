@@ -233,6 +233,11 @@ fn wt_prune_merged_only() {
         live_cwd_pids: vec![],
         held_by_session: false,
         provider_sandbox: false,
+        locked: false,
+        merged_into_any: false,
+        only_thegn_dirty: false,
+        queued_or_running_lane: false,
+        merge_queue_row: false,
     };
     assert_eq!(
         thegn_core::wt_prune::decide(&facts),

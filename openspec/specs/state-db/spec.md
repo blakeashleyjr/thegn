@@ -556,6 +556,23 @@ no refusal.
 - **WHEN** a pull request is queued and thegn is restarted
 - **THEN** the entry is still present with its status, blocker, and attempt count
 
+### Requirement: PR file viewed state is cached per worktree
+
+The state database SHALL store viewed PR file paths by worktree, PR number, and
+file path, with a viewed timestamp. The table SHALL be introduced by an additive
+migration with a `user_version` bump; a database without prior viewed-state rows
+SHALL report no files as viewed.
+
+#### Scenario: Viewed files remain scoped to their worktree and PR
+
+- **WHEN** a file is marked viewed for one worktree and PR
+- **THEN** reads for another worktree or PR do not include that file
+
+#### Scenario: An older database gains an empty viewed-state table
+
+- **WHEN** a database created before viewed-state support is upgraded
+- **THEN** it gains the table without losing existing state and reads no files as viewed
+
 ### Requirement: The state DB caches only complete identity-bearing PR reviews
 
 The state database SHALL store at most one complete PR review snapshot per

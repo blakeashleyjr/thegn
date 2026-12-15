@@ -1672,7 +1672,12 @@ mod tests {
         };
         let a = launch("/tmp/work_x");
         let b = launch("/tmp/work-x");
-        assert_eq!(a.name, b.name, "slugged launch names collide");
+        // THE-513 carries exact path identity into launch names, so paths that
+        // share a slug no longer share a name; wrappers stay distinct either way.
+        assert_ne!(
+            a.name, b.name,
+            "exact path identity keeps launch names apart"
+        );
         let wrapper_a = &a.env_overrides["RUSTC_WRAPPER"];
         assert_ne!(wrapper_a, &b.env_overrides["RUSTC_WRAPPER"]);
         for spec in [&a, &b] {

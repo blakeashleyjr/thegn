@@ -272,6 +272,8 @@ pub struct RenderOpts<'a> {
     pub sel: Option<RangeInclusive<usize>>,
     /// Custom-patch building marks; `Some` also reserves the `◆` column.
     pub marks: Option<&'a BTreeSet<usize>>,
+    /// Search result rows; `Some` reserves a `●` result marker column.
+    pub search_hits: Option<&'a BTreeSet<usize>>,
     /// Whether the panel owns focus — controls the cursor's accent tint.
     pub focused: bool,
     /// Usable content columns (long lines clip; the seg layer re-cuts).
@@ -299,7 +301,8 @@ fn clip(s: &str, max: usize) -> String {
 
 /// Render the doc as panel rows: `±` gutter (green/red), dim old/new line
 /// numbers, faint-italic hunk headers, the cursor row accent-tinted via bg
-/// (when `focused`), range rows tinted, marked rows with a `◆` gutter.
+/// (when `focused`), range rows tinted, patch marks with a `◆` gutter, and
+/// search hits with a `●` gutter.
 /// Returns `(rows, cursor_row_index_in_rows)` so the caller can scroll to it.
 pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
     if doc.binary {
@@ -309,7 +312,11 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
         )]));
         return (vec![row], 0);
     }
-    let mark_w = if opts.marks.is_some() { 2 } else { 0 };
+    let mark_w = if opts.marks.is_some() || opts.search_hits.is_some() {
+        2
+    } else {
+        0
+    };
     let text_w = opts.cols.saturating_sub(mark_w + GUTTER);
     let mut out: Vec<PanelRow> = Vec::with_capacity(doc.lines.len());
     for (i, l) in doc.lines.iter().enumerate() {
@@ -317,6 +324,12 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
         if let Some(marks) = opts.marks {
             segs.push(if marks.contains(&i) {
                 seg(ac(), "◆ ")
+            } else {
+                sp(2)
+            });
+        } else if let Some(search_hits) = opts.search_hits {
+            segs.push(if search_hits.contains(&i) {
+                seg(ac(), "● ")
             } else {
                 sp(2)
             });
@@ -686,6 +699,7 @@ mod tests {
                 cursor: 2,
                 sel: Some(2..=4),
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },
@@ -724,6 +738,7 @@ mod tests {
                 cursor: 2,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: false,
                 cols: 80,
             },
@@ -742,6 +757,7 @@ mod tests {
                 cursor: 3,
                 sel: None,
                 marks: Some(&marks),
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },
@@ -768,6 +784,7 @@ mod tests {
                 cursor: 5,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 40,
             },
@@ -784,6 +801,7 @@ mod tests {
                 cursor: 999,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },

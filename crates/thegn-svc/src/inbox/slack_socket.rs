@@ -133,7 +133,7 @@ where
 }
 
 async fn open_socket(token: String) -> Result<SlackWebSocket, SlackSocketError> {
-    let client = reqwest::Client::builder()
+    let client = crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(OPEN_TIMEOUT)

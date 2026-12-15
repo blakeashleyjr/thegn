@@ -12,7 +12,7 @@
 use axum::{
     Router,
     extract::{
-        ConnectInfo, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade,
+        ConnectInfo, FromRequestParts, OriginalUri, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap as HttpHeaderMap, StatusCode, header, request::Parts},
@@ -425,7 +425,11 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 // The Err IS the handler's whole response (a rejection short-circuits the
 // request); it's produced once per request, so its size is irrelevant.
 #[allow(clippy::result_large_err)]
-async fn authed(state: &ControlState, headers: &HeaderMap, verb: Verb) -> Result<AuthCtx, Response> {
+async fn authed(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+) -> Result<AuthCtx, Response> {
     authed_target(state, headers, verb, "").await
 }
 
@@ -1199,7 +1203,9 @@ pub(super) async fn open_session(
         Verb::OpenSession,
         body.worktree.as_deref().unwrap_or_default(),
         &RequestShape::Open(super::lead_open_shape(&body)),
-    ).await {
+    )
+    .await
+    {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -1810,7 +1816,9 @@ pub(super) async fn set_worktree_sandbox_profile(
         &headers,
         Verb::WorktreeSandboxProfileSet,
         &body.0.worktree,
-    ).await {
+    )
+    .await
+    {
         return r;
     }
     if let Err(e) = body.0.action() {
@@ -1864,7 +1872,8 @@ pub(super) async fn zone_assign(
 /// `open` for backlog, todo, and in-progress issues. Unknown query parameters
 /// and status names are rejected. `repo`, when present, applies that
 /// repository's `[issues]` overlay (a filesystem path on the daemon host).
-#[derive(Deserialize, schemars::JsonSchema)]
+/// `cursor`, when present, continues a previous page with the same filters.
+#[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
@@ -1875,13 +1884,16 @@ pub struct IssuesQuery {
     project: Option<String>,
     #[serde(default)]
     query: Option<String>,
+    /// Opaque cursor returned by the previous `issues.list` page.
+    #[serde(default)]
+    cursor: Option<String>,
     /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
     #[serde(default)]
     repo: Option<String>,
 }
 
 /// Repo and account context, for `issues.get` / `update` / `comment` — they take no
-/// status/limit/project/query filters, so those must not even parse.
+/// status/limit/project/query/cursor filters, so those must not even parse.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssueRepoQuery {
@@ -1924,10 +1936,20 @@ pub(crate) fn parse_issue_statuses(s: &str) -> Result<Vec<thegn_core::issue::Iss
 pub(super) async fn issues_list(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    Query(q): Query<IssuesQuery>,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::IssuesList).await {
         return r;
+    }
+    let q = match Query::<IssuesQuery>::try_from_uri(&uri) {
+        Ok(Query(query)) => query,
+        Err(error) => {
+            return ControlError::InvalidArgument(format!("invalid issues.list query: {error}"))
+                .into_response();
+        }
+    };
+    if q.cursor.as_deref() == Some("") {
+        return ControlError::InvalidArgument("cursor must not be empty".into()).into_response();
     }
     let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
         Ok(statuses) => statuses.unwrap_or_default(),
@@ -1938,11 +1960,51 @@ pub(super) async fn issues_list(
         project_id: q.project,
         query: q.query,
         limit: q.limit.unwrap_or(0),
+        cursor: q.cursor,
         ..Default::default()
     };
     match state.api.issues_list(&filter, q.repo.as_deref()).await {
         Ok(listing) => axum::Json(listing).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+pub(super) async fn issue_create(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<IssueRepoQuery>,
+    body: axum::Json<thegn_core::issue::IssueDraft>,
+) -> Response {
+    let ctx = match authed_shaped(
+        &state,
+        &headers,
+        Verb::IssuesCreate,
+        "tracker",
+        &issue_shape(),
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let created = if ctx.lead_confined {
+        let caller = super::LeadCaller {
+            pairing_id: ctx.pairing_id,
+            label: ctx.label,
+        };
+        state
+            .api
+            .issues_create_confined(&body.0, q.repo.as_deref(), q.account.as_deref(), caller)
+            .await
+    } else {
+        state
+            .api
+            .issues_create(&body.0, q.repo.as_deref(), q.account.as_deref())
+            .await
+    };
+    match created {
+        Ok(issue) => axum::Json(issue).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2067,7 +2129,8 @@ pub(super) async fn issue_comment(
     Query(q): Query<IssueRepoQuery>,
     body: axum::Json<CommentBody>,
 ) -> Response {
-    let ctx = match authed_shaped(&state, &headers, Verb::IssuesComment, &id, &issue_shape()).await {
+    let ctx = match authed_shaped(&state, &headers, Verb::IssuesComment, &id, &issue_shape()).await
+    {
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
@@ -2176,7 +2239,9 @@ pub(super) async fn dispatch_set_status(
     Path(id): Path<i64>,
     body: axum::Json<DispatchStatusBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::DispatchesSetStatus, &id.to_string()).await {
+    if let Err(r) =
+        authed_target(&state, &headers, Verb::DispatchesSetStatus, &id.to_string()).await
+    {
         return r;
     }
     let status = thegn_core::issue::AgentDispatchStatus::parse(&body.0.status);
@@ -2310,13 +2375,6 @@ pub struct CalendarQuery {
     to: String,
 }
 
-/// The ingest body: the same `CalEvent` shape a `command` plugin emits, so one
-/// contract serves both a polled plugin and a pushing daemon.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct CalendarIngestBody {
-    events: Vec<thegn_core::calendar::CalEvent>,
-}
-
 pub(super) async fn calendar_events(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -2345,21 +2403,6 @@ pub(super) async fn calendar_clocks(
     }
     match state.api.calendar_clocks().await {
         Ok(clocks) => axum::Json(json!({ "clocks": clocks })).into_response(),
-        Err(e) => e.into_response(),
-    }
-}
-
-pub(super) async fn calendar_ingest(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-    axum::extract::Path(account): axum::extract::Path<String>,
-    body: axum::Json<CalendarIngestBody>,
-) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::CalendarIngest, &account).await {
-        return r;
-    }
-    match state.api.calendar_ingest(&account, body.0.events).await {
-        Ok(stored) => axum::Json(json!({ "stored": stored })).into_response(),
         Err(e) => e.into_response(),
     }
 }

@@ -954,8 +954,7 @@ impl SessionActor {
         let snapshot = self.snapshot_frame(history);
         let (tx, rx) = mpsc::channel(self.sub_cap + EXIT_CHANNEL_RESERVE);
         // Replace a stale subscription from the same client (reconnect).
-        let attachment_id = NEXT_ATTACHMENT_ID
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let attachment_id = NEXT_ATTACHMENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.subs.retain(|s| s.client_id != client_id);
         self.subs.push(Subscriber {
             client_id,
@@ -982,9 +981,8 @@ impl SessionActor {
 
     fn on_detach_attachment(&mut self, client_id: &str, attachment_id: u64) {
         let before = self.subs.len();
-        self.subs.retain(|s| {
-            s.client_id != client_id || s.attachment_id != attachment_id
-        });
+        self.subs
+            .retain(|s| s.client_id != client_id || s.attachment_id != attachment_id);
         if self.subs.len() != before {
             self.after_sub_change();
         }
@@ -1625,7 +1623,7 @@ fn classify_error_history(
 /// Whether a session's launched program can be an agent, by the same rules the
 /// sidebar applies: a recognized `[activity] agent_programs` or configured
 /// `[[agents]]` command.
-fn is_agent_program(program: &str, cfg: &Config) -> bool {
+pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
     }
@@ -1972,10 +1970,12 @@ mod tests {
 
     #[test]
     fn daemon_snapshots_keep_modify_other_keys_levels_per_pane() {
-        let BuiltActor { actor: mut first, .. } =
-            build_actor_cfg("cat", None, "sh", Config::default());
-        let BuiltActor { actor: mut second, .. } =
-            build_actor_cfg("cat", None, "sh", Config::default());
+        let BuiltActor {
+            actor: mut first, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let BuiltActor {
+            actor: mut second, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
 
         first.on_output(b"\x1b[>4;");
         let (partial_seq, partial) = snapshot_parts(&first.snapshot_frame(false));
@@ -1994,19 +1994,24 @@ mod tests {
 
     #[test]
     fn daemon_snapshot_keeps_screen_and_keyboard_mode_at_applied_boundary() {
-        let BuiltActor { mut actor, .. } =
-            build_actor_cfg("cat", None, "sh", Config::default());
+        let BuiltActor { mut actor, .. } = build_actor_cfg("cat", None, "sh", Config::default());
 
         actor.on_output(b"\x1b[?2026hnew\x1b[>4;2m");
         let (before_seq, before) = snapshot_parts(&actor.snapshot_frame(false));
         assert_eq!(before_seq, 1);
-        assert!(!before.contains("new"), "synchronized text is not applied yet");
+        assert!(
+            !before.contains("new"),
+            "synchronized text is not applied yet"
+        );
         assert!(before.contains("\x1b[>4;0m"));
 
         actor.on_output(b"\x1b[?2026l");
         let (after_seq, after) = snapshot_parts(&actor.snapshot_frame(false));
         assert_eq!(after_seq, 2);
-        assert!(after.contains("new"), "text is applied when synchronization ends");
+        assert!(
+            after.contains("new"),
+            "text is applied when synchronization ends"
+        );
         assert!(after.contains("\x1b[>4;2m"));
     }
 
@@ -2404,13 +2409,11 @@ mod tests {
             .await
             .unwrap();
 
-        let frame = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            replacement.frames.recv(),
-        )
-        .await
-        .expect("replacement remains subscribed")
-        .expect("replacement receives live output");
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), replacement.frames.recv())
+                .await
+                .expect("replacement remains subscribed")
+                .expect("replacement receives live output");
         assert!(matches!(frame, EventFrame::PaneDelta { .. }));
     }
 

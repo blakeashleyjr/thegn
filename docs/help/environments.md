@@ -26,15 +26,19 @@ Sprites and [[vercel-sandbox]] environments are supported on the stable
 channel, including `thegn fleet list`, `cost` and `inspect` for them and the
 **New environment…** wizard. SSH and mosh remotes are stable too (see
 Remote worktrees below), as are Kubernetes placement, `[host.*]` and
-`[placement]` (see [[release-channels]]); the other cloud providers are not
-live-verified and are offered by the wizard and `thegn fleet` on the dev
-channel only. On the stable channel `thegn fleet` shows Sprites and Vercel environments only (an ssh env
-is not a provider env and is not listed), and the wizard offers only `local`,
+`[placement]` (see [[release-channels]]); other managed sandbox providers are
+offered by the wizard and `thegn fleet` on the dev channel only. Claude Cloud
+worker environments are configured as `placement = "agent-only"`, remain
+experimental pending live release proof, and do not appear in the environment
+fleet. On stable, `thegn fleet` shows Sprites and
+Vercel environments only (an ssh env is not a provider env and is not listed),
+and the wizard offers only `local`,
 `ssh`, `sprites` and `vercel`. Where this page
 says "on the dev channel" about provider behaviour, the same behaviour applies
 to Sprites and Vercel environments on the stable channel.
 For a concise setup, readiness, cost, and failure guide, see
-[[remote-offload]].
+[[remote-offload]]. For configuring SSH build hosts and reading their doctor
+status, see [[builders]].
 
 For a Vercel sandbox health probe, name its provider environment explicitly:
 `thegn fleet inspect <sandbox> --env <name> --probe`. Plain `fleet inspect`
@@ -90,6 +94,14 @@ of claiming a spare.
 Warm-pool claims are published only after the requested branch checks out and
 local parity succeeds. If either step fails, the spare is quarantined and the
 worktree is provisioned fresh; the failed spare remains visible in `thegn doctor`.
+If a Sprites exec WebSocket returns HTTP 404 during checkout or parity replay,
+thegn checks the Sprites inventory and records whether the spare is gone or its
+exec route was rejected while the Sprite still exists. `thegn doctor` shows that diagnosis;
+quarantined spares are retained for operator review by default. The opt-in
+Sprites lifetime reaper can still destroy a recorded, unbound cold or warm
+Sprite after its configured lifetime, on a pass throttled to 300 seconds. That
+provider reaper does not remove the warm-pool row, which remains visible in
+`thegn doctor` for review.
 On the dev channel, and for Sprites and Vercel environments on stable, before a spare is handed to a worktree, the worktree's
 network allow/block policy is verified on that spare and re-applied if it
 drifted. An unverifiable spare is quarantined (listed in `thegn doctor`) and
@@ -165,9 +177,15 @@ worktree-resolving `thegn env` commands, `thegn repo trust` and submodule init r
 fetch and merged-worktree cleanup skip it. On the dev channel, hibernation refuses and its
 bridge-key drop warns and skips; provider provisioning and attach, provider and host worktree
 pipelines, and host placement refuse too. A plain local worktree is unaffected unless a provider
-or host placement is configured. Also on the dev channel, failed agent-login uploads mark “Sync
-agent logins” Failed with one line per account but do not stop provisioning. The resident bridge
-uses the pinned environment or workspace default; if that selection is unreadable, it skips
+or host placement is configured. For Sprites on any channel, a missing, unreadable,
+unusable or expired selected Claude login, or a failed credential upload, marks
+“Sync agent logins” Failed with the affected credential and a safe reason.
+Configured Claude credentials are copied to sprite-local homes and selected for
+the matching agent launch; the default login is copied to the sprite user's home.
+Optional settings and unrelated config omissions remain best-effort, and
+provisioning continues. Cached sprite refresh failures are surfaced on launch.
+Failed account-home uploads name each account. The resident
+bridge uses the pinned environment or workspace default; if that selection is unreadable, it skips
 connecting and logs a warning.
 On the dev channel, if the worktree location cannot be read, pane launches and
 provider connections are refused when a remote placement is configured
@@ -588,7 +606,7 @@ provider edge cases remain called out below where they have not been exercised.
   reaper, and that it counts toward `max_instances`. On a tty you type the
   sprite name back; with no tty you need `--yes`. It writes a `ready` record
   with `created_at` set to now, so lifetime counts from adoption (`fleet
-  inspect --probe` counts lifetime left the same way). It refuses a record
+inspect --probe` counts lifetime left the same way). It refuses a record
   owned by another controller, account or provider before asking you to type
   the name, refuses when
   `max_instances` is reached, and says "already recorded" if the sprite is
@@ -748,16 +766,19 @@ lists the sandbox. A partial listing proves nothing.
   rather than calling every sandbox unbound), and which env var names, git token and agent logins go
   into the sandbox. Sprites credential forwarding itself is unchanged.
 
-### Build and test jobs on a Sprite
+### Build and test jobs on a Sprite or SSH builder
 
-A project can bind one Sprite as the runner for pinned `cargo build` and
+A project can bind one Sprite or an SSH builder as the runner for pinned `cargo build` and
 `cargo test` jobs. Set `[jobs] runner = "<env name>"` and run
 `thegn job run cargo-test` (both channels; see [[cli]]). Each attempt runs in a
 scrubbed environment with a private home, one dispatch per attempt. A deadline
 kills the remote process group, and secrets stay out of the uploaded snapshot.
 Ctrl-C cancels the attempt. If thegn dies mid-job, the daemon reattaches the
 attempt on its next start and never re-runs a command whose dispatch it cannot
-prove. One project may use one Sprite. For Vercel, see [[vercel-sandbox]].
+prove. One project may use one Sprite. An SSH runner stages the pinned commit
+on the builder and checks `[env.<name>.builder]` RAM, disk and load floors after
+queue admission. It refuses to launch when an enabled measurement is low or
+unavailable. For Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes
 
@@ -1055,6 +1076,9 @@ URLs, and private-key blocks, from command error output before returning it;
 standard output is returned unchanged.
 
 A remote checkout with commits or changes made since thegn last synced it is kept for recovery, and thegn shows how to recover it.
+An interrupted SSH staging transfer can retry only for the same remote authority,
+destination, and source commit; other incomplete attempts stay in place for
+reconciliation. The destination is not marked synced until staging is complete.
 
 On provider placements, an explicit isolation request thegn cannot enforce is
 refused before provisioning, credential access or upload. Without such a

@@ -53,7 +53,7 @@ pub(crate) struct CalState {
     pub events: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
     pub loaded: BTreeSet<(i32, u32)>,
     /// Months whose last delivery failed or was incomplete (see
-    /// [`crate::calendar_docs::fold_month`]).
+    /// `crate::calendar_docs::fold_month`).
     pub errors: BTreeMap<(i32, u32), CalendarViewError>,
     /// The month whose fetch is in flight. Guards against firing a second
     /// request for a month already being fetched, and lets a late payload for a
@@ -350,6 +350,13 @@ pub(crate) fn hit(
     for sec in render::sections_of(st) {
         let h = sec.height() as i64;
         if let Section::MonthGrid(g) = &sec {
+            let candidate_chip = g.status.as_deref().unwrap_or(&g.today_chip);
+            let chip_width = layout::header_chip_width(
+                inner.cols,
+                crate::seg::cells(&g.title),
+                crate::seg::cells(candidate_chip),
+                g.status.is_some(),
+            );
             let lay = layout::grid_layout(
                 inner.x,
                 row,
@@ -357,7 +364,7 @@ pub(crate) fn hit(
                 &g.week_dates(),
                 g.week_numbers.is_some(),
                 crate::seg::cells(&g.title),
-                crate::seg::cells(g.status.as_ref().unwrap_or(&g.today_chip)),
+                chip_width,
             );
             if let Some(lay) = lay
                 && let Some(h) = layout::hit_grid(inner, &lay, x, y)

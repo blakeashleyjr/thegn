@@ -1083,7 +1083,7 @@ fn create_private_staging(
 
 #[cfg(test)]
 mod publish_private_executable_tests {
-    use super::{publish_private_executable, PUBLISH_STAGING_ATTEMPTS};
+    use super::{PUBLISH_STAGING_ATTEMPTS, publish_private_executable};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1462,7 +1462,11 @@ mod linux_group_state_tests {
         let worker = super::linux_process_group_state(b"45 (worker) S 1 42 42 0");
         assert_eq!(leader, Some((42, 'Z')));
         assert_eq!(worker, Some((42, 'S')));
-        assert!(!super::linux_state_is_live_member(42, 42, leader.unwrap().1));
+        assert!(!super::linux_state_is_live_member(
+            42,
+            42,
+            leader.unwrap().1
+        ));
         assert!(super::linux_state_is_live_member(42, 42, worker.unwrap().1));
     }
 }
@@ -2058,7 +2062,11 @@ mod autopilot_status_path_tests {
             true,
         )
         .expect_err("status must reject a native path it cannot key losslessly");
-        assert!(error.to_string().contains("unambiguous UTF-8 repository path"));
+        assert!(
+            error
+                .to_string()
+                .contains("unambiguous UTF-8 repository path")
+        );
     }
 
     #[test]
@@ -2072,5 +2080,48 @@ mod autopilot_status_path_tests {
 
         assert!(invalid_key.is_none());
         assert!(replacement_key.is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_provision_umask_tests {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "THEGN_HOST_PROVISION_UMASK_CHILD";
+    const TEST_NAME: &str = "platform::unix::host_provision_umask_tests::staging_modes_are_private_under_permissive_host_umask";
+
+    #[test]
+    fn staging_modes_are_private_under_permissive_host_umask() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            crate::host_provision::assert_private_staging_modes_under_test_umask();
+            return;
+        }
+
+        let executable = std::env::current_exe().expect("test executable path");
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1");
+        // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                // SAFETY: this changes only the child process's file-creation mask.
+                libc::umask(0);
+                Ok(())
+            });
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test re-runs itself as a bounded child"
+        )]
+        let output = command.output().expect("run permissive-umask child");
+        assert!(
+            output.status.success(),
+            "status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

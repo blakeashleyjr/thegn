@@ -158,6 +158,7 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "pipeline",
     "placement",
     "plugins",
+    "privacy",
     "pr",
     "pr_queue",
     "presets",
@@ -383,6 +384,20 @@ pub fn validate_diagnostics_with_policy(
                 severity: ValidationSeverity::Error,
                 message,
             });
+        }
+        if let Err(message) = crate::privacy_scrub::ordered_rules(&cfg.privacy.replacements) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message,
+            });
+        }
+        for hook in &cfg.privacy.hooks {
+            if !["pre-commit-lane", "brief", "report"].contains(&hook.as_str()) {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: ValidationSeverity::Error,
+                    message: format!("privacy.hooks contains unknown output class {hook:?}"),
+                });
+            }
         }
         for (index, mount) in cfg.sandbox.mounts.iter().enumerate() {
             if let Err(error) = crate::sandbox_mounts::parse_mount_checked(mount) {
@@ -958,6 +973,18 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
         let provider_kind = crate::config::EnvProviderKind::of(env.provider.provider.trim());
+        if crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+            == crate::config_env_tables::EnvProviderKind::ClaudeCloud
+            && !matches!(
+                env.placement,
+                crate::config::PlacementMode::Local | crate::config::PlacementMode::AgentOnly
+            )
+        {
+            errs.push(format!(
+                "env.{name}.placement for claude-cloud must be omitted or set to \"agent-only\""
+            ));
+            stop!();
+        }
         if env.placement == crate::config::PlacementMode::AgentOnly
             && provider_kind != crate::config::EnvProviderKind::ClaudeManaged
         {
@@ -2174,6 +2201,14 @@ mod tests {
     }
 
     #[test]
+    fn privacy_guard_and_hook_policy_are_strictly_validated() {
+        let errors =
+            validate_str("[privacy]\nguard = 'python3 test/guard.py'\nhooks = ['unknown']\n");
+        assert!(errors.iter().any(|error| error.contains("privacy.hooks")));
+        assert!(is_security_relevant_path("privacy.guard"));
+    }
+
+    #[test]
     fn validate_rejects_control_characters_in_path_settings_and_ssh_host() {
         let cases = [
             (
@@ -2586,9 +2621,15 @@ mod tests {
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
         // per-capability consent policy.
+        // 116 → 117 (THE-801-S1): `[env.<name>.provider]` native pane credential
+        // categories — trusted, per-provider-account grants for the native pane.
+        // 118 -> 119: `[sidebar] harness_worktrees` (HarnessWorktrees) -
+        // placement of detected harness-owned worktrees in the sidebar.
+        // 119 -> 120 (fint-2 merge of trial-f1): both slices pinned 119; the
+        // union carries HarnessWorktrees and NativePaneCredentialCategory.
         assert_eq!(
             defs.len(),
-            118,
+            120,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

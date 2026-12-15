@@ -64,8 +64,9 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     (
         "issues.list",
         "IssuesQuery",
-        "{issues, complete, incomplete}",
+        "{issues, cursor, complete, incomplete}",
     ),
+    ("issues.create", "{IssueDraft}", "{Issue}"),
     ("issues.get", "IssueRepoQuery", "{IssueDetail}"),
     ("issues.update", "{IssuePatch}", "{Issue}"),
     ("issues.comment", "CommentBody", "{commented}"),
@@ -190,7 +191,6 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "{events, skipped_rows, incomplete}",
     ),
     ("calendar.clocks", "—", "{clocks}"),
-    ("calendar.ingest", "CalendarIngestBody", "{stored}"),
     ("pairings.list", "—", "{pairings}"),
     (
         "pairings.issue",

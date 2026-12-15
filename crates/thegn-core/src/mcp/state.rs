@@ -443,30 +443,10 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         args: &[],
     },
     StateToolSpec {
-        cap: "calendar.ingest",
-        description: "Push events into a calendar source's cache. Each event requires `uid`, \
-                      `title`, `start`, and `end`; it accepts the CalEvent fields from the \
-                      calendar plugin API. Write-scoped (`--scopes write`); requires a running \
-                      daemon.",
-        args: &[
-            ArgSpec {
-                name: "account",
-                kind: ArgKind::String,
-                required: true,
-                description: "Calendar source account id",
-            },
-            ArgSpec {
-                name: "events",
-                kind: ArgKind::ObjectArray,
-                required: true,
-                description: "CalEvent objects with required uid, title, start, and end fields",
-            },
-        ],
-    },
-    StateToolSpec {
         cap: "issues.list",
         description: "List tracker issues matching optional status, project, query, and \
-                      limit filters. Read-only; requires a running daemon.",
+                      limit filters. Pass the returned cursor to fetch the next page. \
+                      Read-only; requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "status",
@@ -491,6 +471,12 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Text query filter",
+            },
+            ArgSpec {
+                name: "cursor",
+                kind: ArgKind::String,
+                required: false,
+                description: "Opaque cursor returned by the previous page",
             },
             ArgSpec {
                 name: "repo",
@@ -573,6 +559,61 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Configured tracker account that owns the issue",
+            },
+        ],
+    },
+    StateToolSpec {
+        cap: "issues.create",
+        description: "Create one tracker issue using the repo-bound Linear account. \
+                      Write-scoped (`--scopes write`); requires an explicit tracker-write grant and a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "title",
+                kind: ArgKind::String,
+                required: true,
+                description: "Issue title",
+            },
+            ArgSpec {
+                name: "body",
+                kind: ArgKind::String,
+                required: false,
+                description: "Issue description",
+            },
+            ArgSpec {
+                name: "parent_id",
+                kind: ArgKind::String,
+                required: false,
+                description: "Parent issue id",
+            },
+            ArgSpec {
+                name: "labels",
+                kind: ArgKind::StringArray,
+                required: false,
+                description: "Assignable team label names",
+            },
+            ArgSpec {
+                name: "priority",
+                kind: ArgKind::String,
+                required: false,
+                description: "Priority: urgent, high, medium, low or none",
+            },
+            ArgSpec {
+                name: "project_id",
+                kind: ArgKind::String,
+                required: false,
+                description: "Project id",
+            },
+            ArgSpec {
+                name: "account",
+                kind: ArgKind::String,
+                required: false,
+                description: "Configured tracker account",
+            },
+            ArgSpec {
+                name: "repo",
+                kind: ArgKind::String,
+                required: false,
+                description: "Repository path for its issue configuration",
             },
         ],
     },
@@ -1694,10 +1735,10 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "ci.logs",
     "calendar.events",
     "calendar.clocks",
-    "calendar.ingest",
     "issues.list",
     "issues.get",
     "issues.update",
+    "issues.create",
     "issues.comment",
     "dispatches.list",
     "dispatches.put",
@@ -2167,11 +2208,6 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
                 return Err("`scope` must be `worktree` or `workspace`".into());
             }
         }
-        "calendar.ingest" => {
-            let events = args.get("events").cloned().ok_or("missing `events`")?;
-            serde_json::from_value::<Vec<crate::calendar::CalEvent>>(events)
-                .map_err(|error| format!("`events` contains an invalid calendar event: {error}"))?;
-        }
         "issues.update" => {
             if !non_empty("id") {
                 return Err("`id` must be a non-empty string".into());
@@ -2199,6 +2235,20 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
             }
             if args.get("status").is_some() && !non_empty("status") {
                 return Err("`status` must not be empty".into());
+            }
+        }
+        "issues.create" => {
+            if !non_empty("title") {
+                return Err("`title` must be a non-empty string".into());
+            }
+            if args
+                .get("priority")
+                .and_then(Value::as_str)
+                .is_some_and(|priority| {
+                    !matches!(priority, "urgent" | "high" | "medium" | "low" | "none")
+                })
+            {
+                return Err("`priority` must be urgent, high, medium, low or none".into());
             }
         }
         "issues.comment" => {
@@ -2263,15 +2313,6 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
     };
     let mut out = obj.clone();
     match cap {
-        "calendar.ingest" => {
-            let digest = out
-                .get("events")
-                .filter(|v| v.is_array())
-                .map(|v| text_digest(&v.to_string()));
-            if let Some(digest) = digest {
-                out.insert("events".to_string(), json!(digest));
-            }
-        }
         "sessions.input" => {
             for key in ["text", "bytes_b64"] {
                 if let Some(v) = out.get(key).and_then(Value::as_str) {
@@ -2505,59 +2546,6 @@ mod tests {
             .unwrap()
             .is_ok()
         );
-    }
-
-    #[test]
-    fn calendar_ingest_is_write_scoped_with_account_path_and_event_objects() {
-        assert_eq!(scope_of(lookup("calendar.ingest").unwrap()), Scope::Write);
-        let r = StateRouter::new(vec!["calendar.ingest"], |cap, args| {
-            Ok(json!({ "cap": cap, "args": args }))
-        });
-        let entries = r.tool_entries();
-        let entry = &entries[0];
-        assert_eq!(entry["name"], "calendar_ingest");
-        assert_eq!(
-            entry["inputSchema"]["required"],
-            json!(["account", "events"])
-        );
-        assert_eq!(
-            entry["inputSchema"]["properties"]["events"]["items"]["type"],
-            "object"
-        );
-        assert!(
-            r.call(
-                "calendar_ingest",
-                &json!({
-                    "account": "calendar-account",
-                    "events": [{
-                        "uid": "event-1",
-                        "title": "Planning",
-                        "start": {
-                            "kind": "instant",
-                            "at": "2026-11-30T09:00:00Z"
-                        },
-                        "end": {
-                            "kind": "instant",
-                            "at": "2026-11-30T09:30:00Z"
-                        }
-                    }]
-                })
-            )
-            .unwrap()
-            .is_ok()
-        );
-        let (code, message) = r
-            .call(
-                "calendar_ingest",
-                &json!({
-                    "account": "calendar-account",
-                    "events": [{ "title": "missing required fields" }]
-                }),
-            )
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(code, -32602);
-        assert!(message.contains("events"), "{message}");
     }
 
     #[test]
@@ -3372,6 +3360,45 @@ mod tests {
     }
 
     #[test]
+    fn issue_create_is_write_scoped_and_validates_before_fetch() {
+        let denied = StateRouter::new(vec!["issues.list"], |_, _| -> Result<Value, String> {
+            panic!("a denied create must not reach the daemon")
+        });
+        let args = json!({ "title": "Follow-up", "labels": ["bug"] });
+        let (code, message) = denied.call("issues_create", &args).unwrap().unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(message.contains("--scopes write"), "{message}");
+
+        let denied_arguments =
+            StateRouter::new(vec!["issues.create"], |_, _| -> Result<Value, String> {
+                panic!("invalid create args must not reach the daemon")
+            });
+        for args in [
+            json!({}),
+            json!({ "title": "  " }),
+            json!({ "title": "X", "priority": "p0" }),
+        ] {
+            assert_eq!(
+                denied_arguments
+                    .call("issues_create", &args)
+                    .unwrap()
+                    .unwrap_err()
+                    .0,
+                -32602
+            );
+        }
+
+        let router = StateRouter::new(vec!["issues.create"], |cap, args| {
+            Ok(json!({ "cap": cap, "args": args }))
+        });
+        let result = router.call("issues_create", &args).unwrap().unwrap();
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["cap"], "issues.create");
+        assert_eq!(body["args"]["title"], "Follow-up");
+    }
+
+    #[test]
     fn issues_update_and_comment_route_their_cap_ids_and_accept_the_limit() {
         let r = StateRouter::new(vec!["issues.update", "issues.comment"], |cap, _| {
             Ok(json!({ "cap": cap }))
@@ -3431,22 +3458,6 @@ mod tests {
     }
 
     #[test]
-    fn redact_for_audit_hides_calendar_event_payloads() {
-        let args = json!({
-            "account": "team-calendar",
-            "events": [{
-                "uid": "event-1",
-                "title": "Private meeting",
-                "description": "Sensitive notes"
-            }]
-        });
-        let redacted = redact_for_audit("calendar.ingest", &args);
-        assert_eq!(redacted["account"], "team-calendar");
-        assert!(redacted["events"].as_str().unwrap().contains("sha256:"));
-        assert!(redacted.to_string().find("Sensitive notes").is_none());
-    }
-
-    #[test]
     fn tool_entries_string_array_declares_items() {
         let r = StateRouter::new(vec!["sessions.open"], |_, _| Ok(json!(null)));
         let entries = r.tool_entries();
@@ -3475,20 +3486,21 @@ mod tests {
 
         let write = StateRouter::new(vec!["sessions.open"], |_, args| Ok(args.clone()))
             .with_worktree_scope(Some("/repo/current".to_string()));
-        assert!(write
-            .call("sessions_open", &json!({ "worktree": "/repo/other" }))
-            .expect("known write tool")
-            .is_ok(), "the server scope is a read boundary and does not veto daemon-authorized writes");
+        assert!(
+            write
+                .call("sessions_open", &json!({ "worktree": "/repo/other" }))
+                .expect("known write tool")
+                .is_ok(),
+            "the server scope is a read boundary and does not veto daemon-authorized writes"
+        );
         assert!(denied.1.contains("/repo/current"));
 
         let allowed = router
             .call("git_status", &json!({ "worktree": "/repo/current" }))
             .expect("known tool")
             .expect("matching worktree");
-        let payload: Value = serde_json::from_str(
-            allowed["content"][0]["text"].as_str().unwrap(),
-        )
-        .expect("JSON payload");
+        let payload: Value = serde_json::from_str(allowed["content"][0]["text"].as_str().unwrap())
+            .expect("JSON payload");
         assert_eq!(payload["worktree"], "/repo/current");
 
         let search = StateRouter::new(vec!["sessions.search"], |_, _| {
@@ -3537,9 +3549,11 @@ mod tests {
         assert!(payload.get("data").is_none());
         assert!(payload["ansi_b64"].is_string());
         use base64::Engine as _;
-        assert!(base64::engine::general_purpose::STANDARD
-            .decode(payload["ansi_b64"].as_str().unwrap())
-            .is_ok());
+        assert!(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload["ansi_b64"].as_str().unwrap())
+                .is_ok()
+        );
         assert!(text.len() <= MAX_STATE_RESULT_BYTES);
 
         let small = StateRouter::new(vec!["sessions.list"], |_, _| {
@@ -3584,9 +3598,10 @@ mod tests {
     #[test]
     fn call_preserves_typed_fetch_error_codes() {
         for (expected, message) in [(-32004, "session missing"), (-32003, "daemon unavailable")] {
-            let router = StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
-                Err((expected, message.to_string()))
-            });
+            let router =
+                StateRouter::new_with_error_codes(vec!["sessions.snapshot"], move |_, _| {
+                    Err((expected, message.to_string()))
+                });
             let (code, actual) = router
                 .call("sessions_snapshot", &json!({ "session": "s1" }))
                 .unwrap()
@@ -3754,6 +3769,7 @@ mod tests {
             "agent.dispatch",
             "agents.run",
             "issues.update",
+            "issues.create",
             "issues.comment",
             "notifications.ack",
             "automations.put",
@@ -3761,7 +3777,6 @@ mod tests {
             "automations.enable",
             "approvals.request",
             "automations.pause",
-            "calendar.ingest",
             "workers.spawn",
             "workers.send",
             "workers.interrupt",

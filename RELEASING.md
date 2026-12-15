@@ -170,7 +170,12 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
    The `release-retirement` environment must have required reviewers configured;
    the workflow refuses drafts and removes only the GitHub Release and its
-   assets, retaining the Git tag. Do not use this path for routine retries or
+   assets, retaining the Git tag. Treat the policy as unqualified until the
+   repository owner verifies the required reviewers in repository Settings →
+   Environments → `release-retirement` and records the confirmation and date
+   in the THE-423 handoff. Keep the workflow run URL with that record; its
+   approval event and step summary are the retirement audit evidence. Do not
+   dispatch the path before the owner check, or use it for routine retries or
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
@@ -282,22 +287,22 @@ CHANGELOG entries rather than copying them.
 
 ## Channel
 
-| Channel statement | Details                                                                                                                                                                                                                                                                             |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| This build        | **stable** channel                                                                                                                                                                                                                                                                  |
+| Channel statement | Details                                                                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This build        | **stable** channel                                                                                                                                                                                                                                                         |
 | Experimental      | Remote worktrees, cloud providers, and placement are compiled in but off unless you opt into the dev channel via `.#dev` or `THEGN_CHANNEL=dev`. Plugin app tabs and voice are stable (voice is opt-in; native dictation ships in the Nix package and macOS release only). |
 
 ## Platforms
 
-| Platform or package                           | Support                                                          |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
-| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
+| Platform or package                           | Support                                                                                  |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                                                |
+| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command)                         |
 | Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install
 
-- Tarball: download the archive for your platform plus `SHA256SUMS`; run `sha256sum -c --ignore-missing SHA256SUMS`; verify provenance with `gh attestation verify thegn-<tag>-<target>.tar.gz --repo blakeashleyjr/thegn`.
+- Tarball: download the platform archive and its matching `.sha256` sidecar into a private staging directory. Require the sidecar entry named exactly `thegn-<tag>-<target>.tar.gz`, verify that archive's digest with `sha256sum` or `shasum -a 256`, then verify provenance with `gh attestation verify` before extraction or installation. Follow the tested commands in [README.md](README.md#prebuilt-binary-no-nix).
 - Nix: `nix profile install github:blakeashleyjr/thegn`.
 
 ## Upgrading and your data
@@ -326,6 +331,10 @@ See [CHANGELOG.md](CHANGELOG.md).
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.
 - [ ] `sha256sum -c SHA256SUMS` passes in a clean download directory.
 - [ ] `gh attestation verify` passes for one archive and for the manifest.
+- [ ] `bash test/install-plan.sh` passes, including the valid-archive corrupt-checksum, mispaired-sidecar, macOS `shasum` fallback, and failed-attestation cases.
+- [ ] The clean-install fixture matrix records good, corrupt, truncated, wrong-architecture, same-version rerun, previous-version upgrade, and rejection-with-existing-install results for Debian, Ubuntu, Fedora, and Alpine; each successful leg also records the PATH hint.
+- [ ] `just lint` passes its ShellCheck gate (`justfile:933`); record that result with each platform rehearsal.
+- [ ] The Mac builder runs the README Apple-silicon tarball commands with `TARGET=aarch64-apple-darwin`, then records first launch, rerun, and upgrade results. Record `brew install blakeashleyjr/thegn/thegn`, `nix run github:blakeashleyjr/thegn`, `nix profile install github:blakeashleyjr/thegn`, and `nix flake install github:blakeashleyjr/thegn` rehearsals with their first-launch and upgrade outcomes.
 - [ ] Clean-host rehearsals are recorded for the GNU tarball, musl tarball, and Nix flake, covering install, first launch, upgrade over the previous alpha, and uninstall. The macOS batteries Finder evidence belongs to [the `add-batteries-included-bundles` change](openspec/changes/add-batteries-included-bundles/tasks.md) and is tracked in [the macOS rehearsal record](docs/release/macos-finder-rehearsal.md); run its smoke check with `bash test/macos/batteries-finder-smoke.sh` on macOS.
 - [ ] Linux batteries rehearsal is recorded from a clean x86_64 Linux VM for
       `nix run github:blakeashleyjr/thegn/<tag>#batteries` and

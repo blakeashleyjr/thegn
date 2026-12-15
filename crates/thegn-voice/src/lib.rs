@@ -1,14 +1,14 @@
 //! Native audio/inference leaf. No core, host, terminal, or database dependency.
 //! Native handles belong exclusively to the disposable voice worker process.
+#[cfg(all(test, unix))]
+#[path = "build_support.rs"]
+mod build_support;
 #[cfg(all(
     feature = "native",
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
 ))]
 pub mod capture;
 pub mod level;
-#[cfg(all(test, unix))]
-#[path = "build_support.rs"]
-mod build_support;
 #[cfg(all(
     feature = "native",
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -156,7 +156,7 @@ pub struct RollingTranscript {
 }
 impl RollingTranscript {
     pub fn update(&mut self, start: usize, text: &str) -> String {
-        let text = preview_tail(text);
+        let text = preview_tail(text).trim();
         if start != self.start {
             let old: Vec<_> = self.tail.split_whitespace().collect();
             let new: Vec<_> = text.split_whitespace().collect();
@@ -285,5 +285,13 @@ mod tests {
         assert_eq!(r.update(1, "世界另见"), "你好世界另见");
         let huge = "界".repeat(100_000);
         assert!(r.update(2, &huge).len() <= 64 * 1024 + 1);
+    }
+
+    #[test]
+    fn rolling_transcript_trims_window_edges_for_character_overlap() {
+        let mut r = RollingTranscript::default();
+        assert_eq!(r.update(0, "你好世界"), "你好世界");
+        assert_eq!(r.update(1, "世界再见 "), "你好世界再见");
+        assert_eq!(r.update(2, "再见朋友"), "你好世界再见朋友");
     }
 }

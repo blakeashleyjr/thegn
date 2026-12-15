@@ -18,7 +18,7 @@
 //!   accounted for the moment it renders, with nothing to maintain here.
 //! - the corner card — [`cover_corner`], recorded separately because it hides
 //!   the pane caret without being an overlay over its own kitty graphics.
-//! - a **claim** — [`claim`], recorded by [`crate::seg`] when it emits a caret
+//! - a **claim** — [`claim`], recorded by `crate::seg` when it emits a caret
 //!   seg ([`crate::seg::caret`]). A text field that draws its own `▏` says "the
 //!   real cursor belongs *here*", and the cell falls out of the actual line
 //!   layout rather than a second copy of the geometry math.

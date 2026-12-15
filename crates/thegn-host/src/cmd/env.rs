@@ -186,6 +186,15 @@ pub enum Action {
         /// SSH target (`user@host:port`) when `--provider ssh`.
         #[arg(long)]
         ssh_host: Option<String>,
+        /// SSH port (overrides a port embedded in `--ssh-host`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// SSH jump host (`ssh -J`) when `--provider ssh`.
+        #[arg(long)]
+        jump_host: Option<String>,
+        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`).
+        #[arg(long)]
+        transport: Option<String>,
         /// Local sandbox backend when `--provider local`.
         #[arg(long)]
         sandbox: Option<String>,
@@ -308,6 +317,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             max_lifetime,
             auto_provision,
             ssh_host,
+            port,
+            jump_host,
+            transport,
             sandbox,
             token,
             token_env,
@@ -325,6 +337,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             max_lifetime,
             auto_provision,
             ssh_host,
+            port,
+            jump_host,
+            transport,
             sandbox,
             token,
             token_env,
@@ -384,6 +399,9 @@ pub(crate) struct CreateArgs {
     pub max_lifetime: Option<i64>,
     pub auto_provision: bool,
     pub ssh_host: Option<String>,
+    pub port: Option<u16>,
+    pub jump_host: Option<String>,
+    pub transport: Option<String>,
     pub sandbox: Option<String>,
     pub token: Option<String>,
     pub token_env: Option<String>,
@@ -425,6 +443,15 @@ fn create_env_with_ops(
         ),
     };
 
+    anyhow::ensure!(
+        placement == "ssh"
+            || (a.ssh_host.is_none()
+                && a.port.is_none()
+                && a.jump_host.is_none()
+                && a.transport.is_none()),
+        "--ssh-host, --port, --jump-host, and --transport apply only to --provider ssh"
+    );
+
     let egress = match a.egress.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(_) if kind != "vercel" => anyhow::bail!("--egress applies only to --provider vercel"),
@@ -456,8 +483,8 @@ fn create_env_with_ops(
                     );
                 }
                 let account = create_attempt_secret_account();
-                let secret_ref = store(&account, t)
-                    .map_err(|e| anyhow::anyhow!("store token: {e}"))?;
+                let secret_ref =
+                    store(&account, t).map_err(|e| anyhow::anyhow!("store token: {e}"))?;
                 stored_token_account = Some(account);
                 Some(secret_ref)
             }
@@ -475,6 +502,41 @@ fn create_env_with_ops(
         None
     };
 
+    let (ssh_host, ssh_port) = if kind == "ssh" {
+        let parsed = a
+            .ssh_host
+            .as_deref()
+            .map(|target| {
+                thegn_core::host_config::parse_host_target(target, None)
+                    .and_then(|(_, config)| {
+                        if config.reach != thegn_core::host_config::HostReach::Ssh {
+                            return Err("--ssh-host must be an SSH target".to_string());
+                        }
+                        Ok(config.ssh)
+                    })
+                    .map_err(anyhow::Error::msg)
+            })
+            .transpose()?;
+        (
+            parsed.as_ref().map(|ssh| ssh.host.clone()),
+            a.port.or_else(|| {
+                a.ssh_host
+                    .as_deref()
+                    .filter(|target| thegn_core::host_config::ssh_target_has_explicit_port(target))
+                    .and_then(|_| parsed.as_ref().map(|ssh| ssh.port))
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let ssh_transport = a
+        .transport
+        .as_deref()
+        .map(thegn_core::config::RemoteTransport::from_str_validated)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--transport: {e}"))?
+        .map(|transport| transport.as_str().to_string());
+
     let spec = EnvSpec {
         name: a.name.clone(),
         placement: placement.to_string(),
@@ -490,7 +552,10 @@ fn create_env_with_ops(
         max_lifetime_secs: a.max_lifetime,
         auto_provision: a.auto_provision.then_some(true),
         egress,
-        ssh_host: a.ssh_host,
+        ssh_host,
+        ssh_port,
+        ssh_jump_host: a.jump_host,
+        ssh_transport,
         sandbox_backend: a.sandbox,
     };
     if let Err(error) = upsert(&path, &spec) {
@@ -508,8 +573,7 @@ fn create_env_with_ops(
 
 /// Unique logical secret account for one `env create --token` attempt.
 fn create_attempt_secret_account() -> String {
-    static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
+    static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
@@ -1116,6 +1180,15 @@ fn snapshots(cfg: &Config, worktree: Option<String>) -> Result<()> {
 /// Restore the env's sandbox to a checkpoint.
 fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
     let env = resolve_for(cfg, worktree.clone())?;
+    if cfg
+        .env
+        .get(&env.name)
+        .is_some_and(|configured| configured.provider.host_cache)
+    {
+        anyhow::bail!(
+            "refusing checkpoint restore while host_cache is enabled: this checkpoint has no authenticated Nix store trust-scope identity"
+        );
+    }
     let wt = super::resolve_worktree(worktree.clone())
         .to_string_lossy()
         .into_owned();
@@ -1552,7 +1625,7 @@ type ListStep<'a> = &'a mut dyn FnMut() -> Result<thegn_svc::provider::Inventory
 /// The side effects of a provider `env down`, injected so tests drive the
 /// ordering with fakes.
 struct DownSteps<'a> {
-    /// Pull the sandbox's commits back ([`crate::provider_git::pull_back_counted`]).
+    /// Pull the sandbox's commits back (`crate::provider_git::pull_back_counted`).
     pull: PullStep<'a>,
     /// The placement's configured `down_command` (no-op without one).
     teardown: DownStep<'a>,
@@ -2123,7 +2196,7 @@ fn forward(cfg: &Config, worktree: Option<String>, spec: &str) -> Result<()> {
 }
 
 /// Fetch the commits made inside the worktree's provider sandbox back into its
-/// branch (fast-forward only; see [`crate::provider_git::pull_back`]).
+/// branch (fast-forward only; see `crate::provider_git::pull_back`).
 fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
@@ -3127,6 +3200,124 @@ mod egress_tests {
 }
 
 #[cfg(test)]
+mod ssh_create_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    #[test]
+    fn create_ssh_splits_embedded_port_and_writes_connection_options() {
+        let cli = Cli::try_parse_from([
+            "t",
+            "create",
+            "builder",
+            "--provider",
+            "ssh",
+            "--ssh-host",
+            "user@builder.invalid:60022",
+            "--jump-host",
+            "user@mac",
+            "--transport",
+            "ssh",
+        ])
+        .unwrap();
+        let Action::Create {
+            name,
+            provider,
+            ssh_host,
+            port,
+            jump_host,
+            transport,
+            ..
+        } = cli.action
+        else {
+            panic!("expected env create");
+        };
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name,
+            provider,
+            ssh_host,
+            port,
+            jump_host,
+            transport,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        let config: Config = toml::from_str(&text).unwrap();
+        let ssh = &config.env["builder"].ssh;
+        assert_eq!(ssh.host, "user@builder.invalid", "{text}");
+        assert_eq!(ssh.port, 60022, "{text}");
+        assert_eq!(ssh.jump_host, "user@mac", "{text}");
+        assert_eq!(ssh.transport, thegn_core::config::RemoteTransport::Ssh);
+    }
+
+    #[test]
+    fn create_ssh_explicit_default_port_replaces_saved_port_and_override_wins() {
+        let _state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(Config::path().parent().unwrap()).unwrap();
+        std::fs::write(
+            Config::path(),
+            r#"[env.builder]
+placement = "ssh"
+[env.builder.ssh]
+host = "user@builder.invalid"
+port = 60022
+"#,
+        )
+        .unwrap();
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:22".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 22);
+
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:60022".into()),
+            port: Some(2222),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 2222);
+    }
+
+    #[test]
+    fn rejected_provider_ssh_options_do_not_replace_existing_credential() {
+        let _state = crate::testenv::IsolatedState::new();
+        // The store falls back to an owner-only file where no keyring runs.
+        let stored = crate::secret::store("rejected-provider-options", "old-token").unwrap();
+        let result = create_env(CreateArgs {
+            name: "rejected-provider-options".into(),
+            provider: "fly".into(),
+            port: Some(60022),
+            token: Some("new-token".into()),
+            ..Default::default()
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            crate::secret::resolve(&stored).as_deref(),
+            Some("old-token")
+        );
+    }
+}
+
+#[cfg(test)]
 mod vercel_surface_tests {
     use super::*;
 
@@ -3595,9 +3786,8 @@ mod down_tests {
     use super::{
         DownInventoryDecision, DownMode, DownOpts, DownSteps, LocationAction,
         destroy_provider_sandbox, down_inventory_decision, forget_destroyed_sandbox,
-        is_provider_location, kept_ref,
-        location_action, no_stop_message, provider_has_stop, pull_failed_refusal, resume_on_up,
-        wait_until_gone,
+        is_provider_location, kept_ref, location_action, no_stop_message, provider_has_stop,
+        pull_failed_refusal, resume_on_up, wait_until_gone,
     };
     use crate::provider_git::{PullOutcome, PullReport};
     use std::cell::RefCell;
@@ -4856,7 +5046,10 @@ mod hunt_host_26_tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous Git fixture in a test"
+    )]
     fn production_clear_uses_workspace_selection_and_skips_sandbox_side_effects() {
         let _state = crate::testenv::IsolatedState::new();
         let root = tempfile::tempdir().expect("temporary repository");

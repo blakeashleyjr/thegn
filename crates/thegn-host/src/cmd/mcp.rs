@@ -85,8 +85,8 @@ pub enum Action {
     /// touching an entry thegn did not write. Codex's TOML config is edited in
     /// place, comments kept.
     Wire {
-        /// A specific agent kind (claude|codex|cursor|windsurf|vscode|zed|amp|
-        /// gemini). Omit to wire every configured `[[agents]]` with a known
+        /// A specific agent kind (claude|codex|pi|cursor|windsurf|vscode|zed|
+        /// amp|gemini). Omit to wire every configured `[[agents]]` with a known
         /// adapter plus every such agent installed for you (or pass `--all`).
         #[arg(long)]
         agent: Option<String>,
@@ -160,13 +160,11 @@ pub enum Action {
 #[derive(clap::Subcommand, Clone)]
 pub enum SecretAction {
     /// Store a secret under a keyring account (a `keyring:<name>` ref resolves
-    /// to it at upstream spawn). Reads the value from stdin if omitted, so it
-    /// never lands in shell history.
+    /// to it at upstream spawn). Reads the value from stdin, so it never lands
+    /// in argv or shell history.
     Set {
         /// The keyring account name (the `<name>` in `keyring:<name>`).
         name: String,
-        /// The secret value (omit to read one line from stdin).
-        value: Option<String>,
     },
     /// Remove a keyring entry.
     Rm {
@@ -1032,7 +1030,14 @@ async fn fetch_state(
                 "worktree".into(),
                 json!(worktree.to_string_lossy().to_string()),
             );
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
                 .map_err(|e| e.to_string())
@@ -1047,7 +1052,14 @@ async fn fetch_state(
             if cap == "merge.add" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
                 .map_err(|e| e.to_string())
@@ -1152,7 +1164,7 @@ async fn fetch_state(
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
             let mut result = c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(state_control_error_message)?;
             if cap == "workers.list"
                 && let Some(workers) = result["workers"].as_array_mut()
             {
@@ -1404,7 +1416,6 @@ async fn fetch_state(
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
         "git.stage"
         | "git.commit"
-        | "calendar.ingest"
         | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
@@ -1456,7 +1467,7 @@ async fn fetch_state(
         }
         // Tracker writes: `write`, as `POST /v1/issues/{id}` and its comment
         // route require. `account`/`repo` travel in the query string.
-        "issues.update" | "issues.comment" => {
+        "issues.create" | "issues.update" | "issues.comment" => {
             let (method, path, body) = issue_write_call(cap, args)?;
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             c.call_raw(method, &path, body)
@@ -1526,6 +1537,7 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         .and_then(|request| match request.code() {
             Some(thegn_svc::control::ControlErrorCode::NotFound) => Some(-32004),
             Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
             _ => None,
         });
     let is_transport_unavailable = error
@@ -2215,7 +2227,6 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
-        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
         assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
         assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");
@@ -2631,7 +2642,7 @@ mod tests {
 
     #[test]
     fn issue_writes_need_write_like_http() {
-        for cap in ["issues.update", "issues.comment"] {
+        for cap in ["issues.create", "issues.update", "issues.comment"] {
             assert!(!READ_CAPS.contains(&cap), "{cap} must not be read-scoped");
             for scopes in ["none", "read", "git", "merge_add", "read,git", "exec"] {
                 assert!(
@@ -2646,6 +2657,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_create_maps_payload_and_account_to_the_create_route() {
+        let args = serde_json::json!({
+            "title": "Follow-up",
+            "body": "repro steps",
+            "parent_id": "linear:T-1",
+            "labels": ["bug"],
+            "priority": "high",
+            "project_id": "project-id",
+            "account": "work",
+            "repo": "/repo"
+        });
+        let (method, path, body) = issue_write_call("issues.create", &args).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/issues?repo=%2Frepo&account=work");
+        let draft: thegn_core::issue::IssueDraft = serde_json::from_value(body.unwrap()).unwrap();
+        assert_eq!(draft.title, "Follow-up");
+        assert_eq!(draft.body.as_deref(), Some("repro steps"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:T-1"));
+        assert_eq!(draft.labels, ["bug"]);
+        assert_eq!(draft.priority, thegn_core::issue::IssuePriority::High);
+        assert_eq!(draft.project_id.as_deref(), Some("project-id"));
+        assert!(!allowed_state_caps(ScopeSet::parse("read"), false).contains(&"issues.create"));
     }
 
     #[test]

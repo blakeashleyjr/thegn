@@ -1,13 +1,13 @@
 //! Loop-side plugin state + drain handler.
 //!
-//! The off-loop host ([`crate::plugins`]) discovers plugins, runs their
+//! The off-loop host (`crate::plugins`) discovers plugins, runs their
 //! processes and forwards their NDJSON messages here; this module owns the
 //! per-plugin [`PluginRuntime`] state machines and applies verbs at drain
 //! time. Everything on the drain path is non-blocking: notification records
 //! are flushed off-loop by [`flush_alerts`], `host.call` dispatch happens on
 //! the [`Dispatcher`] thread (which answers the plugin directly through its
 //! [`SessionWriter`], never re-entering the loop), and respawns are scheduled
-//! through [`crate::plugins::PluginsHost::respawn`].
+//! through `crate::plugins::PluginsHost::respawn`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -229,7 +229,7 @@ impl PluginsState {
     }
 
     /// Remove `until_scan` values keyed by any changed worktree's path or
-    /// branch (resolved by [`crate::plugin_row_sync::row_store_keys`], the
+    /// branch (resolved by `crate::plugin_row_sync::row_store_keys`, the
     /// same keys the sidebar projection reads). Returns true when anything was
     /// removed.
     pub(crate) fn drop_until_scan(&mut self, changed: &[ScannedWorktree<'_>]) -> bool {
@@ -848,7 +848,7 @@ pub(crate) fn palette_items(state: &PluginsState) -> Vec<crate::palette::Palette
 /// key. Dispatch follows the configured plugin mode: a live resident gets an
 /// `on_event` notification (`kind: Action`, `payload.id` = the contribution),
 /// while a one-shot plugin runs once via
-/// [`crate::plugins::PluginsHost::run_one_shot`]. A resident without a live
+/// `crate::plugins::PluginsHost::run_one_shot`. A resident without a live
 /// writer reports that it is unavailable and is never run as one-shot.
 pub(crate) fn invoke_palette_action(
     state: &PluginsState,
@@ -2664,7 +2664,16 @@ async fn dispatch_one(
     client
         .call_raw(method, &path, body)
         .await
-        .map_err(|e| RpcError::new(RpcErrorCode::Other, e.to_string()))
+        .map_err(|e| {
+            let code = e
+                .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+                .and_then(|request| request.code())
+                .map_or(RpcErrorCode::Other, |code| match code {
+                    thegn_svc::control::ControlErrorCode::BadRequest => RpcErrorCode::Invalid,
+                    _ => RpcErrorCode::Other,
+                });
+            RpcError::new(code, e.to_string())
+        })
 }
 
 #[cfg(test)]

@@ -90,7 +90,7 @@ fn fetch_latest_with_etag(
     etag: Option<&str>,
     include_prereleases: bool,
 ) -> Result<ReleaseResult, ()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = thegn_svc::blocking_reqwest_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

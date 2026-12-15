@@ -84,8 +84,22 @@ pub trait PoolStore {
         lock_hash: &str,
     ) -> Result<()>;
 
+    /// Publish a recycled spare only if its ledger row still matches the
+    /// generation observed before restore.
+    fn recycle_pool_spare(
+        &self,
+        expected: &PoolSpare,
+        checkpoint_id: &str,
+        lock_hash: &str,
+    ) -> Result<()>;
+
     /// Drop a spare row after destruction or claim finalization.
     fn delete_pool_spare(&self, name: &str) -> Result<()>;
+
+    /// Finalize a verified provider deletion only while `expected` still
+    /// identifies the ledger row. Row deletion and tenancy release commit
+    /// together; an absent row is an idempotent success, a replaced row fails.
+    fn finalize_destroyed_pool_spare(&self, expected: &PoolSpare) -> Result<()>;
 
     /// All spares for `(repo, env)`, any state, newest first.
     fn pool_spares_for(&self, repo: &str, env: &str) -> Result<Vec<PoolSpare>>;
@@ -115,7 +129,7 @@ pub trait PoolStore {
 
     /// Quarantine exactly one spare currently in `expected_state` so it is
     /// neither claimable nor counted by pool reconciliation.
-    fn quarantine_pool_spare(&self, name: &str, expected_state: &str) -> Result<()>;
+    fn quarantine_pool_spare(&self, name: &str, expected_state: &str, reason: &str) -> Result<()>;
 
     /// The pool-spare row for one sandbox name (any state), or `None`.
     fn pool_spare_by_name(&self, name: &str) -> Result<Option<PoolSpare>>;

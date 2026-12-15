@@ -1,0 +1,4 @@
+$ podman version
+time="2026-12-12T02:39:35+01:00" level=fatal msg="Error determining cgroups mode"
+
+[rc=1]

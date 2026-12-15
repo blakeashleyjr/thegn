@@ -333,20 +333,19 @@ mod tests {
             ]
         "#;
         let env = EmptyEnv;
-        let paths = thegn_core::config::PathExpansionContext::from_home(
-            std::path::PathBuf::from("/captured/home"),
-        );
-        let admitted = thegn_core::config_admission::admit_layers(
-            thegn_core::config_admission::LayerInputs {
+        let paths = thegn_core::config::PathExpansionContext::from_home(std::path::PathBuf::from(
+            "/captured/home",
+        ));
+        let admitted =
+            thegn_core::config_admission::admit_layers(thegn_core::config_admission::LayerInputs {
                 defaults: thegn_core::config::Config::default(),
                 base: thegn_core::config_admission::SourceInput::bytes("base", false, body),
                 profile: None,
                 env: &env,
                 overrides: &[],
                 paths: &paths,
-            },
-        )
-        .expect("mixed reserved and implemented providers are admitted");
+            })
+            .expect("mixed reserved and implemented providers are admitted");
 
         // This is the JSON handoff written by the host for the proxy daemon.
         let handoff = serde_json::to_string(&admitted.config().model_proxy).unwrap();
@@ -435,6 +434,46 @@ mod tests {
         let pc = build(&c).unwrap();
         assert_eq!(pc.routes[0].priority.len(), 1);
         assert!(pc.routes[0].priority[0].api_key.is_empty());
+    }
+
+    #[test]
+    fn custom_context_limits_are_preserved_per_lane() {
+        let mut c = base_cfg();
+        c.providers.extend([
+            ProviderEntry {
+                name: "small-context".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                context_limit: 4096,
+                subscription: true,
+                ..Default::default()
+            },
+            ProviderEntry {
+                name: "large-context".into(),
+                base_url: "http://127.0.0.1:11435/v1".into(),
+                context_limit: 32768,
+                subscription: true,
+                ..Default::default()
+            },
+        ]);
+        c.routes.push(RouteEntry {
+            name: "mixed".into(),
+            backends: vec![
+                RouteBackend {
+                    provider: "small-context".into(),
+                    model: "small-model".into(),
+                },
+                RouteBackend {
+                    provider: "large-context".into(),
+                    model: "large-model".into(),
+                },
+            ],
+            ..Default::default()
+        });
+
+        let config = build(&c).unwrap();
+        let lanes = &config.routes[0].priority;
+        assert_eq!(lanes[0].context_limit, 4096);
+        assert_eq!(lanes[1].context_limit, 32768);
     }
 
     #[test]

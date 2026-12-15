@@ -13,3 +13,7 @@ migrate_brand.rs
 profile.rs
 sandbox_tests.rs
 util.rs
+
+# bundle.rs: managed-HOME tests point XDG_STATE_HOME at an exact temporary
+# state root through testenv::EnvGuard (THE-510).
+bundle.rs

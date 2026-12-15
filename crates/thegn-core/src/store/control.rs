@@ -1,5 +1,5 @@
 //! Control-plane registry seam: running pane daemons, session leases, and
-//! pairing credentials (v40; see [`crate::db_control`] for the SQLite impl).
+//! pairing credentials (v40; see `crate::db_control` for the SQLite impl).
 //!
 //! git stays the source of truth for worktrees; these tables are pure
 //! cache/coordination state — a daemon registers itself so clients can discover
@@ -70,6 +70,56 @@ pub struct PairingRow {
     /// `NULL` until an in-app / `thegn pair approve` decision.
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+}
+
+/// Durable, secret-free progress for publishing a route-to-host token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteCredentialState {
+    Pending,
+    Verified,
+    Active,
+    Retiring,
+}
+
+impl RouteCredentialState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Verified => "verified",
+            Self::Active => "active",
+            Self::Retiring => "retiring",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "verified" => Ok(Self::Verified),
+            "active" => Ok(Self::Active),
+            "retiring" => Ok(Self::Retiring),
+            _ => Err(rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown route credential state: {value}"),
+                )),
+            )),
+        }
+    }
+}
+
+/// A route credential publication operation. It contains no bearer material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCredentialRotation {
+    pub operation_id: String,
+    pub owner: String,
+    pub worktree: String,
+    pub generation: String,
+    pub predecessor_pairing_id: Option<String>,
+    pub successor_pairing_id: Option<String>,
+    pub state: RouteCredentialState,
+    pub updated_at: i64,
 }
 
 /// Daemon registry + session leases + pairings — the control-plane store.
@@ -152,4 +202,9 @@ pub trait ControlStore {
     /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
     /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;
+
+    // --- route credential publication ---
+    fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()>;
+    fn route_credential_rotations(&self) -> Result<Vec<RouteCredentialRotation>>;
+    fn delete_route_credential_rotation(&self, operation_id: &str) -> Result<()>;
 }

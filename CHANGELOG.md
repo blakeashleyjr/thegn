@@ -7,6 +7,36 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.167] — 2026-12-15
+
+Lands 183 more reviewed lanes in two large integration batches.
+
+### Added
+
+- Git panel: edit a selected commit's author, choose keep-index when stashing, search staged and unstaged diffs,
+  page older commits from a pinned history tip, and remember which PR files you have viewed per worktree.
+- SSH hosts can be reached through jump hosts; SSH builder status and admission are exposed in the CLI and doctor.
+- A `scrub` command removes private data from a worktree.
+- Create account-bound Linear issues; `issues.list` cursors pass through every control surface.
+- Worker result landing, a worker service provider contract, and Claude Cloud worker configuration on stable.
+- Worktree auto-suspend configuration, and recognition of agent-harness worktree patterns.
+- Search scope cycle gains Past; calendar month and weekday labels are localized; theme IDs persist.
+- pi lifecycle extension and pi 1.8 MCP settings.
+
+### Changed
+
+- Lead issue creation is allowed only through the daemon gate.
+- HTTP clients share one WebPKI-backed builder.
+- Container names are bounded with a `thegn-v2-` prefix; legacy containers are quarantined instead of collected.
+- Account listing fails closed when an account row cannot be read.
+
+### Fixed
+
+- Share writes are fenced by generation, so a stale writer cannot delete another generation's row.
+- MPRIS playlists require the player to report CanControl.
+- Many smaller fixes across process-tree ownership, leases, media, measurement, sandbox launch identity and
+  provider custody.
+
 ## [0.1.0-alpha.166] — 2026-12-15
 
 Lands 104 more reviewed lanes and removes the Observe tab.

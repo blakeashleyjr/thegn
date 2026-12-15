@@ -582,6 +582,13 @@ product bugs:
   from a literal `/home/...`.
 - A user namespace has no root-owned sticky `/tmp`, so tests that assert on
   sticky-bit or ownership behaviour of `/tmp` cannot pass inside one.
+- Verified gate state checks every directory ancestor. Ancestors must be owned
+  by the current user or root and must not be group- or world-writable, except
+  for a root-owned sticky directory such as a conventional `/tmp`. The private
+  gate directory must be owned by the current user and not group- or
+  world-writable. Keep build VM homes at mode `0755` or stricter, and ensure
+  `TMPDIR` points to a directory tree that meets these checks. A refusal names
+  the offending path, owner UID and mode so the host setup can be corrected.
 - If stdin is an interactive terminal, the PTY smoke test can hang until its
   timeout. `pty-smoke.sh` runs `script` under `timeout` in its own process
   group, and that group cannot use the terminal. `just smoke < /dev/null`

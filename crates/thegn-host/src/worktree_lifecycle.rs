@@ -1,7 +1,7 @@
 //! Shared worktree create/destroy/session lifecycle orchestration.
 //!
 //! This module resolves the typed core policy and delegates process execution
-//! to [`crate::hook_run`]. Physical git/provider operations remain at their
+//! to `crate::hook_run`. Physical git/provider operations remain at their
 //! existing call sites; this seam owns hook ordering and failure semantics.
 
 use std::collections::{HashMap, HashSet};

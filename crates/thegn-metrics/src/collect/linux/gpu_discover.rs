@@ -337,7 +337,7 @@ impl<F: GpuFs> Collector for GpuDevicesCollector<F> {
                 .gpu_devices
                 .devices
                 .iter_mut()
-                .zip(&self.devices)
+                .zip(self.devices.iter().filter(|reader| !reader.excluded))
             {
                 published.runtime_status = reader.device.runtime_status;
             }

@@ -11,4 +11,6 @@ therefore overwrite, hide, or resolve inconsistently.
 Define one core identity function and use it in storage, scans, CLI selection,
 the builder, and palette resolution. Refuse save collisions, report ambiguous
 source files deterministically, reserve built-in identities, and retain the
-configured active theme across the bounded scan.
+configured active theme across the bounded scan. Persist versioned user-theme
+IDs and use them for config selection, CLI, builder state, watcher pinning, and
+palette resolution while accepting unambiguous legacy name selections.

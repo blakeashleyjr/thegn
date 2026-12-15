@@ -3,7 +3,7 @@
 //! estimated cost. `fleet lanes` is the separate durable agent-job queue; it
 //! does not inspect or control provider sandboxes.
 //!
-//! The read itself lives in [`crate::fleet_read`] (shared with the masthead
+//! The read itself lives in `crate::fleet_read` (shared with the masthead
 //! `fleet` widget). Each env with an API provider is inventoried once (20 s
 //! budget per env, all envs concurrently). An env whose provider cannot be built (its token
 //! does not resolve) or whose read fails is reported as unavailable, not as a

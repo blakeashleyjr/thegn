@@ -1612,7 +1612,12 @@ mod tests {
         ));
         ov.apply_scope(SearchScope::Workspace, &srcs);
         assert_eq!(ov.scope(), SearchScope::Workspace);
-        // Workspace wraps back to Pane; there is no separate profile scope.
+        assert!(matches!(
+            ov.handle_key(&KeyCode::Tab, Modifiers::NONE, &srcs),
+            SearchOutcome::Rescope(SearchScope::Past)
+        ));
+        ov.apply_scope(SearchScope::Past, &srcs);
+        assert_eq!(ov.scope(), SearchScope::Past);
         assert!(matches!(
             ov.handle_key(&KeyCode::Tab, Modifiers::NONE, &srcs),
             SearchOutcome::Rescope(SearchScope::Pane(5))

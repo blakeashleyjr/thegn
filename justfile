@@ -290,6 +290,10 @@ build-profiling:
 release:
     cargo build --workspace --release
 
+# Release host binary for the opt-in cross-platform flood budget gate.
+release-host:
+    cargo build -p thegn-host --release --bin thegn
+
 # Build a static x86_64-linux-musl `thegn` — the resident bridge binary pushed
 # into Firecracker provider envs (Sprites). Self-contained (musl + bundled
 # sqlite + rustls, no openssl) so it runs in a bare microVM. Needs the musl
@@ -412,6 +416,12 @@ bench-idle-5m worktrees rss-ceiling: release _perf-guard
 bench-idle-many-worktrees: release _perf-guard
     bash test/perf/cpu-sample.sh --scenario idle --worktrees 1000 --dirty 0 --settle-ms 10000 --window-ms 8000 --ceiling 0.12 --wake-ceiling 20
 
+# Remote-configured idle gate: 40 worktrees, inert SSH/Sprites/Vercel
+# environments and a quiet resident plugin. Linux also requires zero process
+# starts during the measured minute and prints wake-source attribution.
+bench-idle-remote: release _perf-guard
+    bash test/perf/cpu-sample.sh --scenario idle-remote --worktrees 40 --dirty 0 --settle-ms 10000 --window-ms 70000 --ceiling 0.12 --wake-ceiling 20
+
 # Record the current idle reading as this machine's baseline (machine-scoped).
 bench-idle-record: release _perf-guard
     bash test/perf/cpu-sample.sh --scenario idle --record
@@ -456,6 +466,21 @@ test-net-trace:
 perf-flood *args: release _perf-guard
     bash test/perf/flood.sh {{args}}
 
+# Four-pane release flood gate: 100 individual quiet-pane replies, p99 <= 50 ms,
+# and no failed output frames while one other pane floods.
+perf-flood-gate: release-host _perf-guard test-perf-flood-budget
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash test/perf/flood.sh --bin target/release/thegn --mode many-panes --panes 4 --floods 1 --worktrees 2 \
+      --switches 0 --tab-switches 0 --enforce-budget
+
+# Fast regression test for the flood gate's latency, sample-count, and frame-drop decisions.
+test-perf-flood-budget:
+    bash test/perf/lib/test_flood_budget.sh
+    bash test/perf/lib/test_flood_echo_wait.sh
+    bash test/perf/lib/test_harness_assumptions.sh
+    python3 -B -m unittest discover -s test/perf/lib -p test_flood_echo.py
+
 # Workspace-switch (T3) latency: registers several fixture repos as
 # workspaces, then bursts Shift+Alt+Down around the ring and reads
 # switch_ws_p99/render_full_p99 from the perf rollup (A/B only — advisory).
@@ -498,12 +523,13 @@ perf: bench bench-idle bench-micro
     @echo "perf: startup + idle + micro complete"
 
 # Cheap hermetic regression checks for perf harness internals.
-perf-selftest:
+perf-selftest: test-perf-flood-budget
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
     bash test/perf/idle-cpu-selftest.sh
     bash test/perf/darwin-spawn-selftest.sh
     python3 -B test/perf/lib/spawn-trace.py --self-test
+    bash test/perf/remote-idle-gate-selftest.sh
 
 # Build thegn with the in-process sampling profiler (release + profiling
 # feature). SIGUSR2 toggles a flamegraph capture written to
@@ -686,19 +712,19 @@ check-msrv:
 _act-check:
     @command -v act >/dev/null 2>&1 || { echo "act not found — run inside 'nix develop' (or 'direnv allow'); it's in the dev-shell packages"; exit 1; }
 
-# List the jobs act would run for the push event.
+# List jobs from the CI workflow and its pull_request event only.
 act-list:
-    act -l
+    act pull_request -l -W .github/workflows/ci.yml
 
-# Run the whole CI workflow locally (the `push` event the server gate runs on).
-# Credentials require a clean HEAD. Runs are disposable; `--reuse` is refused.
+# Local workflow execution is held until independent source, OCI image,
+# credential, and disposable-state admission is provided by a trusted launcher.
 # Pass extra act flags after `--`, e.g. `just act -- --verbose`.
 act *ARGS: _act-check
-    python3 -B test/act_guard.py push {{ARGS}}
+    python3 -B test/act_guard.py pull_request -W .github/workflows/ci.yml {{ARGS}}
 
-# Run a single CI job, e.g. `just act-job name=lint` or `just act-job name=test`.
+# Run a selected CI job for pull_request, e.g. `just act-job name=lint`.
 act-job name: _act-check
-    python3 -B test/act_guard.py push -j {{name}}
+    python3 -B test/act_guard.py pull_request -W .github/workflows/ci.yml -j {{name}}
 
 # Remove containers left by a wedged or half-installed run.
 act-clean:
@@ -846,6 +872,7 @@ coverage-html:
 #
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
+    python3 -B test/reqwest-provider-ratchet.py
     bash test/blocking-handler-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
     python3 -B test/user-error-format-ratchet.py
@@ -1024,7 +1051,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools test-justfile-bin
+test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1064,6 +1091,11 @@ test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-t
     fi
     echo "contract-discovery: found $contract_test_count tests (minimum $expected_contract_tests)"
     print_contract_owners
+
+# THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
+# release-profile invocation proves the process test launches the release CLI.
+serve-tcp-release:
+    cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
 # Doctest pass. Split out of `test` (and therefore off pre-push) because it is
 # a THIRD full-workspace compile, on top of clippy's and nextest's, and this

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define the shared behavior for issue listings exposed through control surfaces.
+Define shared provider behavior for issue listings, reads and writes.
 
 ## Requirements
 
@@ -167,3 +167,41 @@ the failure detail.
 
 - **WHEN** the label action receives `-` or `- `
 - **THEN** it reports that the label is empty without calling the provider
+
+### Requirement: Issue list control surfaces share a cursor contract
+
+The HTTP, gRPC, CLI/API, MCP, and plugin surfaces SHALL accept an optional
+opaque cursor and return a cursor when another page is available. Replies
+SHALL preserve the shared `complete` state. Omitting a cursor SHALL retain the
+first-page behavior for existing callers.
+
+#### Scenario: A caller continues an issue listing
+
+- **WHEN** a caller supplies the cursor from an `issues.list` reply
+- **THEN** the next page uses the same filter and returns its cursor and
+  completeness state through the same surface
+
+#### Scenario: An explicitly empty cursor is rejected
+
+- **WHEN** a caller supplies `cursor=` instead of omitting the cursor
+- **THEN** the request returns the typed bad-request error
+
+### Requirement: Linear issue creation supports parent, project and labels
+
+Linear issue creation SHALL use the configured account credential and team.
+Creation SHALL accept a title, optional body, project, parent issue and label
+names, and priority. Label names SHALL be resolved before the create mutation;
+an unknown label SHALL fail without creating an issue. Parent identifiers
+SHALL be resolved to the provider's issue id before the create mutation.
+
+#### Scenario: Create a labeled child issue
+
+- **WHEN** a caller creates an issue with a parent, project, labels and priority
+- **THEN** the provider sends those fields in the issue creation mutation
+- **AND** user supplied values are sent as GraphQL variables
+
+#### Scenario: Reject an unknown label before writing
+
+- **WHEN** a caller requests a label that does not exist in the configured
+  Linear account
+- **THEN** creation returns an error before sending the create mutation

@@ -25,6 +25,14 @@ use thegn_core::{bundle, devenv, repo, sandbox};
 use thegn_svc::projection::ProjectionBackend;
 use thegn_svc::vpn::VpnProvider;
 
+fn is_mount_drift_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<thegn_core::sandbox::Refusal>()
+            .is_some_and(|refusal| refusal.class == thegn_core::sandbox::RefusalClass::MountDrift)
+    })
+}
+
 /// The literal shell sentinel — distinct from any configured agent/tool name.
 const SHELL: &str = "shell";
 
@@ -538,7 +546,7 @@ impl std::error::Error for VpnAttachFailed {}
 /// the last fallback for the auto chain only.
 /// Prepare the sandbox for a worktree with an explicitly-selected execution
 /// environment name (or `None` to fall through to repo/global selection).
-/// Resolves via [`crate::handlers::repo_trust`] (honours TOFU approvals).
+/// Resolves via `crate::handlers::repo_trust` (honours TOFU approvals).
 ///
 /// `choice_is_explicit`: the wizard's *fresh* pick passes `true` (always wins
 /// over config); a relaunch passes it only when the DB value is a recorded
@@ -859,7 +867,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         warnings.push(format!("{env_name} not configured; running on the host"));
         degraded_from_provider = true;
     }
-    let base_cname = sandbox::container_name_for_config_profile(worktree, &cfg.profile);
+    let base_cname = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some(cfg.profile.trim()),
+    );
     let hardening = sb.profile;
     let cname = base_cname;
     if let Some(refusal) = static_tunnel_refusal(
@@ -1158,11 +1169,6 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
                 return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
             }
-            // Validate the fully composed spec after Ready-host/remote fixups,
-            // before VPN attachment or any ensure/secret-file/container effect.
-            // A malformed named-volume source is terminal for this launch, not
-            // an ordinary backend miss that may fall through to host execution.
-            admit_final_sandbox_spec(&spec)?;
             // Compose cannot enforce several requested sandbox restrictions.
             // Refuse that launch before candidate admission can turn it into a
             // generic miss and before any host or container entry path.
@@ -1182,6 +1188,25 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 compose_miss = Some(m);
                 continue;
             }
+            // Validate the fully composed spec after Ready-host/remote fixups,
+            // before VPN attachment or any ensure/secret-file/container effect.
+            // A malformed named-volume source is terminal for this launch, not
+            // an ordinary backend miss that may fall through to host execution.
+            // It runs after the Compose refusal so that refusal keeps its
+            // SandboxHalt shape, and an unrepresentable hidden path is reported
+            // as the same pane halt the later gate gives it.
+            if let Err(refusal) = thegn_core::sandbox::validate_hidden_paths(&spec) {
+                return Err(SandboxHalt {
+                    env_name: env_name.clone(),
+                    placement: placement_label.clone(),
+                    reason: thegn_core::sandbox::refusal_context(&anyhow::Error::new(refusal)),
+                    ask,
+                    dormant: None,
+                    sealed_home: false,
+                }
+                .into());
+            }
+            admit_final_sandbox_spec(&spec)?;
             // Isolation floor: compare the HONEST class of what this launch would
             // enter (after the runtime degrade `finalize_*` just applied) against
             // the demanded floor. A fail-closed miss must abort BEFORE anything
@@ -1402,6 +1427,13 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     });
                 }
                 Err(e) => {
+                    // A post-create mount drift refusal means an unapproved
+                    // container may still be running. Do not treat it as an
+                    // ordinary candidate failure and launch through another
+                    // backend.
+                    if is_mount_drift_refusal(&e) {
+                        anyhow::bail!("{e:#} for {worktree}");
+                    }
                     if let Some(refusal) =
                         e.downcast_ref::<thegn_core::sandbox_compose::ComposeBindRefusal>()
                     {
@@ -1529,11 +1561,8 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // host login shell, regardless of failover mode. A chain-listed host is only
     // a fallback preference; the floor admission below still applies.
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
-        let reachable = sandbox::placement_reachable(
-            &exec_placement,
-            explicit_backend,
-            &sb.backend_chain,
-        );
+        let reachable =
+            sandbox::placement_reachable(&exec_placement, explicit_backend, &sb.backend_chain);
         let mut reason = local_runtime_miss
             .clone()
             .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));
@@ -1742,6 +1771,9 @@ fn admit_configured_volume_sources(sb: &thegn_core::config::SandboxConfig) -> an
 /// seam: an invalid spec returns before a caller can perform VPN, ensure,
 /// secret-file, or OCI argv work.
 fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::Result<()> {
+    thegn_core::sandbox::admit_launch_plan(spec)
+        .map_err(anyhow::Error::new)
+        .context("sandbox launch policy admission failed")?;
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;
@@ -1986,10 +2018,12 @@ pub(crate) fn deregister_vpn(path: &str) {
     if !sb.vpn.is_enabled() {
         return;
     }
-    // Profile-aware: the sidecar was created from the container's REAL name
-    // (`thegn-{profile}-{slug}` under a profile), so a plain-name teardown
-    // missed it entirely.
-    let name = sandbox::container_name_with_profile(path, Some(&thegn_core::profile::name()));
+    // Profile-aware: the sidecar was created from the same profile-scoped
+    // locator as the container, so teardown must resolve that locator too.
+    let name = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(path),
+        Some(&thegn_core::profile::name()),
+    );
     let Some(vpn) = sandbox::build_vpn_spec(&sb.vpn, &name, sb.profile) else {
         return;
     };
@@ -2197,7 +2231,10 @@ mod native_health {
             let _guard = reg().lock();
             panic!("poison native_health registry");
         });
-        assert!(caught.is_err(), "the closure should panic while holding the registry");
+        assert!(
+            caught.is_err(),
+            "the closure should panic while holding the registry"
+        );
         assert!(reg().is_poisoned());
     }
 
@@ -2314,7 +2351,11 @@ impl NativeShell {
         let script = if self.workdir.is_empty() {
             self.inner.clone()
         } else {
-            format!("cd {} 2>/dev/null; {}", self.workdir, self.inner)
+            format!(
+                "cd {} 2>/dev/null; {}",
+                thegn_core::util::sh_quote(&self.workdir),
+                self.inner
+            )
         };
         thegn_svc::provider::ExecSpec {
             // remote/sandbox target is Linux; POSIX sh is correct here
@@ -2337,7 +2378,11 @@ impl NativeShell {
         let script = if self.workdir.is_empty() {
             inner
         } else {
-            format!("cd {} 2>/dev/null; {}", self.workdir, inner)
+            format!(
+                "cd {} 2>/dev/null; {}",
+                thegn_core::util::sh_quote(&self.workdir),
+                inner
+            )
         };
         thegn_svc::provider::ExecSpec {
             argv: vec!["/bin/sh".to_string(), "-lc".to_string(), script],
@@ -2505,11 +2550,11 @@ pub(crate) fn detect_host_agents() -> Vec<String> {
 }
 
 pub fn native_shell_exec(cfg: &Config, worktree: &str) -> Option<NativeShell> {
-    native_exec_for(cfg, worktree, None).into_option()
+    native_exec_for(cfg, worktree, None, None).into_option()
 }
 
 pub(crate) fn native_shell_exec_for_pane(cfg: &Config, worktree: &str) -> PaneNativeExec {
-    native_exec_for(cfg, worktree, None)
+    native_exec_for(cfg, worktree, None, None)
 }
 
 pub(crate) enum PaneNativeExec {
@@ -2763,13 +2808,387 @@ pub(crate) fn native_agent_exec_for_pane(
             return PaneNativeExec::Unavailable;
         }
     };
-    native_exec_for(cfg, worktree, Some(cmd))
+    native_exec_for(cfg, worktree, Some(cmd), Some(choice))
+}
+
+struct NativePaneCredentialPayload {
+    env: Vec<(String, String)>,
+    account_exports: String,
+}
+
+fn prepare_native_pane_credentials(
+    resolve_grant: impl FnOnce() -> thegn_core::provider_credentials::NativePaneGrant,
+    model_grant: thegn_core::provider_credentials::ModelGrant,
+    passthrough: Vec<(String, String)>,
+    read_account_exports: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<NativePaneCredentialPayload, String> {
+    let grant = resolve_grant();
+    let account_exports = if grant.uploaded_account && model_grant.login_files {
+        read_account_exports()?
+    } else {
+        None
+    };
+    Ok(native_pane_credential_payload(
+        grant,
+        model_grant,
+        passthrough,
+        account_exports,
+    ))
+}
+
+fn native_pane_credential_payload(
+    grant: thegn_core::provider_credentials::NativePaneGrant,
+    model_grant: thegn_core::provider_credentials::ModelGrant,
+    passthrough: Vec<(String, String)>,
+    account_exports: Option<String>,
+) -> NativePaneCredentialPayload {
+    let passthrough = if model_grant.env_keys {
+        passthrough
+    } else {
+        thegn_core::provider_credentials::strip_model_env(passthrough).0
+    };
+    let mut grant = grant;
+    grant.uploaded_account &= model_grant.login_files;
+    let nix_config = if grant.nix_config {
+        passthrough
+            .iter()
+            .find(|(key, value)| (key == "GH_TOKEN" || key == "GITHUB_TOKEN") && !value.is_empty())
+            .map(|(_, token)| format!("access-tokens = github.com={token}"))
+    } else {
+        None
+    };
+    let mut env = if grant.passthrough {
+        passthrough
+    } else {
+        passthrough
+            .into_iter()
+            .filter(|(key, _)| key == "THEGN_DEVSHELL")
+            .collect()
+    };
+    if let Some(value) = nix_config {
+        env.push(("NIX_CONFIG".to_string(), value));
+    }
+    NativePaneCredentialPayload {
+        env,
+        account_exports: if grant.uploaded_account {
+            account_exports.unwrap_or_default()
+        } else {
+            String::new()
+        },
+    }
+}
+
+#[cfg(test)]
+mod native_pane_credential_tests {
+    use super::{native_pane_credential_payload, prepare_native_pane_credentials};
+    use thegn_core::config::{NativePaneCredentialCategory as Category, NativePaneCredentialGrant};
+    use thegn_core::provider_credentials::{ModelGrant, NativePaneGrant, native_pane_grant};
+
+    fn grant_for(provider: &str, account: &str, categories: &[Category]) -> NativePaneGrant {
+        let provider_config = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: categories.to_vec(),
+        }];
+        native_pane_grant(provider, account, &provider_config)
+    }
+
+    fn payload(grant: NativePaneGrant) -> super::NativePaneCredentialPayload {
+        native_pane_credential_payload(
+            grant,
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+            ],
+            Some("export CODEX_HOME=\"$HOME/.thegn/accounts/codex/work\"; ".into()),
+        )
+    }
+
+    fn prepare(
+        trusted_grants: &[NativePaneCredentialGrant],
+        provider: &str,
+        account: &str,
+        categories: &[(String, String)],
+        account_uploads: &std::cell::Cell<usize>,
+    ) -> super::NativePaneCredentialPayload {
+        prepare_native_pane_credentials(
+            || native_pane_grant(provider, account, trusted_grants),
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            categories.to_vec(),
+            || {
+                account_uploads.set(account_uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_pane_without_grant_sends_no_synthetic_credential_or_account_export() {
+        let payload = payload(grant_for("sprites", "WORK_PROVIDER_TOKEN", &[]));
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_correct_grant_sends_only_named_categories() {
+        let payload = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        ));
+        assert!(
+            payload
+                .env
+                .contains(&("GH_TOKEN".into(), "synthetic-token".into()))
+        );
+        assert!(payload.env.iter().any(|(key, value)| {
+            key == "NIX_CONFIG" && value == "access-tokens = github.com=synthetic-token"
+        }));
+        assert!(payload.account_exports.contains("CODEX_HOME"));
+    }
+
+    #[test]
+    fn native_pane_categories_are_independent() {
+        let passthrough = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::Passthrough],
+        ));
+        // Passthrough carries the whole host env (GitHub token and, with the
+        // model grant, the model key) but never NIX_CONFIG or an account export.
+        let keys: Vec<&str> = passthrough
+            .env
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["GH_TOKEN", "ANTHROPIC_API_KEY"]);
+        assert!(passthrough.account_exports.is_empty());
+
+        let nix_config = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::NixConfig],
+        ));
+        assert_eq!(nix_config.env.len(), 1);
+        assert_eq!(nix_config.env[0].0, "NIX_CONFIG");
+        assert!(nix_config.account_exports.is_empty());
+
+        let uploaded_account = payload(grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::UploadedAccount],
+        ));
+        assert!(uploaded_account.env.is_empty());
+        assert!(uploaded_account.account_exports.contains("CODEX_HOME"));
+    }
+
+    #[test]
+    fn native_pane_grant_for_another_account_sends_nothing() {
+        let payload = payload(grant_for(
+            "sprites",
+            "OTHER_PROVIDER_TOKEN",
+            &[Category::Passthrough],
+        ));
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_model_denial_withholds_model_keys_and_accounts_despite_matching_grant() {
+        let grant = grant_for(
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[Category::Passthrough, Category::UploadedAccount],
+        );
+        let payload = native_pane_credential_payload(
+            grant,
+            ModelGrant {
+                env_keys: false,
+                login_files: false,
+            },
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+            ],
+            Some("export CODEX_HOME=synthetic-account; ".into()),
+        );
+        assert!(payload.env.iter().any(|(key, _)| key == "GH_TOKEN"));
+        assert!(
+            !payload
+                .env
+                .iter()
+                .any(|(key, _)| key == "ANTHROPIC_API_KEY")
+        );
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn native_pane_denial_preserves_devshell_selector() {
+        let payload = native_pane_credential_payload(
+            NativePaneGrant::default(),
+            ModelGrant {
+                env_keys: false,
+                login_files: false,
+            },
+            vec![("THEGN_DEVSHELL".into(), "lean".into())],
+            None,
+        );
+        assert_eq!(payload.env, vec![("THEGN_DEVSHELL".into(), "lean".into())]);
+    }
+
+    #[test]
+    fn revoking_native_pane_grant_removes_all_credential_payloads() {
+        let active = grant_for("sprites", "WORK_PROVIDER_TOKEN", &[Category::Passthrough]);
+        let revoked = NativePaneGrant::default();
+        assert!(!payload(active).env.is_empty());
+        let payload = payload(revoked);
+        assert!(payload.env.is_empty());
+        assert!(payload.account_exports.is_empty());
+    }
+
+    #[test]
+    fn production_preparation_path_sends_no_payload_without_a_grant() {
+        let uploads = std::cell::Cell::new(0);
+        let prepared = prepare(
+            &[],
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_resolves_categories_per_account() {
+        let uploads = std::cell::Cell::new(0);
+        let trusted = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        let prepared = prepare(
+            &trusted,
+            "sprites",
+            "OTHER_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_ignores_untrusted_overlay_grants() {
+        let uploads = std::cell::Cell::new(0);
+        let untrusted_overlay = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        // The production resolver receives only trusted provider config. The
+        // overlay fixture is intentionally not passed into that resolver.
+        let prepared = prepare(
+            &[],
+            "sprites",
+            "WORK_PROVIDER_TOKEN",
+            &[("GH_TOKEN".into(), "synthetic-token".into())],
+            &uploads,
+        );
+        assert_eq!(untrusted_overlay[0].provider, "sprites");
+        assert!(prepared.env.is_empty());
+        assert!(prepared.account_exports.is_empty());
+        assert_eq!(uploads.get(), 0);
+    }
+
+    #[test]
+    fn production_preparation_path_observes_revocation_on_second_resolution() {
+        let uploads = std::cell::Cell::new(0);
+        let trusted = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![
+                Category::Passthrough,
+                Category::NixConfig,
+                Category::UploadedAccount,
+            ],
+        }];
+        let resolutions = std::cell::Cell::new(0);
+        let inputs = vec![("GH_TOKEN".into(), "synthetic-token".into())];
+        let active = prepare_native_pane_credentials(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &trusted)
+            },
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            inputs.clone(),
+            || {
+                uploads.set(uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap();
+        assert!(active.env.iter().any(|(key, _)| key == "GH_TOKEN"));
+        assert!(!active.account_exports.is_empty());
+
+        let revoked = prepare_native_pane_credentials(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &[])
+            },
+            ModelGrant {
+                env_keys: true,
+                login_files: true,
+            },
+            inputs,
+            || {
+                uploads.set(uploads.get() + 1);
+                Ok(Some("export CODEX_HOME=synthetic-account; ".into()))
+            },
+        )
+        .unwrap();
+        assert!(revoked.env.is_empty());
+        assert!(revoked.account_exports.is_empty());
+        assert_eq!(uploads.get(), 1);
+        assert_eq!(resolutions.get(), 2);
+    }
 }
 
 /// Shared body: build a [`NativeShell`] for a native-exec provider worktree. With
 /// `agent_cmd = None` the inner command is the login shell; with `Some(cmd)` it's
 /// that agent command (run via the same `cd workdir; <cmd>` wrapper).
-fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> PaneNativeExec {
+fn native_exec_for(
+    cfg: &Config,
+    worktree: &str,
+    agent_cmd: Option<String>,
+    agent_choice: Option<&str>,
+) -> PaneNativeExec {
     use thegn_core::config::ProviderExecMode;
     // Config-only fast path: `resolve_env` only yields `Placement::Provider`
     // from an `[env.*]` with `placement = "provider"`, so without one this
@@ -2787,17 +3206,12 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         return PaneNativeExec::Unavailable;
     };
     let pc = &env_cfg.provider;
-    let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
-    // The pane path runs on the event loop, so it reads the in-process memo only.
-    // Provisioning (which always precedes the first pane launch) populates it.
-    let mode = if kind == thegn_core::config::EnvProviderKind::Sprites
-        && !pc.model_credentials_is_explicit()
-    {
-        sprites_credential_mode(memo_model_credential_consent_get(&pc.provider, worktree))
-    } else {
-        pc.model_credentials
-    };
-    let grant = thegn_core::provider_credentials::model_grant(kind, mode);
+    let account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &account,
+        &pc.native_pane_credential_grants,
+    );
     if let Some(request) =
         thegn_core::sandbox_floor::provider_explicit_request(&environment.sandbox)
     {
@@ -2832,39 +3246,42 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
         None if sb_shell.is_empty() => shell_inner(true),
         None => shell_inner_override(&sb_shell),
     };
+    let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
+    let model_mode = if kind == thegn_core::config::EnvProviderKind::Sprites
+        && !pc.model_credentials_is_explicit()
+    {
+        sprites_credential_mode(memo_model_credential_consent_get(&pc.provider, worktree))
+    } else {
+        pc.model_credentials
+    };
+    let model_grant = thegn_core::provider_credentials::model_grant(kind, model_mode);
     // Point each agent CLI at the ACTIVE account's uploaded credential home.
-    let exports = match crate::agent_configs::account_exports_or_refuse(
-        crate::agent_configs::account_pane_env_exports(cfg, worktree),
+    let credentials = match prepare_native_pane_credentials(
+        || grant,
+        model_grant,
+        environment.sandbox.passthrough_env_remote(),
+        || {
+            crate::agent_configs::account_exports_or_refuse(
+                crate::agent_configs::account_pane_env_exports(cfg, worktree),
+            )
+            .map(Some)
+        },
     ) {
-        Ok(exports) => exports,
+        Ok(credentials) => credentials,
         Err(reason) => return PaneNativeExec::AccountReadRefused(reason),
     };
     let inner = format!(
-        "{}{exports}{inner}",
-        crate::remote_enqueue_auth::source_prefix(worktree)
+        "{}{}{inner}",
+        crate::remote_enqueue_auth::source_prefix(worktree),
+        credentials.account_exports,
     );
     // Carry the host's passthrough secrets (GH_TOKEN, ANTHROPIC_API_KEY, …) into
     // the provider exec so the in-sprite shell + any agent it spawns (pi, claude
     // code, hermes) work like local. Remote-safe filter drops host-local socket
     // vars (SSH_AUTH_SOCK/GPG_*) that would dangle in the VM. THEGN_* win.
-    let mut env = environment.sandbox.passthrough_env_remote();
-    if !grant.env_keys {
-        env = thegn_core::provider_credentials::strip_model_env(env).0;
-    }
-    // Let an in-sandbox `nix develop` / direnv `use flake` fetch PRIVATE flake
-    // inputs: nix's fetcher ignores git's credential helper, so without a
-    // `github.com` access-token a private `github:org/repo` flake input 404s even
-    // though the repo clone authenticated. Derive NIX_CONFIG from the token we
-    // already carry in (runtime-only; never persisted to nix.conf/checkpoint).
-    if let Some((_, tok)) = env
-        .iter()
-        .find(|(k, v)| (k == "GH_TOKEN" || k == "GITHUB_TOKEN") && !v.is_empty())
-    {
-        env.push((
-            "NIX_CONFIG".to_string(),
-            format!("access-tokens = github.com={tok}"),
-        ));
-    }
+    // Nix's fetcher ignores git's credential helper. A separate grant is
+    // required before deriving a runtime-only NIX_CONFIG from GitHub tokens.
+    let mut env = credentials.env;
     let host_locale = crate::remote_term::host_locale(&|k| std::env::var(k).ok());
     crate::remote_term::apply(
         &mut env,
@@ -2884,6 +3301,17 @@ fn native_exec_for(cfg: &Config, worktree: &str, agent_cmd: Option<String>) -> P
             return PaneNativeExec::Unavailable;
         }
     };
+    if let Some(choice) = agent_choice
+        && crate::agent_configs::configured_claude_profile(cfg, choice).is_some()
+    {
+        let Some(sprite_home) = crate::provider_workdir::cached_home(&sandbox_id) else {
+            tracing::warn!(target: "thegn::provider", agent = choice, "native exec refused: sprite home is not cached for Claude profile");
+            return PaneNativeExec::Unavailable;
+        };
+        let remote = crate::agent_configs::claude_profile_remote_home(&sprite_home, choice);
+        env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+        env.push(("CLAUDE_CONFIG_DIR".to_string(), remote));
+    }
     // Resolve the pane cwd against the sandbox's cached `$HOME` (the workspace lives
     // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
     // in the repo and not a nonexistent `/workspace`.
@@ -3204,6 +3632,16 @@ pub(crate) fn provision_worktree_mode(
     cfg: &Config,
     worktree: &str,
     mode: ProvisionMode,
+    progress: impl FnMut(&[ProvisionStepView]),
+) -> anyhow::Result<ProvisionOutcome> {
+    provision_worktree_mode_with_db(cfg, worktree, mode, None, progress)
+}
+
+pub(crate) fn provision_worktree_mode_with_db(
+    cfg: &Config,
+    worktree: &str,
+    mode: ProvisionMode,
+    supplied_db: Option<&Db>,
     mut progress: impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
     // Tag every log line this (blocking) provisioning run emits with the
@@ -3211,7 +3649,17 @@ pub(crate) fn provision_worktree_mode(
     // keeps it out of *other* worktrees' views.
     let _wt_log =
         thegn_core::log_trace::enter_wt(thegn_core::log_trace::wt_slug(Path::new(worktree)));
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "provisioning") {
+    let owned_db = if supplied_db.is_none() {
+        Db::open().ok()
+    } else {
+        None
+    };
+    let db = supplied_db.or(owned_db.as_ref());
+    let location = match db {
+        Some(db) => GitLoc::for_worktree_op_in(db, Path::new(worktree), "provisioning"),
+        None => GitLoc::for_worktree_op(Path::new(worktree), "provisioning"),
+    };
+    let loc = match location {
         Ok(loc) => loc,
         Err(_)
             if !cfg
@@ -3223,21 +3671,25 @@ pub(crate) fn provision_worktree_mode(
         }
         Err(error) => return Err(anyhow::anyhow!(error)),
     };
-    let repo_root: PathBuf = Db::open()
-        .ok()
+    let repo_root: PathBuf = db
         .and_then(|db| db.repo_root_for(worktree).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
+    let read = match db {
+        Some(db) => db.effective_env_checked(worktree, &repo_root.to_string_lossy()),
+        None => Db::open()
+            .and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy())),
+    };
     let selected_env = match provision_selection(cfg, read)? {
         ProvisionSelection::Resolve(selected_env) => selected_env,
         ProvisionSelection::Skip => return Ok(ProvisionOutcome::not_provisioned()),
     };
-    let mut selection =
-        Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+    let mut selection = match db {
+        Some(db) => db.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+        None => Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+    };
     if selected_env.is_some() {
         selection.name = selected_env;
     }
@@ -3763,6 +4215,14 @@ fn provision_provider_env_inner_run(
     };
     let pc = &env.provider;
     let kind = thegn_core::config::EnvProviderKind::of(&pc.provider);
+    // Resolve the trusted native-pane categories before this provisioning run
+    // can create a sandbox or send any provider payload.
+    let account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let native_grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &account,
+        &pc.native_pane_credential_grants,
+    );
     // Host-local repository membership is needed both by provisioning and by
     // the post-checkpoint return-credential policy.
     let repo_root: PathBuf = Db::open()
@@ -3878,6 +4338,7 @@ fn provision_provider_env_inner_run(
         pc.model_credentials
     };
     let grant = thegn_core::provider_credentials::model_grant(kind, credential_mode);
+    let allow_account_uploads = native_grant.uploaded_account && grant.login_files;
     let loc = GitLoc::for_worktree_op(Path::new(worktree), "provider provisioning")
         .map_err(anyhow::Error::msg)?;
     // Prompt-first fast path: a pane opened during the deferred phase never waits on sandbox_lock (D-pf-c).
@@ -4207,7 +4668,7 @@ fn provision_provider_env_inner_run(
             if !credential_free && grant.login_files {
                 crate::agent_configs::resync_agent_auth(
                     &provider, &id, cfg, worktree, &loc, env_name,
-                );
+                )?;
             }
             crate::remote_enqueue_auth::reconcile_provider_credential(
                 cfg,
@@ -4291,7 +4752,8 @@ fn provision_provider_env_inner_run(
     // A credential-free kind never gets a git token, and its provisioning
     // commands carry no host passthrough secret (only terminal/locale/devshell).
     let git_token = repo_sandbox.git.admits_git_token() && !credential_free;
-    let mut exec_env = repo_sandbox.passthrough_env_remote();
+    let mut exec_env =
+        native_provision_exec_env(repo_sandbox.passthrough_env_remote(), native_grant);
     if credential_free {
         exec_env = credential_free_exec_env(exec_env);
     }
@@ -4301,7 +4763,7 @@ fn provision_provider_env_inner_run(
         exec_env = kept;
         withheld.extend(names);
     }
-    if !grant.login_files {
+    if !allow_account_uploads {
         withheld.push("agent logins".to_string());
     }
     // Only an unanswered unset key gets the hint; a remembered "never" is not
@@ -4560,9 +5022,8 @@ fn provision_provider_env_inner_run(
         && let Err(e) = push_home_closure(pc.binary_cache_url.trim(), &opts.home_store_roots)
     {
         thegn_core::msg::warn(&format!(
-            "host-parity: pushing the home closure to {} failed: {e}; the sandbox will \
-             substitute what it can from its default caches (e.g. cache.nixos.org).",
-            pc.binary_cache_url.trim(),
+            "host-parity: pushing the home closure to the configured binary cache failed: {e}; \
+             the sandbox will substitute what it can from its default caches (e.g. cache.nixos.org)."
         ));
     }
 
@@ -4758,7 +5219,7 @@ fn provision_provider_env_inner_run(
             }
             StepKind::Dotfiles(files) => upload_dotfiles(&provider, &id, &sprite_home, files),
             StepKind::AgentConfigs(agents) => {
-                let synced = if !grant.login_files {
+                if !allow_account_uploads {
                     Ok(())
                 } else {
                     let account_failures = crate::agent_configs::upload_agent_accounts(
@@ -4773,18 +5234,23 @@ fn provision_provider_env_inner_run(
                         &sprite_home,
                         agents,
                         &pc.login_homes,
+                        cfg,
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
-                };
-                // Same agents in the sandbox: remove unusable MCP entries and seed the skill.
+                }
+            }
+            StepKind::AgentIntegrations(agents) => {
+                // This path is credential-free, so it remains after login sync is stripped.
                 crate::agent_integrate::integrate_sandbox_agents(
                     &provider,
                     &id,
                     &sprite_home,
+                    &opts.workdir,
                     agents,
                     cfg.skills.enabled,
+                    &exec_env,
                 );
-                synced
+                Ok(())
             }
             StepKind::AtuinSync => upload_atuin_creds(&provider, &id, &sprite_home, &exec_env),
             StepKind::LocalParity {
@@ -5198,34 +5664,90 @@ fn nix_copy_argv(cache_url: &str, roots: &[String]) -> Vec<String> {
 /// store). Best-effort — returns the error for the caller to warn on. `nix copy`
 /// closes over each root's full runtime closure automatically.
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
-#[expect(clippy::disallowed_methods)]
-fn push_home_closure(cache_url: &str, roots: &[String]) -> anyhow::Result<()> {
+fn push_home_closure(cache_url: &str, roots: &[String]) -> Result<(), HomeClosurePushError> {
+    push_home_closure_with(
+        cache_url,
+        roots,
+        Path::new("nix"),
+        std::time::Duration::from_secs(u64::from(HOME_CLOSURE_PUSH_TIMEOUT_SECS)),
+    )
+}
+
+fn push_home_closure_with(
+    cache_url: &str,
+    roots: &[String],
+    nix: &Path,
+    timeout: std::time::Duration,
+) -> Result<(), HomeClosurePushError> {
     let argv = nix_copy_argv(cache_url, roots);
-    let out = std::process::Command::new("nix")
-        .args(&argv)
-        .output()
-        .map_err(nix_spawn_error)?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "nix copy exit {}: {}",
-            out.status.code().unwrap_or(-1),
-            tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
-        ))
+    let mut command = std::process::Command::new(nix);
+    command.args(&argv);
+    let limits = thegn_proc::Limits {
+        quiesce_after_leader: Some(std::time::Duration::ZERO),
+        stdout: thegn_proc::Stream::Null,
+        stderr: thegn_proc::Stream::Null,
+        ..thegn_proc::Limits::silent(timeout)
+    };
+    let run = thegn_proc::run(
+        &mut command,
+        &limits,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    match run.end {
+        thegn_proc::End::TimedOut => Err(HomeClosurePushError::TimedOut),
+        thegn_proc::End::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(HomeClosurePushError::NixMissing)
+        }
+        thegn_proc::End::Spawn(error) => Err(HomeClosurePushError::Spawn(error)),
+        thegn_proc::End::LeaderExited => match run.leader {
+            thegn_proc::Leader::Reaped(status) if status.success() => Ok(()),
+            thegn_proc::Leader::Reaped(status) => Err(HomeClosurePushError::CopyFailed(
+                status.code().unwrap_or(-1),
+            )),
+            thegn_proc::Leader::ReapFailed(error) => {
+                Err(HomeClosurePushError::Supervise(error.to_string()))
+            }
+            thegn_proc::Leader::Detached | thegn_proc::Leader::NotSpawned => Err(
+                HomeClosurePushError::Supervise("could not reap nix copy".into()),
+            ),
+        },
+        thegn_proc::End::Supervise(error) => {
+            Err(HomeClosurePushError::Supervise(error.to_string()))
+        }
+        thegn_proc::End::Cancelled | thegn_proc::End::OutputLimit(_) => Err(
+            HomeClosurePushError::Supervise("unexpected supervised process result".into()),
+        ),
     }
 }
 
-fn nix_spawn_error(error: std::io::Error) -> anyhow::Error {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        anyhow::anyhow!(
-            "spawn `nix copy`: `nix` is missing; install Nix to enable \
-             host-parity cache pushes"
-        )
-    } else {
-        anyhow::anyhow!("spawn `nix copy`: {error}")
+#[derive(Debug)]
+enum HomeClosurePushError {
+    TimedOut,
+    NixMissing,
+    Spawn(std::io::Error),
+    CopyFailed(i32),
+    Supervise(String),
+}
+
+impl std::fmt::Display for HomeClosurePushError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => write!(
+                formatter,
+                "nix copy timed out after {HOME_CLOSURE_PUSH_TIMEOUT_SECS}s"
+            ),
+            Self::NixMissing => formatter
+                .write_str("nix is missing; install Nix to enable host-parity cache pushes"),
+            Self::Spawn(error) => write!(formatter, "could not start nix copy: {error}"),
+            Self::CopyFailed(code) => write!(formatter, "nix copy exited with status {code}"),
+            Self::Supervise(message) => {
+                write!(formatter, "could not supervise nix copy: {message}")
+            }
+        }
     }
 }
+
+impl std::error::Error for HomeClosurePushError {}
 
 /// Pure: the `nix copy` argv for a **p2p** push straight into the sandbox's own
 /// store over the WSS ssh tunnel (no hosted cache — the host store is the source).
@@ -5305,6 +5827,59 @@ fn host_shell_store_roots() -> Vec<String> {
 mod shell_path_probe_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn hosted_cache_push_is_bounded_by_timeout() {
+        // Exercise the production runner with a fake nix process and a short deadline.
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temporary nix directory");
+        let nix = dir.path().join("nix");
+        let child_pid = dir.path().join("child.pid");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\necho finished > {}\n",
+            thegn_core::util::sh_quote(&child_pid.to_string_lossy()),
+            thegn_core::util::sh_quote(&dir.path().join("finished").to_string_lossy()),
+        );
+        std::fs::write(&nix, script).expect("write fake nix");
+        std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o700))
+            .expect("make fake nix executable");
+
+        let result = push_home_closure_with(
+            "s3://cache",
+            &["/nix/store/a-b".into()],
+            &nix,
+            std::time::Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(HomeClosurePushError::TimedOut)));
+        let pid = std::fs::read_to_string(&child_pid)
+            .expect("fake nix started its child")
+            .trim()
+            .to_string();
+        let child_stopped = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test polls a short-lived fake child"
+            )]
+            let still_running = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("check child process");
+            if !still_running.success() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < child_stopped,
+                "timed-out child {pid} survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!dir.path().join("finished").exists());
+    }
+
     #[test]
     fn absolute_shell_path_does_not_depend_on_path() {
         let executable = std::env::current_exe().expect("test executable path");
@@ -5381,7 +5956,7 @@ mod shell_path_probe_tests {
             assert!(err.to_string().contains("ssh key"), "{err}");
         }
         let err = nix_copy_p2p_sshopts(proxy, &opts, Path::new("/keys/state%p/id"))
-        .expect_err("OpenSSH token in key path must be refused");
+            .expect_err("OpenSSH token in key path must be refused");
         assert!(err.to_string().contains("ssh key"), "{err}");
 
         let err = nix_copy_p2p_sshopts(
@@ -5601,7 +6176,7 @@ fn sign_home_closure_p2p(
     Ok(())
 }
 
-/// Hard ceiling for the host-side p2p closure push, in seconds. Past this the
+/// Hard ceiling for host-side home-closure pushes, in seconds. Past this the
 /// step is abandoned (best-effort) so the first shell is never held hostage to a
 /// slow/unreachable transfer.
 const HOME_CLOSURE_PUSH_TIMEOUT_SECS: u32 = 75;
@@ -5734,11 +6309,95 @@ fn credential_free_exec_env(env: Vec<(String, String)>) -> Vec<(String, String)>
         .collect()
 }
 
+/// Apply the trusted native-pane categories before provisioning payloads are
+/// sent. Callers then apply the legacy model-credential policy. Nix's
+/// provisioning prelude derives `NIX_CONFIG` from GH_TOKEN, so those token
+/// names also need the separate Nix category. Keep the configured devShell
+/// selector even when credentials are denied.
+fn native_provision_exec_env(
+    env: Vec<(String, String)>,
+    grant: thegn_core::provider_credentials::NativePaneGrant,
+) -> Vec<(String, String)> {
+    let nix_config = grant.nix_config.then(|| {
+        env.iter()
+            .find(|(key, value)| (key == "GH_TOKEN" || key == "GITHUB_TOKEN") && !value.is_empty())
+            .map(|(_, token)| format!("access-tokens = github.com={token}"))
+    });
+    let mut env: Vec<_> = env
+        .into_iter()
+        .filter(|(key, _)| {
+            if key == "THEGN_DEVSHELL" {
+                return true;
+            }
+            if key == "NIX_CONFIG" {
+                return grant.nix_config;
+            }
+            if !grant.passthrough {
+                return matches!(
+                    key.as_str(),
+                    "TERM" | "COLORTERM" | "LANG" | "LC_ALL" | "LC_CTYPE"
+                );
+            }
+            grant.nix_config || (key != "GH_TOKEN" && key != "GITHUB_TOKEN")
+        })
+        .collect();
+    if let Some(Some(value)) = nix_config {
+        env.push(("NIX_CONFIG".to_string(), value));
+    }
+    env
+}
+
 #[cfg(test)]
 mod credential_policy_tests {
     use super::*;
     use thegn_core::config::EnvProviderKind;
     use thegn_core::envplan::{ProvisionStep, StepKind};
+
+    #[test]
+    fn native_provision_denial_keeps_devshell_and_sends_no_credentials() {
+        let env = native_provision_exec_env(
+            vec![
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+                ("TERM".into(), "xterm-256color".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ],
+            thegn_core::provider_credentials::NativePaneGrant::default(),
+        );
+        let env = thegn_core::provider_credentials::strip_model_env(env).0;
+        assert_eq!(
+            env,
+            vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_provision_model_denial_keeps_other_granted_passthrough() {
+        let env = native_provision_exec_env(
+            vec![
+                ("CUSTOM_SECRET".into(), "synthetic-custom".into()),
+                ("GH_TOKEN".into(), "synthetic-token".into()),
+                ("ANTHROPIC_API_KEY".into(), "synthetic-model-token".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ],
+            thegn_core::provider_credentials::NativePaneGrant {
+                passthrough: true,
+                nix_config: false,
+                uploaded_account: false,
+            },
+        );
+        let env = thegn_core::provider_credentials::strip_model_env(env).0;
+        assert_eq!(
+            env,
+            vec![
+                ("CUSTOM_SECRET".into(), "synthetic-custom".into()),
+                ("THEGN_DEVSHELL".into(), "lean".into()),
+            ]
+        );
+    }
 
     #[test]
     fn vercel_forces_bundle_and_strips() {
@@ -6325,7 +6984,16 @@ fn provision_provider_repo(
         pc.model_credentials
     };
     let grant = thegn_core::provider_credentials::model_grant(kind, mode);
-    let exec_env = cfg.repo_sandbox(repo_root).passthrough_env_remote();
+    let native_account = crate::provider_factory::token_ref(pc).unwrap_or_default();
+    let native_grant = thegn_core::provider_credentials::native_pane_grant(
+        &pc.provider,
+        &native_account,
+        &pc.native_pane_credential_grants,
+    );
+    let exec_env = native_provision_exec_env(
+        cfg.repo_sandbox(repo_root).passthrough_env_remote(),
+        native_grant,
+    );
     let exec_env = if grant.env_keys {
         exec_env
     } else {
@@ -7398,9 +8066,7 @@ pub fn compose_spec(
 
 /// A confirmed built-in provider VM target. Configured exec bridges do not
 /// provide evidence about the isolation boundary they reach.
-fn provider_sandbox_vm_target(
-    placement: Option<&thegn_core::placement::Placement>,
-) -> bool {
+fn provider_sandbox_vm_target(placement: Option<&thegn_core::placement::Placement>) -> bool {
     let Some(thegn_core::placement::Placement::Provider(provider)) = placement else {
         return false;
     };
@@ -7469,9 +8135,9 @@ pub fn launch_spec(
 /// terminal started over" failure. `launch_spec` (⇒ `daemon_persistent =
 /// false`) is correct only for panes that really do die with the compositor.
 ///
-/// The off-loop sibling is [`crate::direnv_warm::launch_spec_synced_with`]; both
+/// The off-loop sibling is `crate::direnv_warm::launch_spec_synced_with`; both
 /// resolve the flag from the one source of truth,
-/// [`crate::handlers::startup::daemon_active`].
+/// `crate::handlers::startup::daemon_active`.
 pub fn launch_spec_center(
     cfg: &Config,
     worktree: &str,
@@ -7545,6 +8211,50 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        None,
+    )
+}
+
+/// Resolve a pane launch using a caller-owned state database handle.
+///
+/// Daemon agent opens use this form so the location, environment, trust and
+/// account reads share the same handle as prompt and launch resolution.
+pub(crate) fn launch_spec_full_with_db(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    db: &Db,
+) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        Some(db),
+    )
+}
+
+fn launch_spec_full_with_db_impl(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    supplied_db: Option<&Db>,
+) -> anyhow::Result<LaunchSpec> {
     let _phase = crate::perf_timing::LaunchPhase::start(
         "pane.worktree_environment_and_toolchain_resolution",
     );
@@ -7552,12 +8262,26 @@ pub fn launch_spec_full(
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —
     // this runs on the event loop for a drawer/menu launch.
-    let (mut loc, db) = match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
-        Ok((loc, db)) => (loc, db),
-        Err(_) if !remote_placement_configured(cfg) => {
-            (GitLoc::Local(PathBuf::from(worktree)), None)
+    let mut opened_db = None;
+    let (mut loc, caller_db) = if let Some(db) = supplied_db {
+        match GitLoc::for_worktree_op_in(db, Path::new(worktree), "pane launch") {
+            Ok(loc) => (loc, Some(db)),
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), Some(db))
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
         }
-        Err(error) => return Err(anyhow::anyhow!(error)),
+    } else {
+        match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
+            Ok((loc, db)) => {
+                opened_db = db;
+                (loc, None)
+            }
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), None)
+            }
+            Err(error) => return Err(anyhow::anyhow!(error)),
+        }
     };
 
     // Resolved once: the host env fold near the end needs the entry's env KEYS
@@ -7578,10 +8302,9 @@ pub fn launch_spec_full(
     // No handle ⇒ the state DB did not exist yet (nothing recorded, so the
     // worktree is local) or the tolerated location refusal above: open it, as
     // the state reads below always did, creating it when absent.
-    let db = match db {
-        Some(db) => Some(db),
-        None => match Db::open() {
-            Ok(db) => Some(db),
+    if caller_db.is_none() && opened_db.is_none() {
+        match Db::open() {
+            Ok(db) => opened_db = Some(db),
             Err(error) => {
                 launch_state_gate(
                     cfg,
@@ -7590,10 +8313,10 @@ pub fn launch_spec_full(
                     "the state database could not be opened, so this worktree's saved sandbox override, selected environment and credential-overlay gate cannot be checked",
                     &worktree_isolation_read_failure(worktree, &error),
                 )?;
-                None
             }
-        },
-    }; // best-effort for shells: choice recording and repo-root lookups fall back to local git below
+        }
+    }
+    let db = caller_db.or(opened_db.as_ref()); // best-effort for shells: choice recording and repo-root lookups fall back to local git below
 
     // Record the choice for the dashboard / `--resume` (keyed by worktree path).
     // Two launches are deliberately NOT recorded as the worktree's remembered
@@ -7601,7 +8324,7 @@ pub fn launch_spec_full(
     // their dotfiles), and tool drawers (yazi/lazygit/editor/diff) — those are
     // overlays, not the worktree's agent, and are auto-prewarmed on every switch,
     // so recording them would clobber the real choice on every worktree.
-    let saved_backend = match db.as_ref() {
+    let saved_backend = match db {
         Some(db) => {
             if !extras.suppress_agent_record
                 && choice != "clean-shell"
@@ -7628,23 +8351,21 @@ pub fn launch_spec_full(
 
     // The local repo root drives the per-repo sandbox overlay + slug. Prefer the
     // DB (carries remote worktrees with no local cwd), else climb from the path.
-    let recorded_root = match db
-        .as_ref()
-        .map(|db| thegn_core::db::retry_transient(|| db.repo_root_for(worktree)))
-    {
-        Some(Ok(root)) => root,
-        Some(Err(error)) => {
-            launch_state_gate(
-                cfg,
-                worktree,
-                choice,
-                "this worktree's repository root could not be read",
-                &error,
-            )?;
-            None
-        }
-        None => None,
-    };
+    let recorded_root =
+        match db.map(|db| thegn_core::db::retry_transient(|| db.repo_root_for(worktree))) {
+            Some(Ok(root)) => root,
+            Some(Err(error)) => {
+                launch_state_gate(
+                    cfg,
+                    worktree,
+                    choice,
+                    "this worktree's repository root could not be read",
+                    &error,
+                )?;
+                None
+            }
+            None => None,
+        };
     let repo_root: PathBuf = recorded_root
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -7653,7 +8374,7 @@ pub fn launch_spec_full(
 
     // The selected execution environment: the worktree's own `env_name`, else
     // its workspace's. `resolve_env` falls through to the repo/global default.
-    let selected_env = match db.as_ref() {
+    let selected_env = match db {
         Some(db) => match thegn_core::db::retry_transient(|| {
             db.effective_env_checked(worktree, &repo_root.to_string_lossy())
         }) {
@@ -7675,7 +8396,7 @@ pub fn launch_spec_full(
     // THE-2054: a provider row stored under an older transport (e.g. the
     // vendor `sprite exec` CLI before `exec = auto` ignored it) is healed to the
     // env's current control prefix before anything launches through it.
-    if let Some(db) = db.as_ref()
+    if let Some(db) = db
         && let Some(fresh) = crate::provision_gate::heal_provider_prefix(
             db,
             cfg,
@@ -7708,7 +8429,7 @@ pub fn launch_spec_full(
             name: selected_env.clone(),
             profile: None,
         },
-        db.as_ref(),
+        db,
         &agent_env,
     )?;
     if let Some(target) = outcome.route_ssh_target.as_ref() {
@@ -7726,7 +8447,7 @@ pub fn launch_spec_full(
     // heal immediately) — the stale row `loc` may point at a dead provider the
     // env no longer resolves to.
     if let Some(blob) = outcome.location.as_deref() {
-        let fresh = crate::provision_gate::rebind_resolved_location(db.as_ref(), worktree, blob);
+        let fresh = crate::provision_gate::rebind_resolved_location(db, worktree, blob);
         if fresh.is_remote() {
             // A sandbox whose repository cannot be provisioned ends the open
             // here (THE-2014) instead of falling into the unprovisioned halt.
@@ -7743,7 +8464,7 @@ pub fn launch_spec_full(
                 .name;
             provision_provider_repo(cfg, &repo_root, worktree, &env_name, &fresh, branch)?;
         }
-    } else if let Some(db) = db.as_ref()
+    } else if let Some(db) = db
         && should_heal_degraded_location(
             outcome.degraded_from_provider,
             db.location_for(worktree).ok().flatten().as_deref(),
@@ -7783,7 +8504,7 @@ pub fn launch_spec_full(
     // simply not applied, so a registry problem can never lock the user out
     // of a terminal.
     if !loc.is_remote()
-        && let Some(db) = db.as_ref()
+        && let Some(db) = db
     {
         match thegn_core::db::retry_transient(|| repo_slug_checked(db, &repo_root)) {
             Ok(Some(slug)) => credential_overlay_gate(cfg, db, &slug, choice)?,
@@ -7798,7 +8519,7 @@ pub fn launch_spec_full(
         }
     }
     let mut resolved = (!loc.is_remote())
-        .then_some(db.as_ref())
+        .then_some(db)
         .flatten()
         .map(|db| {
             let slug = repo_slug(db, &repo_root);
@@ -7883,7 +8604,17 @@ pub fn launch_spec_full(
     bundle_read_gate(cfg, worktree, choice, &resolved.unreadable)?;
     // Credential/HOME dirs the child writes into must exist before launch.
     for dir in &resolved.ensure_dirs {
-        if let Err(error) = std::fs::create_dir_all(dir) {
+        let prepared = if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+            bundle::prepare_managed_home(std::path::Path::new(dir))
+        } else {
+            std::fs::create_dir_all(dir)
+        };
+        if let Err(error) = prepared {
+            if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+                anyhow::bail!(
+                    "refusing launch: managed bundle HOME {dir} could not be prepared: {error}"
+                );
+            }
             dotfiles_launch_gate(
                 cfg,
                 worktree,
@@ -7899,8 +8630,7 @@ pub fn launch_spec_full(
             if let Err(error) = bundle::materialize_dotfiles(&spec, &home, &|pid| {
                 crate::platform::pid_alive(i64::from(pid))
             }) {
-                dotfiles_launch_gate(
-                    cfg,
+                managed_home_launch_gate(
                     worktree,
                     choice,
                     anyhow::Error::new(error)
@@ -7974,14 +8704,13 @@ pub fn launch_spec_full(
                 return false;
             }
             let approvals = db
-                .as_ref()
                 .map(|db| {
                     crate::handlers::repo_trust::approvals_for(db, &repo_root.to_string_lossy())
                 })
                 .unwrap_or_else(thegn_core::config_resolve::Approvals::deny_all);
             match crate::handlers::repo_trust::effective_environment_for_worktree(
                 cfg,
-                db.as_ref(),
+                db,
                 &repo_root,
                 Path::new(worktree),
                 None,
@@ -8018,7 +8747,7 @@ pub fn launch_spec_full(
         &loc,
         &resolved,
         devshell.as_ref(),
-        db.as_ref(),
+        db,
     );
 
     // Mark the resolved sandbox as pane-daemon-owned when this pane is
@@ -8142,7 +8871,7 @@ pub fn launch_spec_full(
     // different column from `sandbox_backend`, which stays the user's pick and
     // drives the next resolution. Best-effort: the DB is a cache, and failing to
     // record a label must never take down a launch.
-    if let Some(db) = db.as_ref() {
+    if let Some(db) = db {
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
@@ -8348,6 +9077,19 @@ pub(crate) fn dotfiles_launch_gate(
     dotfiles_launch_gate_with_notice(cfg, worktree, choice, failure, crate::launch_notice::post)
 }
 
+fn managed_home_launch_gate(
+    worktree: &str,
+    choice: &str,
+    failure: anyhow::Error,
+) -> anyhow::Result<()> {
+    let text = format!(
+        "refusing to launch `{choice}`: its managed bundle HOME could not be prepared: {failure:#}"
+    );
+    thegn_core::msg::warn(&text);
+    crate::launch_notice::post(worktree, &text);
+    Err(failure.context(text))
+}
+
 pub(crate) fn dotfiles_launch_gate_with_notice(
     _cfg: &Config,
     worktree: &str,
@@ -8397,6 +9139,12 @@ fn bundle_read_gate_with(
 ) -> anyhow::Result<()> {
     if unreadable.is_empty() {
         return Ok(());
+    }
+    if unreadable
+        .iter()
+        .any(|failure| failure.starts_with("bundle admission failed:"))
+    {
+        anyhow::bail!("refusing launch: {}", unreadable.join("; "));
     }
     launch_state_gate_with_notice(
         cfg,

@@ -95,6 +95,14 @@ pub struct StagingUi {
     /// The current diff was synthesized from an untracked worktree file.
     /// Its first stage must establish intent-to-add inside the mutation.
     pub untracked: bool,
+    /// A `/` search scoped to the active staged or unstaged diff.
+    pub search: Option<StageSearch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageSearch {
+    pub query: String,
+    pub editing: bool,
 }
 
 impl StagingUi {
@@ -106,6 +114,7 @@ impl StagingUi {
             anchor: None,
             scroll: 0,
             untracked: false,
+            search: None,
         }
     }
 
@@ -453,6 +462,12 @@ pub struct GitUi {
     pub commit_show_key: Option<CommitDetailKey>,
     /// Selection used solely to reset the cursor-follow detail scroll.
     pub commit_scroll_key: Option<CommitDetailKey>,
+    /// Tip identifying the history currently being paged in the Commits list.
+    pub commit_page_tip: Option<String>,
+    pub commit_page_selection: Option<String>,
+    pub commit_page_loading: bool,
+    /// Whether the current tip's last requested older page was short.
+    pub commit_pages_exhausted: bool,
     /// Acceptance cutoff for arriving git-op results (same idiom as
     /// `hunks_gen`).
     pub op_gen: u64,
@@ -478,6 +493,128 @@ pub struct GitUi {
         String,
         std::result::Result<Vec<crate::panel::CommitRow>, String>,
     )>,
+}
+
+/// A commit page is valid only while both its starting tip and append position
+/// still describe the visible cache.
+pub(crate) fn commit_page_is_current(
+    requested_tip: &str,
+    cache_tip: Option<&str>,
+    requested_selection: &str,
+    current_selection: &str,
+    requested_offset: usize,
+    cache_len: usize,
+) -> bool {
+    cache_tip == Some(requested_tip)
+        && requested_selection == current_selection
+        && requested_offset == cache_len
+}
+
+impl GitUi {
+    /// Move the staging cursor to a matching line in the active pane's document.
+    pub fn step_stage_search(&mut self, forward: bool, include_current: bool) {
+        let Some((query, cursor, pane, path)) = self.staging.as_ref().and_then(|st| {
+            st.search
+                .as_ref()
+                .map(|search| (search.query.clone(), st.cursor, st.pane, st.path.clone()))
+        }) else {
+            return;
+        };
+        let matches = self
+            .stage_doc
+            .as_ref()
+            .filter(|state| state.pane == pane && state.path == path)
+            .map(|state| stage_search_matches(&state.doc, &query));
+        let target = matches.as_deref().and_then(|matches| {
+            crate::diff_view::search_target(matches, cursor, forward, include_current)
+        });
+        if let (Some(target), Some(staging)) = (target, self.staging.as_mut()) {
+            staging.cursor = target;
+        }
+    }
+
+    /// Consume keys while the staging search editor owns input.
+    pub fn edit_stage_search(&mut self, key: &KeyCode, mods: Modifiers) -> bool {
+        if !self
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.search.as_ref())
+            .is_some_and(|search| search.editing)
+        {
+            return false;
+        }
+        match key {
+            KeyCode::Enter => {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                {
+                    search.editing = false;
+                }
+                self.step_stage_search(true, true);
+            }
+            key if crate::input::is_escape_key(key) => {
+                if let Some(staging) = self.staging.as_mut() {
+                    staging.search = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                {
+                    search.query.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !mods.intersects(Modifiers::CTRL | Modifiers::ALT) && !c.is_control() =>
+            {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                    && search.query.chars().count() < 128
+                {
+                    search.query.push(*c);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Accept a fetched staging document and apply a committed search's initial jump.
+    pub fn accept_stage_doc(&mut self, state: StageDocState) -> bool {
+        let Some(staging) = self.staging.as_mut() else {
+            return false;
+        };
+        if staging.path != state.path || staging.pane != state.pane {
+            return false;
+        }
+        staging.cursor = staging::clamp_cursor(&state.doc, staging.cursor);
+        if let Some(search) = staging
+            .search
+            .as_ref()
+            .filter(|search| !search.editing && !search.query.is_empty())
+        {
+            let matches = stage_search_matches(&state.doc, &search.query);
+            if let Some(target) =
+                crate::diff_view::search_target(&matches, staging.cursor, true, true)
+            {
+                staging.cursor = target;
+            }
+        }
+        if staging
+            .anchor
+            .is_some_and(|anchor| anchor >= state.doc.lines.len())
+        {
+            staging.anchor = None;
+        }
+        self.stage_doc = Some(state);
+        true
+    }
 }
 
 /// Select the operation for the branch-panel pull shortcut. A missing row is
@@ -1066,11 +1203,14 @@ pub enum GitMsg {
     Drop,
     Edit,
     Reword,
+    AmendAuthorDate,
     Revert,
     MoveUp,
     MoveDown,
     AmendStaged,
     CopyCommits,
+    /// Load the next bounded page of commits from the current history tip.
+    LoadMoreCommits,
     /// Copy the selected commit sha(s) to the system clipboard (OSC 52).
     CopySha,
     /// Copy the selected commit subject(s) to the system clipboard (OSC 52).
@@ -1080,6 +1220,8 @@ pub enum GitMsg {
     MarkBase,
     ToggleDiffMark,
     CheckoutSel,
+    /// Open the read-only working-tree diff against the selected branch ref.
+    CompareWorktree,
     ResetMenu,
     // branches
     Pull,
@@ -1094,6 +1236,8 @@ pub enum GitMsg {
     StashPush,
     /// Stash only the staged changes (`git stash push --staged`).
     StashStaged,
+    /// Stash staged and unstaged changes while leaving staged changes applied.
+    StashKeepIndex,
     /// Stash only the unstaged + untracked changes; the index survives.
     StashUnstaged,
     StashApply,
@@ -1108,6 +1252,10 @@ pub enum GitMsg {
     Undo,
     Redo,
     FilterStart,
+    SearchStart,
+    SearchNext,
+    SearchPrev,
+    SearchCancel,
     Cheatsheet,
     /// Open the blame view for the selected file (Files / CommitFiles).
     BlameFile,
@@ -1153,11 +1301,13 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // After `Z` so the help bar's visible prefix is unchanged.
             k("S", "stash staged", GitMsg::StashStaged),
             k("U", "stash unstaged", GitMsg::StashUnstaged),
+            k("I", "stash keep-index", GitMsg::StashKeepIndex),
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Branches => vec![
             k("space", "checkout", GitMsg::CheckoutSel),
             k("enter", "log", GitMsg::Drill),
+            k("W", "compare worktree", GitMsg::CompareWorktree),
             k("n", "new branch", GitMsg::NewBranch),
             k("d", "delete", GitMsg::DeleteSel),
             k("r", "rebase onto", GitMsg::RebaseOntoSel),
@@ -1174,6 +1324,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Commits => vec![
+            k("L", "older commits", GitMsg::LoadMoreCommits),
             k("enter", "diff", GitMsg::Drill),
             k("s", "squash", GitMsg::Squash),
             k("f", "fixup", GitMsg::Fixup),
@@ -1184,6 +1335,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // — a documented navigation key rewriting history.
             k("E", "edit (rebase)", GitMsg::Edit),
             k("r", "reword", GitMsg::Reword),
+            k("u", "author/date", GitMsg::AmendAuthorDate),
             k("t", "revert", GitMsg::Revert),
             k("i", "interactive", GitMsg::EnterInteractive),
             k("m", "rebase menu", GitMsg::OpenMenu(MenuKind::Rebase)),
@@ -1227,6 +1379,9 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("space", "stage line", GitMsg::StageLines),
             k("a", "hunk", GitMsg::SelectHunk),
             k("v", "range", GitMsg::ToggleRangeMode),
+            k("/", "search", GitMsg::SearchStart),
+            k("n", "next match", GitMsg::SearchNext),
+            k("N", "prev match", GitMsg::SearchPrev),
             k("d", "discard", GitMsg::DiscardLines),
             k("R", "revert hunk", GitMsg::RevertHunk),
             k("tab", "staged/unstaged", GitMsg::TogglePane),
@@ -1666,8 +1821,28 @@ fn is_navigation(msg: &GitMsg) -> bool {
             | GitMsg::PrevHunk
             | GitMsg::TogglePane
             | GitMsg::FilterStart
+            | GitMsg::SearchStart
+            | GitMsg::SearchNext
+            | GitMsg::SearchPrev
+            | GitMsg::SearchCancel
             | GitMsg::Cheatsheet
     )
+}
+
+/// Cursorable staging-diff rows whose text contains `query`, case-insensitively.
+pub fn stage_search_matches(doc: &StageDoc, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    doc.lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            staging::cursorable(doc, *index) && line.text.to_lowercase().contains(&query)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Messages that need the Full layout (modal flows + marks).
@@ -1676,6 +1851,7 @@ fn needs_full(msg: &GitMsg) -> bool {
         msg,
         GitMsg::EnterInteractive
             | GitMsg::MarkBase
+            | GitMsg::CompareWorktree
             | GitMsg::ToggleDiffMark
             | GitMsg::OpenMenu(MenuKind::Bisect)
             | GitMsg::OpenMenu(MenuKind::Patch)
@@ -1726,7 +1902,16 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     // Esc handling is the accordion's (LeaveRows) — except when there is a
     // peelable layer (filter / anchor / drill), which the loop resolves via
     // Back.
-    if matches!(key, KeyCode::Escape) {
+    if crate::input::is_escape_key(key) {
+        if view == GitView::Staging
+            && ui
+                .git
+                .staging
+                .as_ref()
+                .is_some_and(|staging| staging.search.is_some())
+        {
+            return Some(GitMsg::SearchCancel);
+        }
         let peelable = ui.git.filter.is_some()
             || ui.git.sel_anchor.is_some()
             || ui
@@ -1760,6 +1945,16 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     let table = context_keys(view);
     let hit = table.iter().find(|ck| chord_matches(ck.chord, key, mods))?;
     let msg = hit.msg.clone();
+    if matches!(&msg, GitMsg::SearchNext | GitMsg::SearchPrev)
+        && !ui
+            .git
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.search.as_ref())
+            .is_some_and(|search| !search.editing)
+    {
+        return None;
+    }
     if ui.git.pending.is_some() && !is_navigation(&msg) {
         return None;
     }
@@ -1820,6 +2015,7 @@ pub(crate) fn stash_preflight(
     use crate::panel::Stage;
     match mode {
         StashMode::All => None,
+        StashMode::KeepIndex => None,
         StashMode::Staged => changes
             .iter()
             .all(|c| c.stage == Stage::Untracked)
@@ -1838,6 +2034,7 @@ pub(crate) fn stash_prompt(mode: crate::gitmut::StashMode) -> &'static str {
     match mode {
         StashMode::All => "stash message",
         StashMode::Staged => "stash staged changes: message",
+        StashMode::KeepIndex => "stash with index kept: message",
         StashMode::Unstaged => "stash unstaged changes: message",
     }
 }
@@ -1852,17 +2049,20 @@ impl GitMsg {
             GitMsg::Drop => "drop",
             GitMsg::Edit => "edit (rebase)",
             GitMsg::Reword => "reword",
+            GitMsg::AmendAuthorDate => "author/date",
             GitMsg::Revert => "revert",
             GitMsg::EnterInteractive => "interactive rebase",
             GitMsg::AmendStaged => "amend",
             GitMsg::CopySha => "copy sha",
             GitMsg::CopySubject => "copy subject",
             GitMsg::CopyCommits => "copy (pick)",
+            GitMsg::LoadMoreCommits => "older commits",
             GitMsg::PasteCommits => "paste (pick)",
             GitMsg::MarkBase => "mark base",
             GitMsg::ToggleDiffMark => "diff mark",
             GitMsg::ResetMenu => "reset menu",
             GitMsg::CheckoutSel => "checkout",
+            GitMsg::CompareWorktree => "compare worktree",
             GitMsg::DeleteSel => "delete",
             GitMsg::RebaseOntoSel => "rebase onto",
             GitMsg::FastForward => "fast-forward",
@@ -1872,6 +2072,7 @@ impl GitMsg {
             GitMsg::CreateWorktree => "worktree",
             GitMsg::StashPush => "stash",
             GitMsg::StashStaged => "stash staged",
+            GitMsg::StashKeepIndex => "stash keep-index",
             GitMsg::StashUnstaged => "stash unstaged",
             GitMsg::StashApply => "apply stash",
             GitMsg::StashPop => "pop stash",
@@ -1983,6 +2184,29 @@ mod tests {
                 Some(GitMsg::Drill | GitMsg::WidthBlocked(_, _))
             ));
         }
+    }
+
+    #[test]
+    fn keep_index_chord_dispatches_and_shift_k_reaches_the_accordion() {
+        let mut ui = ui_at(GitView::Files, PanelWidth::Half);
+        ui.open = Section::Changes;
+        let model = crate::chrome::FrameModel::default();
+
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('I'), Modifiers::SHIFT, &ui, &model),
+            Some(GitMsg::StashKeepIndex)
+        );
+
+        let shift = Modifiers::SHIFT;
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('K'), shift, &ui, &model),
+            None,
+            "Shift+K must not be claimed by git dispatch"
+        );
+        assert_eq!(
+            crate::panel::accordion_key(&KeyCode::Char('K'), shift, &ui),
+            Some(crate::panel::PanelMsg::PrevSection)
+        );
     }
 
     #[test]
@@ -2106,6 +2330,220 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn repeated_search_doc(path: &str) -> StageDoc {
+        staging::build(
+            path,
+            concat!(
+                "diff --git a/file b/file\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/file\n",
+                "+++ b/file\n",
+                "@@ -1,2 +1,3 @@\n",
+                " repeat\n",
+                "+repeat one\n",
+                " repeat two\n",
+            ),
+        )
+    }
+
+    #[test]
+    fn staging_search_dispatches_on_both_panes_and_escape_is_first() {
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut ui = ui_at(GitView::Staging, PanelWidth::Full);
+            let mut staging = StagingUi::new("file");
+            staging.pane = pane;
+            staging.anchor = Some(1);
+            ui.git.staging = Some(staging);
+            ui.git.filter = Some(ListFilter {
+                view: GitView::Files,
+                query: "file".into(),
+                editing: false,
+                map: vec![],
+            });
+            assert_eq!(
+                git_key(&KeyCode::Char('/'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchStart)
+            );
+            assert_eq!(git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui), None);
+            ui.git.staging.as_mut().unwrap().search = Some(StageSearch {
+                query: String::new(),
+                editing: true,
+            });
+            for escape in [KeyCode::Escape, KeyCode::Char('\x1b')] {
+                assert!(ui.git.edit_stage_search(&escape, Modifiers::NONE));
+                assert!(ui.git.staging.as_ref().unwrap().search.is_none());
+                ui.git.staging.as_mut().unwrap().search = Some(StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+            for key in [
+                KeyCode::Char('d'),
+                KeyCode::Char('R'),
+                KeyCode::Char('a'),
+                KeyCode::Char(' '),
+            ] {
+                assert!(ui.git.edit_stage_search(&key, Modifiers::NONE));
+            }
+            assert_eq!(
+                ui.git
+                    .staging
+                    .as_ref()
+                    .unwrap()
+                    .search
+                    .as_ref()
+                    .unwrap()
+                    .query,
+                "dRa "
+            );
+            let enter = KeyCode::Enter;
+            assert!(ui.git.edit_stage_search(&enter, Modifiers::NONE));
+            assert!(
+                !ui.git
+                    .staging
+                    .as_ref()
+                    .unwrap()
+                    .search
+                    .as_ref()
+                    .unwrap()
+                    .editing
+            );
+            assert_eq!(
+                git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchNext)
+            );
+            assert_eq!(
+                git_key(&KeyCode::Char('N'), Modifiers::SHIFT, &ui),
+                Some(GitMsg::SearchPrev)
+            );
+            for escape in [KeyCode::Escape, KeyCode::Char('\x1b')] {
+                assert_eq!(
+                    git_key(&escape, Modifiers::NONE, &ui),
+                    Some(GitMsg::SearchCancel)
+                );
+            }
+            ui.git.staging.as_mut().unwrap().search = None;
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+            ui.git.filter = None;
+            assert_eq!(
+                git_key(&KeyCode::Char('\x1b'), Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+            ui.git.staging.as_mut().unwrap().anchor = None;
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+        }
+    }
+
+    #[test]
+    fn staging_search_wraps_repeated_matches_and_leaves_cursor_on_no_match() {
+        let doc = repeated_search_doc("file");
+        let matches = stage_search_matches(&doc, "RePeAt");
+        assert_eq!(matches.len(), 3);
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut git = GitUi {
+                focus: GitView::Staging,
+                staging: Some(StagingUi {
+                    path: "file".into(),
+                    pane,
+                    cursor: matches[0],
+                    search: Some(StageSearch {
+                        query: "repeat".into(),
+                        editing: false,
+                    }),
+                    ..StagingUi::new("file")
+                }),
+                stage_doc: Some(StageDocState {
+                    path: "file".into(),
+                    pane,
+                    doc: doc.clone(),
+                    diff: String::new(),
+                }),
+                ..GitUi::default()
+            };
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[0]));
+            git.step_stage_search(false, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+
+            if let Some(staging) = git.staging.as_mut() {
+                if let Some(search) = staging.search.as_mut() {
+                    search.query = "missing".into();
+                }
+                staging.cursor = matches[1];
+            }
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+        }
+    }
+
+    #[test]
+    fn staging_search_jumps_when_the_focused_pane_document_arrives() {
+        let mut git = GitUi {
+            focus: GitView::Staging,
+            staging: Some(StagingUi {
+                path: "file".into(),
+                pane: StagePane::Staged,
+                cursor: 0,
+                search: Some(StageSearch {
+                    query: "needle".into(),
+                    editing: false,
+                }),
+                ..StagingUi::new("file")
+            }),
+            stage_doc: Some(StageDocState {
+                path: "file".into(),
+                pane: StagePane::Unstaged,
+                doc: staging::build(
+                    "file",
+                    concat!(
+                        "diff --git a/file b/file\n",
+                        "index 1111111..2222222 100644\n",
+                        "--- a/file\n",
+                        "+++ b/file\n",
+                        "@@ -1,1 +1,2 @@\n",
+                        "+needle on unstaged first\n",
+                        "+more text\n",
+                    ),
+                ),
+                diff: String::new(),
+            }),
+            ..GitUi::default()
+        };
+        git.step_stage_search(true, true);
+        assert_eq!(git.staging.as_ref().unwrap().cursor, 0);
+
+        let state = StageDocState {
+            path: "file".into(),
+            pane: StagePane::Staged,
+            doc: staging::build(
+                "file",
+                concat!(
+                    "diff --git a/file b/file\n",
+                    "index 1111111..2222222 100644\n",
+                    "--- a/file\n",
+                    "+++ b/file\n",
+                    "@@ -1,1 +1,2 @@\n",
+                    "+first staged line\n",
+                    "+needle on staged second\n",
+                ),
+            ),
+            diff: String::new(),
+        };
+        let hit = stage_search_matches(&state.doc, "needle")[0];
+        assert!(git.accept_stage_doc(state));
+        assert_eq!(git.staging.as_ref().unwrap().cursor, hit);
     }
 
     #[test]
@@ -2477,6 +2915,10 @@ mod tests {
             Some(GitMsg::Squash)
         );
         assert_eq!(git_key(&KeyCode::Char('S'), shift, &ui), None);
+        assert_eq!(
+            git_key(&KeyCode::Char('u'), none, &ui),
+            Some(GitMsg::AmendAuthorDate)
+        );
     }
 
     #[test]
@@ -3134,6 +3576,42 @@ mod tests {
     }
 
     #[test]
+    fn commit_page_from_old_ref_is_dropped_while_loading() {
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("new-tip"),
+            "main",
+            "main",
+            80,
+            80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "topic",
+            80,
+            80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "main",
+            80,
+            81
+        ));
+        assert!(commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "main",
+            80,
+            80
+        ));
+    }
+
+    #[test]
     fn commit_show_keyed_by_mark_and_sha() {
         let mut git = GitUi {
             flow: GitFlow::Diffing("base".into()),
@@ -3413,6 +3891,10 @@ mod tests {
         let keys = context_keys(GitView::Branches);
         assert!(
             keys.iter()
+                .any(|key| { key.chord == "W" && key.msg == GitMsg::CompareWorktree })
+        );
+        assert!(
+            keys.iter()
                 .any(|key| key.chord == "n" && key.msg == GitMsg::NewBranch)
         );
         assert!(
@@ -3638,17 +4120,27 @@ mod tests {
     fn files_keys_offer_partial_stashes_after_redo() {
         let keys = context_keys(GitView::Files);
         let pos = |chord: &str| keys.iter().position(|c| c.chord == chord);
-        let (z, s, u, q) = (pos("Z"), pos("S"), pos("U"), pos("?"));
-        assert!(z.is_some() && s.is_some() && u.is_some() && q.is_some());
+        let (z, s, u, keep_index, q) = (pos("Z"), pos("S"), pos("U"), pos("I"), pos("?"));
+        assert!(z.is_some() && s.is_some() && u.is_some() && keep_index.is_some() && q.is_some());
         assert_eq!(s, z.map(|z| z + 1), "S sits right after Z");
         assert_eq!(u, s.map(|s| s + 1), "U follows S");
-        assert_eq!(q, u.map(|u| u + 1), "? stays last");
+        assert_eq!(keep_index, u.map(|u| u + 1), "I follows U");
+        assert_eq!(
+            q,
+            keep_index.map(|keep_index| keep_index + 1),
+            "? stays last"
+        );
         let s = &keys[s.unwrap_or_default()];
         assert_eq!((s.label, &s.msg), ("stash staged", &GitMsg::StashStaged));
         let u = &keys[u.unwrap_or_default()];
         assert_eq!(
             (u.label, &u.msg),
             ("stash unstaged", &GitMsg::StashUnstaged)
+        );
+        let keep_index = &keys[keep_index.unwrap_or_default()];
+        assert_eq!(
+            (keep_index.label, &keep_index.msg),
+            ("stash keep-index", &GitMsg::StashKeepIndex)
         );
         // The visible hint prefix keeps its leading keys.
         let chords: Vec<&str> = keys.iter().map(|c| c.chord).collect();
@@ -3658,6 +4150,7 @@ mod tests {
     #[test]
     fn partial_stash_labels() {
         assert_eq!(GitMsg::StashStaged.dwim_label(), "stash staged");
+        assert_eq!(GitMsg::StashKeepIndex.dwim_label(), "stash keep-index");
         assert_eq!(GitMsg::StashUnstaged.dwim_label(), "stash unstaged");
     }
 
@@ -3691,6 +4184,7 @@ mod tests {
                 Some("no unstaged changes to stash"),
             ),
             (StashMode::All, &[], None),
+            (StashMode::KeepIndex, &[], None),
         ];
         for (mode, changes, want) in cases {
             assert_eq!(stash_preflight(*mode, changes), *want, "{mode:?}");
@@ -3702,6 +4196,7 @@ mod tests {
         use crate::gitmut::StashMode;
         assert_eq!(stash_prompt(StashMode::All), "stash message");
         assert!(stash_prompt(StashMode::Staged).starts_with("stash staged changes"));
+        assert!(stash_prompt(StashMode::KeepIndex).starts_with("stash with index kept"));
         assert!(stash_prompt(StashMode::Unstaged).starts_with("stash unstaged changes"));
     }
 }

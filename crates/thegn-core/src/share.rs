@@ -402,15 +402,24 @@ mod tests {
     }
 
     #[test]
-    fn upsert_share_allows_restarts_idempotent_writes_and_legacy_text() {
+    fn upsert_share_fences_generations_and_allows_idempotent_writes() {
         let db = crate::db::Db::open_memory().unwrap();
         db.upsert_share("/wt/a", 3000, 7, "bore", None, "up")
             .unwrap();
+        let stale_reservation =
+            db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting");
+        assert!(
+            stale_reservation.is_err(),
+            "another generation cannot claim a live key"
+        );
+        let rows = db.list_shares().unwrap();
+        assert_eq!(rows[0].state, "up");
+        assert_eq!(rows[0].generation, 7);
+
+        assert!(!db.delete_share_generation("/wt/a", 3000, 8).unwrap());
+        assert!(db.delete_share_generation("/wt/a", 3000, 7).unwrap());
         db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting")
             .unwrap();
-        let rows = db.list_shares().unwrap();
-        assert_eq!(rows[0].state, "starting");
-        assert_eq!(rows[0].generation, 8);
 
         db.upsert_share(
             "/wt/idempotent",

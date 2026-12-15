@@ -477,8 +477,11 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   local process can connect to that proxy while it is open; it receives only
   the same public-only egress available to that process already.
 - Seatbelt uses `(allow default)` to support agent harnesses and macOS system
-  services. The Lead can therefore access the logged-in user's keychain. This
-  is an owner decision for the macOS implementation.
+  services, so the Lead can access the logged-in user's keychain by default.
+  Set `[lead] macos_keychain = false` to deny the SecurityServer and securityd
+  services and hide `~/Library/Keychains`. The setup wizard asks about this on
+  macOS; the default answer allows access for keychain-based sign-in. `thegn
+doctor` reports the current setting.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
   including an X11 display. Set `network = "isolated"`.

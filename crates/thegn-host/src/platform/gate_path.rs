@@ -157,7 +157,7 @@ fn refused(message: &'static str) -> io::Error {
 }
 
 #[cfg(unix)]
-fn directory_metadata(meta: &std::fs::Metadata, private: bool) -> io::Result<()> {
+fn directory_metadata(path: &Path, meta: &std::fs::Metadata, private: bool) -> io::Result<()> {
     // SAFETY: geteuid has no memory arguments.
     let uid = unsafe { libc::geteuid() };
     let owner = meta.uid();
@@ -169,9 +169,11 @@ fn directory_metadata(meta: &std::fs::Metadata, private: bool) -> io::Result<()>
         || (private && owner != uid)
         || (writable && (private || !root_sticky))
     {
-        return Err(refused(
-            "gate directory ownership or permissions are unsafe",
-        ));
+        return Err(io::Error::other(format!(
+            "gate directory ownership or permissions are unsafe: path {path:?}, \
+             owner uid {owner}, mode {:o}",
+            meta.mode() & 0o7777
+        )));
     }
     Ok(())
 }
@@ -236,6 +238,7 @@ impl Directory {
                 // SAFETY: openat returned an exclusively owned descriptor.
                 let file = unsafe { File::from_raw_fd(fd) };
                 directory_metadata(
+                    &at,
                     &file.metadata()?,
                     create_from.is_some_and(|root| at.starts_with(root)),
                 )?;
@@ -270,7 +273,7 @@ impl Directory {
         {
             for (path, file, private) in &self.pins {
                 let current = std::fs::symlink_metadata(path)?;
-                directory_metadata(&current, *private)?;
+                directory_metadata(path, &current, *private)?;
                 if !same_file(&file.metadata()?, &current) {
                     return Err(refused("gate directory identity changed"));
                 }
@@ -981,6 +984,30 @@ mod tests {
         assert!(directory.verify().is_err());
         assert!(root.path().join("old").is_dir());
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn unsafe_directory_error_names_path_owner_and_mode() {
+        let root = private_root();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let metadata = std::fs::metadata(root.path()).unwrap();
+        let requested = root.path().join("gate");
+
+        let error = match Directory::open(&requested, Some(&requested)) {
+            Err(error) => error,
+            Ok(_) => panic!("unsafe ancestor was admitted"),
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("path {:?}", root.path()))
+        );
+        assert!(error.to_string().contains(&format!(
+            "owner uid {}",
+            std::os::unix::fs::MetadataExt::uid(&metadata)
+        )));
+        assert!(error.to_string().contains("mode 775"));
     }
 
     #[test]

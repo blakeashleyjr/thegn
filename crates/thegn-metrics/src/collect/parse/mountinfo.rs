@@ -123,7 +123,7 @@ pub fn hidden(fstype: &str, mount: &str, source: &str) -> bool {
         || ((mount.starts_with("/run/") || mount == "/run") && !mount.starts_with("/run/media")))
         || source.starts_with("sunrpc")
 }
-pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(MountRow, u32)> {
+pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
     let mut groups: Vec<(String, Vec<MountRow>)> = Vec::new();
     for row in rows
         .into_iter()
@@ -142,8 +142,8 @@ pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(MountRow, u32)> {
         .into_iter()
         .filter_map(|(_, mut group)| {
             group.sort_by_key(|r| r.mount.len());
-            let first = group.first()?.clone();
-            Some((first, group.len().saturating_sub(1) as u32))
+            let extra_mounts = group.len().saturating_sub(1) as u32;
+            (!group.is_empty()).then_some((group, extra_mounts))
         })
         .collect()
 }
@@ -180,6 +180,7 @@ mod tests {
         let rows = group_mounts(rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[0].0.len(), 2);
         let escaped =
             parse_mountinfo("3 0 8:1 / /mnt/a\\040(deleted) rw - ext4 /dev/disk\\040name rw");
         assert_eq!(escaped[0].mount, "/mnt/a (deleted)");

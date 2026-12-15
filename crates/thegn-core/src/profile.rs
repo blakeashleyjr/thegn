@@ -377,6 +377,10 @@ pub fn switch_env_vars_to_clear<I: IntoIterator<Item = String>>(names: I) -> Vec
             "KUBECONFIG",
             "SSH_AUTH_SOCK",
             "SSH_AGENT_PID",
+            // A profile switch is a new workspace authority as well as a new
+            // credential root. Do not let the source session override the
+            // target profile's own active-workspace pointer.
+            "THEGN_SESSION",
         ]
         .into_iter()
         .map(str::to_string),
@@ -1611,6 +1615,7 @@ mod tests {
                 "KUBECONFIG",
                 "SSH_AUTH_SOCK",
                 "SSH_AGENT_PID",
+                "THEGN_SESSION",
                 "GIT_CONFIG_KEY_0",
                 "GIT_CONFIG_VALUE_0",
             ]
@@ -1640,6 +1645,7 @@ mod tests {
             "KUBECONFIG",
             "SSH_AUTH_SOCK",
             "SSH_AGENT_PID",
+            "THEGN_SESSION",
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_VALUE_0",
         ] {

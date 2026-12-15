@@ -128,10 +128,13 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Issue { .. }
         | Command::Kaneo { .. }
         | Command::Dispatch { .. }
+        | Command::Stop { .. }
         | Command::Supervise { .. }
         | Command::Autopilot { .. }
+        | Command::Builder { .. }
         | Command::Ci { .. }
         | Command::Search(..)
+        | Command::Scrub(..)
         | Command::Theme { .. }
         | Command::Share { .. }
         | Command::Forward { .. }

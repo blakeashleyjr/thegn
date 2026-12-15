@@ -11,11 +11,22 @@ checks/review, merge landed, worktree idle, and disk-low facts. Producers MUST
 emit at authoritative subsystem chokepoints rather than reconstructing facts by
 polling in the evaluator.
 
+An `issue_matched` event SHALL carry issue facts with a non-empty, valid
+provider-scoped tracker identity. Live intake and dry-run fixtures MUST reject
+missing or empty identities while accepting identities valid under the tracker
+identity contract.
+
 #### Scenario: A PR check fact carries its result
 
 - **WHEN** PR hydration observes a checks transition
 - **THEN** it emits a `pr_checks` event with the typed check-result field and a
   stable coalescing key
+
+#### Scenario: Issue matched events require tracker identity
+
+- **WHEN** live intake or a dry-run fixture supplies an `issue_matched` event
+- **THEN** missing or empty issue identities are rejected and valid tracker
+  identities are accepted
 
 ### Requirement: Trusted rules map one event to one catalog action
 

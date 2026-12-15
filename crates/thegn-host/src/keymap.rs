@@ -1898,7 +1898,7 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
         "jetbrains" => &[
             ("Ctrl Shift a", Action::OpenPalette),    // Find Action
             ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
-            ("Ctrl Shift f", Action::PaletteContent), // Find in Path: palette content mode
+            ("Ctrl Shift f", Action::SearchReplace),  // Find and Replace
             ("Alt 1", Action::ToggleSidebar),         // Project tool window
         ],
         _ => return,
@@ -3002,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn jetbrains_preset_find_in_path_opens_content_search() {
+    fn jetbrains_preset_ctrl_shift_f_opens_search_replace() {
         let cfg = thegn_core::config::Config {
             keymap_preset: "jetbrains".into(),
             ..Default::default()
@@ -3013,7 +3013,7 @@ mod tests {
                 Mode::Normal,
                 Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::SHIFT)
             ),
-            MatchResult::Matched(Action::PaletteContent)
+            MatchResult::Matched(Action::SearchReplace)
         );
     }
 

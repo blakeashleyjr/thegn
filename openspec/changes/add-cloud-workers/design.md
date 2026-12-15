@@ -26,14 +26,14 @@ The provider adapter owns staging and URI authorization.
 
 ## Lifecycle and errors
 
-| Current state | Allowed next states |
-| --- | --- |
-| `Queued` | `Starting`, `Cancelled`, `Failed` |
-| `Starting` | `Running`, `Cancelled`, `Failed` |
-| `Running` | `Completed`, `Cancelled`, `Failed` |
-| `Completed` | none |
-| `Failed` | none |
-| `Cancelled` | none |
+| Current state | Allowed next states                |
+| ------------- | ---------------------------------- |
+| `Queued`      | `Starting`, `Cancelled`, `Failed`  |
+| `Starting`    | `Running`, `Cancelled`, `Failed`   |
+| `Running`     | `Completed`, `Cancelled`, `Failed` |
+| `Completed`   | none                               |
+| `Failed`      | none                               |
+| `Cancelled`   | none                               |
 
 Illegal transitions return `invalid_transition`; terminal states never reopen.
 The stable error codes are `unsupported_capability`, `invalid_request`,
@@ -74,12 +74,12 @@ that acquire a placement must call it before effects.
 
 ## Channel and event loop
 
-`Feature::CloudWorkers` is Experimental until a provider graduates. Stable
-config admission removes `agent-only` envs and surfaces the shared standard
-channel-disabled message; dev keeps them. Provider kinds remain owned by their
-provider issues. The base change adds no event-loop work or render damage
-path. Polling and all adapter I/O stay outside core and return through existing
-service boundaries.
+`Feature::CloudWorkers` remains experimental until the Claude Cloud adapter is
+integrated and two green live runs on different days are recorded on the
+owner's account (THE-2868). Stable config clamping removes `agent-only` envs;
+dev retains them. Other provider kinds remain owned by their provider issues.
+The base change adds no event-loop work or render damage path. Polling and all
+adapter I/O stay outside core and return through existing service boundaries.
 
 ## Runtime, ledger and driver (THE-2877)
 
@@ -87,30 +87,30 @@ Amends the statement above: schema v126 adds `cloud_workers` (id, env,
 provider, provider ref, worktree, base SHA, state, roster row id, cost,
 created/updated) and the append-only `cloud_worker_events` log.
 
-* `thegn_svc::worker::WorkerProvider` is the service-layer contract
+- `thegn_svc::worker::WorkerProvider` is the service-layer contract
   (`preflight`, `spawn`, `status`, `events(since)`, `send`, `interrupt`,
   `approve`, `cancel`, `collect`, `inventory`, `archive`, plus `caps()` and
   `billing_class()`). The small `thegn_core::worker::WorkerProvider` adapter
   trait stays as the lower-level core contract; `WorkerCaps` gained the extra
   capability bits. Unsupported verbs are a typed refusal before any provider call.
-* Intent first: the ledger row and its `agent_dispatches` roster row
+- Intent first: the ledger row and its `agent_dispatches` roster row
   (`agent_name` = provider, `task_kind` = `cloud_worker`, `source_key` = worker
   id) are written before the provider create. The worker id is the provider's
   idempotency token. A lost create response is resolved by `inventory`: a
   matching token is bound, a **complete** listing without it fails the intent,
   a partial listing leaves it unresolved. Remote workers with no ledger row are
   reported and never acted on.
-* Roster mapping: queued -> `queued`, starting -> `spawning`, running ->
+- Roster mapping: queued -> `queued`, starting -> `spawning`, running ->
   `running` (`waiting_human` while an approval request is open), completed ->
   `done`, failed -> `failed`, cancelled -> `abandoned`.
-* The event log is deduped by provider event id and bounded (1000 per worker);
+- The event log is deduped by provider event id and bounded (1000 per worker);
   approval requests are derived from it, so a reconnect cannot duplicate or
   lose one.
-* One driver task per non-terminal worker, on the service runtime with SQLite
+- One driver task per non-terminal worker, on the service runtime with SQLite
   on `spawn_blocking`; exponential backoff, `retry-after` honoured; a restart
   reattaches every non-terminal worker. A completed worker must be collected
   before it is archived.
-* `fake-worker` is dev channel only and the reference subject of the
+- `fake-worker` is dev channel only and the reference subject of the
   conformance suite every provider must pass.
 
 ## Home Manager

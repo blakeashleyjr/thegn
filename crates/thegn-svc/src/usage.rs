@@ -466,7 +466,7 @@ fn shared_client() -> Option<&'static reqwest::blocking::Client> {
         .get_or_init(|| {
             #[cfg(test)]
             CLIENT_BUILDS.fetch_add(1, Ordering::SeqCst);
-            reqwest::blocking::Client::builder()
+            crate::blocking_reqwest_client_builder()
                 .timeout(FETCH_TIMEOUT)
                 .user_agent("thegn-usage")
                 .redirect(reqwest::redirect::Policy::none())
@@ -720,7 +720,10 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label, used as f32, resets_at, minutes,
+            label,
+            used as f32,
+            resets_at,
+            minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -750,7 +753,11 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
+        windows.push(thegn_core::usage::UsageWindow::new(
+            label,
+            used as f32,
+            reset,
+        ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
@@ -1382,7 +1389,7 @@ mod tests {
                 }
             }
         });
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
@@ -1587,7 +1594,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
@@ -1734,7 +1741,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();

@@ -332,6 +332,35 @@ LSP and bridge readers SHALL use bounded header, body, buffer and dispatch work 
 - **WHEN** the pending request table's lock has been poisoned by a panicking holder
 - **THEN** the reader and writer SHALL keep using the table, so a closed stream still latches closed and releases every waiter
 
+### Requirement: Bridge requests and batch replies preserve usable wire results
+
+The bridge agent SHALL accept a request with an omitted `params` field as a
+request with null params, allowing method validation to return an
+id-correlated error instead of silently dropping the request. An `exec.batch`
+response SHALL fit within the framed body limit, including the response
+envelope. The bridge SHALL preserve each result's display `stdout` when the
+complete response fits; when necessary to fit the frame, it MAY omit display
+`stdout` while retaining byte-exact `stdout_b64`, which the client SHALL use
+to restore the display field.
+
+#### Scenario: Request omits params
+
+- **WHEN** a bridge request has an `id` and `method` but no `params`
+- **THEN** the agent returns an error response carrying that same `id` when
+  the method rejects null params
+
+#### Scenario: Batch output fits only when display copies are omitted
+
+- **WHEN** a batch's complete serialized response exceeds the frame body limit
+- **THEN** the agent omits display `stdout` as needed to fit while preserving
+  `stdout_b64`, and the client restores the complete stdout for every result
+
+#### Scenario: Batch output fits with display copies present
+
+- **WHEN** a batch's complete serialized response, including the envelope,
+  fits within the frame body limit
+- **THEN** the wire response preserves the display `stdout` for every result
+
 ### Requirement: File URI conversion preserves platform path identity
 
 LSP OS-path identities SHALL use typed file-URL conversion. Conversion SHALL
@@ -343,6 +372,10 @@ Returned locations SHALL retain their lexical worktree scope classification.
 Decoded locations and diagnostic document identities SHALL retain OS paths
 losslessly in service projections and publications; conversion to display
 text SHALL occur only when projecting into string-based UI models.
+Queue loss marks for malformed diagnostic publications SHALL preserve the
+decoded OS path identity as well. Reference rows for locations outside the
+worktree SHALL be marked as outside; worktree analysis SHALL NOT automatically
+traverse those locations.
 
 #### Scenario: Non-UTF-8 Unix path round trip
 
@@ -363,6 +396,20 @@ text SHALL occur only when projecting into string-based UI models.
   percent-encoded non-UTF-8 filename byte exceeds the JSON bounds
 - **THEN** the loss is marked for that decoded OS path, superseding its pending
   publication, rather than for the whole stream
+
+#### Scenario: Malformed diagnostics retain non-UTF-8 document identity
+
+- **WHEN** an oversized or malformed diagnostic publication names a document
+  with a percent-encoded non-UTF-8 Unix filename byte
+- **THEN** the queue's loss mark targets the same OS path identity without
+  converting it through lossy display text
+
+#### Scenario: Outside-worktree references are marked and not traversed
+
+- **WHEN** a server reports a reference in a dependency or toolchain outside
+  the worktree
+- **THEN** its reference row shows an outside-worktree marker, while worktree
+  analysis does not follow the reference automatically
 
 #### Scenario: Platform file URI handling
 

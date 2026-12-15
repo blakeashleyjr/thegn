@@ -262,8 +262,6 @@ pub(crate) fn state_means_on_ac(state: starship_battery::State, macos: bool) -> 
     match state {
         State::Charging | State::Full | State::Paused => true,
         State::Discharging | State::Empty => false,
-        // starship-battery 0.12: charging held at a charge limit, so the adapter is connected.
-        State::Paused => true,
         State::Unknown => macos,
     }
 }
@@ -512,6 +510,37 @@ mod tests {
         assert_eq!(reading.battery, Some((50, false)));
         assert_eq!(reading.power_w, Some(15.0));
         assert_eq!(reading.eta_secs, Some(12_000));
+    }
+
+    #[test]
+    fn zero_design_voltage_uses_capacity_fallback_for_combined_batteries() {
+        let dir = fixture("zero-design-voltage");
+        supply(
+            dir.path(),
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging\n"),
+                ("capacity", "100\n"),
+                ("energy_now", "50000000\n"),
+                ("energy_full", "50000000\n"),
+            ],
+        );
+        supply(
+            dir.path(),
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging\n"),
+                ("capacity", "20\n"),
+                ("charge_now", "1000000\n"),
+                ("charge_full", "5000000\n"),
+                ("voltage_min_design", "0\n"),
+            ],
+        );
+        let mut reader = BatteryReader::new(dir.path().to_path_buf());
+
+        assert_eq!(reader.sample(Instant::now()).battery, Some((60, false)));
     }
 
     #[test]

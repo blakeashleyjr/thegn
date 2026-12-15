@@ -227,7 +227,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
             let Some(parsed) = parse_line(line) else {
                 continue;
             };
-            let Some((mut row, mount_path)) = self.make_row(parsed) else {
+            let Some((mut row, mount_path, source_path)) = self.make_row(parsed) else {
                 continue;
             };
             if let Some(existing) = self
@@ -242,7 +242,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
             unique_count += 1;
             if self.rows.len() < ROW_CAP {
                 let btrfs_index = if row.fstype == "btrfs" {
-                    self.btrfs_index(&row.source)
+                    self.btrfs_index(&source_path)
                 } else {
                     None
                 };
@@ -271,7 +271,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
         }
     }
 
-    fn make_row(&mut self, parsed: MountLine<'_>) -> Option<(FilesystemRow, PathBuf)> {
+    fn make_row(&mut self, parsed: MountLine<'_>) -> Option<(FilesystemRow, PathBuf, PathBuf)> {
         let fstype = String::from_utf8_lossy(parsed.fstype).into_owned();
         let mut mount_bytes = Vec::with_capacity(parsed.mount_point.len());
         unescape_into(parsed.mount_point, &mut mount_bytes);
@@ -285,6 +285,8 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
             .options
             .split(|byte| *byte == b',')
             .any(|option| option == b"ro");
+        let mount_path = PathBuf::from(std::ffi::OsStr::from_bytes(&mount_bytes));
+        let source_path = PathBuf::from(std::ffi::OsStr::from_bytes(&source_bytes));
         Some((
             FilesystemRow {
                 mount_point,
@@ -302,16 +304,17 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
                 btrfs_unallocated: None,
                 read_only,
             },
-            PathBuf::from(std::ffi::OsStr::from_bytes(&mount_bytes)),
+            mount_path,
+            source_path,
         ))
     }
 
-    fn btrfs_index(&mut self, source: &str) -> Option<usize> {
+    fn btrfs_index(&mut self, source: &Path) -> Option<usize> {
         let entries = match self.io.list(&self.sys_fs_btrfs) {
             Ok(entries) => entries,
             Err(_) => return None,
         };
-        let block_device = match self.io.canonicalize(Path::new(source)) {
+        let block_device = match self.io.canonicalize(source) {
             Ok(path) => path,
             Err(_) => return None,
         };

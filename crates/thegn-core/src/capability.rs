@@ -436,12 +436,6 @@ pub const CATALOG: &[HostCapability] = &[
         "Resolved world clocks",
     ),
     cap(
-        "calendar.ingest",
-        Verb::CalendarIngest,
-        SurfaceSet::ALL,
-        "Push events into a calendar source's own cache",
-    ),
-    cap(
         "notify.push",
         Verb::NotifyPush,
         SurfaceSet::ALL,
@@ -911,13 +905,22 @@ pub const CATALOG: &[HostCapability] = &[
         "issues.list",
         Verb::IssuesList,
         SurfaceSet::ALL,
-        "List tracker issues (filter by status/limit) from the configured provider",
+        concat!(
+            "List tracker issues (filter by status/limit/project/query/cursor) ",
+            "from the configured provider"
+        ),
     ),
     cap(
         "issues.get",
         Verb::IssuesGet,
         SurfaceSet::ALL,
         "Read one tracker issue with its detail and comments",
+    ),
+    cap(
+        "issues.create",
+        Verb::IssuesCreate,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Mcp]),
+        "Create a tracker issue through the repo-bound tracker account",
     ),
     cap(
         "issues.update",

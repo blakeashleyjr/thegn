@@ -190,6 +190,28 @@ fn a_bound_vercel_env_builds_a_runner_with_the_project_alias() {
 }
 
 #[test]
+fn an_ssh_placement_is_selected_by_the_factory_and_needs_no_provider_token() {
+    let rt = runtime();
+    let mut cfg = Config::default();
+    let mut env = EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        ..Default::default()
+    };
+    env.ssh.host = "build-host-1".into();
+    env.builder = Some(thegn_core::config::EnvBuilderConfig {
+        min_free_ram_mib: 2048,
+        ..Default::default()
+    });
+    cfg.env.insert("builder".into(), env);
+
+    let runner = build(&cfg, "builder", "demo", Path::new("."), rt.handle().clone())
+        .ok()
+        .unwrap();
+    assert!(matches!(runner, Runner::Ssh(_)));
+    assert_eq!(runner.alias(), "ssh-builder");
+}
+
+#[test]
 fn no_error_message_carries_the_token_value() {
     let _state = crate::testenv::IsolatedState::with_env(&[(TOKEN_VAR, "super-secret-value")]);
     let rt = runtime();

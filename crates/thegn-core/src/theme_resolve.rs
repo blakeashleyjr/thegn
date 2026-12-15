@@ -34,14 +34,11 @@ pub fn palette_with_catalog(
         .find(|name| crate::theme_identity::matches(name, preset_name))
         .and_then(|name| preset(name))
         .or_else(|| {
-            let mut candidates = user_themes
-                .iter()
-                .filter(|theme| crate::theme_identity::matches(&theme.meta.name, preset_name));
-            let theme = candidates.next()?;
-            if candidates.next().is_some() {
-                return None;
-            }
-            palette_from_user_theme_base(theme).ok()
+            crate::theme_identity::ThemeCatalog::new(user_themes)
+                .resolve_user(preset_name)
+                .ok()
+                .flatten()
+                .and_then(|theme| palette_from_user_theme(theme).ok())
         })
         .unwrap_or_default();
     apply_config_overrides(&mut palette, colors, hues, accent, focus);
@@ -223,9 +220,7 @@ fn required_rgb(value: &str) -> String {
 /// Parse `#rgb` or `#rrggbb` into the palette's truecolor fragment.
 pub(crate) fn parse_hex_rgb(hex: &str) -> Option<String> {
     let h = hex.trim().strip_prefix('#')?;
-    // `from_str_radix` accepts a leading `+`, so "#+12345" would otherwise
-    // parse as #012345; a color is hex digits and nothing else.
-    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !h.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let h = match h.len() {
@@ -324,6 +319,15 @@ mod tests {
         );
         assert_eq!(first, after_reload);
         assert_eq!(first.bg0, "18;52;86");
+        let by_id = palette_with_catalog(
+            user.id().as_str(),
+            std::slice::from_ref(&user),
+            &colors,
+            &hues,
+            "#6ee7d8",
+            "#6ee7d8",
+        );
+        assert_eq!(first, by_id);
         assert_eq!(
             palette_with_catalog(
                 "prism",
@@ -394,6 +398,33 @@ mod tests {
         assert_eq!(
             resolved.shadow_fg,
             crate::theme::blend_over(&resolved.dim, "1;2;3", 0.22)
+        );
+    }
+
+    #[test]
+    fn theme_catalog_migrates_unambiguous_legacy_names_and_rejects_ambiguous_ids() {
+        let user = UserTheme::from_palette("Legacy Name", &Palette::default());
+        let catalog = crate::theme_identity::ThemeCatalog::new(std::slice::from_ref(&user));
+        assert!(catalog.resolve_user("legacy-name").unwrap().is_some());
+        assert_eq!(
+            catalog
+                .resolve_user(user.id().as_str())
+                .unwrap()
+                .map(UserTheme::id),
+            Some(user.id())
+        );
+
+        let user_id = user.id().to_string();
+        let duplicate = user.clone();
+        let duplicates = [user, duplicate];
+        let ambiguous = crate::theme_identity::ThemeCatalog::new(&duplicates);
+        assert_eq!(
+            ambiguous.resolve_user("Legacy Name"),
+            Err(crate::theme_identity::ThemeSelectionError::Ambiguous)
+        );
+        assert_eq!(
+            ambiguous.resolve_user(&user_id),
+            Err(crate::theme_identity::ThemeSelectionError::Ambiguous)
         );
     }
 
@@ -504,6 +535,7 @@ mod tests {
     fn hex_helpers_normalize_short_and_reject_bad_values() {
         assert_eq!(parse_hex_rgb("#abc"), Some("170;187;204".into()));
         assert_eq!(normalize_hex("#ABC"), Some("#aabbcc".into()));
+        assert!(parse_hex_rgb("#+12345").is_none());
         assert!(parse_hex_rgb("#12zz00").is_none());
         assert!(parse_hex_rgb("12ff00").is_none());
     }

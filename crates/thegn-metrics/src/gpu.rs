@@ -3,7 +3,7 @@
 //! fallback; macOS via
 //! IOKit accelerator statistics, read with `ioreg` (no root, unlike
 //! `powermetrics`). Where none of those answer, the monitor
-//! ([`crate::gpu_monitor`]) reports no reading and the widget hides — the same behaviour as a Linux box
+//! (`crate::gpu_monitor`) reports no reading and the widget hides — the same behaviour as a Linux box
 //! with no detectable GPU.
 //!
 //! Utilization is the only field every backend fills. Memory comes from sysfs
@@ -79,27 +79,47 @@ pub(crate) fn parse_ioaccel(out: &str) -> Option<GpuReading> {
 /// Parse the busiest usable CSV row of the `nvidia-smi` query into a `GpuReading`.
 /// Fields are `util%, mem_used_MiB, mem_total_MiB, temp_C, power_W`; any that
 /// nvidia-smi reports as `[N/A]` (unsupported) parse to `None` individually.
+/// Rows aggregate the same way as the NVML backend: the busiest utilization,
+/// the hottest temperature, and memory and power summed across devices.
 pub(crate) fn parse_nvidia(out: &str) -> Option<GpuReading> {
-    out.lines()
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-            let u8f = |i: usize| f.get(i).and_then(|v| v.parse::<u8>().ok());
-            let u64f = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
-            let f32f = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok());
-            let mem_mib = match (u64f(1), u64f(2)) {
-                (Some(u), Some(t)) if t > 0 => Some((u, t)),
-                _ => None,
-            };
-            let util_pct = u8f(0)?;
-            Some(GpuReading {
-                util_pct: Some(util_pct),
-                mem_mib,
-                mem_shared: false,
-                temp_c: f32f(3),
-                power_w: f32f(4),
-            })
-        })
-        .max_by_key(|reading| reading.util_pct.unwrap_or_default())
+    let mut reading = GpuReading::default();
+    let mut power_finite = true;
+    for line in out.lines() {
+        let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        let u8f = |i: usize| f.get(i).and_then(|v| v.parse::<u8>().ok());
+        let u64f = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
+        let f32f = |i: usize| {
+            f.get(i)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        // Utilization is the one field every backend must supply; a row without
+        // it is not a GPU sample (driver banner, error text) and must not
+        // overwrite the last good reading.
+        if let Some(util) = u8f(0) {
+            let util = util.min(100);
+            reading.util_pct = Some(reading.util_pct.map_or(util, |prior| prior.max(util)));
+        }
+        if let (Some(used), Some(total)) = (u64f(1), u64f(2))
+            && total > 0
+        {
+            let prior = reading.mem_mib.unwrap_or((0, 0));
+            reading.mem_mib = Some((prior.0.saturating_add(used), prior.1.saturating_add(total)));
+        }
+        if let Some(temp) = f32f(3) {
+            reading.temp_c = Some(reading.temp_c.map_or(temp, |prior| prior.max(temp)));
+        }
+        if power_finite && let Some(power) = f32f(4) {
+            let sum = reading.power_w.unwrap_or(0.0) + power;
+            if sum.is_finite() {
+                reading.power_w = Some(sum);
+            } else {
+                reading.power_w = None;
+                power_finite = false;
+            }
+        }
+    }
+    reading.util_pct.map(|_| reading)
 }
 
 #[cfg(test)]
@@ -209,6 +229,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_nvidia_reports_the_busiest_of_several_gpus() {
+        // One row per GPU; an idle GPU 0 must not hide a saturated GPU 1. The
+        // aggregation matches the NVML backend: max util/temp, summed mem/power.
+        let r = parse_nvidia("0, 100, 8192, 35, 20.0\n97, 7000, 24576, 81, 300.5\n").unwrap();
+        assert_eq!(r.util_pct, Some(97));
+        assert_eq!(r.mem_mib, Some((7100, 32768)));
+        assert_eq!(r.temp_c, Some(81.0));
+        assert_eq!(r.power_w, Some(320.5));
+        // Optional fields from a row with unavailable utilization still contribute.
+        let r = parse_nvidia("[N/A], 100, 8192, 70, 20\n12, 512, 4096, 40, [N/A]\n").unwrap();
+        assert_eq!(r.util_pct, Some(12));
+        assert_eq!(r.mem_mib, Some((612, 12288)));
+        assert_eq!(r.temp_c, Some(70.0));
+        assert_eq!(r.power_w, Some(20.0));
+    }
+
+    #[test]
+    fn parse_nvidia_omits_power_when_finite_rows_overflow_the_sum() {
+        let r = parse_nvidia("50, 1, 2, 40, 3e38\n20, 1, 2, 50, 3e38").unwrap();
+        assert_eq!(r.util_pct, Some(50));
+        assert_eq!(r.power_w, None);
+    }
+
+    #[test]
     fn parse_nvidia_rejects_rows_without_utilization() {
         assert!(parse_nvidia("").is_none());
         assert!(parse_nvidia("NVIDIA-SMI has failed because it couldn't communicate").is_none());
@@ -218,11 +262,13 @@ mod tests {
     #[test]
     fn parse_nvidia_uses_busy_second_row_when_first_is_unavailable_or_idle() {
         let unavailable = parse_nvidia("[N/A], 1, 2, 3, 4\n42, 512, 4096, 55, 60").unwrap();
+        // Rows aggregate across GPUs (HUNT-metrics-7): the busiest utilization,
+        // and memory summed over every row that reports it.
         assert_eq!(unavailable.util_pct, Some(42));
-        assert_eq!(unavailable.mem_mib, Some((512, 4096)));
+        assert_eq!(unavailable.mem_mib, Some((513, 4098)));
 
         let busy = parse_nvidia("0, 1024, 4096, 40, 20\n73, 2048, 8192, 61, 90").unwrap();
         assert_eq!(busy.util_pct, Some(73));
-        assert_eq!(busy.mem_mib, Some((2048, 8192)));
+        assert_eq!(busy.mem_mib, Some((3072, 12288)));
     }
 }

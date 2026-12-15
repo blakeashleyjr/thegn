@@ -1,7 +1,10 @@
 use crate::{
     BACKOFF_CAP, Capture, Containment, End, GroupState, InputFeed, Leader, LeaderExit, Limits,
-    POLL_INTERVAL, Run, StdinHandoff, Stream, StreamConsumer, Which, aggregate_fit,
+    POLL_INTERVAL, Run, StdinHandoff, Stream, StreamConsumer, TreeOwner, TreeStopOutcome,
+    TreeStopState, Which, aggregate_fit,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::{OwnedChild, OwnedPipeRequest, OwnedPipes};
 #[cfg(not(target_os = "macos"))]
 use nix::errno::Errno;
 use nix::{
@@ -20,12 +23,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_OWNER_PHASE: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static OWNER_OBSERVATION_INCOMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWNER_FORCE_GROUP_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn owner_deadline(budget: Duration) -> Instant {
+    Instant::now() + budget.min(MAX_OWNER_PHASE)
+}
+
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 struct Guard {
     pid: libc::pid_t,
     active: bool,
+    generation_bound: bool,
     /// The leader's status once `own_group_live` reaped it early (THE-1996).
     /// From then on its pid no longer pins the pgid, so destructive signals go
     /// through `signal_group`.
@@ -35,6 +51,11 @@ struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         if !self.active {
+            return;
+        }
+        if self.generation_bound && !owner_identity_is_pinned(self) {
+            // The owner cannot prove this PID still pins its original PGID.
+            // Suppress both the group signal and waitpid when identity is lost.
             return;
         }
         if self.reaped.is_some() {
@@ -61,6 +82,106 @@ impl Guard {
     fn disarm(&mut self) {
         self.active = false;
     }
+}
+
+pub(super) struct TreeOwnerInner {
+    child: Child,
+    guard: Guard,
+}
+
+impl TreeOwnerInner {
+    fn group_empty(&mut self) -> Option<bool> {
+        owner_group_empty(&self.guard)
+    }
+
+    fn wait_group_empty(&mut self, deadline: Instant) -> Option<bool> {
+        let mut backoff = POLL_INTERVAL;
+        loop {
+            match self.group_empty() {
+                Some(true) => return Some(true),
+                None => return None,
+                Some(false) => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some(false);
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = crate::next_backoff(backoff, remaining);
+        }
+    }
+
+    pub(super) fn stop(mut self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
+        let term_grace = term_grace.min(MAX_OWNER_PHASE);
+        let kill_settle = kill_settle.min(MAX_OWNER_PHASE);
+        let state = if self.group_empty() == Some(true) {
+            TreeStopState::Drained
+        } else {
+            let term_empty = if term_grace.is_zero() {
+                false
+            } else {
+                owner_signal_group(&self.guard, Signal::SIGTERM);
+                self.wait_group_empty(owner_deadline(term_grace)) == Some(true)
+            };
+            if term_empty {
+                TreeStopState::Terminated
+            } else {
+                owner_signal_group(&self.guard, Signal::SIGKILL);
+                if self.wait_group_empty(owner_deadline(kill_settle)) == Some(true) {
+                    TreeStopState::Terminated
+                } else {
+                    TreeStopState::Unverified
+                }
+            }
+        };
+        let leader = owner_reap_after(&mut self.child, &mut self.guard, kill_settle);
+        self.guard.disarm();
+        TreeStopOutcome { state, leader }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn spawn_tree(
+    cmd: &mut Command,
+    requested: OwnedPipeRequest,
+) -> io::Result<crate::OwnedChild> {
+    cmd.stdin(if requested.stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(if requested.stdout {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stderr(if requested.stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as libc::pid_t;
+    let pipes = OwnedPipes {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+    };
+    Ok(OwnedChild {
+        owner: TreeOwner {
+            inner: TreeOwnerInner {
+                child,
+                guard: Guard {
+                    pid,
+                    active: true,
+                    generation_bound: true,
+                    reaped: None,
+                },
+            },
+        },
+        pipes,
+    })
 }
 
 struct Pipes<'a> {
@@ -325,30 +446,26 @@ fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_read_to_string(path: &Path) -> io::Result<String> {
+fn proc_read(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-    std::fs::read_to_string(path)
+    std::fs::read(path)
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_state_pgrp(stat: &str) -> Option<(u8, libc::pid_t)> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let state = *fields.next()?.as_bytes().first()?;
+fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
+    let rest = stat.rsplit(|byte| *byte == b')').next()?;
+    let mut fields = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
-    let pgrp = fields.next()?.parse().ok()?;
+    let pgrp = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some((state, pgrp))
 }
 
 #[cfg(target_os = "linux")]
-fn proc_stat_live_in_group(stat: &str, pid: libc::pid_t) -> Option<bool> {
-    let (state, pgrp) = proc_stat_state_pgrp(stat)?;
-    Some(state != b'Z' && state != b'X' && pgrp == pid)
-}
-
-#[cfg(target_os = "linux")]
-fn proc_stat_is_live(stat: &str) -> Option<bool> {
+fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
     Some(state != b'Z' && state != b'X')
 }
@@ -358,9 +475,12 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
     #[cfg(test)]
     GLOBAL_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let Ok(entries) = proc_read_dir(proc_root) else {
-        return false;
+        return true;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
         let Some(member) = entry
             .file_name()
             .to_str()
@@ -368,16 +488,93 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         else {
             continue;
         };
-        let Ok(stat) = proc_read_to_string(&entry.path().join("stat")) else {
-            continue;
+        let stat = match proc_read(&entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
         };
-        if (member == pid && proc_stat_is_live(&stat).is_some_and(|live| live))
-            || (member != pid && proc_stat_live_in_group(&stat, pid) == Some(true))
-        {
+        let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
+            return true;
+        };
+        let live = state != b'Z' && state != b'X';
+        if live && ((member == pid) || pgrp == pid) {
             return true;
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
+    let entries = proc_read_dir(proc_root).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let Some(_member) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let stat = match proc_read(&entry.path().join("stat")) {
+            Ok(stat) => stat,
+            // A process can exit between readdir and stat. Treat ENOENT as a
+            // vanished member; any other failure makes the observation incomplete.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
+        if state != b'Z' && state != b'X' && pgrp == pid {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn owner_identity_is_pinned(guard: &Guard) -> bool {
+    guard.generation_bound && guard.reaped.is_none() && leader_exited(guard.pid).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn owner_group_empty(guard: &Guard) -> Option<bool> {
+    #[cfg(test)]
+    if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
+        return Some(false);
+    }
+    #[cfg(test)]
+    if OWNER_OBSERVATION_INCOMPLETE.with(std::cell::Cell::get) {
+        return None;
+    }
+    match leader_exited(guard.pid) {
+        Ok(false) => Some(false),
+        Err(_) => None,
+        Ok(true) => owner_group_scan(Path::new("/proc"), guard.pid).map(|live| !live),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn owner_group_empty(guard: &Guard) -> Option<bool> {
+    #[cfg(test)]
+    if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
+        return Some(false);
+    }
+    #[cfg(test)]
+    if OWNER_OBSERVATION_INCOMPLETE.with(std::cell::Cell::get) {
+        return None;
+    }
+    let exited = match leader_exited(guard.pid) {
+        Ok(exited) => exited,
+        Err(_) => return None,
+    };
+    Some(!macos_group_has_live_members(
+        guard.pid,
+        exited.then_some(guard.pid),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn owner_group_empty(_guard: &Guard) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -399,7 +596,7 @@ fn group_live_with_scan(proc_root: &Path, pid: libc::pid_t, scan: &mut LivenessS
     if !group_exists(pid) {
         return false;
     }
-    let leader_stat = proc_read_to_string(&proc_root.join(pid.to_string()).join("stat"));
+    let leader_stat = proc_read(&proc_root.join(pid.to_string()).join("stat"));
     if let Ok(stat) = &leader_stat
         && proc_stat_is_live(stat).is_some_and(|live| live)
     {
@@ -410,16 +607,18 @@ fn group_live_with_scan(proc_root: &Path, pid: libc::pid_t, scan: &mut LivenessS
 
 #[cfg(target_os = "linux")]
 fn proc_stat_live_in_session_group(
-    stat: &str,
+    stat: &[u8],
     pid: libc::pid_t,
     session: libc::pid_t,
 ) -> Option<bool> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let state = *fields.next()?.as_bytes().first()?;
+    let rest = stat.rsplit(|byte| *byte == b')').next()?;
+    let mut fields = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
-    let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
-    let member_session: libc::pid_t = fields.next()?.parse().ok()?;
+    let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
 }
 
@@ -438,7 +637,7 @@ fn group_confirmed_in(proc_root: &Path, pid: libc::pid_t, session: libc::pid_t) 
             .to_str()
             .is_some_and(|name| name.parse::<libc::pid_t>().is_ok());
         numeric
-            && proc_read_to_string(&entry.path().join("stat")).is_ok_and(|stat| {
+            && proc_read(&entry.path().join("stat")).is_ok_and(|stat| {
                 proc_stat_live_in_session_group(&stat, pid, session) == Some(true)
             })
     })
@@ -596,6 +795,29 @@ fn macos_process_status_is_live(status: u32) -> bool {
     status != libc::SZOMB
 }
 
+#[derive(Clone, Copy)]
+struct PhaseDeadline {
+    started: Instant,
+    span: Duration,
+}
+
+impl PhaseDeadline {
+    fn from_now(span: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            span,
+        }
+    }
+
+    fn expired(self) -> bool {
+        self.started.elapsed() >= self.span
+    }
+
+    fn remaining(self) -> Duration {
+        self.span.saturating_sub(self.started.elapsed())
+    }
+}
+
 fn wait_leader(child: &mut Child) -> Leader {
     match child.wait() {
         Ok(status) => Leader::Reaped(status),
@@ -617,7 +839,7 @@ fn wait_leader(child: &mut Child) -> Leader {
 ///   re-confirms the group first.
 /// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
 ///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for [`group_has_live_members`].
+///   does for `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
@@ -658,11 +880,7 @@ fn own_group_live(
 }
 
 #[cfg(target_os = "linux")]
-fn reaped_group_live(
-    proc_root: &Path,
-    pid: libc::pid_t,
-    liveness: &mut LivenessScan,
-) -> bool {
+fn reaped_group_live(proc_root: &Path, pid: libc::pid_t, liveness: &mut LivenessScan) -> bool {
     // A failed reap can leave the leader pinned as a zombie; the scan handles
     // that case and ignores zombie-only group membership too.
     group_live_with_scan(proc_root, pid, liveness)
@@ -802,30 +1020,44 @@ fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
     Ok(())
 }
 
+struct WaitEmpty {
+    empty: bool,
+    output_limit: Option<Which>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_empty(
     guard: &mut Guard,
     child: &mut Child,
-    deadline: Instant,
+    deadline: PhaseDeadline,
     pipes: &mut Pipes<'_>,
     out: &mut Accumulator,
     err: &mut Accumulator,
     backoff: &mut Duration,
     liveness: &mut LivenessScan,
-) -> io::Result<bool> {
+) -> io::Result<WaitEmpty> {
+    let mut output_limit = None;
     loop {
         if !own_group_live(guard, child, liveness) {
-            return Ok(true);
+            return Ok(WaitEmpty {
+                empty: true,
+                output_limit,
+            });
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
+        if deadline.expired() {
+            return Ok(WaitEmpty {
+                empty: false,
+                output_limit,
+            });
         }
         let before = out.capture.total.saturating_add(err.capture.total);
-        drain(pipes, out, err)?;
+        if let Some(which) = drain(pipes, out, err)? {
+            output_limit.get_or_insert(which);
+        }
         if out.capture.total.saturating_add(err.capture.total) > before {
             *backoff = POLL_INTERVAL;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         nap(pipes, (*backoff).min(remaining))?;
         *backoff = crate::next_backoff(*backoff, remaining);
     }
@@ -850,6 +1082,16 @@ fn signal_group(guard: &Guard, signal: Signal) {
     send_group_signal(guard.pid, signal);
 }
 
+fn owner_signal_group(guard: &Guard, signal: Signal) -> bool {
+    // Keep the original child waitable so its PID continues to pin this PGID.
+    // If waitid cannot verify that identity, do not signal a possibly reused group.
+    if !owner_identity_is_pinned(guard) {
+        return false;
+    }
+    send_group_signal(guard.pid, signal);
+    true
+}
+
 fn reap_after(
     child: &mut Child,
     guard: &mut Guard,
@@ -869,14 +1111,53 @@ fn reap_after(
             Err(error) => Leader::ReapFailed(error),
         };
     }
-    let deadline = Instant::now() + kill_settle;
+    let deadline = PhaseDeadline::from_now(kill_settle);
     loop {
         match leader_exited(pid) {
             Ok(true) => return wait_leader(child),
-            Ok(false) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(false) if !deadline.expired() => {
+                std::thread::sleep(POLL_INTERVAL.min(deadline.remaining()))
+            }
             Ok(false) => return detach(child),
             Err(error) => return Leader::ReapFailed(error),
         }
+    }
+}
+
+fn owner_reap_after(child: &mut Child, guard: &mut Guard, budget: Duration) -> Leader {
+    let deadline = owner_deadline(budget);
+    loop {
+        match leader_exited(guard.pid) {
+            Ok(true) => return wait_leader(child),
+            Ok(false) if Instant::now() < deadline => std::thread::sleep(
+                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Ok(false) => return detach_bounded(child),
+            Err(error) => return Leader::ReapFailed(error),
+        }
+    }
+}
+
+fn detach_bounded(child: &mut Child) -> Leader {
+    let pid = child.id();
+    detach_bounded_with(pid, move |pid| {
+        std::thread::Builder::new()
+            .name("thegn-proc-reap".to_owned())
+            .spawn(move || {
+                // SAFETY: this thread takes sole ownership of waiting for the
+                // detached child process.
+                unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+            })
+            .map(drop)
+    })
+}
+
+fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()>) -> Leader {
+    match start_reaper(pid) {
+        Ok(()) => Leader::Detached,
+        // Keep cleanup bounded if the fallback reaper cannot be started. The
+        // owner returns the spawn error instead of blocking in Child::wait.
+        Err(error) => Leader::ReapFailed(error),
     }
 }
 
@@ -990,6 +1271,7 @@ fn run_inner(
     let mut guard = Guard {
         pid,
         active: true,
+        generation_bound: false,
         reaped: None,
     };
     let stdout = child.stdout.take().map(|pipe| {
@@ -1081,7 +1363,10 @@ fn run_inner(
         );
     }
     let start = Instant::now();
-    let deadline = start + limits.timeout;
+    let deadline = PhaseDeadline {
+        started: start,
+        span: limits.timeout,
+    };
     let mut out = Accumulator {
         capture: Capture::default(),
         stream: limits.stdout,
@@ -1118,9 +1403,10 @@ fn run_inner(
                         Ok(None) | Err(_) => End::LeaderExited,
                     };
                 }
-                let quiesce = limits
+                let quiesce_span = limits
                     .quiesce_after_leader
-                    .map_or(deadline, |span| deadline.min(Instant::now() + span));
+                    .map_or(deadline.remaining(), |span| deadline.remaining().min(span));
+                let quiesce = PhaseDeadline::from_now(quiesce_span);
                 let quiesce_end = loop {
                     if cancel.load(Ordering::Acquire) {
                         break End::Cancelled;
@@ -1137,10 +1423,10 @@ fn run_inner(
                     if out.capture.total.saturating_add(err.capture.total) > before {
                         backoff = POLL_INTERVAL;
                     }
-                    if Instant::now() >= quiesce {
+                    if quiesce.expired() {
                         break End::LeaderExited;
                     }
-                    let remaining = quiesce.saturating_duration_since(Instant::now());
+                    let remaining = quiesce.remaining();
                     if let Err(_error) = nap(&mut pipes, backoff.min(remaining)) {}
                     backoff = crate::next_backoff(backoff, remaining);
                 };
@@ -1149,7 +1435,7 @@ fn run_inner(
             Ok(false) => {}
             Err(error) => break End::Supervise(error),
         }
-        if Instant::now() >= deadline {
+        if deadline.expired() {
             break End::TimedOut;
         }
         let before = out.capture.total.saturating_add(err.capture.total);
@@ -1164,15 +1450,15 @@ fn run_inner(
         // resets the clock before it can expire.
         let idle_deadline = limits
             .idle_output
-            .and_then(|span| last_output.checked_add(span));
-        if idle_deadline.is_some_and(|idle| Instant::now() >= idle) {
+            .map(|span| span.saturating_sub(last_output.elapsed()));
+        if idle_deadline.is_some_and(|remaining| remaining.is_zero()) {
             idle_expired = true;
             break End::TimedOut;
         }
         // The nap wakes for whichever bound comes first; the timeout check
         // above still runs first.
-        let wake = idle_deadline.map_or(deadline, |idle| deadline.min(idle));
-        let remaining = wake.saturating_duration_since(Instant::now());
+        let remaining =
+            idle_deadline.map_or(deadline.remaining(), |idle| deadline.remaining().min(idle));
         if let Err(_error) = nap(&mut pipes, backoff.min(remaining)) {}
         backoff = crate::next_backoff(backoff, remaining);
     };
@@ -1186,32 +1472,47 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.term_grace,
+                PhaseDeadline::from_now(limits.term_grace),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
             ) {
-                Ok(true) => group = GroupState::Terminated,
-                Ok(false) => {}
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    if wait.empty {
+                        group = GroupState::Terminated;
+                    }
+                }
                 Err(_error) => {}
             }
         }
         if group != GroupState::Terminated {
             signal_group(&guard, Signal::SIGKILL);
-            group = match wait_empty(
+            let wait = wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.kill_settle,
+                PhaseDeadline::from_now(limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
-            ) {
-                Ok(true) => GroupState::Terminated,
-                Ok(false) => GroupState::Survivors,
+            );
+            group = match wait {
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    if wait.empty {
+                        GroupState::Terminated
+                    } else {
+                        GroupState::Survivors
+                    }
+                }
                 Err(_error) => GroupState::Survivors,
             };
         }
@@ -1230,14 +1531,18 @@ fn run_inner(
                 match wait_empty(
                     &mut guard,
                     &mut child,
-                    Instant::now() + limits.term_grace,
+                    PhaseDeadline::from_now(limits.term_grace),
                     &mut pipes,
                     &mut out,
                     &mut err,
                     &mut backoff,
                     &mut liveness,
                 ) {
-                    Ok(_) => {}
+                    Ok(wait) => {
+                        if let Some(which) = wait.output_limit {
+                            end = End::OutputLimit(which);
+                        }
+                    }
                     Err(_error) => {}
                 }
             }
@@ -1245,15 +1550,23 @@ fn run_inner(
             match wait_empty(
                 &mut guard,
                 &mut child,
-                Instant::now() + limits.kill_settle,
+                PhaseDeadline::from_now(limits.kill_settle),
                 &mut pipes,
                 &mut out,
                 &mut err,
                 &mut backoff,
                 &mut liveness,
             ) {
-                Ok(false) => group = GroupState::Survivors,
-                Ok(true) => group = GroupState::Terminated,
+                Ok(wait) => {
+                    if let Some(which) = wait.output_limit {
+                        end = End::OutputLimit(which);
+                    }
+                    group = if wait.empty {
+                        GroupState::Terminated
+                    } else {
+                        GroupState::Survivors
+                    };
+                }
                 Err(_error) => group = GroupState::Survivors,
             }
         }
@@ -1269,14 +1582,14 @@ fn run_inner(
     // or be recycled. Disarm before the reader-grace drain, so a consumer panic
     // there cannot SIGKILL a detached group or waitpid a reused pid.
     guard.disarm();
-    let grace_end = Instant::now() + limits.reader_grace;
-    while (pipes.out_open || pipes.err_open) && Instant::now() < grace_end {
+    let grace_end = PhaseDeadline::from_now(limits.reader_grace);
+    while (pipes.out_open || pipes.err_open) && !grace_end.expired() {
         match drain(&mut pipes, &mut out, &mut err) {
             Ok(Some(which)) => end = End::OutputLimit(which),
             Ok(None) => {}
             Err(_error) => {}
         }
-        let remaining = grace_end.saturating_duration_since(Instant::now());
+        let remaining = grace_end.remaining();
         if let Err(_error) = nap(&mut pipes, BACKOFF_CAP.min(remaining)) {}
     }
     match drain(&mut pipes, &mut out, &mut err) {
@@ -1359,6 +1672,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn fake_proc_process(root: &Path, pid: libc::pid_t, stat: &str, children: &str) {
+        fake_proc_process_bytes(root, pid, stat.as_bytes(), children);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_proc_process_bytes(root: &Path, pid: libc::pid_t, stat: &[u8], children: &str) {
         let task = root
             .join(pid.to_string())
             .join("task")
@@ -1366,6 +1684,27 @@ mod tests {
         fs::create_dir_all(&task).unwrap();
         fs::write(root.join(pid.to_string()).join("stat"), stat).unwrap();
         fs::write(task.join("children"), children).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_proc_scan_does_not_call_an_unreadable_scan_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("unavailable-proc-root");
+        assert_eq!(owner_group_scan(&missing, 1234), None);
+        assert!(global_group_scan(&missing, 1234));
+    }
+
+    #[test]
+    fn owner_suppresses_signal_when_leader_identity_is_lost() {
+        let guard = Guard {
+            pid: libc::pid_t::MAX,
+            active: true,
+            generation_bound: true,
+            reaped: None,
+        };
+        assert!(!owner_signal_group(&guard, Signal::SIGTERM));
+        drop(guard);
     }
 
     #[cfg(target_os = "linux")]
@@ -1394,10 +1733,7 @@ mod tests {
         );
 
         PROC_READS.with(|reads| reads.set(0));
-        assert!(!group_has_live_members_in(
-            root.path(),
-            i32::MAX as libc::pid_t
-        ));
+        assert!(!group_has_live_members_in(root.path(), libc::pid_t::MAX));
         PROC_READS.with(|reads| assert_eq!(reads.get(), 0));
     }
 
@@ -1421,10 +1757,14 @@ mod tests {
     #[test]
     fn liveness_stat_parser_accepts_spaces_parentheses_and_rejects_truncated() {
         assert_eq!(
-            proc_stat_state_pgrp("9 (name with ) spaces) S 1 9 0"),
+            proc_stat_state_pgrp(b"9 (name with ) spaces) S 1 9 0"),
             Some((b'S', 9))
         );
-        assert_eq!(proc_stat_state_pgrp("9 (truncated) S"), None);
+        assert_eq!(proc_stat_state_pgrp(b"9 (truncated) S"), None);
+        assert_eq!(
+            proc_stat_state_pgrp(b"9 (non-utf8 \xff name) S 1 9 0"),
+            Some((b'S', 9))
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1480,6 +1820,82 @@ mod tests {
             reader_grace: Duration::from_millis(100),
             ..Limits::silent(timeout)
         }
+    }
+
+    #[test]
+    fn unbounded_durations_do_not_overflow_instant_arithmetic() {
+        // This exits without an orphan, so the huge quiesce span cannot depend
+        // on an init process reaping a zombie before the test can finish.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; exit 0"]);
+        let started = Instant::now();
+        let result = run(
+            &mut cmd,
+            &Limits {
+                stdout: Stream::Tail { cap: 64 },
+                quiesce_after_leader: Some(Duration::MAX),
+                term_grace: Duration::MAX,
+                kill_settle: Duration::MAX,
+                reader_grace: Duration::MAX,
+                ..Limits::silent(Duration::MAX)
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Drained);
+        assert_eq!(result.stdout.bytes, b"hi\n");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn phase_deadline_preserves_spans_larger_than_instant_addition() {
+        let two_hundred_years = Duration::from_secs(200 * 365 * 24 * 60 * 60);
+        let long = PhaseDeadline::from_now(two_hundred_years);
+        assert!(long.remaining() >= two_hundred_years - Duration::from_secs(1));
+
+        let maximum = PhaseDeadline::from_now(Duration::MAX);
+        assert!(maximum.remaining() >= Duration::from_secs(100 * 365 * 24 * 60 * 60));
+    }
+
+    #[test]
+    fn timeout_term_grace_and_kill_settle_are_bounded() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; exec sleep 30"]);
+        let started = Instant::now();
+        let result = run(
+            &mut cmd,
+            &Limits {
+                term_grace: Duration::from_millis(120),
+                kill_settle: Duration::from_millis(500),
+                ..limits(Duration::from_millis(60))
+            },
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(&result.end, End::TimedOut));
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reap_after_waits_for_its_configured_settle_span() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut guard = Guard {
+            pid: child.id() as libc::pid_t,
+            active: true,
+            reaped: None,
+            generation_bound: false,
+        };
+        let started = Instant::now();
+        let leader = reap_after(&mut child, &mut guard, Duration::from_millis(100), true);
+        let elapsed = started.elapsed();
+        assert!(matches!(leader, Leader::Detached));
+        assert!(elapsed >= Duration::from_millis(80));
+        assert!(elapsed < Duration::from_secs(2));
+        guard.disarm();
+        send_group_signal(guard.pid, Signal::SIGKILL);
     }
 
     #[test]
@@ -1565,6 +1981,7 @@ mod tests {
         let mut guard = Guard {
             pid,
             active: true,
+            generation_bound: false,
             reaped: None,
         };
         let mut liveness = LivenessScan::default();
@@ -1734,6 +2151,15 @@ mod tests {
         let zombies = tempfile::tempdir().unwrap();
         fake_proc_process(zombies.path(), 401, &fake_proc_stat(401, 'Z', pid), "");
         assert!(!group_confirmed_in(zombies.path(), pid, 0), "zombie member");
+
+        let non_utf8 = tempfile::tempdir().unwrap();
+        fake_proc_process_bytes(
+            non_utf8.path(),
+            401,
+            b"401 (member-\xff-name) S 1 400 0",
+            "",
+        );
+        assert!(group_confirmed_in(non_utf8.path(), pid, 0));
     }
 
     #[test]
@@ -1829,6 +2255,41 @@ mod tests {
         assert!(matches!(&result.end, End::OutputLimit(Which::Stdout)));
         assert_eq!(result.group, GroupState::Terminated);
         assert!(result.stdout.bytes.len() <= 1024);
+    }
+
+    #[test]
+    fn head_or_fail_overflow_during_term_grace_is_preserved() {
+        let dir = Scripts::new();
+        let ready = dir.path().join("term-child-ready");
+        let script = dir.write(
+            "term-overflow.sh",
+            &format!(
+                "(trap '' TERM; : > '{}'; sleep 0.03; head -c 128 /dev/zero; sleep 30) &\n\
+                 while [ ! -e '{}' ]; do :; done\n\
+                 exit 0\n",
+                ready.display(),
+                ready.display()
+            ),
+        );
+        let configured = Limits {
+            stdout: Stream::HeadOrFail { cap: 16 },
+            stderr: Stream::Null,
+            quiesce_after_leader: Some(Duration::ZERO),
+            term_grace: Duration::from_millis(300),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_secs(2))
+        };
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        assert!(
+            matches!(&result.end, End::OutputLimit(Which::Stdout)),
+            "end {:?}",
+            result.end
+        );
+        assert_eq!(result.stdout.bytes.len(), 16);
+        assert!(result.stdout.truncated);
+        assert_eq!(result.stdout.total, 128);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -3037,7 +3498,10 @@ mod tests {
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             // SAFETY: both descriptors are live and F_SETFD takes an integer
             // descriptor flag value.
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
         }
         set_nonblocking(&read).unwrap();
         (read, write)
@@ -3172,5 +3636,274 @@ mod tests {
         POLL_FAILURES.with(|failures| failures.set(0));
         assert!(!pipes.out_open && !pipes.err_open && !pipes.feed.pending());
         assert_eq!(pipes.feed.state.error, Some(io::ErrorKind::OutOfMemory));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spawn_tree_hands_off_requested_live_pipes() {
+        use std::io::Read;
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf ready; read line; printf ':%s' \"$line\""]);
+        let mut spawned = spawn_tree(
+            &mut command,
+            OwnedPipeRequest {
+                stdin: true,
+                stdout: true,
+                stderr: false,
+            },
+        )
+        .unwrap();
+        let stdin = spawned.pipes.stdin.take().unwrap();
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut stdin = stdin;
+            stdin.write_all(b"input\n").unwrap();
+        });
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        assert_eq!(output, b"ready:input");
+        writer.join().unwrap();
+        assert!(leader_exited(spawned.owner.inner.guard.pid).unwrap());
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(1));
+        assert_eq!(result.state, TreeStopState::Drained);
+        assert!(matches!(result.leader, Leader::Reaped(status) if status.success()));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stopping_one_spawn_generation_leaves_another_running() {
+        use std::io::Read;
+
+        let mut first_command = Command::new("sh");
+        first_command.args(["-c", "sleep 30"]);
+        let first = spawn_tree(&mut first_command, OwnedPipeRequest::default()).unwrap();
+        let mut second_command = Command::new("sh");
+        second_command.args(["-c", "printf ready; read line; printf alive"]);
+        let mut second = spawn_tree(
+            &mut second_command,
+            OwnedPipeRequest {
+                stdin: true,
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        )
+        .unwrap();
+
+        use std::io::Write;
+        let mut ready = [0; 5];
+        second
+            .pipes
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"ready");
+        assert!(matches!(
+            leader_exited(second.owner.inner.guard.pid),
+            Ok(false)
+        ));
+
+        let first_result = first.owner.stop(Duration::ZERO, Duration::from_secs(2));
+        assert_eq!(first_result.state, TreeStopState::Terminated);
+        let mut output = [0; 5];
+        second
+            .pipes
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"go\n")
+            .unwrap();
+        second
+            .pipes
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut output)
+            .unwrap();
+        assert_eq!(&output, b"alive");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leader_exited(second.owner.inner.guard.pid).unwrap() {
+            assert!(Instant::now() < deadline, "second leader did not exit");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let second_result = second
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(1));
+        assert_eq!(second_result.state, TreeStopState::Drained);
+        assert!(matches!(second_result.leader, Leader::Reaped(status) if status.success()));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_stop_deadline_returns_a_typed_bounded_outcome() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let spawned = spawn_tree(&mut command, OwnedPipeRequest::default()).unwrap();
+        OWNER_FORCE_GROUP_LIVE.with(|forced_live| forced_live.set(true));
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(80), Duration::from_millis(100));
+        OWNER_FORCE_GROUP_LIVE.with(|forced_live| forced_live.set(false));
+        assert_eq!(result.state, TreeStopState::Unverified);
+        assert!(matches!(result.leader, Leader::Reaped(status) if !status.success()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_stop_reports_unverified_when_observation_is_incomplete() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let spawned = spawn_tree(&mut command, OwnedPipeRequest::default()).unwrap();
+        OWNER_OBSERVATION_INCOMPLETE.with(|incomplete| incomplete.set(true));
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(50), Duration::from_millis(50));
+        OWNER_OBSERVATION_INCOMPLETE.with(|incomplete| incomplete.set(false));
+        assert_eq!(result.state, TreeStopState::Unverified);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn oversized_owner_budgets_do_not_overflow_deadlines() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let spawned = spawn_tree(&mut command, OwnedPipeRequest::default()).unwrap();
+        let started = Instant::now();
+        let result = spawned.owner.stop(Duration::MAX, Duration::MAX);
+        assert_eq!(result.state, TreeStopState::Terminated);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn reaper_start_failure_returns_without_blocking() {
+        let mut child = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let started = Instant::now();
+        let result = detach_bounded_with(child.id(), |_pid| {
+            Err(io::Error::other("forced reaper failure"))
+        });
+        assert!(
+            matches!(result, Leader::ReapFailed(error) if error.to_string() == "forced reaper failure")
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tree_stop_escalates_against_a_stubborn_descendant() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "sh -c 'trap \"\" TERM; echo ready; while :; do sleep 1; done' & wait",
+        ]);
+        let mut spawned = spawn_tree(
+            &mut command,
+            OwnedPipeRequest {
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        )
+        .unwrap();
+        let mut ready = [0; 6];
+        spawned
+            .pipes
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"ready\n");
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(2));
+        assert_eq!(result.state, TreeStopState::Terminated);
+        assert!(matches!(result.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut byte = [0; 1];
+        loop {
+            match stdout.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => panic!("unexpected descendant output"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "descendant retained its pipe");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("pipe read failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn exited_leader_does_not_disown_pipe_holding_descendant() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        let mut spawned = spawn_tree(
+            &mut command,
+            OwnedPipeRequest {
+                stdout: true,
+                ..OwnedPipeRequest::default()
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leader_exited(spawned.owner.inner.guard.pid).unwrap() {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let started = Instant::now();
+        let result = spawned
+            .owner
+            .stop(Duration::from_millis(100), Duration::from_secs(2));
+        assert_eq!(result.state, TreeStopState::Terminated);
+        assert!(matches!(result.leader, Leader::Reaped(status) if status.success()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut stdout = spawned.pipes.stdout.take().unwrap();
+        let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut byte = [0; 1];
+        loop {
+            match stdout.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => panic!("unexpected descendant output"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "pipe did not reach EOF");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("pipe read failed: {error}"),
+            }
+        }
     }
 }

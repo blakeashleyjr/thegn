@@ -27,6 +27,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "merge",
             "release",
             "search",
+            "scrub",
+            "stop",
         ],
     ),
     (
@@ -47,6 +49,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "env",
             "zone",
             "host",
+            "builder",
             "placement",
             "fleet",
             "job",
@@ -319,7 +322,7 @@ mod doc_drift {
             cmd.build();
             cmd
         };
-        let expected: [(&str, &[&str]); 5] = [
+        let expected: [(&str, &[&str]); 6] = [
             (
                 "wt",
                 &[
@@ -362,6 +365,7 @@ mod doc_drift {
             ),
             ("api", &["call", "coverage", "list", "schema"]),
             ("agent", &["backends", "list", "result", "run", "sessions"]),
+            ("builder", &["admit", "list", "status"]),
         ];
         for (parent, children) in expected {
             let expected_children: std::collections::BTreeSet<String> =
@@ -379,6 +383,7 @@ mod doc_drift {
             "session move\\|list\\|search\\|open\\|fork\\|close\\|send\\|snapshot\\|attach\\|wait\\|split\\|record\\|leases",
             "api list\\|coverage\\|schema\\|call",
             "agent list\\|backends\\|sessions\\|run\\|result",
+            "builder status\\|list\\|admit",
         ];
         for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
             for form in grammar_forms {

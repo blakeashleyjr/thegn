@@ -371,7 +371,7 @@ pub struct PaletteSession {
     pub selected: usize,
     /// True when this session is the profile switcher, which supports reordering
     /// the highlighted profile with the move-item chord (Ctrl+Alt+↑/↓). Off for
-    /// every other palette. See [`crate::palette::build_profile_palette`].
+    /// every other palette. See `crate::palette::build_profile_palette`.
     pub profile_reorder: bool,
     /// Scroll offset for async-mode result lists (All-mode uses the inner
     /// Palette's own scroll_offset).
@@ -1452,12 +1452,10 @@ fn spawn_file_deadline<W>(
 {
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let _cancel_registration = if let Ok(registration) = cancel
-            .on_cancel(move || {
-                // Best effort: the receiver may already have completed.
-                let _ = cancel_tx.send(());
-            })
-        {
+        let _cancel_registration = if let Ok(registration) = cancel.on_cancel(move || {
+            // Best effort: the receiver may already have completed.
+            let _ = cancel_tx.send(());
+        }) {
             registration
         } else {
             return;
@@ -1518,12 +1516,10 @@ where
     });
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let _cancel_registration = if let Ok(registration) = cancel
-            .on_cancel(move || {
-                // Best effort: the receiver may already have completed.
-                let _ = cancel_tx.send(());
-            })
-        {
+        let _cancel_registration = if let Ok(registration) = cancel.on_cancel(move || {
+            // Best effort: the receiver may already have completed.
+            let _ = cancel_tx.send(());
+        }) {
             registration
         } else {
             return;
@@ -3002,6 +2998,41 @@ mod tests {
             "empty sections are omitted: {text}"
         );
         assert!(!text.contains("Help"), "empty sections are omitted: {text}");
+    }
+
+    #[test]
+    fn settings_section_and_prefix_are_visible_in_palette_frames() {
+        let settings =
+            crate::palette::PaletteItem::new("help:config-reference", "file_max_results")
+                .with_source(thegn_core::palette_search::Source::Settings);
+        let mut session = PaletteSession::new_main(vec![settings]);
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("Settings"));
+
+        for ch in "=file_max_results".chars() {
+            session.push_char(ch);
+        }
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string().to_lowercase();
+        assert!(text.contains(&PaletteMode::Settings.chip_label().trim().to_lowercase()));
     }
 
     #[test]

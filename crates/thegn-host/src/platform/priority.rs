@@ -8,6 +8,42 @@
 
 use super::ProcStart;
 
+/// Read the current process nice level with an identity-bound priority probe.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_nice() -> Option<i32> {
+    let pid = std::process::id();
+    // SAFETY: zeroed POD out-param; proc_pidinfo writes at most its size.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let want = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: valid writable buffer and exact buffer length.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            want,
+        )
+    };
+    (got == want)
+        .then(|| {
+            get_nice(
+                pid,
+                ProcStart {
+                    secs: info.pbi_start_tvsec,
+                    ticks: None,
+                },
+            )
+            .ok()
+        })
+        .flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn current_nice() -> Option<i32> {
+    None
+}
+
 /// Whether this build exposes the Linux I/O-priority controls.
 pub(crate) const IONICE_SUPPORTED: bool = cfg!(target_os = "linux");
 

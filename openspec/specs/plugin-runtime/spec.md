@@ -150,6 +150,37 @@ the next record.
 - **WHEN** a plugin is disabled after its due respawn has been popped while release cleanup is being checked
 - **THEN** the worker does not reinsert that deferred respawn into the queue
 
+### Requirement: Linux plugin shutdown contains every plugin descendant
+
+Linux plugin supervisors SHALL establish kernel-owned containment before the
+plugin can execute or fork. On stop, timeout, cancellation, or leader exit,
+teardown SHALL terminate every process in that containment within the existing
+shutdown deadline. If the required containment cannot be established, plugin
+admission SHALL fail before the plugin can execute. Periodic `/proc` snapshots
+may support diagnostics, but SHALL NOT be the authority for containment,
+identity, or admission. Platforms without this Linux containment remain
+governed by their platform tracks.
+
+#### Scenario: Stopping a plugin kills every setsid descendant
+
+- **WHEN** a Linux plugin starts a `setsid` grandchild and plugin stop begins
+- **THEN** stop kills the grandchild within the bounded shutdown deadline
+
+#### Scenario: A resident write timeout kills a re-parented setsid descendant
+
+- **WHEN** a Linux plugin starts a `setsid` grandchild, the grandchild is
+  re-parented before the first userspace snapshot, and its resident write
+  deadline expires
+- **THEN** timeout cleanup kills the grandchild within the shared shutdown
+  deadline
+
+#### Scenario: A successful leader exit does not release its descendants
+
+- **WHEN** a Linux plugin starts a `setsid` descendant and the plugin leader
+  exits successfully before shutdown cleanup
+- **THEN** cleanup kills the descendant without signaling an unrelated or
+  PID-reused process
+
 ### Requirement: Verbs apply to the negotiated model
 
 Incoming plugin messages SHALL be applied to the core `PluginRuntime`: `register` accepts only negotiated contributions; `update`/`invalidate` maintain the surface view cache and are audited as denied for app (`surface:app`) and row-field (`surface:rowfield`) surfaces, which authorize through their own paths; `notify` lands in the notification store (the NotificationSource surface); `state.get`/`state.set` and the constrained `subscribe` verb behave per the plugin-api spec; reserved verbs such as `emit`, `io`, and `host.value` fail with typed `unsupported` errors before dispatch; junk lines are kept for diagnostics, never crash the host.

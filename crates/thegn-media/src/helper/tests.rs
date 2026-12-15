@@ -6,23 +6,17 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
-use super::{
-    HelperError, Limits, backend_failure_message, clip_field, output, push_bounded, valid_id,
-};
+use super::{HelperError, Limits, clip_field, exit_diagnostic, output, push_bounded, valid_id};
 
 #[test]
-fn empty_helper_stderr_uses_status_fallback() {
+fn silent_helper_failure_names_helper_and_exit_status() {
     assert_eq!(
-        backend_failure_message(b" \n", "helper exited with exit status: 7".into()),
-        "helper exited with exit status: 7"
+        exit_diagnostic("osascript", Some(1), b" \n"),
+        "osascript exited with status 1"
     );
-}
-
-#[test]
-fn helper_stderr_is_preserved_when_present() {
     assert_eq!(
-        backend_failure_message(b" provider failed \n", "fallback".into()),
-        "provider failed"
+        exit_diagnostic("mediaremote adapter", Some(1), b""),
+        "mediaremote adapter exited with status 1"
     );
 }
 

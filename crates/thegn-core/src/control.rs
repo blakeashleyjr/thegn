@@ -374,10 +374,6 @@ pub enum Verb {
     CalendarEvents,
     /// Read the resolved world clocks.
     CalendarClocks,
-    /// Push events INTO a source's own cache — how a daemon-style plugin
-    /// contributes a calendar. Not a mutation of any upstream provider; thegn
-    /// stays read-only towards those.
-    CalendarIngest,
     Events,
     LeaseStatus,
     Me,
@@ -436,6 +432,8 @@ pub enum Verb {
     IssuesList,
     /// Read one tracker issue with its detail/comments.
     IssuesGet,
+    /// Create a tracker issue with the configured account.
+    IssuesCreate,
     /// Apply a patch (status/assignee/…) to a tracker issue — a write into an
     /// external system on the user's credentials.
     IssuesUpdate,
@@ -626,7 +624,6 @@ impl Verb {
         Verb::MergeClear,
         Verb::CalendarEvents,
         Verb::CalendarClocks,
-        Verb::CalendarIngest,
         Verb::Events,
         Verb::LeaseStatus,
         Verb::Me,
@@ -657,6 +654,7 @@ impl Verb {
         Verb::ProjectNewFeature,
         Verb::IssuesList,
         Verb::IssuesGet,
+        Verb::IssuesCreate,
         Verb::IssuesUpdate,
         Verb::IssuesComment,
         Verb::DispatchesList,
@@ -810,7 +808,6 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::KillSession
         | Verb::OpenWorktree
         | Verb::OpenEditor
-        | Verb::CalendarIngest
         | Verb::NotifyPush
         | Verb::McpProxyReload
         | Verb::ProjectCreate
@@ -818,6 +815,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ProjectRemove
         | Verb::ProjectAssign
         | Verb::ProjectNewFeature
+        | Verb::IssuesCreate
         | Verb::IssuesUpdate
         | Verb::IssuesComment
         | Verb::DispatchesPut
@@ -1338,7 +1336,6 @@ mod tests {
             OpenEditor,
             Split,
             RecordSession,
-            CalendarIngest,
             NotifyPush,
             McpProxyReload,
             ProjectCreate,
@@ -1346,6 +1343,7 @@ mod tests {
             ProjectRemove,
             ProjectAssign,
             ProjectNewFeature,
+            IssuesCreate,
             IssuesUpdate,
             IssuesComment,
             DispatchesPut,

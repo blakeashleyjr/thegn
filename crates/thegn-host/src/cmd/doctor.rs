@@ -931,15 +931,9 @@ fn preview_renderers_report() {
             report["bwrap"].as_str().unwrap_or("(unresolved)")
         );
     } else {
-        if std::env::consts::OS == "linux" {
-            outln!(
-                "  containment   unavailable: no usable bwrap; PDF and Mermaid previews are refused (source or note shown)"
-            );
-        } else {
-            outln!(
-                "  containment   unavailable: no usable bwrap; PDF previews run uncontained (marked)"
-            );
-        }
+        outln!(
+            "  containment   unavailable: no usable bwrap; PDF and Mermaid previews are refused (source or note shown)"
+        );
     }
     for row in report["renderers"].as_array().into_iter().flatten() {
         let program = row["program"].as_str().unwrap_or("unknown");
@@ -2611,7 +2605,11 @@ fn harness_report(cfg: &Config) {
         outln!("  headless agent handoff: supported");
     }
     for row in capability.task_kinds {
-        let support = if row.supported { "supported" } else { "unsupported" };
+        let support = if row.supported {
+            "supported"
+        } else {
+            "unsupported"
+        };
         let reason = row
             .reason
             .as_deref()
@@ -3635,6 +3633,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
             "ctrl_digits_reportable": probe.as_ref().and_then(|p| p.ctrl_digit_reportable()),
         },
         "sandbox": sandbox_json(cfg),
+        "execution_placement": super::doctor_placement::json(),
         "replay": {
             "enabled": cfg.replay.enabled,
             "max_bytes_per_pane": cfg.replay.max_bytes_per_pane,
@@ -3656,7 +3655,9 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
+        "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
             "path": path.display().to_string(),
@@ -4469,13 +4470,14 @@ pub fn run(
     super::doctor_share::report();
 
     outln!("");
-    hosts_report(cfg);
+    hosts_report(cfg, &ssh_persistence);
 
     outln!("");
     remote_sandbox_report_with_persistence(cfg, &ssh_persistence);
 
     outln!("");
     provider_cache_report(cfg);
+    worker_readiness_report(cfg);
     super::doctor_remote::report(cfg);
     worker_doctor_report(&worker_doctor(cfg));
 
@@ -4876,8 +4878,8 @@ fn strict_result(report: &serde_json::Value) -> Result<()> {
 /// Hosts-as-resources: every [host.*] (config + DB-added), its reach, recorded
 /// provisioning state, probe age, and the local-side delivery abilities the
 /// registry-less transfer depends on. Detection only.
-fn hosts_report(cfg: &Config) {
-    outln!("Hosts ([host.*] + `thegn host add`)");
+fn hosts_report(cfg: &Config, ssh_persistence: &serde_json::Value) {
+    outln!("Builder hosts ([host.*] + `thegn host add`)");
     if cfg.host.is_empty() {
         outln!("  (none — add one with `thegn host add user@box` or [host.<name>])");
         return;
@@ -4897,22 +4899,32 @@ fn hosts_report(cfg: &Config) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
         .unwrap_or(0);
-    for (name, hc) in &cfg.host {
-        let state = cfg
-            .host_binding(name)
-            .and_then(|b| db.as_ref().and_then(|db| db.host_get(&b.id).ok().flatten()))
-            .map(|row| {
-                let age = row
-                    .last_probe
-                    .map(|t| format!("probed {}s ago", now.saturating_sub(t)))
-                    .unwrap_or_else(|| "never probed".into());
-                format!(
-                    "{} · {age}",
-                    row.state.durable_tag().unwrap_or("provisioning")
-                )
-            })
-            .unwrap_or_else(|| "unprovisioned".into());
-        outln!("  {name:<16} {:<6} {state}", hc.reach.as_str());
+    for row in builder_status_rows(cfg, db.as_ref(), ssh_persistence, now) {
+        let reachable = match row["reachable"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        outln!(
+            "  {} · reachable {} · heartbeat {} · headroom {} · {} · effective image {} · saved checkpoint {} · {}",
+            row["name"].as_str().unwrap_or("unknown"),
+            reachable,
+            row["heartbeat"].as_str().unwrap_or("unknown"),
+            row["headroom"].as_str().unwrap_or("unavailable"),
+            row["headroom_age_secs"]
+                .as_i64()
+                .map(|age| format!("sampled {age}s ago"))
+                .unwrap_or_else(|| "never sampled".into()),
+            row["effective_image"]
+                .as_str()
+                .map(escape_terminal_controls)
+                .unwrap_or_else(|| "unknown".into()),
+            row["saved_checkpoint"].as_str().unwrap_or("unknown"),
+            row["probe_age_secs"]
+                .as_i64()
+                .map(|age| format!("probed {age}s ago"))
+                .unwrap_or_else(|| "never probed".into()),
+        );
     }
     // Local delivery abilities: what the default registry-less transfer can use.
     // `util::have` retains the existing core probe semantics: unlike shell
@@ -4926,6 +4938,81 @@ fn hosts_report(cfg: &Config) {
         yn(has("skopeo")),
         yn(has("rsync")),
     );
+}
+
+fn builder_status_json(cfg: &Config, ssh_persistence: &serde_json::Value) -> serde_json::Value {
+    let db = match doctor_db() {
+        DoctorDb::Ready(db) => Some(db),
+        _ => None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
+        .unwrap_or(0);
+    serde_json::Value::Array(builder_status_rows(cfg, db.as_ref(), ssh_persistence, now))
+}
+
+fn builder_status_rows(
+    cfg: &Config,
+    db: Option<&Db>,
+    ssh_persistence: &serde_json::Value,
+    now: i64,
+) -> Vec<serde_json::Value> {
+    cfg.host
+        .keys()
+        .map(|name| {
+            let binding = cfg.host_binding(name);
+            let id = binding
+                .as_ref()
+                .map(|binding| binding.id.clone())
+                .unwrap_or_else(|| thegn_core::host::HostId::named(name));
+            let saved = db.and_then(|db| db.host_get(&id).ok().flatten());
+            let reachability = ssh_persistence
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["source"] == "host" && entry["name"] == name.as_str())
+                .and_then(|entry| entry["reachable"].as_bool());
+            builder_status_row(
+                name,
+                id.as_str(),
+                binding.map(|binding| binding.image.to_string()),
+                reachability,
+                saved.as_ref(),
+                now,
+            )
+        })
+        .collect()
+}
+
+fn builder_status_row(
+    name: &str,
+    host_id: &str,
+    effective_image: Option<String>,
+    reachable: Option<bool>,
+    saved: Option<&thegn_core::host_db::HostRow>,
+    now: i64,
+) -> serde_json::Value {
+    let age = |at: Option<i64>| at.map(|at| now.saturating_sub(at).max(0));
+    let heartbeat_age = saved.and_then(|row| age(row.heartbeat));
+    let headroom = saved.and_then(|row| row.headroom.as_ref());
+    serde_json::json!({
+        "name": name,
+        "reachable": reachable,
+        "heartbeat_age_secs": heartbeat_age,
+        "heartbeat": heartbeat_age.map(|secs| format!("{secs}s ago")),
+        "state": saved.and_then(|row| row.state.durable_tag()),
+        "probe_age_secs": saved.and_then(|row| age(row.last_probe)),
+        "headroom": headroom.map(crate::host_ui::headroom_line),
+        "headroom_age_secs": saved.and_then(|row| age(row.last_headroom)),
+        "host_id": host_id,
+        "effective_image": effective_image,
+        "saved_checkpoint": saved.and_then(|row| row.state.durable_tag()),
+    })
+}
+
+fn escape_terminal_controls(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
 }
 
 fn probe_word(p: RuntimeProbe) -> &'static str {
@@ -5281,19 +5368,60 @@ fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// Sorted names of every `[env.*]` that declares a provider.
-/// Sandbox provider envs. Agent-only envs are not sandboxes: they get the
-/// worker doctor section instead and never the sandbox lifecycle notes.
+/// Sorted names of managed-sandbox `[env.*]` entries that declare a provider.
+/// Agent-only workers are reported separately and are not sandbox cache
+/// participants.
 fn provider_env_names(cfg: &Config) -> Vec<&String> {
     let mut names: Vec<&String> = cfg
         .env
         .iter()
-        .filter(|(_, e)| !e.provider.provider.trim().is_empty())
-        .filter(|(_, e)| e.placement != thegn_core::config::PlacementMode::AgentOnly)
+        .filter(|(_, e)| {
+            e.placement != thegn_core::config::PlacementMode::AgentOnly
+                && !e.provider.provider.trim().is_empty()
+        })
         .map(|(n, _)| n)
         .collect();
     names.sort();
     names
+}
+
+/// Readiness facts for agent-only Claude Cloud environments. The worker
+/// adapter is not integrated yet, so these environments cannot run workers.
+fn worker_readiness_json(cfg: &Config) -> serde_json::Value {
+    serde_json::Value::Array(
+        cfg.env
+            .iter()
+            .filter(|(_, env)| {
+                env.placement == thegn_core::config::PlacementMode::AgentOnly
+                    && env.provider.provider.trim() == "claude-cloud"
+            })
+            .map(|(name, _)| {
+                serde_json::json!({
+                    "env": name,
+                    "provider": "claude-cloud",
+                    "ready": false,
+                    "reason": "Claude Cloud worker adapter is not integrated",
+                })
+            })
+            .collect(),
+    )
+}
+
+fn worker_readiness_report(cfg: &Config) {
+    let readiness = worker_readiness_json(cfg);
+    let Some(rows) = readiness.as_array() else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    outln!("Cloud worker readiness");
+    for row in rows {
+        outln!(
+            "  {} unavailable — Claude Cloud worker adapter is not integrated",
+            row["env"].as_str().unwrap_or("agent-only env")
+        );
+    }
 }
 
 /// The flake devShell attr a sandbox for this env enters: the per-env
@@ -5325,21 +5453,33 @@ fn signer_line(
     match status {
         InstallKeyStatus::Present { name } => {
             format!(
-                "signer: {name} (per-installation key) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: {name} · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Missing => {
             format!(
-                "signer: none yet (created at the first host-cache provision) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: none · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Invalid(reason) => {
-            let reason = reason.chars().take(110).collect::<String>();
+            let reason = reason.chars().take(16).collect::<String>();
             format!(
-                "signer: INVALID ({reason}); sandboxes will not trust the host cache until it is fixed · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: INVALID ({reason}); admission: {}\n               store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
     }
@@ -5418,7 +5558,11 @@ fn provider_cache_report(cfg: &Config) {
                     "               {}",
                     signer_line(
                         status,
-                        crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge.is_some())
+                        crate::nix_signing::host_cache_plan_facts(
+                            p.host_cache,
+                            bridge.is_some(),
+                            !is_vercel(p),
+                        )
                     )
                 );
             }
@@ -5785,7 +5929,7 @@ fn provider_cache_json_with(
         let kind = EnvProviderKind::of(p.provider.trim());
         let report = crate::nix_signing::cache_signing_report(
             signer.unwrap_or(&missing),
-            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present),
+            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present, !is_vercel(p)),
         );
         let mut vercel = serde_json::Value::Null;
         if is_vercel(p) {
@@ -5806,10 +5950,15 @@ fn provider_cache_json_with(
             "binary_cache_url": p.binary_cache_url.trim(),
             "host_cache": p.host_cache,
             "bridge_present": bridge_present,
-            "host_cache_effective": p.host_cache && bridge_present,
+            "host_cache_effective": report.admission_state == "configured and admitted",
+            "host_cache_admission_state": report.admission_state,
+            "selected_store": report.selected_store,
             "signer": report.signer,
             "signer_state": report.signer_state,
             "scope": report.scope,
+            "closure_scope": report.closure_scope,
+            "sharing_scope": report.sharing_scope,
+            "verification": report.verification,
             "require_sigs": report.require_sigs,
             "require_sigs_explicit": report.require_sigs_explicit,
         });
@@ -5842,7 +5991,9 @@ fn warm_pool_rows_json(
                     "claimed, but no worktree is bound to it (its worktree was deleted or closed)"
                         .into()
                 }
-                "quarantined" => "quarantined (left for the operator)".into(),
+                "quarantined" => row.quarantine_reason.clone().unwrap_or_else(|| {
+                    "quarantined (left for the operator; cause not recorded)".into()
+                }),
                 state => format!("state {state}"),
             };
             serde_json::json!({
@@ -5904,12 +6055,31 @@ fn warm_pool_report(cfg: &Config) {
         let age = spare["age_secs"]
             .as_u64()
             .map_or_else(|| "?".to_string(), |seconds| seconds.to_string());
-        let reason = spare["reason"].as_str().unwrap_or("unknown reason");
+        let reason = spare["reason"]
+            .as_str()
+            .map(sanitize_warm_pool_reason)
+            .unwrap_or_else(|| "unknown reason".to_string());
         outln!("    {sandbox}  {state}  repo={repo} env={env} age={age}s  — {reason}");
     }
     outln!(
         "  resolve       thegn will not destroy these on its own; check each sandbox in its provider's console or CLI and destroy it there if nothing uses it"
     );
+}
+
+fn sanitize_warm_pool_reason(reason: &str) -> String {
+    let sanitized = crate::provision_recover::sanitize_detail(reason);
+    let mut redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
+        redacted.push_str(&rest[..index]);
+        let url_end = rest[index..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| index + offset);
+        redacted.push_str("[URL redacted]");
+        rest = &rest[url_end..];
+    }
+    redacted.push_str(rest);
+    redacted.chars().take(200).collect()
 }
 
 const DOCTOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -6993,6 +7163,7 @@ fn sandbox_report(cfg: &Config) {
     );
     agent_exec_config_report();
     cpu_cap_report(cfg);
+    super::doctor_placement::report();
     if all_weak {
         outln!("  note          even the strongest preset here shares the host kernel; for a");
         outln!("                stronger boundary on agent code set [sandbox] oci_runtime to");
@@ -8210,45 +8381,453 @@ fn network_json(cfg: &Config) -> serde_json::Value {
     })
 }
 
-/// Report user-declared MCP servers and their capability grants (detection
-/// only; grants gate acquisition in `thegn mcp install`).
+/// Report MCP servers from thegn config and pipeline Codex settings.
 fn mcp_servers_report(cfg: &Config) {
-    outln!("MCP servers ([mcp_servers])");
-    if cfg.mcp_servers.is_empty() {
+    outln!("MCP servers (thegn config + pipeline Codex settings)");
+    let servers = mcp_servers(cfg);
+    if servers.is_empty() {
         outln!("  (none declared)");
         return;
     }
-    for (name, srv) in &cfg.mcp_servers {
-        let cmd = thegn_core::mcp::config::launch_argv(srv).join(" ");
-        outln!("  {name:<12} {cmd}");
-        if srv.grants.is_empty() {
-            outln!("               grants: none (acquisition refused)");
+    for (source, name, argv, grants, path) in servers {
+        let cmd = argv.join(" ");
+        outln!("  {name:<12} {cmd} ({source})");
+        if let Some(status) =
+            mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref())
+        {
+            outln!("               binary: {status}");
+        }
+        if let Some(grants) = grants {
+            if grants.is_empty() {
+                outln!("               grants: none (acquisition refused)");
+            } else {
+                outln!("               grants: {}", grants.join(", "));
+            }
         } else {
-            let gs: Vec<String> = srv
-                .grants
-                .iter()
-                .map(|g| format!("{}={}", g.kind, g.scope))
-                .collect();
-            outln!("               grants: {}", gs.join(", "));
+            outln!("               settings: configured in Codex");
         }
     }
 }
 
 fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
-    let servers: Vec<serde_json::Value> = cfg
+    serde_json::Value::Array(
+        mcp_servers(cfg)
+            .into_iter()
+            .map(|(source, name, argv, grants, path)| {
+                let binary_status =
+                    mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref());
+                serde_json::json!({
+                    "source": source,
+                    "name": name,
+                    "command": argv,
+                    "binary_status": binary_status,
+                    "grants": grants,
+                })
+            })
+            .collect(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn mcp_servers(
+    cfg: &Config,
+) -> Vec<(
+    String,
+    String,
+    Vec<String>,
+    Option<Vec<String>>,
+    Option<std::ffi::OsString>,
+)> {
+    let mut servers = cfg
         .mcp_servers
         .iter()
         .map(|(name, srv)| {
-            serde_json::json!({
-                "name": name,
-                "command": thegn_core::mcp::config::launch_argv(srv),
-                "grants": srv.grants.iter().map(|g| serde_json::json!({
-                    "kind": g.kind, "scope": g.scope,
-                })).collect::<Vec<_>>(),
-            })
+            (
+                "thegn config".to_string(),
+                name.clone(),
+                thegn_core::mcp::config::launch_argv(srv),
+                Some(
+                    srv.grants
+                        .iter()
+                        .map(|g| format!("{}={}", g.kind, g.scope))
+                        .collect(),
+                ),
+                srv.env
+                    .get("PATH")
+                    .map(|path| std::ffi::OsString::from(path.as_str())),
+            )
         })
-        .collect();
-    serde_json::Value::Array(servers)
+        .collect::<Vec<_>>();
+    for stage in &cfg.pipeline.stages {
+        let Ok(agent) =
+            thegn_core::agent_task::effective_agent(cfg, &stage.agent, Some(&stage.name))
+        else {
+            continue;
+        };
+        if agent.harness != "codex" {
+            continue;
+        }
+        let env = agent.expanded_env();
+        let stage_path = env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::ffi::OsString::from(value.as_str()));
+        let codex_home = env
+            .iter()
+            .find(|(key, _)| key == "CODEX_HOME")
+            .map(|(_, value)| value);
+        let settings = codex_home
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .map(|path| std::path::PathBuf::from(path.as_str()))
+            .unwrap_or_else(|| thegn_core::util::home().join(".codex"))
+            .join("config.toml");
+        let Ok(text) = std::fs::read_to_string(&settings) else {
+            continue;
+        };
+        let Ok(document) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        let Some(entries) = document.get("mcp_servers").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (name, value) in entries {
+            let command = value
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
+            let args = value
+                .get("args")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned);
+            let argv = command.into_iter().chain(args).collect::<Vec<_>>();
+            let path = value
+                .get("env")
+                .and_then(|env| env.get("PATH"))
+                .and_then(toml::Value::as_str)
+                .map(std::ffi::OsString::from)
+                .or_else(|| stage_path.clone());
+            servers.push((
+                format!("pipeline `{}` Codex", stage.name),
+                name.clone(),
+                argv,
+                None,
+                path,
+            ));
+        }
+    }
+    servers
+}
+
+/// Inspect an MCP executable without starting the MCP server. Only a `thegn`
+/// binary in the running install prefix receives a bounded version probe.
+#[cfg(test)]
+fn mcp_binary_status(command: Option<&str>) -> Option<String> {
+    mcp_binary_status_in_path(command, None)
+}
+
+fn mcp_binary_status_in_path(
+    command: Option<&str>,
+    launch_path: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let Some(command) = command else {
+        return Some("missing (no command configured)".to_string());
+    };
+    let path = if command.contains('/') || command.contains('\\') {
+        std::path::PathBuf::from(command)
+    } else {
+        let system_path = std::env::var_os("PATH");
+        let Some(path) = executable_on_path(command, launch_path.or(system_path.as_deref())) else {
+            return Some(format!("missing ({command} is not on PATH)"));
+        };
+        path
+    };
+    if !mcp_executable(&path) {
+        return Some(format!("missing ({})", path.display()));
+    }
+    let resolved = std::fs::canonicalize(&path).ok();
+    if is_build_tree(&path) || resolved.as_deref().is_some_and(is_build_tree) {
+        return Some(format!(
+            "inside build tree ({})",
+            resolved.as_deref().unwrap_or(&path).display()
+        ));
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("thegn"))
+        && let Some(resolved) = resolved.as_deref()
+        && verified_thegn_install(resolved)
+    {
+        let mut probe = std::process::Command::new(resolved);
+        probe.arg("--version");
+        let run = doctor_probe(probe);
+        if run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof {
+            let version = String::from_utf8_lossy(&run.stdout.bytes)
+                .split_whitespace()
+                .find(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+                .map(str::to_owned);
+            if let Some(found) = version
+                && let Some(message) = older_binary_diagnostic(&found)
+            {
+                return Some(message);
+            }
+        }
+    }
+    None
+}
+
+fn older_binary_diagnostic(found: &str) -> Option<String> {
+    version_is_older(found, env!("CARGO_PKG_VERSION")).then(|| {
+        format!(
+            "older than running thegn ({found} < {})",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
+fn verified_thegn_install(path: &std::path::Path) -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(candidate_prefix) = crate::completions_health::prefix_of(path) else {
+        return false;
+    };
+    let Some(running_prefix) = std::fs::canonicalize(running)
+        .ok()
+        .and_then(|exe| crate::completions_health::prefix_of(&exe))
+    else {
+        return false;
+    };
+    candidate_prefix == running_prefix
+}
+
+fn is_build_tree(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("target"))
+}
+
+fn mcp_executable(path: &std::path::Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && crate::platform::gate_path::executable_bit(&metadata) != Some(false)
+    })
+}
+
+fn executable_on_path(command: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(command))
+        .find(|candidate| mcp_executable(candidate))
+}
+
+/// Compare the numeric and prerelease parts of the SemVer versions thegn
+/// prints. Build metadata does not affect precedence.
+fn version_is_older(found: &str, running: &str) -> bool {
+    fn parse(version: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+        let version = version.split('+').next()?;
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, None), |(core, pre)| (core, Some(pre)));
+        let core = core
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let prerelease = prerelease.map(|pre| pre.split('.').map(str::to_owned).collect());
+        Some((core, prerelease))
+    }
+    fn prerelease_is_older(found: &[String], running: &[String]) -> bool {
+        for (found_part, running_part) in found.iter().zip(running) {
+            match (found_part.parse::<u64>(), running_part.parse::<u64>()) {
+                (Ok(found), Ok(running)) if found != running => return found < running,
+                (Ok(_), Err(_)) => return true,
+                (Err(_), Ok(_)) => return false,
+                (Err(_), Err(_)) if found_part != running_part => {
+                    return found_part < running_part;
+                }
+                _ => {}
+            }
+        }
+        found.len() < running.len()
+    }
+    let (Some((found_core, found_pre)), Some((running_core, running_pre))) =
+        (parse(found), parse(running))
+    else {
+        return false;
+    };
+    if found_core != running_core {
+        return found_core < running_core;
+    }
+    match (found_pre, running_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(found), Some(running)) => prerelease_is_older(&found, &running),
+        (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod mcp_binary_status_tests {
+    use super::{mcp_binary_status, version_is_older};
+    use thegn_core::config::Config;
+
+    #[test]
+    fn version_check_detects_older_thegn_builds() {
+        assert!(version_is_older("0.1.0-alpha.156", "0.1.0-alpha.159"));
+        assert!(version_is_older("0.1.0-alpha.9", "0.1.0-alpha.10"));
+        assert!(version_is_older("0.1.0-alpha.159", "0.1.0"));
+        assert!(!version_is_older("0.1.0", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.0-alpha.159", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.invalid", "0.1.0"));
+    }
+
+    #[test]
+    fn doctor_flags_mcp_binary_paths_inside_build_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("repo/target/release/thegn");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "binary fixture").unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("inside build tree")));
+    }
+
+    #[test]
+    fn doctor_flags_missing_mcp_binary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("missing/thegn");
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("missing")));
+    }
+
+    #[test]
+    fn doctor_skips_non_executable_path_shadow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let installed = tmp.path().join("installed");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(shadow.join("thegn"), "not executable").unwrap();
+        std::fs::write(installed.join("thegn"), "installed").unwrap();
+        crate::platform::make_shim_executable(&installed.join("thegn")).unwrap();
+        let path = std::env::join_paths([shadow, installed.clone()]).unwrap();
+
+        assert_eq!(
+            super::executable_on_path("thegn", Some(&path)),
+            Some(installed.join("thegn"))
+        );
+    }
+
+    #[test]
+    fn pipeline_codex_mcp_settings_follow_relocated_stage_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let target = tmp.path().join("repo/target/debug/thegn");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[mcp_servers.build]\ncommand = {:?}\n\
+                 [mcp_servers.missing]\ncommand = {:?}\n\
+                 [mcp_servers.old]\ncommand = \"thegn\"\nargs = [\"mcp\", \"serve\"]\n",
+                target.to_string_lossy(),
+                tmp.path().join("absent/thegn").to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "[[agents]]\nname = \"codex-agent\"\ncommand = \"codex\"\nenv = {{ CODEX_HOME = {:?} }}\n\
+             [[pipeline.stages]]\nname = \"coder\"\nagent = \"codex-agent\"\n",
+            home.to_string_lossy(),
+        )).unwrap();
+        assert!(cfg.mcp_servers.is_empty());
+
+        let reported = super::mcp_servers(&cfg);
+        assert_eq!(reported.len(), 3);
+        assert!(
+            reported
+                .iter()
+                .all(|(source, _, _, _, _)| source == "pipeline `coder` Codex")
+        );
+        assert!(reported.iter().any(|(_, name, argv, _, _)| {
+            name == "old"
+                && argv.iter().map(String::as_str).collect::<Vec<_>>()
+                    == vec!["thegn", "mcp", "serve"]
+        }));
+        let json = super::mcp_servers_json(&cfg);
+        assert!(json.as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["source"] == "pipeline `coder` Codex"
+                    && entry["name"] == "old"
+                    && entry["command"] == serde_json::json!(["thegn", "mcp", "serve"])
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "build"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("inside build tree"))
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "missing"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("missing"))
+            })
+        }));
+        assert!(
+            super::mcp_binary_status(Some(target.to_str().unwrap()))
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+        assert!(
+            super::mcp_binary_status(Some(tmp.path().join("absent/thegn").to_str().unwrap()))
+                .is_some_and(|status| status.contains("missing"))
+        );
+        assert!(
+            super::older_binary_diagnostic("0.1.0-alpha.156")
+                .is_some_and(|status| status.contains("older than running thegn"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_never_runs_an_untrusted_thegn_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("invoked");
+        let binary = tmp.path().join("thegn");
+        std::fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            "[mcp_servers.untrusted]\ncommand = [{:?}]\n",
+            binary.to_string_lossy(),
+        ))
+        .unwrap();
+        let report = super::mcp_servers_json(&cfg);
+        assert_eq!(report.as_array().map(Vec::len), Some(1));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_checks_build_tree_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("repo/target/release/thegn");
+        let link = tmp.path().join("external/thegn");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            super::mcp_binary_status(link.to_str())
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+    }
 }
 
 /// The label for a registry entry's key origin.
@@ -8458,6 +9037,202 @@ mod tests {
         assert!(
             lines.join("\n").contains("refusing to start this ssh pane"),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn builder_status_row_reports_reachability_heartbeat_headroom_and_image() {
+        let row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::ImageReady,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: Some(90),
+            active_step: None,
+            last_probe: Some(95),
+            last_used: None,
+            updated_at: 95,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 8,
+                mem_total_kb: 16 * 1024 * 1024,
+                mem_available_kb: 8 * 1024 * 1024,
+                load1_milli: 1250,
+                load1_available: true,
+                disk_free_bytes: 10 * 1024 * 1024 * 1024,
+                containers_running: 2,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let status = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
+            Some(true),
+            Some(&row),
+            100,
+        );
+
+        assert_eq!(status["reachable"], true);
+        assert_eq!(status["heartbeat_age_secs"], 10);
+        assert_eq!(status["heartbeat"], "10s ago");
+        assert_eq!(status["headroom_age_secs"], 5);
+        assert_eq!(status["probe_age_secs"], 5);
+        assert!(status["headroom"].as_str().unwrap().contains("8 cpu"));
+        assert_eq!(status["host_id"], "host:build-host-1");
+        assert_eq!(status["effective_image"], "thegn-sandbox:latest");
+        assert_eq!(status["saved_checkpoint"], "image_ready");
+    }
+
+    #[test]
+    fn builder_status_without_probe_or_state_reports_unknowns() {
+        let status = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
+            None,
+            None,
+            100,
+        );
+
+        assert!(status["reachable"].is_null());
+        assert!(status["heartbeat"].is_null());
+        assert!(status["headroom"].is_null());
+        assert!(status["saved_checkpoint"].is_null());
+        assert!(status["probe_age_secs"].is_null());
+    }
+
+    #[test]
+    fn builder_status_rows_join_host_config_with_ssh_reachability() {
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"ssh\"\n\
+             [host.build-host-1.ssh]\nhost = \"build@builder.invalid\"\n",
+        )
+        .expect("SSH builder host config parses");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, None, &persistence, 100);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "build-host-1");
+        assert_eq!(rows[0]["reachable"], true);
+        assert!(rows[0]["heartbeat"].is_null());
+        assert_eq!(rows[0]["saved_checkpoint"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn builder_status_uses_cloud_binding_identity_and_sandbox_image_fallback() {
+        use thegn_core::store::HostStore as _;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"cloud\"\n\n\
+             [host.build-host-1.cloud]\nprovider = \"sprites\"\ntemplate = \"base\"\n\n\
+             [sandbox]\nimage = \"registry.example/build-base:v3\"\n",
+        )
+        .expect("cloud builder config parses");
+        let binding = cfg.host_binding("build-host-1").expect("cloud binding");
+        let db = Db::open().expect("create isolated db");
+        db.host_checkpoint(
+            &binding.id,
+            "build-host-1",
+            "cloud",
+            &thegn_core::host_machine::HostState::Ready,
+            None,
+            90,
+        )
+        .expect("save cloud host checkpoint");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, Some(&db), &persistence, 100);
+
+        assert_eq!(rows[0]["host_id"], "cloud:sprites/base");
+        assert_eq!(rows[0]["reachable"], true);
+        assert_eq!(rows[0]["effective_image"], "registry.example/build-base:v3");
+        assert_eq!(rows[0]["saved_checkpoint"], "ready");
+    }
+
+    #[test]
+    fn builder_status_headroom_projection_preserves_load_availability_and_age() {
+        let mut row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::Ready,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: None,
+            active_step: None,
+            last_probe: None,
+            last_used: None,
+            updated_at: 100,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 4,
+                mem_total_kb: 8 * 1024 * 1024,
+                mem_available_kb: 4 * 1024 * 1024,
+                load1_milli: 0,
+                load1_available: false,
+                disk_free_bytes: 0,
+                containers_running: 0,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let mut saved = row.clone();
+        let unavailable_load = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(
+            unavailable_load["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load unavailable")
+        );
+        assert_eq!(unavailable_load["headroom_age_secs"], 5);
+
+        row.headroom
+            .as_mut()
+            .expect("sample exists")
+            .load1_available = true;
+        saved = row;
+        let measured_zero = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(
+            measured_zero["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load 0.0")
+        );
+    }
+
+    #[test]
+    fn doctor_image_text_escapes_terminal_control_characters() {
+        assert_eq!(
+            escape_terminal_controls("image\u{1b}[31m"),
+            "image\\u{1b}[31m"
         );
     }
 
@@ -8929,9 +9704,11 @@ mod tests {
         let rows = reaper_holds_json(&holds);
         let raw_json = serde_json::to_string(&rows).expect("serialize JSON fixture");
         let safe_json = thegn_core::pipeline_report::json_terminal_safe(&raw_json);
-        assert!(safe_json.chars().all(|ch| {
-            !thegn_core::terminal_text::is_terminal_sensitive(ch)
-        }));
+        assert!(
+            safe_json
+                .chars()
+                .all(|ch| { !thegn_core::terminal_text::is_terminal_sensitive(ch) })
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&safe_json).expect("parse safe JSON"),
             rows,
@@ -9210,9 +9987,11 @@ mod tests {
 
         let value = model_proxy_json(&cfg);
         assert!(value["reachable"].is_null());
-        assert!(value["reachability_error"]
-            .as_str()
-            .is_some_and(|error| error.contains("invalid [model_proxy] listen address")));
+        assert!(
+            value["reachability_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid [model_proxy] listen address"))
+        );
     }
 
     #[test]
@@ -9358,6 +10137,7 @@ mod tests {
                 repo_path: "/repo".into(),
                 env_name: "sprites".into(),
                 state: "claimed".into(),
+                quarantine_reason: None,
                 checkpoint_id: Some("cp".into()),
                 lock_hash: Some("lock".into()),
                 created_at: 1_000,
@@ -9372,6 +10152,7 @@ mod tests {
                 repo_path: "/repo".into(),
                 env_name: "gone".into(),
                 state: "quarantined".into(),
+                quarantine_reason: Some("Sprite absent from inventory".into()),
                 checkpoint_id: None,
                 lock_hash: None,
                 created_at: 2_000,
@@ -9396,7 +10177,7 @@ mod tests {
             report[1]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("quarantined")
+                .contains("Sprite absent from inventory")
         );
         assert!(report[1]["age_secs"].is_null());
     }
@@ -9408,6 +10189,16 @@ mod tests {
         assert!(report.is_object());
         assert_eq!(report["state_db"], "no database yet");
         assert!(report["spares"].is_array());
+    }
+
+    #[test]
+    fn warm_pool_reason_redacts_terminal_controls_and_sensitive_urls() {
+        let reason = sanitize_warm_pool_reason(
+            "inventory failed at https://api.example.invalid/v1?token=secret\u{1b}[31m",
+        );
+        assert!(reason.contains("[URL redacted]"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains('\u{1b}'));
     }
 
     #[test]
@@ -10508,9 +11299,32 @@ args = ["--verbose"]
     fn provider_cache_reports_env_devshell_and_bridge_relation() {
         let _state = crate::testenv::IsolatedState::new();
         // No provider envs by default → the surface is an empty object.
-        let cfg = Config::default();
+        let mut cfg = Config::default();
         assert!(provider_env_names(&cfg).is_empty());
         assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+
+        cfg.env.insert(
+            "cloud-worker".into(),
+            EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(provider_env_names(&cfg).is_empty());
+        assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+        assert_eq!(
+            worker_readiness_json(&cfg),
+            serde_json::json!([{
+                "env": "cloud-worker",
+                "provider": "claude-cloud",
+                "ready": false,
+                "reason": "Claude Cloud worker adapter is not integrated",
+            }])
+        );
 
         // A provider env with host_cache + a per-env devshell override is reported;
         // `host_cache_effective` is exactly `host_cache && bridge_present` (we don't
@@ -10576,6 +11390,9 @@ args = ["--verbose"]
         use crate::nix_signing::InstallKeyStatus;
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
 
+        const PUBLIC_KEY: &str = "thegn-0123456789abcdef-1:cHVibGlj";
+        const SECRET_KEY: &str = "thegn-0123456789abcdef-1:c2VjcmV0";
+
         let cfg = Config {
             env: [
                 (
@@ -10583,6 +11400,17 @@ args = ["--verbose"]
                     EnvConfig {
                         provider: EnvProviderConfig {
                             provider: "sprites".into(),
+                            host_cache: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "vercel".to_string(),
+                    EnvConfig {
+                        provider: EnvProviderConfig {
+                            provider: "vercel".into(),
                             host_cache: true,
                             ..Default::default()
                         },
@@ -10604,18 +11432,64 @@ args = ["--verbose"]
             .collect(),
             ..Default::default()
         };
-        let present = InstallKeyStatus::Present {
-            name: "thegn-0123456789abcdef-1".into(),
-        };
+        let key_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(key_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("secret-key"),
+            SECRET_KEY.as_bytes(),
+        )
+        .unwrap();
+        let present = crate::nix_signing::install_key_status_in(key_dir.path());
+        assert_eq!(present.name(), Some("thegn-0123456789abcdef-1"));
+        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
         let json = provider_cache_json_with(&cfg, Some(&present));
         assert_eq!(json["sprites"]["signer"], "thegn-0123456789abcdef-1");
         assert_eq!(json["sprites"]["signer_state"], "present");
+        // Scopes are reported only when the cache is effective (bridge present).
+        let scoped = |field: &str, needle: &str| {
+            let value = json["sprites"][field].as_str().unwrap();
+            if bridge {
+                assert!(value.contains(needle), "{field}: {value}");
+            } else {
+                assert_eq!(value, "disabled", "{field}");
+            }
+        };
+        scoped("scope", "installation-signed paths");
+        scoped("closure_scope", "no per-worktree");
+        scoped("sharing_scope", "checkpoints");
+        assert_eq!(
+            json["sprites"]["verification"],
+            if bridge {
+                "host cache serves installation-signed paths; Nix checks trusted signatures"
+            } else {
+                "Nix signatures required by default"
+            }
+        );
+        assert_eq!(json["sprites"]["host_cache_effective"], bridge);
+        assert_eq!(
+            json["sprites"]["host_cache_admission_state"],
+            if bridge {
+                "configured and admitted"
+            } else {
+                "unavailable"
+            }
+        );
         assert!(
-            json["sprites"]["scope"]
+            json["sprites"]["selected_store"]
                 .as_str()
                 .unwrap()
-                .contains("signed paths only")
+                .contains("/nix/store")
         );
+        assert_eq!(json["vercel"]["host_cache_effective"], false);
+        assert_eq!(json["vercel"]["host_cache_admission_state"], "unavailable");
+        let rendered = json.to_string();
+        assert!(!rendered.contains("cHVibGlj"), "public key material leaked");
+        assert!(!rendered.contains("c2VjcmV0"), "secret key material leaked");
         assert!(json["sprites"].get("require_sigs").is_some());
         assert!(json["vps"]["signer"].is_null());
         assert_eq!(json["vps"]["signer_state"], "unused");
@@ -10627,24 +11501,42 @@ args = ["--verbose"]
         assert!(json["sprites"]["signer"].is_null());
         assert_eq!(json["sprites"]["signer_state"], "missing");
 
-        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
+        let invalid_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(invalid_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &invalid_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        let invalid_status = crate::nix_signing::install_key_status_in(invalid_dir.path());
+        assert!(matches!(invalid_status, InstallKeyStatus::Invalid(_)));
+        let invalid_json = provider_cache_json_with(&cfg, Some(&invalid_status)).to_string();
+        let invalid_text = signer_line(
+            &invalid_status,
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
+        );
+        assert!(!invalid_json.contains("cHVibGlj"));
+        assert!(!invalid_json.contains("c2VjcmV0"));
+        assert!(!invalid_text.contains("cHVibGlj"));
+        assert!(!invalid_text.contains("c2VjcmV0"));
+
         assert!(
             signer_line(
                 &present,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
             .contains("thegn-0123456789abcdef-1")
         );
         assert!(
             signer_line(
                 &InstallKeyStatus::Missing,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
-            .contains("none yet")
+            .contains("signer: none ")
         );
         let invalid = signer_line(
             &InstallKeyStatus::Invalid("x".repeat(500)),
-            crate::nix_signing::host_cache_plan_facts(true, bridge),
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
         );
         assert!(invalid.len() <= 300);
         assert!(invalid.contains("INVALID"));
@@ -10681,12 +11573,14 @@ args = ["--verbose"]
                     .collect(),
                     ..Default::default()
                 };
-                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge);
+                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge, true);
                 let line = signer_line(status, plan);
-                assert!(line.contains(if host_cache {
-                    "scope: signed paths only"
+                // The closure scope follows the effective plan (cache on, bridge
+                // present), so a host without the bridge reports it disabled.
+                assert!(line.contains(if plan.effective {
+                    "closure: installation-signed paths"
                 } else {
-                    "scope: disabled"
+                    "closure: disabled"
                 }));
                 assert!(line.contains(if plan.require_sigs {
                     "require_sigs: yes (explicit)"
@@ -10697,10 +11591,13 @@ args = ["--verbose"]
                 let json = provider_cache_json_with(&cfg, Some(status));
                 let row = &json["sprites"];
                 assert!(row.get("scope").is_some());
+                assert!(row.get("closure_scope").is_some());
+                assert!(row.get("sharing_scope").is_some());
+                assert!(row.get("verification").is_some());
                 assert!(row.get("require_sigs").is_some());
                 assert_eq!(
                     row["scope"],
-                    if host_cache {
+                    if plan.effective {
                         crate::nix_signing::HOST_CACHE_SCOPE
                     } else {
                         "disabled"
@@ -11321,7 +12218,10 @@ args = ["--verbose"]
             )
         );
         let kinds = unsupported["task_kinds"].as_array().unwrap();
-        assert_eq!(kinds.len(), thegn_core::agent_task::HEADLESS_TASK_KINDS.len());
+        assert_eq!(
+            kinds.len(),
+            thegn_core::agent_task::HEADLESS_TASK_KINDS.len()
+        );
         for (row, expected_id) in kinds.iter().zip([
             "merge_conflict",
             "gate_failure",

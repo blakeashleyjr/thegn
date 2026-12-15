@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use thegn_svc::provider::{Provider, RemoteProvider, SpritesProvider};
+use thegn_svc::provider::{Provider, SpritesProvider};
 use thegn_svc::provider_conformance::{Fixture, suite};
 use thegn_svc::sprites::ledger::OwnerScope;
 use thegn_svc::vps::registry;
@@ -334,12 +334,25 @@ async fn sprites_passes_the_conformance_suite() {
                     && rule.get("action").and_then(serde_json::Value::as_str) == Some("deny")
             }))
         })),
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_delete_missing_is_ok",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "stopped_run_is_retried_once",
             "create_respects_cap",
             "stop_resume_round_trip"
@@ -531,6 +544,14 @@ async fn fly_passes_the_conformance_suite() {
         runs: None,
         unfinished_listing: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -538,7 +559,12 @@ async fn fly_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -663,6 +689,14 @@ async fn vps_passes_the_conformance_suite() {
         refuse_runs_stopped: None,
         runs: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -670,7 +704,12 @@ async fn vps_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -863,6 +902,7 @@ fn machine0_provider(fake: &Machine0Fake, key_path: PathBuf, name: &str) -> Prov
         Machine0Provider::new(Machine0Spec {
             endpoint: fake.endpoint.clone(),
             api_key: "local-fake-key".into(),
+            account_identity: "local-fake-account".into(),
             name: name.into(),
             image: "fixture-image".into(),
             size: "fixture-size".into(),
@@ -908,20 +948,20 @@ async fn machine0_passes_the_conformance_suite() {
         missing: MISSING.into(),
         ..Fixture::default()
     };
-    fake.script(
-        "vm_get_by_name",
-        ScriptedMcpResponse::Result(serde_json::json!({
-            "error": "not_found",
-            "message": "VM not found"
-        })),
-    );
+    // The fake answers not_found itself once the VM is destroyed; a scripted
+    // not_found here would be consumed by the first destroy's lookup.
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -953,6 +993,7 @@ async fn machine0_passes_the_conformance_suite() {
 
 #[tokio::test]
 async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
+    use thegn_svc::provider::RemoteProvider;
     let _state = thegn_core::testenv::IsolatedState::new();
     let tmp = tempfile::tempdir().unwrap();
     let fake = machine0_fake();
@@ -973,13 +1014,19 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
         provider.list().await.unwrap(),
         vec!["tg-machine0-failed".to_string()]
     );
-    let pending = registry::dir()
-        .join(registry::MACHINE0_PENDING_DIR)
-        .join("tg-machine0-failed.json");
-    assert!(
-        pending.is_file(),
-        "ambiguous create must retain its reservation"
-    );
+    // Reservations are scoped by provider account: `<scope>--<name>.json`.
+    let pending_dir = registry::dir().join(registry::MACHINE0_PENDING_DIR);
+    let retained = std::fs::read_dir(&pending_dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with("--tg-machine0-failed.json")
+            })
+        })
+        .unwrap_or(false);
+    assert!(retained, "ambiguous create must retain its reservation");
 }
 
 #[tokio::test]
@@ -1098,7 +1145,6 @@ async fn machine0_checkpoint_refuses_id_lost_while_settling_vm() {
     );
 }
 
-
 #[tokio::test]
 async fn machine0_restore_records_ssh_custody_for_the_recreated_vm() {
     let _state = thegn_core::testenv::IsolatedState::new();
@@ -1157,7 +1203,10 @@ async fn machine0_restore_keeps_reservation_when_custody_lock_times_out() {
     .await
     .expect("bounded custody lock wait must not stall restore")
     .expect_err("custody publication must report lock contention");
-    assert!(format!("{restore_error:#}").contains("timed out waiting for managed SSH custody ledger lock"));
+    assert!(
+        format!("{restore_error:#}")
+            .contains("timed out waiting for managed SSH custody ledger lock")
+    );
     assert!(fake.state.lock().unwrap().vms.contains_key(name));
 
     let create_count_before_adoption = fake
@@ -1184,7 +1233,9 @@ async fn machine0_restore_keeps_reservation_when_custody_lock_times_out() {
         "adoption must not issue a second vm_create"
     );
     let account = thegn_core::managed_ssh::account_label(&key_path);
-    assert!(thegn_core::managed_ssh::read("machine0", &account, name)
-        .unwrap()
-        .is_some());
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some()
+    );
 }

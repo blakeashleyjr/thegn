@@ -97,16 +97,15 @@ pub(super) fn is_vm_absence(error: &anyhow::Error) -> bool {
         return false;
     };
     let payload = payload.to_ascii_lowercase();
-    let names_vm = payload.contains("vm")
-        || payload.contains("machine")
-        || payload.contains("instance");
+    let names_vm =
+        payload.contains("vm") || payload.contains("machine") || payload.contains("instance");
     let indicates_absence = payload.contains("not found")
         || payload.contains("does not exist")
         || payload.contains("no such")
         || payload.contains("no machine")
         || payload.contains("unknown machine");
-    let indicates_method_error = payload.contains("method not found")
-        || payload.contains("no such method");
+    let indicates_method_error =
+        payload.contains("method not found") || payload.contains("no such method");
     names_vm && indicates_absence && !indicates_method_error
 }
 
@@ -131,7 +130,7 @@ fn retryable_err(e: &reqwest::Error) -> bool {
 /// "error sending request" mid-poll. Its calls share the provider control gate
 /// and it refuses redirects so the `x-api-key` is never replayed elsewhere.
 fn mcp_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(CONTROL_TIMEOUT)
         .pool_max_idle_per_host(0)
@@ -311,18 +310,34 @@ impl Mcp0Client {
     /// status after the retry budget. Each attempt shares the provider control
     /// gate with the other provider control-plane requests.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_tool_with_priority(name, arguments, false).await
+        self.call_tool_with_options(name, arguments, false, None)
+            .await
+    }
+
+    /// Call a tool with a caller-owned JSON-RPC id. Machine0 create intents
+    /// persist this id before the request, so the request can be correlated
+    /// with its durable operation generation after an interrupted response.
+    pub(crate) async fn call_tool_with_request_id(
+        &self,
+        name: &str,
+        arguments: Value,
+        request_id: u64,
+    ) -> Result<Value> {
+        self.call_tool_with_options(name, arguments, false, Some(request_id))
+            .await
     }
 
     pub(crate) async fn call_tool_priority(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.call_tool_with_priority(name, arguments, true).await
+        self.call_tool_with_options(name, arguments, true, None)
+            .await
     }
 
-    async fn call_tool_with_priority(
+    async fn call_tool_with_options(
         &self,
         name: &str,
         arguments: Value,
         priority: bool,
+        request_id: Option<u64>,
     ) -> Result<Value> {
         let mut session = self.ensure_initialized(priority).await;
         let authority = crate::provider::authority_key(&self.endpoint)
@@ -349,7 +364,8 @@ impl Mcp0Client {
                 crate::provider::CONTROL_GATE.acquire(&authority).await
             }
             .with_context(|| format!("machine0 mcp {name}"))?;
-            let request_id = self.id();
+            let persisted_request_id = request_id;
+            let request_id = persisted_request_id.unwrap_or_else(|| self.id());
             let body = tools_call_body(request_id, name, arguments.clone());
             let mut req = self
                 .http
@@ -422,11 +438,17 @@ impl Mcp0Client {
                             .with_context(|| format!("machine0 mcp {name}: read response"))?;
                     let rpc = parse_rpc_body(&ctype, &text, request_id)
                         .with_context(|| format!("machine0 mcp {name}: decode response"))?;
+                    if let Some(expected_id) = persisted_request_id
+                        && rpc.id != json!(expected_id)
+                    {
+                        return Err(anyhow!(
+                            "machine0 mcp {name}: response id did not match persisted request id"
+                        ));
+                    }
                     if let Some(err) = rpc.error {
                         return Err(JsonRpcError(format!(
                             "machine0 mcp {name}: rpc error {}: {}",
-                            err.code,
-                            err.message
+                            err.code, err.message
                         ))
                         .into());
                     }
@@ -872,13 +894,13 @@ pub(super) mod tests {
         .await;
         let client = std::sync::Arc::new(Mcp0Client::new(&endpoint, "test-api-key"));
         let first_client = client.clone();
-        let first = tokio::spawn(async move {
-            first_client.call_tool("vm_list", json!({"call":1})).await
-        });
+        let first =
+            tokio::spawn(async move { first_client.call_tool("vm_list", json!({"call":1})).await });
         let second_client = client.clone();
-        let second = tokio::spawn(async move {
-            second_client.call_tool("vm_list", json!({"call":2})).await
-        });
+        let second =
+            tokio::spawn(
+                async move { second_client.call_tool("vm_list", json!({"call":2})).await },
+            );
         assert_eq!(first.await.unwrap().unwrap(), json!({"ok": true}));
         assert_eq!(second.await.unwrap().unwrap(), json!({"ok": true}));
         assert!(server.await.unwrap() >= 6);
@@ -1316,6 +1338,48 @@ pub(super) mod tests {
             .call_tool("vm_create", json!({}))
             .await;
         assert!(result.is_err());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn call_tool_uses_the_persisted_request_id() {
+        let (endpoint, server) = fault_server(|request| {
+            assert!(request.contains(r#""id":424242"#), "{request}");
+            let body = r#"{"jsonrpc":"2.0","id":424242,"result":{"structuredContent":{"ok":true}}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let result = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool_with_request_id("vm_create", json!({}), 424242)
+            .await
+            .unwrap();
+
+        assert!(result["ok"].as_bool().unwrap());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_reply_id_is_ambiguous_for_a_persisted_create() {
+        let (endpoint, server) = fault_server(|_| {
+            let body = r#"{"jsonrpc":"2.0","id":99,"result":{"isError":true,"content":[{"type":"text","text":"refused"}]}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let error = Mcp0Client::new(&endpoint, "test-api-key")
+            .call_tool_with_request_id("vm_create", json!({}), 424242)
+            .await
+            .expect_err("a response for another JSON-RPC request must not be accepted");
+
+        assert!(error.to_string().contains("response id did not match"));
+        assert!(!is_definite_refusal(&error), "mismatches remain ambiguous");
         assert_eq!(server.await.unwrap(), 1);
     }
 

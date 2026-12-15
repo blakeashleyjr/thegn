@@ -149,6 +149,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("worktree_mode", NextUse, H::None),
     ("name_scheme", NextUse, H::None),
     ("auto_remove_worktree", NextUse, H::None),
+    ("worktree.*", NextUse, H::None),
     ("confirm_delete", NextUse, H::None),
     ("repo_roots", NextUse, H::None),
     ("repo_scan_depth", NextUse, H::None),
@@ -227,6 +228,11 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("watch.pr_interval_secs", Live, H::Schedule),
     ("log.*", Restart, H::None),
     ("diagnostics.*", Restart, H::None),
+    // Privacy policy is read by each scrub/output handoff.
+    ("privacy.*", NextUse, H::None),
+    // Harness worktree grouping in the sidebar (THE-3035); applied on restart.
+    ("sidebar", Restart, H::None),
+    ("sidebar.*", Restart, H::None),
     ("database.*", Restart, H::None),
     // Client policy is published by the unconditional current_config swap;
     // no plugin or automation worker needs rebuilding for these keys.
@@ -726,6 +732,8 @@ mod tests {
     fn pattern_grammar() {
         assert!(pattern_matches("env.*", "env"));
         assert!(pattern_matches("env.*", "env.a.b"));
+        assert!(pattern_matches("worktree.*", "worktree"));
+        assert!(pattern_matches("worktree.*", "worktree.auto_suspend_secs"));
         assert!(pattern_matches("env.*.sandbox", "env.a.sandbox.backend"));
         assert!(!pattern_matches("env.*.sandbox", "env.a"));
         assert!(!pattern_matches("env.*.sandbox", "env.a.git"));

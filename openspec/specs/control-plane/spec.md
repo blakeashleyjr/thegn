@@ -134,6 +134,13 @@ or absolute filesystem paths.
 - **THEN** the reply preserves its internal-error status and code while hiding
   those details and gives a recovery step available to the caller
 
+#### Scenario: Agent launch resolution fails internally
+
+- **WHEN** an agent launch cannot open or resolve its state database, or its
+  blocking resolution worker fails
+- **THEN** HTTP and gRPC return the internal-error status and code with a
+  recovery hint, without exposing database paths or the underlying error chain
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
@@ -244,6 +251,33 @@ live `PaneDelta` frames.
   client finishes validating `Hello`
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
+
+### Requirement: Receiving binary event frames are bounded
+
+The receiving binary event decoder SHALL reject any frame whose payload
+exceeds 1 MiB. A truncated, malformed, or oversized binary event message
+SHALL fail that stream without panicking or attempting to resynchronize at an
+attacker-chosen byte offset. This contract applies to binary event messages
+received by control clients, not to HTTP request bodies. HTTP endpoints enforce
+their separate body-size limit.
+
+#### Scenario: Oversized binary event message is rejected
+
+- **WHEN** a control client receives a binary event message declaring a
+  payload larger than 1 MiB
+- **THEN** the receiving decoder returns a typed protocol error and the
+  stream is discarded
+
+#### Scenario: Nonempty truncated binary event message is rejected
+
+- **WHEN** a complete-message decoder receives a nonempty binary message with
+  fewer bytes than the frame header or declared payload requires
+- **THEN** it returns a typed truncated-frame error
+
+#### Scenario: Empty binary event message is rejected
+
+- **WHEN** a complete-message decoder receives an empty binary message
+- **THEN** it returns the typed empty-message error
 
 ### Requirement: Control API drives a running instance
 
@@ -430,10 +464,9 @@ explicit environment selection. A successful create or dispatch MUST leave
 the selected environment pinned to the worktree.
 
 MCP SHALL expose `git.stage` and `git.commit` with the same `git` scope and
-control-route authorization used by the control socket. It SHALL expose
-`calendar.ingest` under `write` scope, with a required account id and an array
-of calendar event objects. The MCP schema and router MUST reject malformed
-argument shapes before forwarding them to the daemon.
+control-route authorization used by the control socket. The MCP schema and
+router MUST reject malformed argument shapes before forwarding them to the
+daemon.
 
 MCP SHALL leave `sessions.detach` and `merge.clear` unexposed while their
 capabilities remain cataloged: MCP does not own a session client id to detach,
@@ -452,13 +485,6 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** an MCP client calls `git.stage` or `git.commit` with `--scopes git`
 - **THEN** the request uses the matching control route and is authorized by the
   control socket's Git scope check
-
-#### Scenario: Calendar ingestion uses the write control grant
-
-- **WHEN** an MCP client calls `calendar.ingest` with a valid account and event
-  array under `--scopes write`
-- **THEN** the request uses the matching control route and is authorized by the
-  control socket's write scope check
 
 #### Scenario: Malformed arguments are rejected before the daemon is called
 
@@ -559,9 +585,9 @@ The control API SHALL expose `POST /v1/daemon/shutdown` (capability
 `daemon.shutdown`, admin scope) performing a graceful daemon shutdown, and
 `thegn daemon stop` SHALL drive it over the control socket, degrading with a
 clear message when no daemon is running. Local owner-protected unix-socket
-requests reach it through listener-level implicit admin (`[serve]
-local_admin`); v1 does not independently verify Unix peer credentials. TCP
-callers MUST present an admin-scoped token.
+requests reach it through implicit admin (`[serve] local_admin`) only when the
+listener's verified Unix peer effective UID matches the daemon's effective UID.
+TCP callers MUST present an admin-scoped token.
 
 #### Scenario: An operator stops the daemon from the CLI
 

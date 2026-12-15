@@ -113,15 +113,25 @@ fn clear_lane_marker(db: &Db, key: &str) -> Result<bool> {
     Ok(cleared)
 }
 
+/// Recognize the provider registry's explicit pre-POST cap refusal. Other
+/// create errors remain ambiguous because the vendor may have allocated a
+/// resource before the response was lost.
+fn is_definitive_provider_cap_refusal(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("managed instances already exist (max_instances =")
+}
+
 /// Synthetic provider config for a template lane (the engine has no env; the
 /// lane carries everything the VPS driver needs).
-fn lane_provider_config(cfg: &Config, t: &ManagedTemplate) -> EnvProviderConfig {
+fn lane_provider_config(t: &ManagedTemplate) -> EnvProviderConfig {
     EnvProviderConfig {
         provider: t.provider.clone(),
         region: t.region.clone(),
         size: t.size.clone(),
-        // The global engine ceiling doubles as the vendor-side create guard.
-        max_instances: cfg.placement.autoscale.effective_max_hosts(),
+        // Keep the provider's independent per-account guard in force. The
+        // controller-wide max_hosts admission is enforced in the compute
+        // ledger below; passing it here would replace one ceiling with the
+        // other instead of composing them.
+        max_instances: 0,
         ..Default::default()
     }
 }
@@ -149,15 +159,67 @@ pub(crate) fn provision_managed(
         )
     })?;
     let name = auto_host_name(&template.size, nonce);
-    let pc = lane_provider_config(cfg, template);
+    let pc = lane_provider_config(template);
     let provider = crate::provider_factory::vps_provider_for(&pc, &name)
         .ok_or_else(|| anyhow!("no API token / managed key for {}", template.provider))?;
+
+    // Fixed-cost accounting is the durable controller-wide admission record.
+    // It is written before the provider request so concurrent creates and
+    // restarts continue to count an outcome that has not been reconciled.
+    let rate = cfg
+        .placement
+        .price
+        .get(&format!(
+            "{}:{}",
+            template.provider.trim(),
+            template.size.trim()
+        ))
+        .or_else(|| cfg.placement.price.get(template.provider.trim()))
+        .copied()
+        .unwrap_or_else(|| {
+            thegn_core::msg::warn(&format!(
+                "placement: no [placement.price] for {} — metering at $0",
+                template.lane_key()
+            ));
+            0.0
+        });
+    let admitted_at_ms = thegn_core::util::now_ms();
+    let meter = ComputeMeterRow {
+        resource: name.clone(),
+        provider: template.provider.trim().to_string(),
+        category: "fixed".into(),
+        rate_hourly: rate,
+        scope: format!("provider:{}", template.provider.trim()),
+        zone: String::new(),
+        started_at_ms: admitted_at_ms,
+        last_accrued_ms: admitted_at_ms,
+        stopped_at_ms: None,
+    };
+    if !db.admit_managed_host_meter(&meter, cfg.placement.autoscale.effective_max_hosts())? {
+        return Err(anyhow!(
+            "placement: managed host ceiling reached (max_hosts = {}); refusing autoscale create",
+            cfg.placement.autoscale.effective_max_hosts()
+        ));
+    }
 
     let created = crate::agent::block_on_provider(|| async {
         use thegn_svc::provider::RemoteProvider;
         provider.create().await
     });
     if let Err(e) = created {
+        // VpsProvider returns this cap refusal before issuing the server POST.
+        // It is a definitive non-create, unlike transport/vendor failures
+        // whose outcome can be ambiguous and must retain their meter.
+        if is_definitive_provider_cap_refusal(&e)
+            && let Err(stop_error) = db.stop_compute_meter(&name, thegn_core::util::now_ms())
+        {
+            thegn_core::msg::warn(&format!(
+                "placement: could not retire refused admission for {name}: {stop_error:#}; it remains counted"
+            ));
+        }
+        // A provider error can mean the response was lost after allocation.
+        // Keep the durable admission unless the provider definitively refused
+        // the request before submission.
         cool_lane(db, template, &format!("create failed: {e}"), cfg);
         return Err(e).context(format!("autoscale create ({})", template.lane_key()));
     }
@@ -204,39 +266,6 @@ pub(crate) fn provision_managed(
             "could not clear autoscale lane marker"
         );
     }
-    // Fixed-cost meter: an engine host bills from create to destroy. Rate
-    // from [placement.price."provider:size"] (fallback "provider"); unpriced
-    // meters at 0 with a one-time warn (placement list shows "unpriced").
-    let rate = cfg
-        .placement
-        .price
-        .get(&format!(
-            "{}:{}",
-            template.provider.trim(),
-            template.size.trim()
-        ))
-        .or_else(|| cfg.placement.price.get(template.provider.trim()))
-        .copied()
-        .unwrap_or_else(|| {
-            thegn_core::msg::warn(&format!(
-                "placement: no [placement.price] for {} — metering at $0",
-                template.lane_key()
-            ));
-            0.0
-        });
-    let now_ms = unix_now() * 1000;
-    // best-effort: the ledger is bookkeeping, never a create gate here
-    let _ = db.start_compute_meter(&ComputeMeterRow {
-        resource: name.clone(),
-        provider: template.provider.trim().to_string(),
-        category: "fixed".into(),
-        rate_hourly: rate,
-        scope: format!("provider:{}", template.provider.trim()),
-        zone: String::new(),
-        started_at_ms: now_ms,
-        last_accrued_ms: now_ms,
-        stopped_at_ms: None,
-    });
     thegn_core::msg::info(&format!(
         "placement: provisioned {name} ({}) at {ip}",
         template.lane_key()
@@ -416,7 +445,7 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
     let victims =
         thegn_core::scheduler::decide_scaledown(&inputs, a.scale_down_idle_secs, a.min_hosts);
     for host in victims {
-        destroy_engine_host(cfg, &db, &host, &rows);
+        destroy_engine_host(&db, &host, &rows);
     }
     reap_unregistered(cfg, &db, &rows);
 }
@@ -482,7 +511,7 @@ fn warn_scaledown_unreadable(what: &str, error: &anyhow::Error) {
     }
 }
 
-fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
+fn destroy_engine_host(db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
     let Some(row) = rows.iter().find(|r| &r.host == host) else {
         return;
     };
@@ -494,7 +523,7 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
         size: row.template.clone(),
         ..Default::default()
     };
-    let pc = lane_provider_config(cfg, &template);
+    let pc = lane_provider_config(&template);
     let Some(provider) = crate::provider_factory::vps_provider_for(&pc, name) else {
         report_scale_down_blocked(
             name,
@@ -511,12 +540,39 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
         provider.destroy(name).await
     }) {
         Ok(()) => {
-            let _ = db.stop_compute_meter(name, unix_now() * 1000); // best-effort: ledger bookkeeping after a successful destroy
-            let _ = db.capacity_delete(host); // best-effort: cache bookkeeping after a successful destroy
-            let _ = db.host_delete(host); // best-effort: cache bookkeeping after a successful destroy
-            rearm_scale_down_report(name);
-            note_capacity_freed();
-            thegn_core::msg::info(&format!("placement: scaled down idle host {name}"));
+            match db.stop_compute_meter(name, thegn_core::util::now_ms()) {
+                Ok(_) => {
+                    // Do not remove the capacity row until final accrual and
+                    // meter stop have committed. If the write fails, the next
+                    // tick still has this row and can retry cleanup.
+                    if let Err(error) = db.capacity_delete(host) {
+                        thegn_core::msg::warn(&format!(
+                            "placement: destroyed host {name}, but could not remove its capacity row: {error:#}"
+                        ));
+                        return;
+                    }
+                    if let Err(error) = db.host_delete(host) {
+                        thegn_core::msg::warn(&format!(
+                            "placement: destroyed host {name}, but could not remove its host definition: {error:#}"
+                        ));
+                    }
+                    rearm_scale_down_report(name);
+                    note_capacity_freed();
+                    thegn_core::msg::info(&format!("placement: scaled down idle host {name}"));
+                }
+                Err(error) => {
+                    report_scale_down_blocked(
+                        name,
+                        &scale_down_blocked_message(
+                            name,
+                            &row.provider,
+                            &format!(
+                                "deletion was confirmed but final cost accounting failed ({error:#})"
+                            ),
+                        ),
+                    );
+                }
+            }
         }
         Err(e) => report_scale_down_blocked(
             name,
@@ -651,7 +707,7 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
     let now = unix_now();
     let ours = thegn_svc::vps::host_label();
     for t in reaper_lanes(&cfg.placement.autoscale.managed) {
-        let mut pc = lane_provider_config(cfg, t);
+        let mut pc = lane_provider_config(t);
         if let Some(provider) = canonical_vps_provider(&t.provider) {
             pc.provider = provider.to_string();
         }
@@ -698,11 +754,14 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
                         || forget_engine_host_def_if_matches(db, &name, &expected).map(|_| ()),
                         destroy,
                     ) {
-                        Ok(()) => {
-                            thegn_core::msg::warn(&format!(
+                        Ok(()) => match db.stop_compute_meter(&name, thegn_core::util::now_ms()) {
+                            Ok(_) => thegn_core::msg::warn(&format!(
                                 "placement: reaped unregistered engine host {name} (crashed create?)"
-                            ));
-                        }
+                            )),
+                            Err(error) => thegn_core::msg::warn(&format!(
+                                "placement: destroyed unregistered engine host {name}, but could not finalize its meter: {error:#}; its admission remains live and continues counting controller capacity"
+                            )),
+                        },
                         Err(error) => thegn_core::msg::warn(&format!(
                             "placement: destroy or cleanup of unregistered engine host {name} failed: {error:#}; will retry next scan"
                         )),
@@ -782,20 +841,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lane_config_carries_size_region_and_global_cap() {
-        let mut cfg = Config::default();
-        cfg.placement.autoscale.max_hosts = 5;
+    fn lane_config_uses_provider_default_cap() {
         let t = ManagedTemplate {
             provider: "hetzner".into(),
             region: "fsn1".into(),
             size: "cx32".into(),
             ..Default::default()
         };
-        let pc = lane_provider_config(&cfg, &t);
+        let pc = lane_provider_config(&t);
         assert_eq!(pc.provider, "hetzner");
         assert_eq!(pc.region, "fsn1");
         assert_eq!(pc.size, "cx32");
-        assert_eq!(pc.max_instances, 5);
+        assert_eq!(pc.max_instances, 0, "zero selects the provider default cap");
+    }
+
+    #[test]
+    fn only_explicit_provider_cap_refusal_is_definitive() {
+        assert!(is_definitive_provider_cap_refusal(&anyhow::anyhow!(
+            "vps: 1 managed instances already exist (max_instances = 1); destroy one"
+        )));
+        assert!(!is_definitive_provider_cap_refusal(&anyhow::anyhow!(
+            "vps: request timed out after submission"
+        )));
     }
 
     #[test]

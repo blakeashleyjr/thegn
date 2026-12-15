@@ -174,3 +174,41 @@ SHALL continue to detect log-directory resets.
 
 - **WHEN** registration of the log directory watch fails
 - **THEN** watcher setup SHALL fail so the tailer can retry
+
+### Requirement: Doctor reports execution cgroup placement
+
+`thegn doctor` and `thegn doctor --json` SHALL report the current process's
+execution placement. On Linux the report SHALL parse the unified entry in
+`/proc/self/cgroup` and report the cgroup path, v2 CPU delegation, `cpu.max`,
+`cpu.weight`, and throttling counters when readable. A v1-only hierarchy SHALL
+be reported without claiming v2 delegation. On macOS the report SHALL show the
+process nice level.
+
+#### Scenario: Linux process uses delegated cgroup v2
+
+- **WHEN** the unified cgroup path has the `cpu` controller
+- **THEN** doctor reports that path, the CPU settings, and throttling counters
+
+#### Scenario: Linux process uses a v1-only hierarchy
+
+- **WHEN** `/proc/self/cgroup` has no unified entry
+- **THEN** doctor does not claim delegated v2 CPU control
+
+#### Scenario: Doctor runs on macOS
+
+- **WHEN** doctor runs on macOS
+- **THEN** it reports the current process nice level without cgroup values
+
+### Requirement: Doctor reports observable workload cgroups
+
+On Linux, Doctor SHALL report observable cgroup placement for the current
+process and the fleet, verifier, and pane workload cgroups, together with their
+governing `thegn.slice`. It SHALL resolve controller paths through the cgroup
+mount root and identify unavailable observations as unavailable.
+
+#### Scenario: Workload cgroup has a governing slice
+
+- **WHEN** the mounted cgroup v2 hierarchy exposes a workload leaf beneath
+  `thegn.slice`
+- **THEN** Doctor reports the leaf and parent slice with available CPU limits
+  and throttling counters

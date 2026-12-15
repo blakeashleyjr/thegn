@@ -87,6 +87,10 @@ auto_remove_worktree = false
 # Ask before destructive worktree actions (sidebar delete-from-disk).
 confirm_delete = true
 
+[worktree]
+# Suspend a worktree after this many idle seconds; 0 disables auto-suspend.
+auto_suspend_secs = 300
+
 # ── Overriding any setting at runtime ─────────────────────────────────────────
 # Precedence (low → high): built-in defaults < this file < THEGN_* env vars
 #   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
@@ -121,6 +125,13 @@ migration_executable = ""
 # Archive a finished worker that is bound to no registered worktree and holds
 # no uncollected result after this many idle seconds (0 = never).
 # idle_archive_after_secs = 86400
+
+[privacy]
+# The guard identifies files containing private values. An empty command uses
+# tracked text files instead. Guard commands run with a short timeout and output cap.
+guard = "python3 -B test/privacy_guard.py"
+# replacements = [{ from = "$HOME/", to = "~/" }]
+hooks = ["pre-commit-lane", "brief", "report"]
 
 [ui]
 # TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
@@ -246,6 +257,9 @@ sidebar_external_worktrees = "group"
 # remembered per project).
 sidebar_other_group_label = "Other"
 sidebar_other_group_collapsed = true
+# Additional harness-owned worktree patterns (`path:<glob>` or `branch:<glob>`).
+# Claude Code's `.claude/worktrees/agent-*` and `worktree-agent-*` are built in.
+# sidebar_harness_worktree_patterns = ["path:**/.codex/lanes/worker-*", "branch:agent/pi-*"]
 # Rows a sidebar group shows before "show more"; 0 = no limit. Per-group
 # overrides are keyed by the folder or group label.
 sidebar_group_row_limit = 7
@@ -255,6 +269,11 @@ sidebar_batch_group_min = 2
 # Days a finished pipeline stays in the sidebar's Pipelines section; 0 = never age out.
 # The worktree is never deleted (`wt prune` does that).
 sidebar_finished_pipeline_days = 7
+
+[sidebar]
+# Detected harness-owned worktrees: group them under one collapsed row,
+# hide them, or show them inline. Group is the default.
+harness_worktrees = "group"
 
 # Visual tuning. The focus accent recolors every thegn surface (plugins,
 # pickers, dashboard). `focus_border` frames whatever owns focus — the focused
@@ -1063,7 +1082,8 @@ crash_sink = ""           # RESERVED: external Sentry-protocol forwarding is not
 # Flat entries override chords globally.
 # IDE keymap preset overlaid on the built-in defaults: "default" (none),
 # "vscode", or "jetbrains". Maps familiar chords (Ctrl+P quick-open, Ctrl+Shift+P
-# command palette, Ctrl+B sidebar, …) to existing actions; [keybinds] below still
+# command palette, Ctrl+B sidebar; JetBrains Ctrl+E palette and Ctrl+Shift+F
+# Search & Replace) to existing actions; [keybinds] below still
 # override it. On first launch a one-time picker offers these; setting this key
 # explicitly skips the picker. The vim/emacs MODES are separate — see [profiles].
 # keymap_preset = "vscode"
@@ -4372,6 +4392,23 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # #                                       #   (a dedicated account) instead of the live
 # #                                       #   host login. Your own config only.
 #
+# # Native pane credentials are denied unless explicitly granted in trusted
+# # provider config. The account is the effective token reference, never its value.
+# [[env.sprites.provider.native_pane_credential_grants]]
+# provider = "sprites"
+# account = "SPRITES_TOKEN"
+# categories = ["passthrough", "nix-config", "uploaded-account"]
+# # Categories may be granted independently. Repo overlays cannot grant these;
+# # removing the entry revokes them.
+
+# ── Claude Cloud worker env (experimental; S0 config keys pending) ─────────
+# Claude Cloud runs workers without exposing a shell transport. The omitted
+# placement defaults to local in TOML but resolves to agent-only for this kind.
+# Stable-channel config removes the env until the kind graduates.
+# [env.claude-cloud]
+# [env.claude-cloud.provider]
+# provider = "claude-cloud"
+#
 # ── Sandbox lifecycle: warm/suspend + budget ───────────────────────────────
 # Budget-governed warm policy for managed-provider sandboxes (sprites/ssh/k8s).
 # A provider sandbox only stays *running* while a live exec session into it exists
@@ -5039,11 +5076,11 @@ failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ 
 # ── Selected job runner ─────────────────────────────────────────────────────
 # `thegn job run <cargo-build|cargo-test>` snapshots the current worktree, pins
 # its digest, and runs the recipe on ONE explicitly selected runner: an
-# [env.<name>] whose provider is "sprites" or "vercel". It uses that env's own
-# token reference, region and project binding (sprites: `id` = the bound Sprite
-# name; vercel: `team_id` + `project_id`); there is no placement fallback and
-# no credential ever reaches the recipe. Empty = none selected (pass
-# `--runner <env>`). `config validate` refuses a name that is not such an env.
+# [env.<name>] whose provider is "sprites" or "vercel", or whose placement is
+# "ssh". Provider runners use their env's token reference and project binding;
+# SSH runners use the host-side SSH connection and builder capacity floors.
+# Empty = none selected (pass `--runner <env>`). `config validate` refuses an
+# unsupported runner.
 # [jobs]
 # runner = ""
 # admission_timeout_secs = 30   # a routed job waits this long for the runner to admit it,
@@ -5274,6 +5311,7 @@ poll_interval_secs = 3
 # notes_dir = "~/.local/state/thegn/lead"  # the Lead's only writable directory (default $XDG_STATE_HOME/thegn/lead)
 # network = "isolated"             # private netns with the host's restricted HTTP proxy
 # Legacy network = "host" is refused because it exposes host loopback and abstract sockets.
+# macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)

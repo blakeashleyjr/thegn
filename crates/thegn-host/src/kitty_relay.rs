@@ -1,6 +1,6 @@
 //! Kitty graphics-protocol relay for the corner overlay pane.
 //!
-//! The pane emulator ([`crate::emulator`], `alacritty_terminal`) parses and
+//! The pane emulator (`crate::emulator`, `alacritty_terminal`) parses and
 //! discards image escapes, so a child that draws with the kitty graphics protocol
 //! (e.g. `mpv --vo=kitty`) shows nothing. This relay gives the corner pane — and
 //! only the corner pane — crisp images by intercepting its kitty escapes and

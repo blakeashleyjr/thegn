@@ -526,8 +526,7 @@ impl DiagnosticsSender {
         }
         state.health.dropped = state.health.dropped.saturating_add(1);
         match path.filter(|path| {
-            let len = path.as_os_str().len();
-            len != 0 && len <= limits::MAX_IDENTITY_BYTES
+            !path.as_os_str().is_empty() && path_bytes(path) <= limits::MAX_IDENTITY_BYTES
         }) {
             Some(path) => {
                 let key = DiagnosticKey {
@@ -1602,6 +1601,36 @@ mod tests {
             assert_eq!(stats.pending_documents, 0);
             assert_eq!(stats.counters.admitted, 1);
             assert_eq!(stats.counters.rejected_capacity, 0);
+        }
+
+        #[test]
+        fn lost_publication_keeps_non_utf8_document_identity() {
+            let root = Path::new("/tmp/proj");
+            let Some(path) = crate::plugin::platform::non_utf8_path_for_test(root) else {
+                return;
+            };
+            let (tx, rx) = diagnostics_channel();
+            let generation = tx.register(root, "rust").unwrap();
+            tx.publish(PublishedDiagnostics {
+                root: root.to_path_buf(),
+                path: path.clone(),
+                scope: crate::lsp::classify_location(root, &path),
+                diagnostics: vec![diag("old")],
+                server_identity: "rust".into(),
+                generation,
+                sequence: 1,
+                complete: true,
+            });
+
+            tx.mark_lost(root, "rust", generation, Some(&path));
+
+            let marks = rx.take_loss_marks();
+            assert_eq!(marks.documents.len(), 1);
+            assert_eq!(
+                marks.documents[0].path.as_os_str().as_encoded_bytes(),
+                path.as_os_str().as_encoded_bytes()
+            );
+            assert_eq!(rx.queue_stats().unwrap().pending_documents, 0);
         }
 
         #[test]

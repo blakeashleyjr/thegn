@@ -262,6 +262,7 @@ fn create(
         body,
         priority: parse_priority(&priority),
         project_id: Some(project),
+        ..Default::default()
     };
     let r = router(cfg);
     match block(r.create_issue_on(

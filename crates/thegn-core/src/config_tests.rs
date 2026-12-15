@@ -1816,6 +1816,10 @@ fn get_dotted_reads_values() {
     let c = Config::default();
     assert_eq!(c.get_dotted("picker").as_deref(), Some("auto"));
     assert_eq!(c.get_dotted("pr.ttl_secs").as_deref(), Some("30"));
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     assert_eq!(c.get_dotted("sandbox.backend").as_deref(), Some("auto"));
     assert!(c.get_dotted("nope.nope").is_none());
 }
@@ -1828,6 +1832,14 @@ fn effective_config_serializes_to_toml() {
     let back: Config = toml::from_str(&s).expect("reparse");
     assert_eq!(back.picker, c.picker);
     assert_eq!(back.sandbox.backend, c.sandbox.backend);
+    assert_eq!(back.worktree.auto_suspend_secs, 300);
+}
+
+#[test]
+fn auto_suspend_zero_is_a_valid_disable_value() {
+    let env = map_env(&[("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "0")]);
+    let cfg = Config::load_layered(&env, &[], None);
+    assert_eq!(cfg.worktree.auto_suspend_secs, 0);
 }
 
 #[test]
@@ -2005,6 +2017,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_MODE", "in_repo"),
         ("THEGN_NAME_SCHEME", "numbered"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "yes"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
@@ -2100,6 +2113,7 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree_mode, WorktreeMode::InRepo);
     assert_eq!(c.name_scheme, NameScheme::Numbered);
     assert!(c.auto_remove_worktree);
+    assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
     assert_eq!(c.theme.accent, "#abcdef");
@@ -2261,12 +2275,14 @@ fn env_bad_values_warn_and_skip() {
     let env = map_env(&[
         ("THEGN_PR_TTL", "lots"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "maybe"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "never"),
         ("THEGN_PICKER", "telescope"),
         ("THEGN_REPO_SCAN_DEPTH", "deep"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.pr_ttl_secs, None);
     assert_eq!(o.auto_remove_worktree, None);
+    assert_eq!(o.worktree_auto_suspend_secs, None);
     assert_eq!(o.picker, None);
     assert_eq!(o.repo_scan_depth, None);
     // parse_bool accepts the documented spellings.
@@ -2278,6 +2294,10 @@ fn env_bad_values_warn_and_skip() {
 #[test]
 fn get_dotted_covers_all_keys() {
     let c = Config::default();
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     for key in [
         "worktrees_dir",
         "workspaces_dir",
@@ -2288,6 +2308,7 @@ fn get_dotted_covers_all_keys() {
         "worktree_mode",
         "name_scheme",
         "auto_remove_worktree",
+        "worktree.auto_suspend_secs",
         "repo_scan_depth",
         "repo_roots",
         "theme.accent",
@@ -3963,44 +3984,127 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
 }
 
 #[test]
-fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
-    use crate::channel::{Channel, Feature};
+fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
+    use crate::channel::Channel;
     use crate::config::{EnvConfig, PlacementMode};
 
     let mut stable = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
-    let clamped = stable.clamp_to_channel(Channel::Stable);
-    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert_eq!(
+        stable.clamp_to_channel(Channel::Stable),
+        [crate::channel::Feature::CloudWorkers]
+    );
     assert!(!stable.env.contains_key("cloud-dev"));
+    assert!(!stable.env.contains_key("other-worker"));
 
     let mut dev = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
     assert!(dev.env.contains_key("cloud-dev"));
+    assert!(dev.env.contains_key("other-worker"));
+}
+
+#[test]
+fn claude_cloud_toml_defaults_to_agent_only_and_rejects_shell_placements() {
+    use crate::channel::{Channel, Feature};
+    use crate::envbuild::build_env_placement;
+    use crate::placement::Placement;
+    use crate::remote::GitLoc;
+    use std::path::Path;
+
+    let source = r#"
+[env.cloud]
+[env.cloud.provider]
+provider = "claude-cloud"
+exec_command = ["sh", "-lc", "echo unsafe"]
+"#;
+    assert!(crate::config_validate::validate_str(source).is_empty());
+    let mut dev: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    assert_eq!(
+        dev.env["cloud"].placement,
+        crate::config::PlacementMode::Local
+    );
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    let wt = Path::new("/worktrees/build-host-1/repo/dev");
+    let loc = GitLoc::Local(wt.to_path_buf());
+    let placement = build_env_placement(
+        "cloud",
+        &dev.env["cloud"],
+        &dev.sandbox,
+        &loc,
+        wt,
+        Path::new("/repo"),
+    );
+    assert!(matches!(&placement, Placement::AgentOnly { .. }));
+    assert!(placement.transport_refusal().is_some());
+    assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+
+    let mut stable: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    let clamped = stable.clamp_to_channel(Channel::Stable);
+    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert!(!stable.env.contains_key("cloud"));
+
+    for placement in ["ssh", "k8s", "provider"] {
+        let incompatible = format!(
+            "[env.cloud]\nplacement = \"{placement}\"\n[env.cloud.provider]\nprovider = \"claude-cloud\"\n"
+        );
+        assert!(
+            crate::config_validate::validate_str(&incompatible)
+                .iter()
+                .any(|error| error.contains("placement for claude-cloud")),
+            "{placement} must not route claude-cloud through a shell path"
+        );
+    }
 }
 
 #[test]
@@ -4145,19 +4249,11 @@ fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     assert!(Feature::Remote.allowed_in(Channel::Stable));
     assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
-    let stable_kinds = [
-        EnvProviderKind::Custom,
-        EnvProviderKind::Daytona,
-        EnvProviderKind::Sprites,
-        EnvProviderKind::Hetzner,
-        EnvProviderKind::DigitalOcean,
-        EnvProviderKind::Fly,
-        EnvProviderKind::Machine0,
-        EnvProviderKind::Vercel,
-    ]
-    .into_iter()
-    .filter(|kind| kind.stable_channel())
-    .collect::<Vec<_>>();
+    let stable_kinds = <EnvProviderKind as crate::seam::Kind>::ALL
+        .iter()
+        .copied()
+        .filter(|kind| kind.stable_channel())
+        .collect::<Vec<_>>();
     assert_eq!(
         stable_kinds,
         [EnvProviderKind::Sprites, EnvProviderKind::Vercel]

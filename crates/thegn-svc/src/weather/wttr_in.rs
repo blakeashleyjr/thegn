@@ -108,7 +108,7 @@ static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 fn shared_client() -> Result<&'static reqwest::Client, WeatherError> {
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::reqwest_client_builder()
                 .user_agent(USER_AGENT)
                 .build()
                 .map_err(|_| "weather HTTP client configuration failed".to_string())

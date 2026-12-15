@@ -17,12 +17,13 @@ batteries_alacritty_version="0.17.0"
 
 usage() {
   cat >&2 <<'EOF'
-usage: ./install.sh [--dry-run] [--uninstall] [--verified-binary FILE] [bindir]
+usage: ./install.sh [--dry-run] [--uninstall] [--batteries] [--verified-binary FILE --release-metadata FILE] [bindir]
 
   --dry-run  print the install plan without building or changing files
   --uninstall remove the artifacts recorded in the install manifest (only files whose hash still matches); your config is kept
   --batteries install Linux user-local Alacritty/font batteries
-  --verified-binary FILE install this pre-verified release binary without building Thegn
+  --verified-binary FILE install a binary staged by release.py stage-verified-binary
+  --release-metadata FILE persist the matching verified release metadata for doctor
 
 bindir defaults to ~/.local/bin.
 EOF
@@ -80,6 +81,7 @@ dry_run=0
 batteries=0
 uninstall=0
 verified_binary=""
+release_metadata=""
 bindir=""
 
 while (($#)); do
@@ -101,6 +103,15 @@ while (($#)); do
       exit 2
     fi
     verified_binary="$1"
+    ;;
+  --release-metadata)
+    shift
+    if (($# == 0)) || [[ -n $release_metadata ]]; then
+      echo "install.sh: --release-metadata requires exactly one file" >&2
+      usage
+      exit 2
+    fi
+    release_metadata="$1"
     ;;
   -h | --help)
     usage
@@ -132,6 +143,14 @@ if ((uninstall)) && [[ -n $verified_binary ]]; then
   echo "install.sh: --uninstall cannot be combined with --verified-binary" >&2
   exit 2
 fi
+if [[ -n $release_metadata && -z $verified_binary ]]; then
+  echo "install.sh: --release-metadata requires --verified-binary" >&2
+  exit 2
+fi
+if [[ -n $verified_binary && -z $release_metadata ]]; then
+  echo "install.sh: --verified-binary requires --release-metadata from stage-verified-binary" >&2
+  exit 2
+fi
 
 bindir="${bindir:-$HOME/.local/bin}"
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
@@ -151,6 +170,42 @@ if [[ -n $verified_binary ]]; then
     exit 2
   }
   release_bin="$verified_binary"
+  [[ -f $release_metadata && ! -L $release_metadata ]] || {
+    echo "install.sh: release metadata must be a regular file: $release_metadata" >&2
+    exit 2
+  }
+  if ! python3 - "$release_metadata" "$release_bin" <<'PY'
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+metadata_path, binary_path = map(pathlib.Path, sys.argv[1:])
+try:
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    binary_digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
+except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    raise SystemExit(f"invalid verified release input: {error}")
+if (
+    not isinstance(metadata, dict)
+    or metadata.get("schema_version") != 1
+    or metadata.get("binary") != "thegn"
+    or not isinstance(metadata.get("tag"), str)
+    or not isinstance(metadata.get("target"), str)
+    or not re.fullmatch(r"[0-9a-f]{64}", str(metadata.get("binary_sha256", "")))
+    or not re.fullmatch(r"[0-9a-f]{64}", str(metadata.get("archive_sha256", "")))
+    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(metadata.get("source_digest", "")))
+    or not isinstance(metadata.get("repository"), str)
+    or not re.fullmatch(r"[0-9]+", str(metadata.get("run_id", "")))
+    or metadata["binary_sha256"] != binary_digest
+):
+    raise SystemExit("verified binary does not match its release metadata")
+PY
+  then
+    echo "install.sh: refusing unverified release binary or mismatched metadata" >&2
+    exit 1
+  fi
 fi
 alacritty_config="$here/config/alacritty.toml"
 tg_tui="$bindir/tg-tui"
@@ -163,6 +218,7 @@ config_dir="$XDG_CONFIG_HOME/thegn"
 config_file="$config_dir/config.toml"
 manifest_dir="$XDG_DATA_HOME/thegn"
 manifest_file="$manifest_dir/install-manifest"
+release_metadata_file="$manifest_dir/release-metadata.json"
 
 # Launcher integration is per-platform, because the registry is:
 #
@@ -412,7 +468,7 @@ run_uninstall() {
     entry_hash="${line%%$'\t'*}"
     entry_path="${line#*$'\t'}"
     case "$entry_path" in
-    "$bindir/thegn" | "$tg_tui" | "$bindir/tg" | "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty") ;;
+    "$bindir/thegn" | "$tg_tui" | "$bindir/tg" | "$batteries_marker" | "$batteries_config" | "$batteries_root/bin/alacritty" | "$release_metadata_file") ;;
     *)
       if ((desktop_integration)) && [[ $entry_path == "$icon_file" || $entry_path == "$desktop_file" ]]; then
         :
@@ -622,6 +678,9 @@ fi
 if ((dry_run)); then
   echo "dry-run: preflight passed; no files will be changed"
   echo "$bindir/thegn <- copy of $release_bin"
+  if [[ -n $release_metadata ]]; then
+    echo "$release_metadata_file <- copy of verified release metadata $release_metadata"
+  fi
   echo "$bindir/tg-tui wrapper -> $bindir/thegn (current terminal)"
   if ((batteries)); then
     echo "$bindir/tg wrapper -> $tg_tui (current terminal); tg -s|--standalone -> $batteries_terminal --config-file $batteries_config -e $tg_tui"
@@ -810,6 +869,14 @@ install -m755 "$release_bin" "$binary_tmp"
 commit_file "$binary_tmp" "$bindir/thegn"
 maybe_inject_failure thegn
 installed_bin="$bindir/thegn"
+if [[ -n $release_metadata ]]; then
+  stage_file "$release_metadata_file" 0644
+  release_metadata_tmp="$staged_path"
+  cp -- "$release_metadata" "$release_metadata_tmp"
+  chmod 0644 "$release_metadata_tmp"
+  commit_file "$release_metadata_tmp" "$release_metadata_file"
+  maybe_inject_failure release-metadata
+fi
 
 installed_bin_q="$(shell_quote "$installed_bin")"
 batteries_config_selected="$alacritty_config"
@@ -1064,6 +1131,9 @@ manifest_tmp="$staged_path"
     [[ $artifact_absolute == /* ]] || artifact_absolute="$PWD/$artifact_absolute"
     printf '%s\t%s\n' "$(sha256 "$artifact")" "$artifact_absolute"
   done
+  if [[ -f $release_metadata_file ]]; then
+    printf '%s\t%s\n' "$(sha256 "$release_metadata_file")" "$release_metadata_file"
+  fi
   if ((batteries)); then
     for artifact in "$batteries_marker" "$batteries_font_dir"/*.ttf; do
       [[ -f $artifact ]] || continue

@@ -1,7 +1,7 @@
 //! The caret ratchet: the two ways a popup can silently reintroduce "the pane's
 //! cursor blinks on top of me".
 //!
-//! Both halves of [`crate::caret`] work by being recorded at the point of
+//! Both halves of `crate::caret` work by being recorded at the point of
 //! painting, so they only hold as long as popups keep painting through the
 //! shared entry points. These tests fail the build when something starts
 //! hand-rolling instead:

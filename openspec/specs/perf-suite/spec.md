@@ -4,9 +4,10 @@
 
 thegn ships a performance toolkit — a runtime self-profiler, a steady-state
 idle harness, micro-benchmarks, a live telemetry overlay, and an in-process
-flame-graph profiler — that is entirely free when disabled. The machine-dependent
-benchmarks are excluded from CI; the render-decision invariants are instead locked
-as pure unit tests that CI does run.
+flame-graph profiler — that is entirely free when disabled. Most machine-dependent
+benchmarks are excluded from CI; the release flood gate is an explicit exception
+on x86_64 Linux and Apple silicon macOS. The render-decision invariants are also
+locked as pure unit tests that CI runs.
 
 ## Requirements
 
@@ -35,6 +36,18 @@ use its procfs resource sampler.
 
 - **WHEN** the five-minute idle benchmark runs on Linux
 - **THEN** host and daemon resources continue to be read from procfs
+
+### Requirement: Startup Git healing does not delay the first frame
+
+The interactive host SHALL start its startup Git heal only after the first
+terminal frame has been written successfully. The heal SHALL request a model
+refresh if it changes repository state after that frame.
+
+#### Scenario: Startup checkout needs healing
+
+- **WHEN** the launch checkout needs the defensive Git heal
+- **THEN** the first terminal frame is written before the heal starts
+- **AND** the repaired model is refreshed after the heal completes
 
 ### Requirement: Daemon idle resources are bounded and recovered after sessions
 
@@ -328,6 +341,29 @@ of passing as zero.
   launches a child during one of the five measured minutes
 - **THEN** the ancestry seed attributes that child to the correct root
 - **AND** that minute fails the zero-spawn gate
+
+### Requirement: Remote-configured idle work has fixed spawn and wake budgets
+
+The opt-in remote idle bench SHALL load fixture-controlled SSH, Sprites, and
+Vercel environments plus a launchable resident plugin over a 40-worktree
+fixture. It SHALL fail setup if the resident plugin is skipped or exits before
+the sample ends. It SHALL measure both the client and an isolated daemon, with
+the daemon's first pipeline-reaper deadline inside the measured window. On
+Linux, it SHALL fail if any process is spawned during the measured idle window
+or if client event-loop wakeups exceed 20 per second. Its output SHALL report
+the event-loop rollup, per-thread context-switch-derived rates with thread and
+process attribution, wake sources, and the parent thread and command for any
+counted spawn.
+
+#### Scenario: Remote environments and a plugin remain idle
+
+- **WHEN** `just bench-idle-remote` runs
+- **THEN** the sample uses isolated state, a local SSH stub, loopback provider
+  endpoints, and synthetic credentials
+- **AND** it confirms the plugin remains alive and traces the client and daemon
+- **AND** its measured process spawn rate is zero per minute
+- **AND** it enforces the event-loop wake budget and prints per-thread,
+  context-switch-derived rates and wake-source attribution
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 

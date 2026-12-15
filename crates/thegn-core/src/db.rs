@@ -264,7 +264,10 @@ mod db_open_memo;
 /// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
 /// v131: indexes notification identity lookups used to deduplicate source events.
-pub const SCHEMA_VERSION: i64 = 131;
+/// v132: warm-pool quarantine diagnostics.
+/// v133: durable route-to-host credential publication progress (THE-528).
+/// v134: per-worktree pull-request file viewed state (THE-128).
+pub const SCHEMA_VERSION: i64 = 134;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1079,6 +1082,9 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
+    /// can reach it (SQLite reports an empty filename for memory databases).
+    memory_uri: Option<String>,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
@@ -1104,6 +1110,7 @@ static SEMANTIC_SWEEP_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SEMANTIC_SWEEP_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SEMANTIC_SWEEP_STARTED: std::sync::Once = std::sync::Once::new();
+static MEMORY_DB_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Opt in long-lived compositor and daemon processes to the semantic-index growth bound.
 /// Short CLI processes must not leave a second SQLite connection open when they exit.
@@ -1163,6 +1170,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                     conn,
                     schema_mismatch: None,
                     _slot: None,
+                    memory_uri: None,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1208,6 +1216,33 @@ impl Db {
         query_user_version(&self.conn)
     }
 
+    /// Open another connection to the same backing store as this handle.
+    /// Named in-memory databases stay alive while the original handle is held,
+    /// which lets daemon workers release the service mutex before resolution.
+    pub fn open_peer(&self) -> Result<Db> {
+        if let Some(uri) = &self.memory_uri {
+            let conn = Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let mut peer = Self::init(conn)?;
+            peer.memory_uri = Some(uri.clone());
+            Ok(peer)
+        } else {
+            let path = self
+                .conn
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+            Self::open_existing_write_at(&path)?
+                .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
+        }
+    }
+
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
@@ -1240,6 +1275,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1526,6 +1562,8 @@ pub struct PoolSpare {
     pub env_name: String,
     /// `"provisioning"` | `"ready"` | `"claiming"` | `"claimed"` | `"quarantined"`.
     pub state: String,
+    /// The recorded cause when `state` is `"quarantined"`.
+    pub quarantine_reason: Option<String>,
     pub checkpoint_id: Option<String>,
     pub lock_hash: Option<String>,
     /// Canonical `provider:owner:resource` scope. Missing on legacy rows.
@@ -1781,7 +1819,18 @@ impl Db {
 
     /// An isolated in-memory DB (tests): same schema/migration, no file.
     pub fn open_memory() -> Result<Db> {
-        Self::init(Connection::open_in_memory()?)
+        let nonce = MEMORY_DB_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let uri = format!("file:thegn-memory-{nonce}?mode=memory&cache=shared");
+        let conn = Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut db = Self::init(conn)?;
+        db.memory_uri = Some(uri);
+        Ok(db)
     }
 
     /// Open at an explicit path: exercises the real file-backed `open()` path
@@ -1874,6 +1923,7 @@ impl Db {
                 conn,
                 schema_mismatch: None,
                 _slot: None,
+                memory_uri: None,
             },
             operation,
             _schema_lease: lease,
@@ -1904,6 +1954,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1937,6 +1988,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -2176,6 +2228,7 @@ impl Db {
                 conn,
                 schema_mismatch: Some(ver),
                 _slot: None,
+                memory_uri: None,
             });
         }
 
@@ -2266,6 +2319,9 @@ impl Db {
                     crate::db_migrate::verify_v128_schema(&conn)?;
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
+                    crate::db_migrate::verify_v132_schema(&conn)?;
+                    crate::db_control::verify_v133_schema(&conn)?;
+                    crate::db_migrate::verify_v134_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2278,6 +2334,7 @@ impl Db {
                 conn,
                 schema_mismatch: None,
                 _slot: None,
+                memory_uri: None,
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
@@ -3031,6 +3088,8 @@ impl Db {
         crate::db_migrate::verify_v124_schema(&conn)?;
         crate::db_migrate::migrate_v129(&conn)?;
         crate::db_migrate::migrate_v130(&conn)?;
+        crate::db_migrate::migrate_v132(&conn)?;
+        crate::db_control::migrate_v133(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3088,6 +3147,7 @@ impl Db {
             crate::db_migrate::verify_v118_schema(&conn)?;
             crate::db_migrate::verify_v121_schema(&conn)?;
             crate::db_migrate::verify_v123_schema(&conn)?;
+            crate::db_control::verify_v133_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
@@ -3095,6 +3155,7 @@ impl Db {
         crate::db_migrate::verify_v69_schema(&conn)?;
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
+        crate::db_migrate::verify_v132_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3151,6 +3212,9 @@ impl Db {
             crate::db_migrate::verify_v128_schema(&conn)?;
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
+            crate::db_migrate::verify_v132_schema(&conn)?;
+            crate::db_control::verify_v133_schema(&conn)?;
+            crate::db_migrate::verify_v134_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3160,6 +3224,7 @@ impl Db {
             conn,
             schema_mismatch,
             _slot: None,
+            memory_uri: None,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.

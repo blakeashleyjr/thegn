@@ -165,8 +165,7 @@ impl MediaBackend for Aggregate {
                     }
                 }
             }
-            if out.is_empty() && !self.children.is_empty() && failures.len() == self.children.len()
-            {
+            if out.is_empty() && !failures.is_empty() {
                 Err(failures.remove(0))
             } else {
                 Ok(out)
@@ -187,14 +186,12 @@ impl MediaBackend for Aggregate {
             .await;
             let mut children = Vec::new();
             let mut failures = Vec::new();
-            let mut non_failures = 0;
             for result in watches {
                 match result {
                     Ok(Some(watch)) => {
-                        non_failures += 1;
                         children.push(watch);
                     }
-                    Ok(None) => non_failures += 1,
+                    Ok(None) => {}
                     Err(error) => failures.push(error),
                 }
             }
@@ -202,7 +199,7 @@ impl MediaBackend for Aggregate {
                 Ok(Some(
                     Box::new(AggregateWatch { children }) as Box<dyn MediaWatch + Send>
                 ))
-            } else if !self.children.is_empty() && non_failures == 0 {
+            } else if !failures.is_empty() {
                 Err(failures.remove(0))
             } else {
                 Ok(None)
@@ -428,6 +425,13 @@ mod tests {
     fn empty_priority_entry_does_not_pin_first_source() {
         let c = [("mpd", STOPPED), ("spotify", PLAYING)];
         let pri = vec![String::new()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+    fn empty_priority_entry_does_not_mask_later_named_priority() {
+        let c = [("paused", PAUSED), ("mpv", PLAYING)];
+        let pri = vec![String::new(), "mpv".to_string()];
         assert_eq!(choose_state(&c, &pri, None), Some(1));
     }
 

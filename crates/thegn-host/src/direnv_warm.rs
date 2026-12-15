@@ -28,3 +28,25 @@ pub(crate) fn launch_spec_synced_with(
     let daemon_persistent = crate::handlers::startup::daemon_active(cfg);
     crate::agent::launch_spec_full(cfg, worktree, branch, choice, daemon_persistent, extras)
 }
+
+/// Resolve a launch spec through the normal policy path using a worker's
+/// already-open state database handle.
+pub(crate) fn launch_spec_synced_with_db(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    extras: crate::agent::LaunchExtras<'_>,
+    db: &thegn_core::db::Db,
+) -> anyhow::Result<LaunchSpec> {
+    let daemon_persistent = crate::handlers::startup::daemon_active(cfg);
+    crate::agent::launch_spec_full_with_db(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        db,
+    )
+}

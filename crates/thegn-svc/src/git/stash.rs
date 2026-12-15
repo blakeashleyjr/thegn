@@ -1,4 +1,4 @@
-//! Stash operations, including the staged-only (git ≥ 2.35) and
+//! Stash operations, including staged-only (git ≥ 2.35), keep-index, and
 //! unstaged-only (temp-commit dance) variants.
 
 use super::{GitBackend, run_w, run_w_locked};
@@ -81,6 +81,12 @@ pub trait StashOps: GitBackend {
             bail!("`git stash push --staged` needs git >= 2.35");
         }
         run_w(loc, &[], &["stash", "push", "--staged", "-m", message]).map(|_| ())
+    }
+
+    /// Stash staged and unstaged changes while leaving the staged changes
+    /// applied in the index and worktree (`git stash push --keep-index`).
+    fn stash_keep_index(&self, loc: &GitLoc, message: &str) -> Result<()> {
+        run_w(loc, &[], &["stash", "push", "--keep-index", "-m", message]).map(|_| ())
     }
 
     /// Stash only the UNSTAGED changes: park the index in a temp commit,
@@ -518,6 +524,59 @@ mod tests {
         assert_eq!(repo.head(), head);
         assert_eq!(read(&repo, "a.txt"), "two\n");
         assert!(CliGit.stash_list(&repo.loc()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stash_keep_index_captures_mixed_changes_and_leaves_staged_changes_applied() {
+        let repo = TestRepo::new("st-keep-index");
+        ident(&repo.dir);
+        repo.commit_file("staged.txt", "base staged\n", "c0");
+        repo.commit_file("unstaged.txt", "base unstaged\n", "c1");
+        let loc = repo.loc();
+
+        std::fs::write(repo.dir.join("staged.txt"), "staged change\n").unwrap();
+        git_in(&repo.dir, &["add", "staged.txt"]);
+        std::fs::write(repo.dir.join("unstaged.txt"), "unstaged change\n").unwrap();
+
+        CliGit.stash_keep_index(&loc, "keep index").unwrap();
+
+        assert_eq!(
+            repo.out(&["diff", "--cached", "--name-only"]),
+            "staged.txt",
+            "the staged change remains in the index"
+        );
+        assert_eq!(read(&repo, "staged.txt"), "staged change\n");
+        assert_eq!(
+            read(&repo, "unstaged.txt"),
+            "base unstaged\n",
+            "the unstaged change is removed from the worktree"
+        );
+        let patch = repo.out(&["stash", "show", "-p", "stash@{0}"]);
+        assert!(patch.contains("staged.txt"), "{patch}");
+        assert!(patch.contains("unstaged.txt"), "{patch}");
+        assert!(patch.contains("+staged change"), "{patch}");
+        assert!(patch.contains("+unstaged change"), "{patch}");
+    }
+
+    #[test]
+    fn stash_keep_index_refuses_when_the_mutation_lock_is_held() {
+        let repo = TestRepo::new("st-keep-index-lock");
+        ident(&repo.dir);
+        repo.commit_file("staged.txt", "base staged\n", "c0");
+        repo.commit_file("unstaged.txt", "base unstaged\n", "c1");
+        std::fs::write(repo.dir.join("staged.txt"), "staged change\n").unwrap();
+        git_in(&repo.dir, &["add", "staged.txt"]);
+        std::fs::write(repo.dir.join("unstaged.txt"), "unstaged change\n").unwrap();
+        let loc = repo.loc();
+        let lock_path = thegn_core::util::git_common_dir(&repo.dir).join("thegn-git.lock");
+        std::fs::create_dir(lock_path).unwrap();
+
+        let error = CliGit.stash_keep_index(&loc, "keep index").unwrap_err();
+        assert!(error.to_string().contains("mutation lock"), "{error}");
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(repo.out(&["diff", "--cached", "--name-only"]), "staged.txt");
+        assert_eq!(read(&repo, "staged.txt"), "staged change\n");
+        assert_eq!(read(&repo, "unstaged.txt"), "unstaged change\n");
     }
 
     #[test]

@@ -54,14 +54,15 @@ remote-transport setup.
 Noun-verb namespaces mirror the domain model (repo → worktree, with
 programs grouping repos):
 
-| Group         | Commands                                                                                                                                                                                                                                                                         |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                     |
-| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
-| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                    |
-| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                           |
-| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                         |
+| Group         | Commands                                                                                                                                                                                                                                                                                                         |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                     |
+| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                        |
+| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                  |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `mcp` · `plugin` |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                    |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                           |
+| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                         |
 
 ### Subcommand reference
 
@@ -84,6 +85,7 @@ below do not cover in detail:
 | `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `sync-retry` · `pool-fill`                                                                                                                                                                               | Configure envs, fetch sandbox commits, reconcile inventory, and retry/fill provider work                 |
 | `env clear [--workspace [--yes]]` · `env forward <port\|local:remote>` · `env up [--shell-ready\|--wait]` · `env down [--stop] [--force]`                                                                                                                                                  | Clear a selection, forward a port, start an env, or stop/destroy it                                      |
 | `host status` · `probe` · `provision` · `drain` · `rm-cache`                                                                                                                                                                                                                               | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                                  |
+| `builder status [ENV] [--json]` · `list [--json]` · `admit <ENV> [--json]`                                                                                                                                                                                                                 | Probe SSH builder status or return an `admit`, `queue` or `refuse` decision                              |
 | `placement explain` · `events` · `budget`                                                                                                                                                                                                                                                  | Why the last spawn landed where it did; recent decisions; spend scopes and caps                          |
 | `zone list` · `rename` · `rm [--force]`                                                                                                                                                                                                                                                    | Manage zones                                                                                             |
 | `proxy start` · `status` · `stop`                                                                                                                                                                                                                                                          | Control the model proxy daemon                                                                           |
@@ -104,6 +106,32 @@ below do not cover in detail:
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
+
+`builder status [ENV] --json` and `builder list --json` return one schema 1
+object: `{"schema":1,"builders":[...]}`. Each builder row has `env`, `host`,
+`state`, `heartbeat_age_ms`, `headroom`, `jobs`, and `reason`. A successful
+one-shot probe reports `state: "up"` and `heartbeat_age_ms: 0`; a failed probe
+reports `state: "unknown"` with null sample fields and a reason. `builder admit
+<ENV> --json` returns one schema 1 object with `env`, `host`, `decision`,
+`reason`, `headroom`, and `jobs`. `decision` is `refuse` for a failed probe or
+resource-floor violation, `queue` when a job is already running or queued, and
+`admit` when the builder is idle and meets its configured floors. Failed probes
+and policy refusals are returned as decisions so an agent can act on the reason.
+`headroom` is either null or contains `cpus`, `mem_total_kb`,
+`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`, and
+`containers_running`. `jobs` is either null or contains `running` and `queued`.
+In a sandbox that hides private-key files, pass through an authorized
+`SSH_AUTH_SOCK` socket with the configured builder identity loaded in the agent.
+The socket must be reachable by the CLI process; without an authorized agent or
+another usable authenticated SSH connection, the probe fails and status reports
+`unknown` or admission returns `refuse`.
+
+The profile switcher starts a new process with the target profile's own state,
+identity, and credentials. The terminal's current directory is inherited, so an
+empty target may seed that shared checkout during startup and startup healing
+may modify it before panes launch. Repo-authored sandbox requests use the
+target profile's approvals when panes launch; an unapproved request stays
+clamped, while the checkout itself remains available.
 
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at
@@ -194,7 +222,8 @@ preview` renders an app-tab fixture or recorded trace with no plugin process
 (see [[plugins]]).
 
 The `issues.list` capability (`thegn api call issues.list` or HTTP `GET
-/v1/issues`) returns `issues`, `complete` and `incomplete`. A partial or failed
+/v1/issues`) returns `issues`, an optional `cursor`, `complete` and
+`incomplete`. Pass the cursor with the same filters to continue a listing. A partial or failed
 account is listed with its account, provider, kind and reason; validated rows
 from a partial account are kept. `complete` is true only when all accounts
 answer fully, and the call fails only if every configured account fails.
@@ -241,6 +270,18 @@ fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and
 hard breaks become newlines.
 
+Create a Linear tracker issue with `thegn issue tracker create --title TITLE
+--body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
+[--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
+array of issue drafts and can be paired with `--parent linear:KEY`, or with
+`--title` to create a parent first. Batches are limited to 50 children. A dry
+run prints the selected account and prepared payloads without writing; `--json`
+emits machine-readable output. `thegn issue tracker close linear:KEY
+--account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
+optional comment. A comment error reports that the issue was already closed.
+Agent callers need the `issues.create` tracker-write grant; it is denied by
+default unless the sandbox tracker policy grants it.
+
 The multi-repo group commands use the canonical `thegn program` namespace.
 `thegn project` remains a deprecated, behavior-identical alias for three
 stable releases and warns with the replacement. Likewise, `wt new --program`
@@ -267,9 +308,13 @@ key rotation is unfinished. The message points to `thegn secret ssh rotate`;
 nothing is changed.
 Keyring operations run on one worker. While an earlier keyring call is stuck
 past its timeout, further keyring operations fail at once without starting,
-and nothing is written to a file instead. `thegn mcp secret set` and `rm`
-update the keyring and MCP secret index under one lock; a corrupt index is
-refused before the keyring is touched.
+and nothing is written to a file instead. `thegn mcp secret set <name>` reads
+the value from bounded stdin input; it is never accepted as an argv argument.
+`set` and `rm` hold the MCP index lock while changing the keyring and index, and
+a corrupt index is refused before the keyring is touched. The keyring mutation
+lock is scoped to the configured secrets directory; separate
+`THEGN_CONFIG_DIR` values can still race, and a timed-out or failed index write
+can leave the index out of sync with a late keyring completion.
 
 The index records a generation and checks it again before publishing. If it
 changed concurrently, `set` or `rm` is refused with
@@ -394,7 +439,7 @@ those facts or read the live branch; a detached HEAD also refuses.
 
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no
 configured prefix or numbering); it conflicts with `--from-issue` and
-`--program`. `thegn wt prune [--merged [--cherry] [--contained]] [--missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
+`--program`. `thegn wt prune [--merged [--cherry] [--contained]] [--merged-into <branch,...>] [--ignore-thegn-metadata] [--missing] [--target <branch>] [--apply] [--delete-branch] [--wip --stale-days N] [--json]`
 inventories lane branches as `ancestor`, `patch-equivalent`, `empty`, `unique`,
 or `unknown`; `--contained` reports branches whose trees are already included
 in a containing ref. By default, `--apply` removes only ancestors and leaves
@@ -685,6 +730,12 @@ Host aliases use lowercase letters, digits, and hyphens, start and end with a
 letter or digit, and are limited to 128 bytes. If a new host's default alias is
 already used by another host, thegn adds a short digest of the host authority.
 
+`thegn host add user@host[:port]` accepts `--port`, `--jump-host user@bastion`,
+and `--transport ssh|mosh`; an explicit `--port` overrides a port in the target.
+For an SSH environment, `thegn env create <name> --provider ssh --ssh-host
+user@host[:port]` accepts the same `--port`, `--jump-host`, and `--transport`
+options. The default pane transport is mosh.
+
 `thegn forward list` and `thegn forward stop` report an error if they cannot
 read recorded state, instead of showing an empty result. `thegn forward stop
 <port>` also says when no forward was recorded for that container port and
@@ -733,6 +784,9 @@ idempotent for its first attempt. `fleet lanes list [--queue NAME] [--json]`
 lists queued and completed attempts, and `fleet lanes show ID [--json]` reads
 one row. Lane queue commands manage agent work and are separate from provider
 sandbox inventory.
+`thegn fleet lanes status [--queue NAME] [--json]` summarizes lane counts and
+rows. JSON is versioned with `schema: 1`; runner, verdict, verification, and
+builder details are omitted when they are not configured.
 `thegn fleet inspect <sprite> --env <S> [--policy] [--probe] [--json]` reads one sprite;
 `--probe` adds its live health (see [[environments|Environments]]); it also
 works for a non-Sprites env, naming the sandbox by its `fleet list` id.
@@ -775,7 +829,10 @@ On both channels, `thegn job run [--runner <env>] [--deadline <secs>]
 <cargo-build|cargo-test>` runs a typed recipe on one explicitly selected
 runner and exits with the job's exit code. The runner is `--runner`, else
 `[jobs] runner`: an `[env.<name>]` whose provider is `sprites` (its `id` names
-the one bound Sprite) or `vercel` (its `team_id` and `project_id`). It snapshots
+the one bound Sprite), `vercel` (its `team_id` and `project_id`), or whose
+placement is `ssh`. SSH jobs use a pinned commit checked out on the builder and
+refuse to start when an enabled `[env.<name>.builder]` resource floor is not
+met or cannot be measured. It snapshots
 the current worktree (tracked and non-ignored files, honouring your global
 gitignore, minus key, certificate and credential files; a symlink refuses), pins
 the snapshot's digest, and the runner verifies the files it received against
@@ -956,6 +1013,16 @@ the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. See [[environments]] for remote sandbox behavior and
 [[agent-integrations]] for backend selection.
 
+For an SSH environment where the agent executes remotely, `agent run` checks
+the effective launch executable on the remote host before opening a session.
+The check follows a selected backend and supports bare harness IDs. A reachable
+host without that executable produces a sanitized diagnostic and a nonzero
+status; `--json` returns one `agent_executable_missing` error object. When
+`data = "sshfs"` or `"sync"` projects the worktree to a local mountpoint, the
+agent executes locally and the storage host is not checked for the executable.
+An unreachable SSH host is not reported as a missing executable. A waited JSON
+run also emits one `agent_run_failed` object if session observation fails.
+
 For a run started without `--wait`, inspect it later with exactly one target:
 
 ```sh
@@ -1087,6 +1154,19 @@ resume source in the same transaction. A missing parent, one from another issue,
 or one that is failed, abandoned or unknown is refused.
 Pass the positive generation printed by `thegn dispatch lease acquire`; a stale
 generation is refused before anything is written.
+
+For `dispatch lease acquire`, `renew`, `release` and `show`, `--name` takes an
+issue id, not the generated lease key. The command derives the persisted name
+from the current repository's canonical Git common-directory identity and
+canonical issue id. Linked worktrees share that authority and distinct
+repositories do not. Provider and ASCII issue-key casing resolve to one name.
+An unqualified issue id needs one provider and account in the roster; before
+the first roster row exists, qualify the provider. Ambiguous provider or
+account scopes are refused. Acquire JSON includes the generated canonical
+lease name; use it with `--lease` on Lead mutations. TTL is bounded to
+5..86400 seconds; renew the lease before expiry. During upgrade, canonical
+acquisition fails closed while any live legacy-key lease remains; old dispatch
+bindings stay attached to their legacy key.
 
 The `[pipeline.transport_retry]` budget is stored on each dispatch row and
 counted once per run. It survives daemon restarts without exceeding the

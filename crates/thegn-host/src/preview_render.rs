@@ -4,7 +4,7 @@
 //! CSV tables and Jupyter notebooks render as aligned text through the same
 //! `FilePreview` line list the plain-text route uses — no new render substrate,
 //! no graphics. (Image / Mermaid / PDF-page rasters take the graphics path in
-//! [`crate::graphics`] instead.) Kept pure + unit-tested here; the host just
+//! `crate::graphics` instead.) Kept pure + unit-tested here; the host just
 //! feeds the resulting lines to the preview pane.
 
 use thegn_core::preview::{CellKind, CsvTable, Notebook};

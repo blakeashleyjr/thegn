@@ -22,9 +22,9 @@ To keep a dev instance beside your stable one, see [[two-instances]].
 If you read about one of these elsewhere in this help and cannot find it,
 this is why:
 
-| Feature   | Covers                                                                         | Config     |
-| --------- | ------------------------------------------------------------------------------ | ---------- |
-| `lead`    | the Lead meta agent: a hosted agent CLI in a global tab                        | `[lead]`   |
+| Feature | Covers                                                  | Config   |
+| ------- | ------------------------------------------------------- | -------- |
+| `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
@@ -57,6 +57,12 @@ other `[env.*]` placements, `[host.*]`, and `[placement]` all load on the
 stable channel. If a worktree's `[sandbox] default_env` names an env that is
 missing, its pane halts with a hint; `failover = "ask"` prompts
 instead. `failover = "auto"` halts too: it never falls back to the host.
+
+Cloud workers remain experimental and require `THEGN_CHANNEL=dev`; stable
+clamps agent-only environments until the Claude Cloud worker adapter and two
+green live release proofs on different days are recorded. These environments
+have no shell transport and are not listed by `thegn fleet`; see
+[[configuration]] for `[workers]` routing settings.
 
 Issue trackers including Linear, Jira, Kaneo, and GitHub are available in both
 channels. GitHub PR viewing is also stable. See [[review-a-pr]].

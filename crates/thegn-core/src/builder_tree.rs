@@ -137,7 +137,16 @@ fn collect_with_limits(
     let mut entries = Vec::with_capacity(paths.len());
     let mut total_bytes = 0u64;
     for path in &paths {
-        let (parent, leaf) = rooted_parent(&root, path)?;
+        // A missing ancestor directory means the whole subtree was removed, so
+        // the path is a deletion like any other absent leaf.
+        let Some((parent, leaf)) = rooted_parent(&root, path)? else {
+            entries.push(TreeEntry {
+                path: path.clone(),
+                mode: 0,
+                contents: None,
+            });
+            continue;
+        };
         let metadata = parent
             .metadata_nofollow(&leaf)
             .map_err(TreeManifestError::Io)?;
@@ -236,20 +245,25 @@ fn collect_with_limits(
     })
 }
 
+/// Open the directory holding `path`'s leaf without following symlinks.
+/// `Ok(None)` when an ancestor directory no longer exists.
 fn rooted_parent(
     root: &crate::fsperm::RootedDir,
     path: &str,
-) -> Result<(crate::fsperm::RootedDir, String), TreeManifestError> {
+) -> Result<Option<(crate::fsperm::RootedDir, String)>, TreeManifestError> {
     let mut parts = path.split('/').peekable();
     let mut current = root.try_clone().map_err(TreeManifestError::Io)?;
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
-            return Ok((current, part.to_owned()));
+            return Ok(Some((current, part.to_owned())));
         }
-        current = current
+        match current
             .open_child_dir(part)
             .map_err(TreeManifestError::Io)?
-            .ok_or_else(|| TreeManifestError::EscapingPath(path.to_owned()))?;
+        {
+            Some(child) => current = child,
+            None => return Ok(None),
+        }
     }
     Err(TreeManifestError::EscapingPath(path.to_owned()))
 }
@@ -327,8 +341,11 @@ pub fn is_protected_path(path: &str) -> bool {
             || (lower == ".cargo"
                 && parts
                     .get(index + 1)
-                    .is_some_and(|next| next.starts_with("credentials")))
-            || (lower == ".config" && parts.get(index + 1) == Some(&"gh"))
+                    .is_some_and(|next| next.to_ascii_lowercase().starts_with("credentials")))
+            || (lower == ".config"
+                && parts
+                    .get(index + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("gh")))
     })
 }
 
@@ -465,6 +482,35 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_directory_records_each_tracked_file_as_deleted() {
+        // Regression: a path under a removed directory failed the whole
+        // snapshot as "escapes the worktree" instead of being a deletion.
+        let dir = base_repo();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "sub/a.txt"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "sub",
+            ],
+        );
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        let manifest = collect(dir.path(), base.trim()).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, "sub/a.txt");
+        assert_eq!(manifest.entries[0].mode, 0);
+        assert_eq!(manifest.entries[0].contents, None);
+    }
+
+    #[test]
     fn captures_git_executable_mode_from_the_opened_file() {
         let dir = base_repo();
         if !crate::testenv::set_executable(&dir.path().join("tracked.txt")).unwrap() {
@@ -552,6 +598,25 @@ mod tests {
             collect(dir.path(), base.trim()),
             Err(TreeManifestError::UnsupportedSymlinkTarget)
         ));
+    }
+
+    #[test]
+    fn protected_directory_children_match_case_insensitively() {
+        // Regression: every other rule lowercases, but the `.cargo/credentials*`
+        // and `.config/gh` children compared case-sensitively, so on a
+        // case-insensitive filesystem `.config/GH/hosts.yml` shipped.
+        for path in [
+            ".cargo/credentials.toml",
+            ".cargo/Credentials.toml",
+            ".CARGO/CREDENTIALS",
+            ".config/gh/hosts.yml",
+            ".config/GH/hosts.yml",
+            ".Config/Gh/hosts.yml",
+        ] {
+            assert!(super::is_protected_path(path), "{path}");
+        }
+        assert!(!super::is_protected_path(".cargo/config.toml"));
+        assert!(!super::is_protected_path(".config/ghostty/config"));
     }
 
     #[test]

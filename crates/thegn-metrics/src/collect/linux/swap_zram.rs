@@ -38,7 +38,13 @@ impl ZramFiles {
                     .then_some((name.into_owned(), entry.path().join("mm_stat")))
             })
             .collect();
-        names.sort_by(|left, right| left.0.cmp(&right.0));
+        // Kernel names are unpadded (`zram2`, `zram10`): order by device number
+        // so the cap keeps the lowest-numbered devices, not `zram10` before `zram2`.
+        names.sort_by(|left, right| {
+            device_number(&left.0)
+                .cmp(&device_number(&right.0))
+                .then_with(|| left.0.cmp(&right.0))
+        });
         for (name, path) in names.into_iter().take(8) {
             self.files.push(ZramFile {
                 name,
@@ -94,6 +100,13 @@ impl ZramFiles {
     pub fn clear(&mut self) {
         self.files.clear();
     }
+}
+
+/// `zram<N>` device number; non-numeric suffixes sort after every numbered device.
+fn device_number(name: &str) -> u64 {
+    name.strip_prefix("zram")
+        .and_then(|suffix| suffix.parse().ok())
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -156,6 +169,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "zram00", "zram01", "zram02", "zram03", "zram04", "zram05", "zram06", "zram07"
+            ]
+        );
+    }
+
+    #[test]
+    fn discovery_cap_keeps_lowest_numbered_unpadded_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..12 {
+            let device = dir.path().join(format!("zram{index}"));
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("mm_stat"), b"1 1 1 0 1 0 0\n").unwrap();
+        }
+        let mut files = ZramFiles::default();
+        files.discover(dir.path());
+        let mut published = Vec::new();
+        files.publish(&mut published);
+        assert_eq!(
+            published
+                .iter()
+                .map(|device| device.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "zram0", "zram1", "zram2", "zram3", "zram4", "zram5", "zram6", "zram7"
             ]
         );
     }

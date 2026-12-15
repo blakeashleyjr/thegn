@@ -265,9 +265,10 @@ While a tab is maximized or full-window, thegn SHALL draw the focused pane
 expanded and every other pane of the tab as a one-row title bar: panes before
 it in tree order above it, and panes after it below. A left click on a bar
 SHALL focus and expand that pane. When the center is too short to keep a
-usable expanded pane under the bars, the bars SHALL be omitted. Vertical focus
-moves SHALL step through the stack in its visual order; horizontal moves keep
-the split geometry.
+usable expanded pane under the bars, the bars SHALL be omitted. Directional
+focus navigation SHALL use the tab's real split layout at every zoom level, so
+it selects the same pane as tiled navigation. Collapsed members of a real stack
+SHALL remain reachable at their title-bar rectangles.
 
 #### Scenario: Stack bars show the hidden panes
 
@@ -279,6 +280,14 @@ the split geometry.
 
 - **WHEN** the user clicks a collapsed bar while zoomed
 - **THEN** that pane becomes focused and expanded, and the tab stays zoomed
+
+#### Scenario: Directional navigation keeps tiled geometry while zoomed
+
+- **WHEN** the user moves focus by arrow key in a maximized or full-window tab
+- **THEN** focus moves to the same pane it would reach in the tab's tiled split
+  layout
+- **AND** collapsed members of a real stack remain reachable at their title
+  bars
 
 #### Scenario: A stack is too narrow to paint its bars
 

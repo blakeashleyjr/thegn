@@ -3,7 +3,7 @@
 //! doesn't land clean, then re-attempting the fold.
 //!
 //! This is the autopilot on top of the pure fold engine ([`thegn_core::fold`])
-//! and the single-branch land primitive ([`crate::integrate::attempt_land`]). The
+//! and the single-branch land primitive (`crate::integrate::attempt_land`). The
 //! per-branch loop is: try to land → on a textual conflict or a red gate, run the
 //! configured `agent_command` *inside the branch's own worktree* (never the
 //! canonical checkout — the agent only makes its branch clean; thegn does the

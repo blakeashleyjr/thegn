@@ -230,11 +230,9 @@ fn project_native_table<F: ProcFs>(
             ProcOwner::Other => (&mut owners.other, &mut cpu_samples[3]),
         };
         let cpu = entry.cpu_delta.and_then(|delta| delta.percent);
-        let rss = native.page_size.and_then(|page_size| {
-            u64::try_from(stat.rss_pages.max(0))
-                .ok()
-                .and_then(|pages| pages.checked_mul(page_size))
-        });
+        let rss = native
+            .page_size
+            .and_then(|page_size| rss_bytes(stat.rss_pages, page_size));
         fold_owner_totals(totals, cpu_sample_count, cpu, rss);
         if let ProcOwner::Pane(pane) = owner {
             let slot = match per_pane.binary_search_by_key(&pane, |row| row.0) {
@@ -300,7 +298,7 @@ fn project_native_table<F: ProcFs>(
                 .unwrap_or(0.0) as f32,
             native
                 .page_size
-                .map(|size| rss_bytes(entry.stat.rss_pages, size))
+                .and_then(|size| rss_bytes(entry.stat.rss_pages, size))
                 .unwrap_or(0),
         ));
     }
@@ -342,7 +340,7 @@ fn project_native_table<F: ProcFs>(
                     .map(|percent| percent as f32),
                 rss_bytes: native
                     .page_size
-                    .map(|size| rss_bytes(entry.stat.rss_pages, size))
+                    .and_then(|size| rss_bytes(entry.stat.rss_pages, size))
                     .unwrap_or(0),
                 run_secs,
                 owner: owner_of_table(
@@ -374,10 +372,10 @@ fn project_native_table<F: ProcFs>(
 /// Resident bytes for a `/proc/<pid>/stat` RSS page count. A negative or
 /// corrupt count clamps to zero and an overflowing product saturates, so a bad
 /// stat line can never panic (debug) or wrap (release).
-fn rss_bytes(rss_pages: i64, page_size: u64) -> u64 {
+fn rss_bytes(rss_pages: i64, page_size: u64) -> Option<u64> {
     u64::try_from(rss_pages.max(0))
-        .unwrap_or(0)
-        .saturating_mul(page_size)
+        .ok()
+        .and_then(|pages| pages.checked_mul(page_size))
 }
 
 /// Fold one process into an owner bucket. CPU counts only when a delta

@@ -6,10 +6,11 @@
 //! ## Two-phase upload
 //!
 //! **Phase 1 — auth-critical (always runs, no budget check):** A small,
-//! explicit allowlist of the files that are strictly sufficient for the agent
-//! to be authenticated (`agent_auth_critical_files`). For Claude Code this is
-//! ~5 files (<50 KB total). Even with a slow provider this completes in seconds
-//! and guarantees the agent is usable regardless of what happens in Phase 2.
+//! explicit allowlist of credential and settings files
+//! (`agent_auth_critical_files`). Claude credentials are checked for presence,
+//! parseability, a nonblank access token and a known expired timestamp; optional
+//! settings remain best-effort. Phase 2 still uploads unrelated config if an
+//! auth-critical credential write needs to be reported as failed.
 //!
 //! **Phase 2 — full config tree (archived, budget-capped):** Walk each agent's
 //! config directories (skipping bulky state dirs), pack the remaining files
@@ -679,6 +680,9 @@ fn phase2_allowed(agent: &str, rel: &str) -> bool {
         "pi" => match top {
             "settings.json" => !nested,
             "agent" => {
+                if rel == "agent/mcp.json" {
+                    return false;
+                }
                 let mut rest = rel.strip_prefix("agent/").unwrap_or("").split('/');
                 let Some(second) = rest.next() else {
                     return false;
@@ -803,25 +807,185 @@ fn resolve_login_sources(
 /// SOURCE path for an agent-config path `rel` (relative to `$HOME`), or `None`
 /// when `source` has no such file to offer.
 ///
-/// `LoginSource::Live`: re-rooted at the provider's relocated credential home
-/// (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) when set. The host's LIVE login may be a
-/// relocated home (e.g. a claude-profiles dir) while the default `~/.claude`
-/// fossilizes — the login sync uploading the fossil gave every sprite a stale
-/// identity. `LoginSource::Dedicated`: re-rooted at the `login_homes` dir;
-/// a path outside it is never read from `$HOME`. The sandbox TARGET keeps the
-/// default rel path (in-sandbox agents run without the relocation env).
+/// `LoginSource::Live`: the host's default home. Configured agent profiles are
+/// handled separately and copied to sprite-local paths; the provisioning
+/// process environment must not choose a profile for every deduplicated Claude
+/// harness. `LoginSource::Dedicated`: re-rooted at the `login_homes` dir; a
+/// path outside it is never read from `$HOME`.
 fn agent_source_path(
     host_home: &str,
     rel: &str,
     source: &LoginSource,
 ) -> Option<std::path::PathBuf> {
     match source {
-        LoginSource::Live => Some(
-            relocated_source(rel, &|k| std::env::var(k).ok())
-                .unwrap_or_else(|| Path::new(host_home).join(rel)),
-        ),
+        LoginSource::Live => Some(Path::new(host_home).join(rel)),
         LoginSource::Dedicated { key, root } => dedicated_source(key, root, rel),
     }
+}
+
+fn claude_credentials_path(source: &LoginSource, host_home: &str) -> Option<std::path::PathBuf> {
+    agent_source_path(host_home, ".claude/.credentials.json", source)
+}
+
+fn claude_credentials_problem(bytes: Option<&[u8]>) -> Option<&'static str> {
+    let Some(bytes) = bytes else {
+        return Some("Claude credential file is missing or unreadable");
+    };
+    let Some(creds) = thegn_core::usage::parse_claude_credentials(bytes) else {
+        return Some("Claude credential file is invalid or has no OAuth login");
+    };
+    if creds.token.trim().is_empty() {
+        return Some("Claude OAuth login has no access token");
+    }
+    if creds.expires_at.is_some_and(|expiry| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| expiry <= now.as_secs() as i64)
+    }) {
+        return Some("Claude OAuth login is expired; sign in again on the host");
+    }
+    None
+}
+
+pub(crate) fn configured_claude_profile(
+    cfg: &thegn_core::config::Config,
+    agent: &str,
+) -> Option<std::path::PathBuf> {
+    let effective =
+        thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false).ok()?;
+    if effective.harness != "claude" && effective.harness != "claude-code" {
+        return None;
+    }
+    let value = effective
+        .expanded_env()
+        .into_iter()
+        .find_map(|(key, value)| (key == "CLAUDE_CONFIG_DIR").then_some(value))?;
+    let expanded = thegn_core::util::expand_tilde(&value);
+    std::path::Path::new(&expanded)
+        .is_absolute()
+        .then(|| expanded.into())
+}
+
+pub(crate) fn claude_profile_remote_home(sprite_home: &str, agent: &str) -> String {
+    let safe_name = agent
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!(
+        "{}/.claude-profiles/{safe_name}",
+        sprite_home.trim_end_matches('/')
+    )
+}
+
+fn upload_configured_claude_profiles(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    sprite_home: &str,
+    cfg: &thegn_core::config::Config,
+    agents: &[String],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
+        let is_selected_claude =
+            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
+                .is_ok_and(|effective| {
+                    (effective.harness == "claude" || effective.harness == "claude-code")
+                        && agents.iter().any(|agent| agent == &effective.harness)
+                });
+        if !is_selected_claude {
+            continue;
+        }
+        let Some(profile) = configured_claude_profile(cfg, &entry.name) else {
+            continue;
+        };
+        let credential_path = profile.join(".credentials.json");
+        let bytes = match std::fs::read(&credential_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failures.push(format!(
+                    "{}: credential file is missing or unreadable ({error})",
+                    credential_path.display()
+                ));
+                continue;
+            }
+        };
+        if let Some(reason) = claude_credentials_problem(Some(&bytes)) {
+            failures.push(format!("{}: {reason}", credential_path.display()));
+            continue;
+        }
+        let remote = claude_profile_remote_home(sprite_home, &entry.name);
+        let remote_credentials = format!("{remote}/.credentials.json");
+        let credential_result = block_on_provider(|| async {
+            tokio::time::timeout(AGENT_CONFIG_UPLOAD_TIMEOUT, async {
+                let script = format!("mkdir -p -- {}", account_shell_quote(&remote));
+                let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
+                let (code, _) = provider.run_exec(id, &argv, None, &[]).await?;
+                anyhow::ensure!(code == 0, "Claude profile directory setup exited {code}");
+                provider
+                    .write_private(id, &remote_credentials, &bytes)
+                    .await
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Claude credential upload timed out"))?
+        });
+        if let Err(error) = credential_result {
+            failures.push(format!(
+                "{remote_credentials}: Claude credential upload failed: {error}"
+            ));
+        }
+    }
+    failures
+}
+
+fn validate_claude_credentials(
+    sources: &[(String, LoginSource)],
+    host_home: &str,
+    read: &mut dyn FnMut(&Path) -> Option<HostFile>,
+) -> anyhow::Result<()> {
+    for (agent, source) in sources {
+        if !matches!(agent.trim(), "claude" | "claude-code") {
+            continue;
+        }
+        let path = claude_credentials_path(source, host_home);
+        let bytes = path.as_deref().and_then(&mut *read).map(|(data, _)| data);
+        if let Some(reason) = claude_credentials_problem(bytes.as_deref()) {
+            let label = path
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| ".claude/.credentials.json".to_string());
+            anyhow::bail!("Claude login sync failed for {label}: {reason}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_selected_claude_sources(
+    agents: &[String],
+    login_homes: &std::collections::BTreeMap<String, String>,
+    sources: &[(String, LoginSource)],
+) -> anyhow::Result<()> {
+    for agent in agents {
+        if !matches!(agent.trim(), "claude" | "claude-code") {
+            continue;
+        }
+        if let Some(home) = login_homes.get("claude").map(|value| value.trim())
+            && !home.is_empty()
+            && !sources
+                .iter()
+                .any(|(source_agent, _)| source_agent == agent)
+        {
+            anyhow::bail!(
+                "Claude login sync failed for login_homes.claude={home}: selected login home is missing or not a directory"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `rel` re-rooted at a dedicated `login_homes` dir for provider `key`, with
@@ -895,6 +1059,7 @@ fn collect_auth_critical(
 
 /// The relocation core, pure over an env lookup (unit-tested without touching
 /// process env). `None` ⇒ no provider relocates `rel` (use `$HOME/<rel>`).
+#[cfg(test)]
 fn relocated_source(rel: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
     for p in thegn_core::account::providers() {
         let Some(root) = env(p.home_env)
@@ -961,10 +1126,11 @@ fn sync_agent_auth_critical(
     id: &str,
     base: &str,
     sources: &[(String, LoginSource)],
-) -> (usize, usize) {
+) -> (usize, usize, Vec<String>) {
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let mut ok = 0usize;
     let mut failed = 0usize;
+    let mut failures = Vec::new();
     let critical = collect_auth_critical(sources, &host_home, &mut read_host_file);
     let critical_dests = critical
         .iter()
@@ -1006,6 +1172,7 @@ fn sync_agent_auth_critical(
                     Ok(()) => ok += 1,
                     Err(e) => {
                         failed += 1;
+                        failures.push(format!("{dest}: {e}"));
                         tracing::warn!(
                             target: "thegn::startup",
                             dest = %dest,
@@ -1021,6 +1188,7 @@ fn sync_agent_auth_critical(
             // cannot be created: every collected upload failed to run.
             failed = critical_dests.len();
             for dest in critical_dests {
+                failures.push(format!("{dest}: {e}"));
                 tracing::warn!(
                     target: "thegn::startup",
                     dest = %dest,
@@ -1030,7 +1198,21 @@ fn sync_agent_auth_critical(
             }
         }
     }
-    (ok, failed)
+    (ok, failed, failures)
+}
+
+fn claude_credential_upload_failure(failures: &[String]) -> Option<&str> {
+    failures
+        .iter()
+        .find(|failure| failure.contains(".claude/.credentials.json"))
+        .map(String::as_str)
+}
+
+fn claude_credential_upload_result(failures: &[String], operation: &str) -> anyhow::Result<()> {
+    if let Some(failure) = claude_credential_upload_failure(failures) {
+        anyhow::bail!("Claude login {operation} failed: {failure}");
+    }
+    Ok(())
 }
 
 /// Re-sync ONLY the auth-critical files into an already-provisioned sandbox, so
@@ -1050,7 +1232,7 @@ pub(crate) fn resync_agent_auth(
     worktree: &str,
     loc: &thegn_core::remote::GitLoc,
     env_name: &str,
-) {
+) -> anyhow::Result<()> {
     use thegn_core::store::WorkspaceStore;
     // Agent kinds: mirror `run_provisioning` — an explicit `[sandbox.home]
     // agents` list wins, else the `[[agents]]` picker, else host detection.
@@ -1081,7 +1263,7 @@ pub(crate) fn resync_agent_auth(
         }
     };
     if agents.is_empty() {
-        return;
+        return Ok(());
     }
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let no_homes = std::collections::BTreeMap::new();
@@ -1095,8 +1277,9 @@ pub(crate) fn resync_agent_auth(
         Path::new(&host_home),
         &mut thegn_core::msg::warn,
     );
+    validate_selected_claude_sources(&agents, login_homes, &sources)?;
     if sources.is_empty() {
-        return;
+        return Ok(());
     }
     // Resolve the sandbox `$HOME` (where the auth files must land) the same way
     // `run_provisioning` does — a tiny non-tty exec.
@@ -1121,13 +1304,29 @@ pub(crate) fn resync_agent_auth(
         .map(|(_, out)| out.trim().to_string())
         .unwrap_or_else(|| "/root".to_string()),
     };
-    let (ok, failed) =
+    validate_claude_credentials(&sources, &host_home, &mut read_host_file)?;
+    let profile_failures = upload_configured_claude_profiles(
+        provider,
+        id,
+        sprite_home.trim_end_matches('/'),
+        cfg,
+        &agents,
+    );
+    let (ok, failed, failures) =
         sync_agent_auth_critical(provider, id, sprite_home.trim_end_matches('/'), &sources);
     tracing::debug!(
         target: "thegn::startup",
         id, ok, failed,
         "connect-time agent-auth re-sync (refresh rotated OAuth token)"
     );
+    claude_credential_upload_result(&failures, "refresh")?;
+    if !profile_failures.is_empty() {
+        anyhow::bail!(
+            "Claude profile refresh failed: {}",
+            profile_failures.join("; ")
+        );
+    }
+    Ok(())
 }
 
 /// Upload coding agents' host config/credential dirs into the sandbox `$HOME`
@@ -1141,6 +1340,7 @@ pub(crate) fn upload_agent_configs(
     sandbox_home: &str,
     agents: &[String],
     login_homes: &std::collections::BTreeMap<String, String>,
+    cfg: &thegn_core::config::Config,
 ) -> anyhow::Result<()> {
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let base = sandbox_home.trim_end_matches('/');
@@ -1152,13 +1352,27 @@ pub(crate) fn upload_agent_configs(
         Path::new(&host_home),
         &mut thegn_core::msg::warn,
     );
+    validate_selected_claude_sources(agents, login_homes, &sources)?;
+
+    validate_claude_credentials(&sources, &host_home, &mut read_host_file)?;
+
+    // Publish configured profiles into sprite-local homes as well as the
+    // default Claude login covered by Phase 1.
+    let profile_failures = upload_configured_claude_profiles(provider, id, base, cfg, agents);
 
     // -----------------------------------------------------------------------
     // Phase 1: auth-critical files — explicit allowlist, always uploaded,
     // no deadline. Even a slow provider finishes these in a few seconds.
-    // The agent is guaranteed to be logged-in after this phase completes.
+    // Credentials were validated above. Optional settings can fail without
+    // skipping Phase 2 or changing the login-sync result.
     // -----------------------------------------------------------------------
-    let (auth_ok, auth_failed) = sync_agent_auth_critical(provider, id, base, &sources);
+    let (auth_ok, auth_failed, auth_failures) =
+        sync_agent_auth_critical(provider, id, base, &sources);
+    // Phase 1 is best-effort for optional settings and other harness config.
+    // Claude credentials were validated above; the per-file phase still reports
+    // the actual credential write failure through the collected destination.
+    let credential_upload_failure = claude_credential_upload_failure(&auth_failures)
+        .map(|failure| format!("Claude login sync failed: {failure}"));
 
     // -----------------------------------------------------------------------
     // Phase 2: full config tree — walk directories, skip bulky-state dirs,
@@ -1169,9 +1383,15 @@ pub(crate) fn upload_agent_configs(
     // Build the full upload list synchronously before entering async.
     // Dedup against the auth-critical set so we don't double-upload.
     let mut already_uploaded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let failed_auth_dests: std::collections::HashSet<&str> = auth_failures
+        .iter()
+        .filter_map(|failure| failure.split_once(": ").map(|(dest, _)| dest))
+        .collect();
     for (agent, _) in &sources {
         for f in thegn_core::envplan::agent_auth_critical_files(agent) {
-            already_uploaded.insert(f);
+            if !failed_auth_dests.contains(format!("{base}/{f}").as_str()) {
+                already_uploaded.insert(f);
+            }
         }
     }
 
@@ -1256,6 +1476,9 @@ pub(crate) fn upload_agent_configs(
                 files = total_phase2,
                 "agent-config phase 2 unchanged; skipping"
             );
+            if let Some(failure) = &credential_upload_failure {
+                anyhow::bail!("{failure}");
+            }
             return Ok((0, 0, 0));
         }
 
@@ -1389,6 +1612,15 @@ pub(crate) fn upload_agent_configs(
              (auth files were synced — the agent should still be logged in).",
             AGENT_CONFIG_STEP_BUDGET.as_secs()
         ));
+    }
+    if let Some(failure) = credential_upload_failure {
+        anyhow::bail!("{failure}");
+    }
+    if !profile_failures.is_empty() {
+        anyhow::bail!(
+            "Claude profile sync failed: {}",
+            profile_failures.join("; ")
+        );
     }
     // Nothing uploaded at all AND things failed ⇒ a real problem (provider down).
     anyhow::ensure!(
@@ -1750,7 +1982,9 @@ pub(crate) fn upload_agent_accounts(
                     continue;
                 }
                 let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-                let Some(cleanup_timeout) = account_cleanup_timeout(deadline, written_by_upload[upload_index] > 0) else {
+                let Some(cleanup_timeout) =
+                    account_cleanup_timeout(deadline, written_by_upload[upload_index] > 0)
+                else {
                     let reason = error.to_string();
                     tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                     failures.push(account_failure_line(&upload.provider_id, identity, &reason));
@@ -2027,6 +2261,7 @@ mod tests {
             ("pi", "agent/sessions/x", false),
             ("pi", "agent/settings.json", true),
             ("pi", "agent/auth.json", true),
+            ("pi", "agent/mcp.json", false),
             ("pi", "agent/skills/a/SKILL.md", true),
             ("pi", "settings.json", true),
             ("pi", "settings.json/nested", false),
@@ -2046,6 +2281,24 @@ mod tests {
         for (agent, rel, expected) in cases {
             assert_eq!(phase2_allowed(agent, rel), expected, "{agent}/{rel}");
         }
+    }
+
+    #[test]
+    fn pi_login_sync_excludes_mcp_file_so_sandbox_servers_are_not_replaced() {
+        let host = tempfile::tempdir().unwrap();
+        let host_path = host.path().join("agent/mcp.json");
+        std::fs::create_dir_all(host_path.parent().unwrap()).unwrap();
+        std::fs::write(&host_path, br#"{"mcpServers":{"host-only":{}}}"#).unwrap();
+        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox_path = sandbox.path().join("agent/mcp.json");
+        std::fs::create_dir_all(sandbox_path.parent().unwrap()).unwrap();
+        let sandbox_before = br#"{"mcpServers":{"remote-user":{}}}"#.to_vec();
+        std::fs::write(&sandbox_path, &sandbox_before).unwrap();
+
+        let (uploads, _) = collect_allowed_agent_files("pi", host.path());
+        assert!(!uploads.iter().any(|(_, rel, _)| rel == "agent/mcp.json"));
+        assert_ne!(std::fs::read(&host_path).unwrap(), sandbox_before);
+        assert_eq!(std::fs::read(&sandbox_path).unwrap(), sandbox_before);
     }
 
     #[test]
@@ -2620,6 +2873,80 @@ mod tests {
         assert!(agent_configs_step_result(Ok(()), &[]).is_ok());
         let error = agent_configs_step_result(Err(anyhow::anyhow!("x")), &[]).unwrap_err();
         assert_eq!(error.to_string(), "x");
+    }
+
+    #[test]
+    fn claude_login_validation_rejects_missing_blank_and_expired_credentials() {
+        assert_eq!(
+            claude_credentials_problem(None),
+            Some("Claude credential file is missing or unreadable")
+        );
+        assert_eq!(
+            claude_credentials_problem(Some(br#"{"claudeAiOauth":{"accessToken":"  "}}"#)),
+            Some("Claude OAuth login has no access token")
+        );
+        assert_eq!(
+            claude_credentials_problem(Some(
+                br#"{"claudeAiOauth":{"accessToken":"safe-test-token","expiresAt":1}}"#
+            )),
+            Some("Claude OAuth login is expired; sign in again on the host")
+        );
+        assert_eq!(
+            claude_credentials_problem(Some(
+                br#"{"claudeAiOauth":{"accessToken":"safe-test-token"}}"#
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn selected_claude_login_missing_credential_fails_validation() {
+        let sources = vec![(
+            "claude".to_string(),
+            LoginSource::Dedicated {
+                key: "claude",
+                root: Path::new("/host/profile").to_path_buf(),
+            },
+        )];
+        let error = validate_claude_credentials(&sources, "/host", &mut |_| None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("/host/profile/.credentials.json")
+        );
+        assert!(error.to_string().contains("missing or unreadable"));
+    }
+
+    #[test]
+    fn optional_auth_file_failures_do_not_mask_credential_write_failures() {
+        let failures = vec![
+            "/sprite/.claude/settings.json: permission denied".to_string(),
+            "/sprite/.claude/.credentials.json: write timed out".to_string(),
+        ];
+        assert_eq!(
+            claude_credential_upload_failure(&failures),
+            Some("/sprite/.claude/.credentials.json: write timed out")
+        );
+        assert_eq!(claude_credential_upload_failure(&failures[..1]), None);
+        let refresh_error = claude_credential_upload_result(&failures, "refresh").unwrap_err();
+        assert!(refresh_error.to_string().contains("login refresh failed"));
+        assert!(refresh_error.to_string().contains("write timed out"));
+    }
+
+    #[test]
+    fn claude_profile_remote_homes_are_sprite_local_and_distinct() {
+        assert_eq!(
+            claude_profile_remote_home("/home/nix", "claude"),
+            "/home/nix/.claude-profiles/claude"
+        );
+        assert_eq!(
+            claude_profile_remote_home("/home/nix", "pipeline-sonnet"),
+            "/home/nix/.claude-profiles/pipeline-sonnet"
+        );
+        assert_ne!(
+            claude_profile_remote_home("/home/nix", "claude"),
+            claude_profile_remote_home("/home/nix", "pipeline-sonnet")
+        );
     }
 
     #[test]

@@ -220,7 +220,11 @@ impl ControlRequestError {
         }
     }
 
-    fn with_code(status: u16, message: impl Into<String>, code: Option<ControlErrorCode>) -> Self {
+    pub fn with_code(
+        status: u16,
+        message: impl Into<String>,
+        code: Option<ControlErrorCode>,
+    ) -> Self {
         Self {
             status,
             message: message.into(),
@@ -1479,7 +1483,7 @@ impl ControlClient {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// `GET /v1/issues` — tracker issues, filtered by status/limit.
+    /// `GET /v1/issues` — one page of tracker issues matching `filter`.
     ///
     /// # Errors
     ///
@@ -1489,22 +1493,38 @@ impl ControlClient {
     /// does not decode.
     pub async fn issues_list(
         &self,
-        statuses: &[thegn_core::issue::IssueStatus],
-        limit: usize,
+        filter: &thegn_core::issue::IssueFilter,
         repo: Option<&str>,
-    ) -> Result<Vec<thegn_core::issue::Issue>> {
+    ) -> Result<super::IssueListing> {
+        if filter.assignee_me || filter.repo.is_some() {
+            return Err(anyhow!(ControlRequestError::with_code(
+                400,
+                "issues.list supports statuses, project, query, limit and cursor; assignee_me and the filter repository are unsupported (use the repo argument for configuration scope)",
+                Some(super::ControlErrorCode::BadRequest),
+            )));
+        }
         let mut path = String::from("/v1/issues");
         let mut params: Vec<String> = Vec::new();
-        if !statuses.is_empty() {
-            let csv = statuses
+        if !filter.statuses.is_empty() {
+            let csv = filter
+                .statuses
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
             params.push(format!("status={csv}"));
         }
-        if limit > 0 {
-            params.push(format!("limit={limit}"));
+        if filter.limit > 0 {
+            params.push(format!("limit={}", filter.limit));
+        }
+        if let Some(project) = filter.project_id.as_deref() {
+            params.push(format!("project={}", percent_encode(project)));
+        }
+        if let Some(query) = filter.query.as_deref() {
+            params.push(format!("query={}", percent_encode(query)));
+        }
+        if let Some(cursor) = filter.cursor.as_deref() {
+            params.push(format!("cursor={}", percent_encode(cursor)));
         }
         if let Some(repo) = repo {
             params.push(format!("repo={}", percent_encode(repo)));
@@ -1514,9 +1534,7 @@ impl ControlClient {
             path.push_str(&params.join("&"));
         }
         let v = self.request_long("GET", &path, None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "issues")?.clone(),
-        )?)
+        Ok(serde_json::from_value(v)?)
     }
 
     /// `GET /v1/issues/{id}` — one issue with detail/comments.
@@ -2520,13 +2538,13 @@ fn websocket_url(origin: &str, path: &str) -> Result<String> {
 ///
 /// `ControlClient::new` remains infallible for existing command paths, but a
 /// builder failure is retained as a typed error and surfaced by the first
-/// request. There is deliberately no fallback: `reqwest::Client::new()` would
+/// request. There is deliberately no fallback: `crate::reqwest_client()` would
 /// restore the default redirect policy and violate the control transport
 /// contract.
 fn build_http_client(
     connect_timeout: Duration,
 ) -> std::result::Result<reqwest::Client, ControlTransportError> {
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .build()
@@ -3595,7 +3613,7 @@ mod tests {
             "/v1/pr/status" => client.pr_status().await.map(|_| Value::Bool(true)),
             "/v1/automations" => client.automations_list().await.map(|_| Value::Bool(true)),
             "/v1/issues" => client
-                .issues_list(&[], 0, None)
+                .issues_list(&thegn_core::issue::IssueFilter::default(), None)
                 .await
                 .map(|_| Value::Bool(true)),
             "/v1/dispatches" => client
@@ -4014,7 +4032,7 @@ mod tests {
             ),
             (
                 "/v1/issues",
-                br#"{"issues":[]}"#.as_slice(),
+                br#"{"issues":[],"complete":true,"incomplete":[]}"#.as_slice(),
                 br#"{}"#.as_slice(),
             ),
             (

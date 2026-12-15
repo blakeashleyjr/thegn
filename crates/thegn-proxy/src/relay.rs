@@ -861,7 +861,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_first_byte_deadline_falls_through() {
         let url = stalled_upstream(false).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
         let outcome = peek(
             response,
             OpenAiSink::default(),
@@ -878,7 +878,7 @@ mod tests {
     #[tokio::test]
     async fn mock_upstream_idle_deadline_ends_committed_stream() {
         let url = stalled_upstream(true).await;
-        let response = reqwest::Client::new().get(url).send().await.unwrap();
+        let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
         let cfg = RelayConfig {
             first_byte: Duration::from_millis(100),
             idle: Duration::from_millis(35),

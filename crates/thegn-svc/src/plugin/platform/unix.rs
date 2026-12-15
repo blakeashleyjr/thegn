@@ -17,6 +17,9 @@ use super::Terminated;
 
 const MAX_TRACKED_DESCENDANTS: usize = 4096;
 #[cfg(target_os = "linux")]
+pub(crate) const ESCAPEE_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(20);
+#[cfg(target_os = "linux")]
 const MAX_DESCENDANT_DEPTH: usize = 64;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -347,6 +350,19 @@ pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc
 pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
     let mut signalled = 0;
     for &(pid, start_time) in pids {
+        // Bind the signal to a pidfd, then verify that the descriptor still
+        // names the observed start time. Never fall back to kill(pid), whose
+        // numeric target could be recycled between the check and the signal.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOSYS)) {
+                tracing::debug!(target: "thegn::plugin", pid, %error, "tracked plugin descendant pidfd open failed");
+            }
+            continue;
+        }
+        // SAFETY: pidfd_open returned a fresh owned descriptor.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) };
         let stat_path = format!("/proc/{pid}/stat");
         let Ok(stat) = proc_read_to_string(Path::new(&stat_path)) else {
             continue;
@@ -355,9 +371,17 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         {
             continue;
         }
-        // SAFETY: plain signal syscall on a pid whose start time was just
-        // re-verified against the tracked snapshot.
-        if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+        // SAFETY: pidfd_send_signal targets only the process held by `pidfd`.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                std::os::fd::AsRawFd::as_raw_fd(&pidfd),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        } < 0
+        {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
                 tracing::debug!(target: "thegn::plugin", pid, %error, "tracked plugin descendant kill failed");
@@ -367,6 +391,24 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         }
     }
     signalled
+}
+
+#[cfg(target_os = "linux")]
+fn tracked_descendant_alive(pids: &[(libc::pid_t, u64)]) -> bool {
+    pids.iter().any(|&(pid, start_time)| {
+        let Ok(stat) = proc_read_to_string(&Path::new("/proc").join(pid.to_string()).join("stat"))
+        else {
+            return false;
+        };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return false;
+        };
+        let fields = rest.split_whitespace().collect::<Vec<_>>();
+        fields
+            .first()
+            .is_some_and(|state| !matches!(*state, "Z" | "X"))
+            && fields.get(19).and_then(|f| f.parse::<u64>().ok()) == Some(start_time)
+    })
 }
 
 /// Live (state not Z/X) members of process group `pgid` among `tracked`,
@@ -623,6 +665,8 @@ impl Prepared {
         Ok(Process {
             leader: Leader {
                 child: Some(child),
+                #[cfg(target_os = "linux")]
+                tracked_descendants: Vec::new(),
                 notice,
                 identity_lost,
                 status: None,
@@ -714,6 +758,8 @@ impl Output {
 
 pub(crate) struct Leader {
     child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    tracked_descendants: Vec<(libc::pid_t, u64)>,
     notice: ExitNotice,
     identity_lost: bool,
     status: Option<ExitStatus>,
@@ -794,11 +840,13 @@ impl Leader {
                 "leader identity was lost; signaling forbidden",
             ));
         }
-        let child = self
+        let leader_pid = self
             .child
             .as_ref()
-            .ok_or_else(|| io::Error::other("leader already reaped"))?;
-        let leader_pid = child.id() as libc::pid_t;
+            .ok_or_else(|| io::Error::other("leader already reaped"))?
+            .id() as libc::pid_t;
+        #[cfg(target_os = "linux")]
+        self.refresh_descendants();
         let tracked = {
             #[cfg(test)]
             if self.signal_override.is_some() {
@@ -811,7 +859,13 @@ impl Leader {
                 linux_descendants(leader_pid)
             }
         };
-        let group = -(child.id() as libc::pid_t);
+        #[cfg(target_os = "linux")]
+        let tracked = {
+            let mut tracked = tracked;
+            merge_tracked(&mut tracked, self.tracked_descendants.clone());
+            tracked
+        };
+        let group = -leader_pid;
         let mut group_result = self.signal_group(group);
         // macOS and the BSDs fail kill(-pgid) with EPERM rather than ESRCH when
         // every remaining member is a zombie, this exited-but-unreaped leader
@@ -887,6 +941,68 @@ impl Leader {
         signal: impl FnMut(libc::pid_t) -> io::Result<()> + Send + 'static,
     ) {
         self.signal_override = Some(Box::new(signal));
+    }
+
+    /// Remember Linux descendants while the plugin is alive. Rechecking each
+    /// retained node also finds descendants after an earlier node exits or is
+    /// re-parented. PID plus start time prevents reuse signals.
+    #[cfg(target_os = "linux")]
+    pub fn refresh_descendants(&mut self) {
+        let mut roots = Vec::new();
+        let mut known = std::collections::BTreeSet::new();
+        if let Some(child) = self.child.as_ref() {
+            let leader = child.id() as libc::pid_t;
+            roots.push(leader);
+            known.insert(leader);
+        }
+        let mut live = Vec::new();
+        for &(pid, start_time) in &self.tracked_descendants {
+            let path = format!("/proc/{pid}/stat");
+            let Ok(stat) = proc_read_to_string(Path::new(&path)) else {
+                continue;
+            };
+            let Some((ppid, current_start)) = proc_stat_ppid_start(&stat) else {
+                continue;
+            };
+            if current_start == start_time {
+                known.insert(pid);
+                live.push((pid, ppid));
+            }
+        }
+        // The leader scan covers its current subtree. A tracked node whose
+        // parent has exited or left the tracked tree is another disjoint root;
+        // scanning only those roots avoids one subtree walk per known process.
+        roots.extend(
+            live.into_iter()
+                .filter_map(|(pid, ppid)| (!known.contains(&ppid)).then_some(pid)),
+        );
+        for pid in roots {
+            merge_tracked(
+                &mut self.tracked_descendants,
+                linux_descendants_subtree_only(pid),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn wait_descendants_until(&mut self, deadline: Instant) -> bool {
+        loop {
+            if !tracked_descendant_alive(&self.tracked_descendants) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until(
+                (Instant::now() + std::time::Duration::from_millis(10)).min(deadline),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn kill_tracked_descendants(&self) {
+        kill_tracked(&self.tracked_descendants);
     }
 
     fn signal_group(&mut self, group: libc::pid_t) -> io::Result<()> {
@@ -1787,6 +1903,111 @@ mod tests {
         assert!(
             grandchild_stopped,
             "setsid grandchild {grandchild_pid} survived resident termination"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_successful_leader_exit_kills_tracked_setsid_descendant() {
+        if !setsid_available() {
+            return;
+        }
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("grandchild.pid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"setsid sh -c 'echo $$ > "$1"; exec sleep 300' _ "$1" & sleep 0.2; exit 0"#,
+                "_",
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "setsid fixture did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        process.leader.refresh_descendants();
+        let stat_path = format!("/proc/{grandchild_pid}/stat");
+        let start_time = loop {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && let Some((_, start_time)) = proc_stat_ppid_start(&stat)
+            {
+                break start_time;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "setsid fixture stat disappeared"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .expect("successful leader exit deadline")
+                .unwrap();
+        });
+        process.leader.terminate().unwrap();
+        assert!(
+            runtime.block_on(
+                process
+                    .leader
+                    .wait_descendants_until(Instant::now() + Duration::from_secs(2))
+            )
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            match fs::read_to_string(&stat_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    stopped = true;
+                    break;
+                }
+                Ok(stat)
+                    if stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().next())
+                        == Some("Z") =>
+                {
+                    stopped = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        if !stopped {
+            kill_tracked(&[(grandchild_pid, start_time)]);
+        }
+        process.leader.reap().unwrap();
+        assert!(
+            process
+                .leader
+                .tracked_descendants
+                .contains(&(grandchild_pid, start_time)),
+            "refresh did not retain the detached descendant identity"
+        );
+        assert!(
+            stopped,
+            "tracked setsid descendant {grandchild_pid} survived successful leader exit"
         );
     }
 

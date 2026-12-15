@@ -170,6 +170,20 @@ pub(crate) fn check_network(network: thegn_core::config_lead::LeadNetwork) -> Ch
     }
 }
 
+pub(crate) fn check_macos_keychain(platform: &str, allowed: bool) -> Option<Check> {
+    (platform == "macos").then(|| {
+        check(
+            "keychain",
+            Level::Info,
+            format!(
+                "login keychain access is {} ([lead] macos_keychain = {allowed})",
+                if allowed { "allowed" } else { "denied" }
+            ),
+            None,
+        )
+    })
+}
+
 pub(crate) struct DaemonFacts {
     pub enabled: bool,
     pub answers: bool,
@@ -665,6 +679,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         ));
         checks.push(check_sandbox(crate::platform::lead_sandbox_available()));
         checks.push(check_network(lead.network));
+        if let Some(keychain) = check_macos_keychain(std::env::consts::OS, lead.macos_keychain) {
+            checks.push(keychain);
+        }
         let probe = if cfg.daemon.enabled {
             super::doctor::probe_daemon_channel(cfg)
         } else {
@@ -1092,6 +1109,15 @@ mod tests {
             check_network(thegn_core::config_lead::LeadNetwork::Isolated).level,
             Level::Ok
         );
+    }
+
+    #[test]
+    fn doctor_reports_macos_keychain_setting() {
+        let allowed = check_macos_keychain("macos", true).unwrap();
+        assert!(allowed.text.contains("login keychain access is allowed"));
+        let denied = check_macos_keychain("macos", false).unwrap();
+        assert!(denied.text.contains("login keychain access is denied"));
+        assert!(check_macos_keychain("linux", true).is_none());
     }
 
     #[test]

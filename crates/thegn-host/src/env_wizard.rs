@@ -452,7 +452,12 @@ impl EnvWizard {
             max_instances: None,
             max_lifetime: None,
             auto_provision: false,
-            ssh_host: Self::opt(&self.ssh_host),
+            ssh_host: (self.kind() == "ssh")
+                .then(|| self.ssh_host.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            port: None,
+            jump_host: None,
+            transport: None,
             sandbox,
             token: Self::opt(&self.token),
             token_env: None,
@@ -875,6 +880,23 @@ mod tests {
                 assert_eq!(a.token.as_deref(), Some("SECRET"));
                 assert_eq!(a.region.as_deref(), Some("iad"));
                 assert_eq!(a.size, None);
+            }
+            _ => panic!("expected submit"),
+        }
+    }
+
+    #[test]
+    fn switching_from_ssh_clears_hidden_host_from_submit_payload() {
+        let mut w = EnvWizard::with_kind(&Config::default(), "ssh");
+        w.focus = Field::Name;
+        typ(&mut w, "builder");
+        w.focus = Field::SshHost;
+        typ(&mut w, "user@builder.invalid");
+        w.kind_sel = w.kinds.iter().position(|kind| *kind == "local").unwrap();
+        match w.submit() {
+            Outcome::Submit(args) => {
+                assert_eq!(args.provider, "local");
+                assert_eq!(args.ssh_host, None);
             }
             _ => panic!("expected submit"),
         }

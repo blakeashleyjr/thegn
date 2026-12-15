@@ -346,6 +346,32 @@ pub const CATALOG: &[Slot] = &[
     slot("merge add", "worktrees", SourceKind::Worktree),
     slot(
         "env create",
+        "port",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
+        "jump_host",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
+        "transport",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("host add", "port", SourceKind::Reserved(Reserved::Freeform)),
+    slot(
+        "host add",
+        "jump_host",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "host add",
+        "transport",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
         "egress",
         SourceKind::Reserved(Reserved::Freeform),
     ),
@@ -572,6 +598,25 @@ pub const CATALOG: &[Slot] = &[
     slot("fleet lanes add", "brief_file", SourceKind::Structural),
     slot("fleet lanes add", "issue", SourceKind::Structural),
     slot("fleet lanes show", "id", SourceKind::Structural),
+    slot("fleet lanes status", "queue", SourceKind::Structural),
+    slot("issue tracker close", "account", SourceKind::Structural),
+    slot("issue tracker close", "comment", SourceKind::Structural),
+    slot("issue tracker close", "id", SourceKind::Structural),
+    slot("issue tracker create", "account", SourceKind::Structural),
+    slot("issue tracker create", "body_file", SourceKind::Structural),
+    slot(
+        "issue tracker create",
+        "children_file",
+        SourceKind::Structural,
+    ),
+    slot("issue tracker create", "labels", SourceKind::Structural),
+    slot("issue tracker create", "parent", SourceKind::Structural),
+    slot("issue tracker create", "priority", SourceKind::Structural),
+    slot("issue tracker create", "project", SourceKind::Structural),
+    slot("issue tracker create", "title", SourceKind::Structural),
+    slot("scrub", "paths", SourceKind::Structural),
+    slot("stop", "project", SourceKind::Structural),
+    slot("stop", "worktree", SourceKind::Worktree),
     slot(
         "fleet lanes add",
         "priority",
@@ -720,6 +765,8 @@ pub const CATALOG: &[Slot] = &[
     // `env create name` is deliberately absent: it names a NEW env, so
     // completing the existing ones would be actively misleading.
     slot("agent run", "env", SourceKind::Env),
+    slot("builder admit", "env", SourceKind::Env),
+    slot("builder status", "env", SourceKind::Env),
     slot("env adopt", "env", SourceKind::Env),
     slot("env deprovision", "env", SourceKind::Env),
     slot("env rm", "name", SourceKind::Env),
@@ -1043,6 +1090,11 @@ pub const CATALOG: &[Slot] = &[
     slot("wt diff", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt new", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt prune", "target", SourceKind::Reserved(Reserved::Branch)),
+    slot(
+        "wt prune",
+        "merged_into",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
     slot(
         "wt prune",
         "stale_days",

@@ -588,6 +588,31 @@ pub struct CreateTarget {
     pub account: Option<String>,
 }
 
+pub fn prepare_issue_draft(draft: &IssueDraft) -> Result<IssueDraft, IssueError> {
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+    if draft.title.trim().is_empty() {
+        return Err(IssueError::Parse("issue title may not be empty".into()));
+    }
+    let title = thegn_core::pipeline_report::report_text(&draft.title)
+        .map_err(|error| IssueError::Parse(format!("invalid issue title: {error}")))?;
+    let body = match draft.body.as_deref() {
+        Some(body) if body.len() > MAX_BODY_BYTES => {
+            return Err(IssueError::BodyLimit("issue body exceeds 65536 bytes"));
+        }
+        Some(body) if body.trim().is_empty() => Some(String::new()),
+        Some(body) => Some(
+            thegn_core::pipeline_report::report_text(body)
+                .map_err(|error| IssueError::Parse(format!("invalid issue body: {error}")))?,
+        ),
+        None => None,
+    };
+    Ok(IssueDraft {
+        title,
+        body,
+        ..draft.clone()
+    })
+}
+
 /// Routes issue requests across every configured provider. `list`/`search` fan
 /// out and merge; by-id routing refuses ambiguity, while by-ref routing is exact.
 /// Returns empty results (not errors) when nothing is configured — the panel
@@ -633,6 +658,67 @@ impl IssueRouter {
 
     pub fn from_config(cfg: &IssuesConfig) -> Self {
         Self::from_config_with_http_budget(cfg, http::TrackerHttpBudget::process())
+    }
+
+    /// Build the single account used by tracker creation. Selection happens
+    /// before resolving credentials, and this write path accepts keyring refs
+    /// only so ambient environment, file, and inline tokens are never read.
+    pub fn for_create(
+        cfg: &IssuesConfig,
+        dir: Option<&std::path::Path>,
+        provider: &str,
+        requested_account: Option<&str>,
+    ) -> Result<(Self, CreateTarget), IssueError> {
+        use thegn_core::secretref::{BareAs, SecretRef};
+        let mut candidates: Vec<_> = cfg
+            .active_accounts()
+            .into_iter()
+            .filter(|account| {
+                account.provider.as_str() == provider
+                    && requested_account.is_none_or(|name| account.name == name)
+            })
+            .collect();
+        let account = match candidates.len() {
+            0 => {
+                return Err(IssueError::NoCreateTarget {
+                    provider: provider.to_string(),
+                    account: requested_account.map(str::to_owned),
+                });
+            }
+            1 => candidates.remove(0),
+            _ => {
+                return Err(IssueError::AmbiguousAccount {
+                    provider: provider.to_string(),
+                    accounts: candidates.into_iter().map(|account| account.name).collect(),
+                });
+            }
+        };
+        let token_ref = SecretRef::parse(&account.token, BareAs::Literal);
+        if !matches!(token_ref, SecretRef::Keyring { .. }) {
+            return Err(IssueError::Policy(
+                "issue creation requires a keyring credential reference",
+            ));
+        }
+        let selected = Self::from_config_at(
+            &IssuesConfig {
+                issue_accounts: vec![account.clone()],
+                ..cfg.clone()
+            },
+            dir,
+        );
+        if selected.inner.is_empty() {
+            return Err(IssueError::NoCreateTarget {
+                provider: provider.to_string(),
+                account: Some(account.name),
+            });
+        }
+        Ok((
+            selected,
+            CreateTarget {
+                provider: provider.to_string(),
+                account: Some(account.name),
+            },
+        ))
     }
 
     /// Like [`from_config`](Self::from_config), but anchors subprocess-backed
@@ -1074,6 +1160,7 @@ impl IssueRouter {
         target: &CreateTarget,
         draft: &IssueDraft,
     ) -> Result<Issue, IssueError> {
+        let prepared = prepare_issue_draft(draft)?;
         let matches: Vec<&AccountBackend> = self
             .inner
             .iter()
@@ -1104,7 +1191,12 @@ impl IssueRouter {
                 });
             }
         };
-        let issue = backend.inner.create_issue(draft).await?;
+        if backend.inner.provider_id() != "linear"
+            && (prepared.parent_id.is_some() || !prepared.labels.is_empty())
+        {
+            return Err(IssueError::unsupported("parent or label issue creation"));
+        }
+        let issue = backend.inner.create_issue(&prepared).await?;
         if issue.provider != target.provider {
             return Err(IssueError::Policy(
                 "tracker created the issue on a different provider",
@@ -1461,6 +1553,13 @@ mod tests {
         }
     }
 
+    fn valid_create_draft() -> IssueDraft {
+        IssueDraft {
+            title: "follow up".into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn create_on_targets_kaneo_even_when_linear_is_first() {
         let runtime = create_runtime();
@@ -1473,13 +1572,116 @@ mod tests {
         router.push_backend("kaneo-account".into(), kaneo).unwrap();
 
         let created = runtime
-            .block_on(router.create_issue_on(&create_target("kaneo", None), &IssueDraft::default()))
+            .block_on(router.create_issue_on(&create_target("kaneo", None), &valid_create_draft()))
             .unwrap();
 
         assert_eq!(created.provider, "kaneo");
         assert_eq!(created.account.as_deref(), Some("kaneo-account"));
         assert_eq!(linear_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(kaneo_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn create_rejects_empty_title_before_provider_write() {
+        let runtime = create_runtime();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        let (backend, calls) = create_backend("linear", "THE-1");
+        router
+            .push_backend("linear-account".into(), backend)
+            .unwrap();
+        let target = create_target("linear", Some("linear-account"));
+
+        let empty_title = IssueDraft {
+            title: "  \n".into(),
+            ..Default::default()
+        };
+        assert!(
+            runtime
+                .block_on(router.create_issue_on(&target, &empty_title))
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn create_draft_uses_pipeline_report_text_rules_for_body() {
+        let prepared = prepare_issue_draft(&IssueDraft {
+            title: "title".into(),
+            body: Some("line\rbreak\u{202e}\tend".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(prepared.body.as_deref(), Some("line�break� end"));
+    }
+
+    #[test]
+    fn create_selects_repo_account_before_accepting_only_keyring_credentials() {
+        let cfg = IssuesConfig {
+            providers: vec![IssueProviderKind::Linear],
+            issue_accounts: vec![
+                thegn_core::config::IssueAccount {
+                    name: "repo-linear".into(),
+                    provider: IssueProviderKind::Linear,
+                    enabled: true,
+                    token: "keyring:repo-linear".into(),
+                    ..Default::default()
+                },
+                thegn_core::config::IssueAccount {
+                    name: "excluded-env".into(),
+                    provider: IssueProviderKind::Linear,
+                    enabled: true,
+                    token: "env:TG_ISSUE_EXCLUDED_TEST".into(),
+                    ..Default::default()
+                },
+                thegn_core::config::IssueAccount {
+                    name: "excluded-file".into(),
+                    provider: IssueProviderKind::Linear,
+                    enabled: true,
+                    token: "file:/tmp/synthetic-issue-token".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (router, target) = IssueRouter::for_create(&cfg, None, "linear", Some("repo-linear"))
+            .expect("the selected store-backed account is accepted");
+        assert_eq!(target.account.as_deref(), Some("repo-linear"));
+        assert_eq!(router.provider_ids(), ["linear"]);
+        assert!(matches!(
+            IssueRouter::for_create(&cfg, None, "linear", Some("excluded-env")),
+            Err(IssueError::Policy(
+                "issue creation requires a keyring credential reference"
+            ))
+        ));
+        assert!(matches!(
+            IssueRouter::for_create(&cfg, None, "linear", Some("excluded-file")),
+            Err(IssueError::Policy(
+                "issue creation requires a keyring credential reference"
+            ))
+        ));
+    }
+
+    #[test]
+    fn non_linear_parent_and_label_creation_is_unsupported_before_write() {
+        let runtime = create_runtime();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        let (backend, calls) = create_backend("kaneo", "task-1");
+        router.push_backend("work".into(), backend).unwrap();
+
+        let result = runtime.block_on(router.create_issue_on(
+            &create_target("kaneo", Some("work")),
+            &IssueDraft {
+                title: "follow up".into(),
+                parent_id: Some("kaneo:task-parent".into()),
+                ..Default::default()
+            },
+        ));
+
+        assert!(matches!(
+            result,
+            Err(IssueError::Unsupported("parent or label issue creation"))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1491,9 +1693,8 @@ mod tests {
         router.push_backend("personal".into(), first).unwrap();
         router.push_backend("work".into(), second).unwrap();
 
-        let result = runtime.block_on(
-            router.create_issue_on(&create_target("kaneo", None), &IssueDraft::default()),
-        );
+        let result = runtime
+            .block_on(router.create_issue_on(&create_target("kaneo", None), &valid_create_draft()));
 
         assert!(
             matches!(result, Err(IssueError::AmbiguousAccount { provider, accounts })
@@ -1520,12 +1721,13 @@ mod tests {
                 router.push_backend(account.into(), backend).unwrap();
             }
 
-            let created = runtime
-                .block_on(router.create_issue_on(
-                    &create_target("kaneo", Some("work")),
-                    &IssueDraft::default(),
-                ))
-                .unwrap();
+            let created =
+                runtime
+                    .block_on(router.create_issue_on(
+                        &create_target("kaneo", Some("work")),
+                        &valid_create_draft(),
+                    ))
+                    .unwrap();
 
             assert_eq!(created.id, "kaneo:task-work");
             assert_eq!(created.account.as_deref(), Some("work"));
@@ -1559,8 +1761,7 @@ mod tests {
 
         assert!(matches!(
             runtime.block_on(
-                wrong_router
-                    .create_issue_on(&create_target("kaneo", None), &IssueDraft::default(),)
+                wrong_router.create_issue_on(&create_target("kaneo", None), &valid_create_draft(),)
             ),
             Err(IssueError::Policy(
                 "tracker created the issue on a different provider"
@@ -1574,7 +1775,7 @@ mod tests {
         let router = IssueRouter::from_config(&IssuesConfig::default());
         assert!(matches!(
             runtime.block_on(
-                router.create_issue_on(&create_target("kaneo", None), &IssueDraft::default(),)
+                router.create_issue_on(&create_target("kaneo", None), &valid_create_draft(),)
             ),
             Err(IssueError::NotConfigured)
         ));
@@ -1590,7 +1791,7 @@ mod tests {
             .unwrap();
 
         let created = runtime
-            .block_on(router.create_issue(&IssueDraft::default()))
+            .block_on(router.create_issue(&valid_create_draft()))
             .unwrap();
 
         assert_eq!(created.id, "kaneo:task-1");
@@ -1609,7 +1810,7 @@ mod tests {
         router.push_backend("kaneo-account".into(), kaneo).unwrap();
 
         assert!(matches!(
-            runtime.block_on(router.create_issue(&IssueDraft::default())),
+            runtime.block_on(router.create_issue(&valid_create_draft())),
             Err(IssueError::AmbiguousAccount { provider, accounts })
                 if provider == "any"
                     && accounts == vec!["linear-account".to_string(), "kaneo-account".to_string()]
@@ -1630,7 +1831,7 @@ mod tests {
         assert!(matches!(
             runtime.block_on(router.create_issue_on(
                 &create_target("kaneo", Some("project")),
-                &IssueDraft::default(),
+                &valid_create_draft(),
             )),
             Err(IssueError::NoCreateTarget { provider, account })
                 if provider == "kaneo" && account.as_deref() == Some("project")
@@ -1647,9 +1848,8 @@ mod tests {
             .push_backend("linear-account".into(), backend)
             .unwrap();
 
-        let result = runtime.block_on(
-            router.create_issue_on(&create_target("kaneo", None), &IssueDraft::default()),
-        );
+        let result = runtime
+            .block_on(router.create_issue_on(&create_target("kaneo", None), &valid_create_draft()));
 
         assert!(matches!(
             result,

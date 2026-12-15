@@ -117,6 +117,19 @@ fields; JSON output SHALL remain valid terminal-safe JSON and preserve values.
 - **THEN** search in the active profile returns no other-profile content and
   replay-tail lookup reports not found
 
+### Requirement: Past scope is available after workspace
+
+The in-app terminal search SHALL expose a `past` scope after `workspace`.
+Selecting `past` SHALL search retained closed-pane history in the active daemon
+profile, show the closed pane and close time, and open retained replay at the
+matched line. Collection SHALL run off the UI loop, and responses from a prior
+scope or profile SHALL not repopulate the current view.
+
+#### Scenario: Scope cycling includes past
+
+- **WHEN** the user presses `Tab` repeatedly
+- **THEN** the scope cycles pane, tab, worktree, workspace, past, then pane
+
 ### Requirement: Query controls and session history
 
 Terminal history search SHALL expose literal, regex and fuzzy matching plus
@@ -127,7 +140,9 @@ or `~` chip beside the scope. Exact-case and whole-word SHALL apply to literal
 and regex matching and be ignored by fuzzy matching. An invalid regular
 expression SHALL show an inline error instead of an empty result list. Recent
 non-empty queries SHALL remain available in memory for the current session and
-be recallable with `Ctrl+r`.
+be recallable with `Ctrl+r`. Search SHALL default to literal matching with
+smart-case behavior; `Alt+f` SHALL switch to fuzzy matching and back to literal
+matching.
 
 #### Scenario: Regex matches only matching history lines
 
@@ -155,11 +170,6 @@ be recallable with `Ctrl+r`.
 
 - **WHEN** the overlay opens over a pane that has printed output
 - **THEN** its most recent lines are listed before the user types anything
-
-#### Scenario: Scope cycle has no profile step
-
-- **WHEN** the user presses `Tab` repeatedly
-- **THEN** the scope cycles pane, tab, worktree, workspace, then back to pane, with no `profile` scope
 
 #### Scenario: Recent query is recalled
 

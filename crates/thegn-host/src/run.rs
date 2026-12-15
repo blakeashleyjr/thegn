@@ -78,6 +78,44 @@ pub(crate) fn apply_pr_action_status(
     *statusbar_dirty = true;
 }
 
+fn forget_confirmed_gone_worktrees(
+    db: &thegn_core::db::Db,
+    repo_path: &str,
+    paths: &[String],
+    config: &thegn_core::config::Config,
+) -> Result<usize> {
+    let mut ambient_cache = std::collections::HashMap::new();
+    let mut git_cache = std::collections::HashMap::new();
+    let mut removed = 0usize;
+    for path in paths {
+        let Some(row) = db.worktree_record(path)? else {
+            continue;
+        };
+        if row.repo_root != repo_path {
+            continue;
+        }
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            config,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if remote {
+            continue;
+        }
+        let git_listed =
+            crate::hydrate::git_listing_probe(&row.repo_root, &row.worktree, &mut git_cache);
+        if crate::hydrate::confirmed_gone_forget(&row.worktree, &row.repo_root, git_listed)
+            && db.forget_worktree_record_if_unchanged(&row)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -165,7 +203,9 @@ pub(crate) fn reconcile_drawer_runtime(
         drawer_runtime.reconcile_with_identity(
             cfg,
             &dir,
-            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            session
+                .active_group()
+                .and_then(|group| group.git_identity.as_ref()),
             panes,
             center,
         );
@@ -417,7 +457,7 @@ fn store_yank(
 /// Write `text` into a pane as input, wrapping it in the bracketed-paste
 /// markers when the app has requested them (so editors don't auto-indent),
 /// with embedded markers neutralized (bracketed-paste injection hardening —
-/// see [`crate::pane_writer::build_paste_bytes`]). The whole paste is ONE
+/// see `crate::pane_writer::build_paste_bytes`). The whole paste is ONE
 /// queued chunk, so a congestion drop ([`crate::pane_writer::StdinSendError::Full`]) can never
 /// leave the app inside an open paste bracket, and no keystroke can land
 /// between the markers.
@@ -957,32 +997,18 @@ pub async fn main(
     crate::db_maintain::install_notice(refresh_tx.clone(), waker.clone());
     crate::mem_watch::install_notice(refresh_tx.clone(), waker.clone());
     crate::mise_provider::install_refresh(refresh_tx.clone(), waker.clone());
-    // Defensive self-heal: strip any stray `core.worktree` that leaked into a
-    // main checkout's shared `.git/config` (which silently retargets every git
-    // read — diff panel included — at another worktree) and fast-forward a main
-    // checkout left stale by a ref move, over the launch dir, each worktree
-    // group's path and the shared `.git`'s canonical checkout. OFF-LOOP
-    // (THE-78): this used to run synchronously here — blocking I/O before the
-    // first frame — and now runs on its own Background thread behind
-    // `heal_gate`, which the first git-reading consumer (the initial model
-    // hydration below) awaits bounded; a healed checkout pulses a Model
-    // refresh.
+    // Defer defensive self-heal until after the first successful frame. The
+    // initial model may therefore read the checkout before healing; the
+    // background worker sends a Model refresh if it changes anything.
     let heal_gate = crate::startup_heal::HealGate::new();
-    crate::startup_heal::spawn(
-        cwd.clone(),
-        session
-            .worktrees
-            .iter()
-            .map(|g| std::path::PathBuf::from(&g.path))
-            .collect(),
-        start,
-        waker.clone(),
-        refresh_tx.clone(),
-        std::sync::Arc::clone(&heal_gate),
-        Some(std::path::PathBuf::from(thegn_core::util::expand_tilde(
-            &cfg.workspaces_dir,
-        ))),
-    );
+    let startup_heal_groups = session
+        .worktrees
+        .iter()
+        .map(|g| std::path::PathBuf::from(&g.path))
+        .collect();
+    let startup_heal_workspaces_dir = Some(std::path::PathBuf::from(
+        thegn_core::util::expand_tilde(&cfg.workspaces_dir),
+    ));
     tracing::info!(
         target: "thegn::startup",
         since_start_ms = start.elapsed().as_millis() as u64,
@@ -1167,85 +1193,6 @@ pub async fn main(
     );
     crate::snapshot::set_scrollback_lines(cfg.session.scrollback_lines as usize);
     crate::perf_timing::startup_phase("palette_setup", palette_t0);
-
-    // Startup sweep of merged worktrees past their grace period
-    // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
-    // reason: it stats worktrees and shells out to git. This is the sweep's
-    // primary trigger — there is no timer, so an entry that comes due while
-    // thegn is closed (or idle) is collected at the next launch.
-    crate::merge_sweep::spawn(
-        cfg.clone(),
-        std::env::current_dir().unwrap_or_default(),
-        crate::merge_sweep::SweepNotify {
-            refresh_tx: refresh_tx.clone(),
-            waker: waker.clone(),
-            report_empty: false,
-        },
-    );
-
-    // Check registered repos for interrupted rename journals off-thread.
-    // This stats each repo and runs git only when a journal is present.
-    crate::handlers::worktree_rename::spawn_launch_sweep(refresh_tx.clone(), waker.clone());
-
-    // Startup orphan GC: remove any thegn containers whose worktrees no
-    // longer exist in the DB. Best-effort; runs off-thread so launch is instant.
-    {
-        let gc_wanted_without_repo_overlay = crate::sandbox_gc_gate::startup_gc_wanted(&cfg);
-        let startup_gc_cfg = cfg.clone();
-        let gc_refresh_tx = refresh_tx.clone();
-        let gc_waker = waker.clone();
-        tokio::task::spawn_blocking(move || {
-            let Ok(db) = thegn_core::db::Db::open() else {
-                return;
-            };
-            // CRITICAL: a FAILED worktrees query must NOT be treated as "no
-            // worktrees" — with an empty list every thegn container looks like an
-            // orphan and run_gc would delete ALL of them, including live panes'.
-            // Skip the sweep entirely on a query error (transient SQLITE_BUSY from
-            // a concurrent instance is exactly the case CLAUDE.md warns about).
-            let Ok(rows) = db.worktrees() else {
-                tracing::warn!(target: "thegn::sandbox", "orphan GC skipped: worktrees query failed");
-                return;
-            };
-            // The container sweep below shells out to podman/docker for seconds;
-            // the rows are all it needs, so release the connection first
-            // (THE-2630: a held handle at the idle-bench sample).
-            drop(db);
-            if !gc_wanted_without_repo_overlay
-                && !crate::sandbox_gc_gate::repo_overlay_wants_startup_gc(
-                    &startup_gc_cfg,
-                    rows.iter()
-                        .map(|row| std::path::Path::new(&row.repo_root))
-                        .collect::<std::collections::BTreeSet<_>>(),
-                )
-            {
-                tracing::debug!(target: "thegn::sandbox", "orphan GC skipped: sandbox disabled");
-                return;
-            }
-            let db_worktrees: Vec<String> = rows.into_iter().map(|r| r.worktree).collect();
-            let removed = thegn_core::sandbox::run_gc(&db_worktrees);
-            if !removed.is_empty() {
-                let message = format!(
-                    "sandbox: removed {} orphan container(s): {}",
-                    removed.len(),
-                    removed.join(", ")
-                );
-                thegn_core::msg::info(&message);
-                if crate::merge_sweep::deliver_toast_lines(
-                    vec![(thegn_core::notification::Priority::Info, message)],
-                    None,
-                    &gc_refresh_tx,
-                ) && let Err(error) = gc_waker.wake()
-                {
-                    tracing::debug!(target: "thegn::sandbox", %error, "orphan GC terminal wake failed");
-                }
-                // Hand the list to the loop so the Sandbox section's orphan
-                // notice actually renders — the field existed but nothing
-                // ever wrote it outside tests.
-                let _ = STARTUP_ORPHANS_REMOVED.set(removed); // best-effort: first-set-wins: the notice renders once
-            }
-        });
-    }
 
     // Config reload events ride a tokio channel so the loop drains them on wake;
     // the notify watcher thread `send`s + pulses the waker.
@@ -1531,6 +1478,10 @@ pub async fn main(
         recorder_workers.clone(),
         theme_store,
         theme_users,
+        cwd,
+        startup_heal_groups,
+        startup_heal_workspaces_dir,
+        heal_gate,
         start,
         shutdown,
         event_bus,
@@ -2192,8 +2143,7 @@ fn prev_section_in_order(
 
 /// A worktree group's working directory, falling back to the process cwd.
 pub(crate) fn group_cwd(g: &crate::session::WorktreeGroup) -> Option<std::path::PathBuf> {
-    (!g.path.is_empty())
-        .then(|| std::path::PathBuf::from(&g.path))
+    (!g.path.is_empty()).then(|| std::path::PathBuf::from(&g.path))
 }
 
 /// The active worktree's working directory.
@@ -2733,7 +2683,7 @@ pub(crate) fn prune_vanished_group(
 }
 
 /// The resident-workspace pool, the parked-workspace type, and the cold-
-/// resurrect id remap live in the [`crate::workspace_pool`] sibling module
+/// resurrect id remap live in the `crate::workspace_pool` sibling module
 /// (bounded LRU eviction, pane reaping).
 pub(crate) use crate::workspace_pool::{
     ResidentWorkspace, WorkspacePool, remap_cold_workspace_ids,
@@ -3712,6 +3662,15 @@ enum GitDoc {
         tip: String,
         result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
     },
+    /// A bounded older-commit page, keyed by its starting tip and offset.
+    CommitPage {
+        worktree: std::path::PathBuf,
+        hydration_generation: u64,
+        tip: String,
+        selection: String,
+        offset: usize,
+        result: std::result::Result<Vec<crate::panel::CommitRow>, String>,
+    },
 }
 
 fn apply_rebase_doc(
@@ -3854,6 +3813,101 @@ fn spawn_branch_log_fetch(
             .is_ok()
         {
             let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        }
+    });
+}
+
+const COMMIT_PAGE_SIZE: usize = 80;
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_commit_page_fetch(
+    generation: u64,
+    hydration_generation: u64,
+    session: &crate::session::Session,
+    tip: String,
+    selection: String,
+    offset: usize,
+    tx: &tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
+    waker: &TerminalWaker,
+) {
+    let wt = active_tab_path(session);
+    let tx = tx.clone();
+    let wk = waker.clone();
+    tokio::task::spawn_blocking(move || {
+        use thegn_svc::git::GitBackend;
+        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
+        let result = thegn_svc::git::CliGit
+            .log_commits_page(&loc, &tip, offset, COMMIT_PAGE_SIZE)
+            .map(|commits| {
+                commits
+                    .into_iter()
+                    .map(|c| crate::panel::CommitRow {
+                        sha: c.sha,
+                        short: c.short,
+                        subject: c.subject,
+                        author: c.author,
+                        date: c.date,
+                        refs: c.refs,
+                        parents: c.parents,
+                    })
+                    .collect()
+            })
+            .and_then(|page| {
+                let checkout = loc
+                    .git_out(&["status", "--porcelain=v2", "--branch"])
+                    .and_then(|status| parse_commit_checkout(&status));
+                anyhow::ensure!(
+                    checkout
+                        .as_ref()
+                        .is_some_and(|(head, branch)| { head == &tip && branch == &selection }),
+                    "ref changed while loading"
+                );
+                Ok(page)
+            })
+            .map_err(|error| error.to_string());
+        if tx
+            .send((
+                generation,
+                GitDoc::CommitPage {
+                    worktree: wt,
+                    hydration_generation,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                },
+            ))
+            .is_ok()
+        {
+            let _ = wk.wake();
+        }
+    });
+}
+
+fn parse_commit_checkout(status: &str) -> Option<(String, String)> {
+    let mut head = None;
+    let mut branch = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            head = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("# branch.head ") {
+            branch = Some(value.to_string());
+        }
+    }
+    Some((head?, branch?))
+}
+
+fn spawn_commit_cache_write(db_path: std::path::PathBuf, worktree: String, json: String) {
+    tokio::task::spawn_blocking(move || {
+        match thegn_core::db::Db::open_at(&db_path)
+            .and_then(|db| db.put_commit_cache(&worktree, &json))
+        {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(
+                target: "thegn::git",
+                %error,
+                "could not cache older commits"
+            ),
         }
     });
 }
@@ -4122,6 +4176,7 @@ fn spawn_commit_show_fetch(
 /// The read-only wiring `handle_git_msg` / `dispatch_menu_choice` need.
 struct GitWires<'a> {
     session: &'a crate::session::Session,
+    hydration_generation: u64,
     cfg: &'a thegn_core::config::Config,
     op_tx: &'a tokio_mpsc::UnboundedSender<GitOpDone>,
     doc_tx: &'a tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
@@ -4143,6 +4198,13 @@ enum GitInputKind {
     Commit,
     Reword {
         sha: String,
+    },
+    AmendAuthorIdentity {
+        sha: String,
+    },
+    AmendAuthorDate {
+        sha: String,
+        identity: Option<String>,
     },
     StashPush {
         mode: crate::gitmut::StashMode,
@@ -4370,6 +4432,11 @@ enum GitAfter {
     /// conflict-file resolution — the user resolves markers, saves, then
     /// stages the file normally).
     OpenEditor(String),
+    /// Open the read-only diff viewer against a selected branch ref.
+    OpenBranchDiff {
+        name: String,
+        tip: String,
+    },
     /// Write this text to the system clipboard (OSC 52) from the loop body.
     Clipboard(String),
 }
@@ -4697,6 +4764,35 @@ fn handle_git_msg(
         // ---- navigation -------------------------------------------------
         GitMsg::CursorDown | GitMsg::CursorUp => {
             panel_ui.git.step_view_cursor(msg == GitMsg::CursorDown);
+        }
+        GitMsg::LoadMoreCommits => {
+            if panel_ui.git.focus == GitView::Commits {
+                let tip = model.panel.commits.first().map(|row| row.sha.clone());
+                let selection = model.panel.branch.clone();
+                if panel_ui.git.commit_page_tip.as_ref() != tip.as_ref()
+                    || panel_ui.git.commit_page_selection.as_deref() != Some(selection.as_str())
+                {
+                    panel_ui.git.commit_page_tip = tip.clone();
+                    panel_ui.git.commit_page_selection = Some(selection.clone());
+                    panel_ui.git.commit_pages_exhausted = false;
+                }
+                if let Some(tip) = tip
+                    && !panel_ui.git.commit_page_loading
+                    && !panel_ui.git.commit_pages_exhausted
+                {
+                    panel_ui.git.commit_page_loading = true;
+                    spawn_commit_page_fetch(
+                        panel_ui.git.op_gen,
+                        wires.hydration_generation,
+                        wires.session,
+                        tip,
+                        selection,
+                        model.panel.commits.len(),
+                        wires.doc_tx,
+                        wires.waker,
+                    );
+                }
+            }
         }
         GitMsg::OpenFile => {
             if let Some((path, ..)) = panel_ui.git.commit_files.get(panel_ui.git.cur.commit_files) {
@@ -5224,6 +5320,17 @@ fn handle_git_msg(
                 ));
             }
         }
+        GitMsg::AmendAuthorDate => {
+            if let Some(c) = sel_commit(panel_ui, model) {
+                *ov.input = Some((
+                    menu::InputOverlay::new(
+                        format!("author {} (Name <email>; blank to keep)", c.short),
+                        "",
+                    ),
+                    GitInputKind::AmendAuthorIdentity { sha: c.sha },
+                ));
+            }
+        }
         GitMsg::Squash | GitMsg::Fixup => {
             if let Some((oldest, targets)) = gitui::commit_selection(&panel_ui.git, &model.panel) {
                 panel_ui.git.sel_anchor = None;
@@ -5481,6 +5588,15 @@ fn handle_git_msg(
                 }
             }
         },
+        GitMsg::CompareWorktree => {
+            if panel_ui.git.focus == GitView::Branches
+                && let Some((name, tip)) =
+                    crate::panel::gitfull::selected_branch(panel_ui, &model.panel)
+            {
+                return GitAfter::OpenBranchDiff { name, tip };
+            }
+            model.status = "select a branch to compare".into();
+        }
         GitMsg::ResetMenu => {
             let (sha, short) = match panel_ui.git.focus {
                 GitView::Files => ("HEAD".to_string(), "HEAD".to_string()),
@@ -5624,11 +5740,7 @@ fn handle_git_msg(
                         },
                     );
                 } else {
-                    enqueue(
-                        panel_ui,
-                        model,
-                        GitOp::RebaseBranch { branch: b.full_ref },
-                    );
+                    enqueue(panel_ui, model, GitOp::RebaseBranch { branch: b.full_ref });
                 }
             }
         }
@@ -5670,9 +5782,13 @@ fn handle_git_msg(
             }
         }
         // ---- stash --------------------------------------------------------
-        GitMsg::StashPush | GitMsg::StashStaged | GitMsg::StashUnstaged => {
+        GitMsg::StashPush
+        | GitMsg::StashStaged
+        | GitMsg::StashKeepIndex
+        | GitMsg::StashUnstaged => {
             let mode = match &msg {
                 GitMsg::StashStaged => crate::gitmut::StashMode::Staged,
+                GitMsg::StashKeepIndex => crate::gitmut::StashMode::KeepIndex,
                 GitMsg::StashUnstaged => crate::gitmut::StashMode::Unstaged,
                 _ => crate::gitmut::StashMode::All,
             };
@@ -5736,6 +5852,21 @@ fn handle_git_msg(
                 });
             } else {
                 model.status = "filter is not available in this view".into();
+            }
+        }
+        GitMsg::SearchStart => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = Some(gitui::StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+        }
+        GitMsg::SearchNext => panel_ui.git.step_stage_search(true, false),
+        GitMsg::SearchPrev => panel_ui.git.step_stage_search(false, false),
+        GitMsg::SearchCancel => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = None;
             }
         }
     }
@@ -6080,6 +6211,29 @@ fn handle_git_input_submit(
         GitInputKind::Reword { sha } => {
             if !require(model) {
                 enqueue(panel_ui, model, GitOp::Reword { sha, message: text });
+            }
+        }
+        GitInputKind::AmendAuthorIdentity { sha } => {
+            let identity = (!trimmed.is_empty()).then_some(trimmed);
+            *ov.input = Some((
+                menu::InputOverlay::new("author date (RFC3339; blank to keep)", ""),
+                GitInputKind::AmendAuthorDate { sha, identity },
+            ));
+        }
+        GitInputKind::AmendAuthorDate { sha, identity } => {
+            let date = (!trimmed.is_empty()).then_some(trimmed);
+            if identity.is_none() && date.is_none() {
+                model.status = "empty input — cancelled".into();
+            } else {
+                enqueue(
+                    panel_ui,
+                    model,
+                    GitOp::AmendAuthorDate {
+                        sha,
+                        identity,
+                        date,
+                    },
+                );
             }
         }
         GitInputKind::StashPush { mode } => {
@@ -6795,10 +6949,7 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(
-    db: &thegn_core::db::Db,
-    worktree: &str,
-) -> anyhow::Result<Option<String>> {
+fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> anyhow::Result<Option<String>> {
     let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -7503,6 +7654,10 @@ async fn event_loop<T: Terminal>(
     recorder_workers: std::sync::Arc<RecorderWorkers>,
     mut theme_store: crate::theme_store::ThemeStore,
     mut theme_users: Vec<thegn_core::theme_user::UserTheme>,
+    cwd: std::path::PathBuf,
+    startup_heal_groups: Vec<std::path::PathBuf>,
+    startup_heal_workspaces_dir: Option<std::path::PathBuf>,
+    heal_gate: std::sync::Arc<crate::startup_heal::HealGate>,
     start: std::time::Instant,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_bus: thegn_core::event_bus::EventBus,
@@ -8048,10 +8203,8 @@ async fn event_loop<T: Terminal>(
         keymap.config().ui.sidebar_wide_ratio,
     );
     layout::set_window_cols(cols);
-    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
-        keymap.config(),
-        keymap.keybind_layers(),
-    );
+    panel_ui.docs.cfg_keys =
+        crate::keyhint::cheatsheet_groups_with_layers(keymap.config(), keymap.keybind_layers());
     // Resolve `[calendar]` once: the zone lookups and `auto` week-start/clock
     // resolution are the only environment reads the popup needs, and doing them
     // here keeps opening the popup allocation-cheap.
@@ -8082,12 +8235,30 @@ async fn event_loop<T: Terminal>(
     // the loop drains it, persists the row, and re-syncs `model.shares`.
     let mut share_supervisor = crate::share::ShareSupervisor::new();
     let (share_tx, mut share_rx) = tokio_mpsc::unbounded_channel::<crate::share::ShareEvent>();
-    // Resurrect shares that were live last session (best-effort; a disabled
-    // config or a missing `bore` just leaves the row to be cleaned on next event).
+    // Restore shares that were live last session; lifecycle writes use the
+    // critical queue, which retains jobs while a database open is unavailable.
+    // A statement or commit failure after opening is reported, but is not retried.
+    if keymap.config().share.is_enabled() && startup_db.is_none() {
+        tracing::warn!(
+            target: "thegn::share",
+            "share restore skipped: could not open the lifecycle state database"
+        );
+    }
     if keymap.config().share.is_enabled()
         && let Some(db) = startup_db.as_ref()
     {
-        for row in db.list_shares().unwrap_or_default() {
+        let saved_shares = match db.list_shares() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::share",
+                    %error,
+                    "share restore skipped: could not read persisted lifecycle state"
+                );
+                Vec::new()
+            }
+        };
+        for row in saved_shares {
             match crate::share::restore_plan(
                 &row,
                 std::process::id(),
@@ -8097,7 +8268,7 @@ async fn event_loop<T: Terminal>(
                     tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore skipped: a live share start process owns it");
                 }
                 crate::share::RestorePlan::Start => match share_supervisor.start(
-                    // best-effort: restore: a failed share restart is re-attempted on the next launch
+                    // A failed restart is re-attempted on the next launch.
                     &keymap.config().share,
                     &row.worktree,
                     row.local_port,
@@ -8112,7 +8283,7 @@ async fn event_loop<T: Terminal>(
                             let worktree = row.worktree.clone();
                             let port = row.local_port;
                             let previous_generation = row.generation;
-                            crate::db_task::persist(move |db| {
+                            crate::db_task::persist_critical(move |db| {
                                 match db.rebind_share_generation(
                                     &worktree,
                                     port,
@@ -8121,10 +8292,10 @@ async fn event_loop<T: Terminal>(
                                 ) {
                                     Ok(true) => {}
                                     Ok(false) => {
-                                        tracing::debug!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
+                                        tracing::warn!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
                                     }
                                     Err(error) => {
-                                        tracing::debug!(target: "thegn::db", %error, "share resurrection generation rebind failed")
+                                        tracing::warn!(target: "thegn::db", %error, "share resurrection generation rebind failed")
                                     }
                                 }
                             });
@@ -8132,32 +8303,32 @@ async fn event_loop<T: Terminal>(
                     }
                     Err(error) => {
                         tracing::debug!(target: "thegn::share", %error, worktree = %row.worktree, port = row.local_port, "share resurrection start failed");
-                        // best-effort: restore bookkeeping; git/provider is the truth
+                        // Keep the uncertain row visible for a later reconciliation.
                         let failed_row = row.clone();
-                        crate::db_task::persist(move |db| {
+                        crate::db_task::persist_critical(move |db| {
                             if let Err(error) = crate::share::mark_restored_row(
                                 db,
                                 &failed_row,
                                 thegn_core::share::ShareState::Unknown,
                             ) {
-                                tracing::debug!(target: "thegn::share", %error, "share restore could not record the unknown state")
+                                tracing::warn!(target: "thegn::share", %error, "share restore could not record the unknown state")
                             }
                         });
                     }
                 },
                 crate::share::RestorePlan::MarkFailed => {
-                    // best-effort: restore bookkeeping; git/provider is the truth
+                    // Keep the failed row visible for a later reconciliation.
                     let failed_row = row.clone();
-                    crate::db_task::persist(move |db| {
+                    crate::db_task::persist_critical(move |db| {
                         if let Err(error) = crate::share::mark_restored_row(
                             db,
                             &failed_row,
                             thegn_core::share::ShareState::Failed,
                         ) {
-                            tracing::debug!(target: "thegn::share", %error, "share restore could not record the failed state")
+                            tracing::warn!(target: "thegn::share", %error, "share restore could not record the failed state")
                         }
                     });
-                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; recorded as failed");
+                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; marking it failed");
                 }
                 crate::share::RestorePlan::Leave => {}
             }
@@ -8178,13 +8349,6 @@ async fn event_loop<T: Terminal>(
     let (preview_tx, mut preview_rx) =
         tokio_mpsc::unbounded_channel::<crate::preview_watch::ScanResult>();
     let (probe_tx, mut probe_rx) = tokio_mpsc::unbounded_channel::<crate::preview::ProbeResult>();
-    request_preview_scan(
-        &mut preview_supervisor,
-        &session,
-        keymap.config(),
-        &preview_tx,
-        &waker,
-    );
     // Reverse host→sandbox tunnels (P0b model-proxy-by-default, P1 host services):
     // per-worktree, started in `connect_worktree_bridge`, stopped on close.
     let reverse_tunnel_supervisor = crate::revtunnel::ReverseTunnelSupervisor::new();
@@ -8382,6 +8546,29 @@ async fn event_loop<T: Terminal>(
                 zoom_keep_masthead,
                 zoom_keep_statusbar,
             )
+        };
+    }
+    // Pane navigation follows the normal tiled center even when fullscreen
+    // chrome has expanded that center across the window. Keep zone zooms, but
+    // leave the active tab's fullscreen state out of the navigation geometry.
+    macro_rules! navigation_center {
+        () => {
+            crate::handlers::pane_zoom::compute_chrome(
+                cols,
+                rows,
+                want_sidebar,
+                want_panel,
+                panel_forced,
+                panel_width,
+                sidebar_cols,
+                zoom,
+                &supervisor,
+                drawer_rows,
+                drawer_full,
+                zoom_keep_masthead,
+                zoom_keep_statusbar,
+            )
+            .center
         };
     }
     let mut chrome = recompute_chrome!();
@@ -8759,7 +8946,9 @@ async fn event_loop<T: Terminal>(
         drawer_runtime.reconcile_with_identity(
             keymap.config(),
             &dir,
-            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            session
+                .active_group()
+                .and_then(|group| group.git_identity.as_ref()),
             &mut panes,
             chrome.center,
         );
@@ -8829,35 +9018,6 @@ async fn event_loop<T: Terminal>(
     model.notification_delivery_configured =
         crate::handlers::config_reload::delivery_configured(&startup_notifications);
     install_push_workers(&notify_state, startup_notifications);
-    // Surface any unacknowledged crash report from a previous run (this process
-    // OR the daemon — the crash dir is shared) as a notification naming the
-    // report path, then acknowledge it so it never re-surfaces. Entirely
-    // off-loop: its own Background thread opens the DB and pulses the waker; no
-    // work lands on the event loop before the first frame. Reuses the existing
-    // `process_failed` (Alert) kind — the message names it as a thegn crash.
-    {
-        let ns = std::sync::Arc::clone(&notify_state);
-        let wk = waker.clone();
-        thegn_core::thread_name::try_spawn_named("thegn-crashscan", move || {
-            crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-            let reports = thegn_core::diagnostics::unacknowledged_reports();
-            if reports.is_empty() {
-                return;
-            }
-            let Ok(db) = thegn_core::db::Db::open() else {
-                return;
-            };
-            for path in reports {
-                let p = path.display().to_string();
-                let msg = format!("thegn crashed on a previous run — crash report at {p}");
-                let _ = crate::notify::record(&db, &ns, "process_failed", &p, &msg, ""); // best-effort: cache write: the crash report file itself was already written; the notification row is a nicety
-                thegn_core::diagnostics::acknowledge(&path);
-            }
-            let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-            // best-effort: watcher thread: a failed spawn just disables crash-report notifications this session
-        })
-        .ok();
-    }
     // First-run onboarding wizard (item 489) + the first-launch keymap picker
     // (item 621); the wizard wins when both would arm (it has a keymap step).
     let (mut onboarding, rebuild) = crate::handlers::onboarding::startup(
@@ -9651,7 +9811,9 @@ async fn event_loop<T: Terminal>(
                             drawer_runtime.reconcile_with_identity(
                                 keymap.config(),
                                 &dir,
-                                session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                session
+                                    .active_group()
+                                    .and_then(|group| group.git_identity.as_ref()),
                                 &mut panes,
                                 chrome.center,
                             );
@@ -9802,6 +9964,59 @@ async fn event_loop<T: Terminal>(
                         HostInputKind::RenameFolder { folder_id },
                     ));
                     model.status = "Rename folder: edit the name (Esc cancels)".into();
+                    dirty = true;
+                    continue;
+                }
+                SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    let count = paths.len();
+                    let forget_config = current_config.clone();
+                    let refresh = refresh_tx.clone();
+                    let forget_waker = waker.clone();
+                    let _forget_task = tokio::task::spawn_blocking(move || {
+                        let result = thegn_core::db::Db::open().and_then(|db| {
+                            forget_confirmed_gone_worktrees(
+                                &db,
+                                &repo_path,
+                                &paths,
+                                &forget_config,
+                            )
+                        });
+                        match result {
+                            Ok(removed) => {
+                                tracing::info!(
+                                    target: "thegn::sidebar",
+                                    count = removed,
+                                    repo = %repo_path,
+                                    "forgot gone worktree rows"
+                                );
+                                if let Err(error) = refresh.send(RefreshKind::Model) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not refresh after forgetting gone worktrees");
+                                }
+                                let noun = if removed == 1 { "row" } else { "rows" };
+                                if let Err(error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Forgot {removed} gone worktree {noun}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not report forgotten worktree rows");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "thegn::sidebar", %error, "could not forget gone worktree rows");
+                                if let Err(send_error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Could not forget gone worktree rows: {error}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %send_error, "could not report failed worktree forget");
+                                }
+                            }
+                        }
+                        if let Err(error) = forget_waker.wake() {
+                            tracing::debug!(target: "thegn::sidebar", %error, "could not wake after forgetting gone worktrees");
+                        }
+                    });
+                    model.status = if count == 1 {
+                        "Checking the gone worktree row…".into()
+                    } else {
+                        format!("Checking {count} gone worktree rows…")
+                    };
                     dirty = true;
                     continue;
                 }
@@ -10070,7 +10285,9 @@ async fn event_loop<T: Terminal>(
                     keymap.config(),
                     thegn_core::config::DrawerScope::Worktree,
                     &dir,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -10111,6 +10328,7 @@ async fn event_loop<T: Terminal>(
     let mut reminder_cursor =
         crate::hydrate_calendar::ReminderCursor::new(chrono::Utc::now().timestamp_millis());
 
+    let commit_cache_db_path = startup_db.as_ref().and_then(|db| db.file_path());
     drop(startup_db);
     loop_perf.take(); // loop metrics start here; startup has its own waterfall
     let mut active_clock = crate::perf_timing::ActiveClock::default();
@@ -10309,6 +10527,133 @@ async fn event_loop<T: Terminal>(
             if std::env::var_os("THEGN_BENCH_FIRST_FRAME_EXIT").is_some() {
                 bench_first_frame_exit();
             }
+            crate::startup_heal::spawn(
+                cwd.clone(),
+                startup_heal_groups.clone(),
+                start,
+                waker.clone(),
+                refresh_tx.clone(),
+                std::sync::Arc::clone(&heal_gate),
+                startup_heal_workspaces_dir.clone(),
+            );
+            // Startup discovery and maintenance scans are admitted only after
+            // the writer confirms a successful composed-frame write.
+            // Startup sweep of merged worktrees past their grace period
+            // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
+            // reason: it stats worktrees and shells out to git. This is the sweep's
+            // primary trigger — there is no timer, so an entry that comes due while
+            // thegn is closed (or idle) is collected at the next launch.
+            crate::merge_sweep::spawn(
+                current_config.clone(),
+                cwd.clone(),
+                crate::merge_sweep::SweepNotify {
+                    refresh_tx: refresh_tx.clone(),
+                    waker: waker.clone(),
+                    report_empty: false,
+                },
+            );
+
+            // Check registered repos for interrupted rename journals off-thread.
+            // This stats each repo and runs git only when a journal is present.
+            crate::handlers::worktree_rename::spawn_launch_sweep(refresh_tx.clone(), waker.clone());
+
+            // Startup orphan GC: remove any thegn containers whose worktrees no
+            // longer exist in the DB. Best-effort; runs off-thread so launch is instant.
+            {
+                let gc_wanted_without_repo_overlay =
+                    crate::sandbox_gc_gate::startup_gc_wanted(&current_config);
+                let startup_gc_cfg = current_config.clone();
+                let gc_refresh_tx = refresh_tx.clone();
+                let gc_waker = waker.clone();
+                tokio::task::spawn_blocking(move || {
+                    let Ok(db) = thegn_core::db::Db::open() else {
+                        return;
+                    };
+                    // CRITICAL: a FAILED worktrees query must NOT be treated as "no
+                    // worktrees" — with an empty list every thegn container looks like an
+                    // orphan and run_gc would delete ALL of them, including live panes'.
+                    // Skip the sweep entirely on a query error (transient SQLITE_BUSY from
+                    // a concurrent instance is exactly the case CLAUDE.md warns about).
+                    let Ok(rows) = db.worktrees() else {
+                        tracing::warn!(target: "thegn::sandbox", "orphan GC skipped: worktrees query failed");
+                        return;
+                    };
+                    // The container sweep below shells out to podman/docker for seconds;
+                    // the rows are all it needs, so release the connection first
+                    // (THE-2630: a held handle at the idle-bench sample).
+                    drop(db);
+                    if !gc_wanted_without_repo_overlay
+                        && !crate::sandbox_gc_gate::repo_overlay_wants_startup_gc(
+                            &startup_gc_cfg,
+                            rows.iter()
+                                .map(|row| std::path::Path::new(&row.repo_root))
+                                .collect::<std::collections::BTreeSet<_>>(),
+                        )
+                    {
+                        tracing::debug!(target: "thegn::sandbox", "orphan GC skipped: sandbox disabled");
+                        return;
+                    }
+                    let db_worktrees: Vec<String> = rows.into_iter().map(|r| r.worktree).collect();
+                    let removed = thegn_core::sandbox::run_gc(&db_worktrees);
+                    if !removed.is_empty() {
+                        let message = format!(
+                            "sandbox: removed {} orphan container(s): {}",
+                            removed.len(),
+                            removed.join(", ")
+                        );
+                        thegn_core::msg::info(&message);
+                        if crate::merge_sweep::deliver_toast_lines(
+                            vec![(thegn_core::notification::Priority::Info, message)],
+                            None,
+                            &gc_refresh_tx,
+                        ) && let Err(error) = gc_waker.wake()
+                        {
+                            tracing::debug!(target: "thegn::sandbox", %error, "orphan GC terminal wake failed");
+                        }
+                        // Hand the list to the loop so the Sandbox section's orphan
+                        // notice actually renders — the field existed but nothing
+                        // ever wrote it outside tests.
+                        let _ = STARTUP_ORPHANS_REMOVED.set(removed); // best-effort: first-set-wins: the notice renders once
+                    }
+                });
+            }
+
+            request_preview_scan(
+                &mut preview_supervisor,
+                &session,
+                &current_config,
+                &preview_tx,
+                &waker,
+            );
+            // Surface any unacknowledged crash report from a previous run (this process
+            // OR the daemon — the crash dir is shared) as a notification naming the
+            // report path, then acknowledge it so it never re-surfaces. This scan starts
+            // only after the first successful frame. Its Background thread opens the DB
+            // and pulses the waker. Reuses the existing
+            // `process_failed` (Alert) kind — the message names it as a thegn crash.
+            {
+                let ns = std::sync::Arc::clone(&notify_state);
+                let wk = waker.clone();
+                thegn_core::thread_name::try_spawn_named("thegn-crashscan", move || {
+                    crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+                    let reports = thegn_core::diagnostics::unacknowledged_reports();
+                    if reports.is_empty() {
+                        return;
+                    }
+                    let Ok(db) = thegn_core::db::Db::open() else {
+                        return;
+                    };
+                    for path in reports {
+                        let p = path.display().to_string();
+                        let msg = format!("thegn crashed on a previous run — crash report at {p}");
+                        let _ = crate::notify::record(&db, &ns, "process_failed", &p, &msg, ""); // best-effort: cache write: the crash report file itself was already written; the notification row is a nicety
+                        thegn_core::diagnostics::acknowledge(&path);
+                    }
+                    let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    // best-effort: watcher thread: a failed spawn just disables crash-report notifications this session
+                })
+                .ok();
+            }
             // Deferred startup work is armed only after the writer confirms a
             // successful composed-frame write, not when bytes enter its queue.
             crate::db_maintain::arm_after_first_frame();
@@ -10337,7 +10682,9 @@ async fn event_loop<T: Terminal>(
                 drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &dir,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -11117,7 +11464,9 @@ async fn event_loop<T: Terminal>(
                 drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &current_worktree,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -12145,8 +12494,13 @@ async fn event_loop<T: Terminal>(
                         let login_line = format!(
                             "{}={} {}\n",
                             provider_info.home_env,
-                            dir,
-                            provider_info.login_argv.join(" ")
+                            test_shell_quote(&dir),
+                            provider_info
+                                .login_argv
+                                .iter()
+                                .map(|arg| test_shell_quote(arg))
+                                .collect::<Vec<_>>()
+                                .join(" ")
                         );
                         let queued = panes.table.get_mut(&pane).is_some_and(|target| {
                             target.write_input(login_line.as_bytes()).is_ok()
@@ -13184,7 +13538,9 @@ async fn event_loop<T: Terminal>(
                                 thegn_core::reflog::UndoPlan::HardResetTo { undoing, .. } => {
                                     undoing.clone()
                                 }
-                                thegn_core::reflog::UndoPlan::Checkout { branch, undoing, .. } => {
+                                thegn_core::reflog::UndoPlan::Checkout {
+                                    branch, undoing, ..
+                                } => {
                                     format!("{undoing} (back to {branch})")
                                 }
                                 thegn_core::reflog::UndoPlan::Nothing => unreachable!(),
@@ -13308,16 +13664,7 @@ async fn event_loop<T: Terminal>(
             }
             match doc {
                 GitDoc::Stage(state) => {
-                    if let Some(s) = panel_ui.git.staging.as_mut()
-                        && s.path == state.path
-                        && s.pane == state.pane
-                    {
-                        s.cursor = crate::panel::staging::clamp_cursor(&state.doc, s.cursor);
-                        if s.anchor.is_some_and(|a| a >= state.doc.lines.len()) {
-                            s.anchor = None;
-                        }
-                        panel_ui.git.stage_doc = Some(state);
-                    }
+                    panel_ui.git.accept_stage_doc(state);
                 }
                 GitDoc::CommitFiles { sha, result } => {
                     if !panel_ui.git.accept_commit_files(&sha, result) {
@@ -13390,6 +13737,59 @@ async fn event_loop<T: Terminal>(
                 GitDoc::BranchLog { name, tip, result } => {
                     branch_log_inflight = None;
                     panel_ui.git.branch_log = Some((name, tip, result));
+                }
+                GitDoc::CommitPage {
+                    worktree,
+                    hydration_generation,
+                    tip,
+                    selection,
+                    offset,
+                    result,
+                } => {
+                    panel_ui.git.commit_page_loading = false;
+                    let current_worktree = active_tab_path(&session);
+                    let current_tip = model.panel.commits.first().map(|row| row.sha.as_str());
+                    if hydration_generation != hydration_gen
+                        || model_refresh_pending
+                        || switch_refresh_pending
+                        || worktree != current_worktree
+                        || !gitui::commit_page_is_current(
+                            &tip,
+                            current_tip,
+                            &selection,
+                            &model.panel.branch,
+                            offset,
+                            model.panel.commits.len(),
+                        )
+                    {
+                        tracing::debug!(target: "thegn::git", %tip, "dropping stale commit page");
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let mut commits = model.panel.commits.clone();
+                            let mut known: std::collections::HashSet<String> =
+                                commits.iter().map(|row| row.sha.clone()).collect();
+                            let count = page.len();
+                            commits.extend(
+                                page.into_iter().filter(|row| known.insert(row.sha.clone())),
+                            );
+                            let appended = commits.len().saturating_sub(model.panel.commits.len());
+                            panel_ui.git.commit_pages_exhausted =
+                                count < COMMIT_PAGE_SIZE && appended < COMMIT_PAGE_SIZE;
+                            if let Ok(json) = serde_json::to_string(&commits) {
+                                if let Some(db_path) = commit_cache_db_path.clone() {
+                                    let cache_key =
+                                        thegn_core::remote::GitLoc::worktree_cache_key(&worktree);
+                                    spawn_commit_cache_write(db_path, cache_key, json);
+                                }
+                                model.panel.commits = commits;
+                            }
+                        }
+                        Err(error) => {
+                            model.status = format!("could not load older commits: {error}");
+                        }
+                    }
                 }
             }
             dirty = true;
@@ -13692,6 +14092,7 @@ async fn event_loop<T: Terminal>(
                     .acked
                     .extend(model.sidebar_status.acked.iter().cloned());
             }
+            next_model.panel.reconcile_commit_page(&model.panel);
             // A failed hydration is a completion signal, not a replacement
             // model. Keep the last good sidebar/panel and stamp its typed DB
             // availability. In particular, a later generic outage cannot
@@ -13919,13 +14320,12 @@ async fn event_loop<T: Terminal>(
             // hydration must not replace it with its empty default.
             let notification_delivery = model.notification_delivery.clone();
             let notification_delivery_configured = model.notification_delivery_configured;
-            let preview_matches_hydration =
-                sb.create_preview.as_ref().is_some_and(|(_, entry)| {
-                    next_model
-                        .sidebar_workspaces
-                        .iter()
-                        .any(|workspace| workspace == entry)
-                });
+            let preview_matches_hydration = sb.create_preview.as_ref().is_some_and(|(_, entry)| {
+                next_model
+                    .sidebar_workspaces
+                    .iter()
+                    .any(|workspace| workspace == entry)
+            });
             next_model.carry_monitor_state_from(&mut model);
             model = next_model;
             model.ctrl_digits_reportable = ctrl_digits_reportable;
@@ -15217,11 +15617,7 @@ async fn event_loop<T: Terminal>(
                                             keymap.config(),
                                             &preset,
                                         );
-                                    (
-                                        preset.layout.clone(),
-                                        preset.commands.clone(),
-                                        preset_agent,
-                                    )
+                                    (preset.layout.clone(), preset.commands.clone(), preset_agent)
                                 }
                                 None => {
                                     let message = format!(
@@ -15259,7 +15655,8 @@ async fn event_loop<T: Terminal>(
                             );
                         } else {
                             if !eff_commands.is_empty() {
-                                let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
+                                let spec =
+                                    crate::layout_spec::LayoutSpec::even_split(&eff_commands);
                                 apply_layout_to_active_tab(
                                     &spec,
                                     &mut session,
@@ -15712,12 +16109,13 @@ async fn event_loop<T: Terminal>(
                     );
                     if new_cfg.theme.preset != current_config.theme.preset {
                         theme_store.set_active(&new_cfg.theme.preset);
-                        if !theme_users.iter().any(|theme| {
-                            thegn_core::theme_identity::matches(
-                                &theme.meta.name,
-                                &new_cfg.theme.preset,
-                            )
-                        }) && let Err(error) = theme_store.scan()
+                        if !thegn_core::theme_identity::is_builtin(&new_cfg.theme.preset)
+                            && thegn_core::theme_identity::ThemeCatalog::new(&theme_users)
+                                .resolve_user(&new_cfg.theme.preset)
+                                .ok()
+                                .flatten()
+                                .is_none()
+                            && let Err(error) = theme_store.scan()
                         {
                             tracing::debug!(
                                 target: "thegn::theme",
@@ -15769,12 +16167,8 @@ async fn event_loop<T: Terminal>(
                         let require_containment = new_cfg.lsp.require_containment;
                         let lsp = lsp_supervisor.handle();
                         tokio::task::spawn_blocking(move || {
-                            let released = lsp.reconfigure(
-                                epoch,
-                                enabled,
-                                require_containment,
-                                &servers,
-                            );
+                            let released =
+                                lsp.reconfigure(epoch, enabled, require_containment, &servers);
                             if released > 0 {
                                 tracing::debug!(
                                     target: "thegn::lsp",
@@ -16795,6 +17189,7 @@ async fn event_loop<T: Terminal>(
                     // from cache whenever the panel is visible — cost stays ~0
                     // (cache reads + cold-miss-only fetch). Hidden panel: skip.
                     warm_git_summaries: want_panel,
+                    background_prefetch: false,
                 },
                 None,
             );
@@ -17192,11 +17587,7 @@ async fn event_loop<T: Terminal>(
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
             .iter()
             .filter_map(|id| {
-                crate::keymap::chord_hint_for_mode_with_layers(
-                    id,
-                    mode,
-                    keymap.keybind_layers(),
-                )
+                crate::keymap::chord_hint_for_mode_with_layers(id, mode, keymap.keybind_layers())
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
@@ -17552,7 +17943,9 @@ async fn event_loop<T: Terminal>(
                     crate::share::ShareEvent::Up { .. } => false,
                 };
                 if let Some(op) = crate::share::accepted_share_persist(&ev, other_generation_live) {
-                    crate::db_task::persist(move |db| crate::share::apply_share_persist(db, op));
+                    crate::db_task::persist_critical(move |db| {
+                        crate::share::apply_share_persist(db, op)
+                    });
                 }
                 model.shares = current_share_views(&share_supervisor, &session);
                 dirty = true;
@@ -19631,36 +20024,76 @@ async fn event_loop<T: Terminal>(
                             || crate::chrome::center_shows_splash(&frames, &model, |id| {
                                 panes.table.contains_key(&id)
                             });
-                        let hit = if blocked {
+                        let preview_hit = !blocked
+                            && panel_ui.file_preview.is_some()
+                            && chrome.panel.is_some_and(|panel| {
+                                let body = crate::chrome::panel_body_rect(&model, panel);
+                                mx >= body.x
+                                    && mx < body.x + body.cols
+                                    && my >= body.y
+                                    && my < body.y + body.rows
+                            });
+                        let hit = if blocked || preview_hit {
                             None
                         } else {
                             crate::dragdrop::pane_at(&frames, mx, my)
                         };
+                        let editor_path =
+                            hit.and_then(|pane_id| panes.editor_file(pane_id).map(str::to_owned));
+                        let editor_document = editor_path.as_deref().map(|path| {
+                            let editor_path = std::path::Path::new(path);
+                            session
+                                .active_group()
+                                .and_then(|group| {
+                                    if editor_path.is_absolute() {
+                                        editor_path.strip_prefix(&group.path).ok()
+                                    } else {
+                                        Some(editor_path)
+                                    }
+                                })
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        });
+                        let (hit, drop_target) = crate::dragdrop::release_surface(
+                            hit,
+                            editor_document.as_deref(),
+                            preview_hit,
+                            panel_ui
+                                .file_preview
+                                .as_ref()
+                                .map(|preview| preview.path.as_str()),
+                        );
                         match drag.release_target(hit) {
                             Some(pane_id) => {
                                 let shown = crate::dragdrop::status_path(&drag.path);
                                 let file = crate::dragdrop::DragFile { path: drag.path };
-                                match crate::dragdrop::drop_payload(
-                                    crate::dragdrop::DropTarget::Terminal,
-                                    &file,
-                                ) {
-                                    None => {
-                                        model.status =
-                                            "path has control characters: not inserted".into();
-                                    }
-                                    Some(text) => match panes.table.get_mut(&pane_id) {
-                                        Some(p) => match paste_text_into_pane(p, &text) {
-                                            Ok(()) => model.status = format!("inserted {shown}"),
-                                            Err(e) => {
-                                                tracing::debug!(error = %e, "file drop paste failed");
-                                                model.status =
-                                                    "pane busy: path not inserted".into();
-                                            }
+                                if drop_target == crate::dragdrop::DropTarget::None {
+                                    model.status.clear();
+                                } else {
+                                    match crate::dragdrop::drop_payload(drop_target, &file) {
+                                        None => {
+                                            model.status =
+                                                "path has control characters: not inserted".into();
+                                        }
+                                        Some(text) => match panes.table.get_mut(&pane_id) {
+                                            Some(p) => match paste_text_into_pane(p, &text) {
+                                                Ok(()) => {
+                                                    model.status = format!("inserted {shown}")
+                                                }
+                                                Err(e) => {
+                                                    tracing::debug!(
+                                                        error = %e,
+                                                        "file drop paste failed"
+                                                    );
+                                                    model.status =
+                                                        "pane busy: path not inserted".into();
+                                                }
+                                            },
+                                            // The pane is still loading (splash) or
+                                            // just closed: nothing to type into.
+                                            None => model.status.clear(),
                                         },
-                                        // The pane is still loading (splash) or
-                                        // just closed: nothing to type into.
-                                        None => model.status.clear(),
-                                    },
+                                    }
                                 }
                             }
                             // A moved drag released off-target: clear the prompt.
@@ -20758,9 +21191,7 @@ async fn event_loop<T: Terminal>(
                             Some(crate::panel::PanelHit::Row(sec, i)) => {
                                 // Resolve hit identity before retargeting a Git
                                 // drill changes the renderer and its index space.
-                                let (source_i, row_i) = if sec
-                                    == crate::panel::Section::Changes
-                                {
+                                let (source_i, row_i) = if sec == crate::panel::Section::Changes {
                                     crate::handlers::panel_changes::resolve_change_hit(
                                         &panel_ui,
                                         &model,
@@ -20890,6 +21321,7 @@ async fn event_loop<T: Terminal>(
                                             panel_ui.sync_section_cursors();
                                             let wires = GitWires {
                                                 session: &session,
+                                                hydration_generation: hydration_gen,
                                                 cfg: keymap.config(),
                                                 op_tx: &gitop_tx,
                                                 doc_tx: &gitdoc_tx,
@@ -23523,11 +23955,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     targets,
                                 );
@@ -23689,11 +24123,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     &name,
                                     &refresh_tx,
@@ -23728,11 +24164,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     targets,
                                     keep_files,
@@ -23921,6 +24359,7 @@ async fn event_loop<T: Terminal>(
                             }
                             let wires = GitWires {
                                 session: &session,
+                                hydration_generation: hydration_gen,
                                 cfg: keymap.config(),
                                 op_tx: &gitop_tx,
                                 doc_tx: &gitdoc_tx,
@@ -23970,6 +24409,9 @@ async fn event_loop<T: Terminal>(
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
                                 }
+                                GitAfter::OpenBranchDiff { .. } => {
+                                    model.status = "branch comparison is unavailable here".into();
+                                }
                                 terminal @ GitAfter::Terminal { .. } => {
                                     queue_terminal_launch(
                                         terminal,
@@ -24006,6 +24448,7 @@ async fn event_loop<T: Terminal>(
                                 let commit_toggles = overlay.commit_toggles();
                                 let wires = GitWires {
                                     session: &session,
+                                    hydration_generation: hydration_gen,
                                     cfg: keymap.config(),
                                     op_tx: &gitop_tx,
                                     doc_tx: &gitdoc_tx,
@@ -24054,6 +24497,10 @@ async fn event_loop<T: Terminal>(
                                         refresh_tab_model(&mut model, &session, &mut sb);
                                         need_relayout = true;
                                     }
+                                    GitAfter::OpenBranchDiff { .. } => {
+                                        model.status =
+                                            "branch comparison is unavailable here".into();
+                                    }
                                     terminal @ GitAfter::Terminal { .. } => {
                                         queue_terminal_launch(
                                             terminal,
@@ -24070,6 +24517,14 @@ async fn event_loop<T: Terminal>(
                     if forced_palette_action.is_none() {
                         continue;
                     }
+                }
+                // Staging search owns input while its query is being edited.
+                if focus.panel()
+                    && panel_ui.git.focus == GitView::Staging
+                    && panel_ui.git.edit_stage_search(&k.key, k.modifiers)
+                {
+                    dirty = true;
+                    continue;
                 }
                 // The git filter line eats printable keys while editing.
                 if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
@@ -24503,7 +24958,9 @@ async fn event_loop<T: Terminal>(
                                         thegn_core::config::DrawerScope::Worktree,
                                         &id,
                                         &dir,
-                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                        session
+                                            .active_group()
+                                            .and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     ) {
@@ -24638,13 +25095,12 @@ async fn event_loop<T: Terminal>(
                                     let registry =
                                         crate::help::pages::registry_logged(&current_config);
                                     if registry.page(page).is_some() {
-                                        let badge =
-                                            crate::keymap::chord_hint_for_mode_with_layers(
-                                                "help",
-                                                mode,
-                                                keymap.keybind_layers(),
-                                            )
-                                                .unwrap_or_else(|| "help".to_string());
+                                        let badge = crate::keymap::chord_hint_for_mode_with_layers(
+                                            "help",
+                                            mode,
+                                            keymap.keybind_layers(),
+                                        )
+                                        .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
                                             std::sync::Arc::new(registry),
                                             page.to_string(),
@@ -24912,7 +25368,9 @@ async fn event_loop<T: Terminal>(
                                                 let queued = if let Some(focused_pane) =
                                                     panes.table.get_mut(&focused)
                                                 {
-                                                    focused_pane.write_input(line.as_bytes()).is_ok()
+                                                    focused_pane
+                                                        .write_input(line.as_bytes())
+                                                        .is_ok()
                                                 } else {
                                                     false
                                                 };
@@ -25734,6 +26192,7 @@ async fn event_loop<T: Terminal>(
                     }
                     let wires = GitWires {
                         session: &session,
+                        hydration_generation: hydration_gen,
                         cfg: keymap.config(),
                         op_tx: &gitop_tx,
                         doc_tx: &gitdoc_tx,
@@ -25780,6 +26239,17 @@ async fn event_loop<T: Terminal>(
                             }
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
+                        }
+                        GitAfter::OpenBranchDiff { name, tip } => {
+                            diff_view = Some(crate::actions::open_diff_view_against_ref(
+                                keymap.config(),
+                                name,
+                                tip,
+                                &session,
+                                &mut diff_view_gen,
+                                &diff_view_tx,
+                                &waker,
+                            ));
                         }
                     }
                     if widen_for_drill(&mut panel_ui) {
@@ -26590,7 +27060,10 @@ async fn event_loop<T: Terminal>(
                                                     model.preview.as_ref(),
                                                     session
                                                         .active_group()
-                                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                                        .filter(|group| {
+                                                            group.kind
+                                                                == crate::session::GroupKind::Branch
+                                                        })
                                                         .map(|group| group.path.as_str()),
                                                     !model.panel_pending,
                                                     model.active_placement_kind.as_deref(),
@@ -26619,9 +27092,9 @@ async fn event_loop<T: Terminal>(
                                                     }
                                                 }
                                                 if let Some(url) = match &remote_gate {
-                                                    crate::preview_forward::RemoteGate::Url(url) => {
-                                                        Some(url.clone())
-                                                    }
+                                                    crate::preview_forward::RemoteGate::Url(
+                                                        url,
+                                                    ) => Some(url.clone()),
                                                     _ => forward_url_at(&model, panel_ui.cursor)
                                                         .map(str::to_owned),
                                                 } {
@@ -27421,7 +27894,9 @@ async fn event_loop<T: Terminal>(
                                     thegn_core::config::DrawerScope::Worktree,
                                     thegn_core::config_drawer::FILES_OCCUPANT_ID,
                                     &cwd,
-                                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                    session
+                                        .active_group()
+                                        .and_then(|group| group.git_identity.as_ref()),
                                     &mut panes,
                                     chrome.center,
                                 );
@@ -27639,7 +28114,9 @@ async fn event_loop<T: Terminal>(
                                     model.preview.as_ref(),
                                     session
                                         .active_group()
-                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                        .filter(|group| {
+                                            group.kind == crate::session::GroupKind::Branch
+                                        })
                                         .map(|group| group.path.as_str()),
                                     !model.panel_pending,
                                     model.active_placement_kind.as_deref(),
@@ -28817,7 +29294,7 @@ async fn event_loop<T: Terminal>(
                             // Grown or tiled, moves follow the tiled geometry.
                             let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                 session.active_tab(),
-                                chrome.center,
+                                navigation_center!(),
                             );
                             action = match resolve_nav(in_center, dir, &pane_layout, cur_focused) {
                                 NavMove::Focus(Move::Left) => Action::FocusLeft,
@@ -29504,7 +29981,9 @@ async fn event_loop<T: Terminal>(
                                         keymap.config(),
                                         thegn_core::config::DrawerScope::Worktree,
                                         &dir,
-                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                        session
+                                            .active_group()
+                                            .and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     );
@@ -31295,7 +31774,7 @@ async fn event_loop<T: Terminal>(
                                     // tiled geometry.
                                     let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                         session.active_tab(),
-                                        chrome.center,
+                                        navigation_center!(),
                                     );
                                     let ctx = crate::focus::RouteCtx {
                                         sidebar_visible: want_sidebar && chrome.sidebar.is_some(),
@@ -31626,7 +32105,8 @@ async fn event_loop<T: Terminal>(
                                             &mut crate::handlers::tab_keys::GroupIndexedState {
                                                 respawn_crash_count: &mut respawn_crash_count,
                                                 shell_watchdog_fired: &mut shell_watchdog_fired,
-                                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
                                             },
                                         );
                                     if !model.status.contains("failed to start") {
@@ -32001,11 +32481,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     req,
                                 );
@@ -33430,7 +33912,10 @@ mod plugin_action_preemption_tests {
     #[test]
     fn bar_and_panel_filters_leave_plugin_actions_for_dispatch() {
         let source = include_str!("run.rs");
-        assert!(source.contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())"));
+        assert!(
+            source
+                .contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())")
+        );
         assert!(source.contains(
             "if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())\n                    && panel_ui.open == crate::panel::Section::Files\n                    && panel_ui.file_preview.is_some()"
         ));
@@ -33672,6 +34157,12 @@ mod startup_deferred_work_tests {
         let gated = &source[open..=close];
 
         for work in [
+            "crate::startup_heal::spawn(",
+            "crate::merge_sweep::spawn(",
+            "spawn_launch_sweep(",
+            "startup_gc_wanted(&current_config)",
+            "request_preview_scan(",
+            "thegn-crashscan",
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
@@ -33682,6 +34173,36 @@ mod startup_deferred_work_tests {
                 "startup work escaped successful write gate: {work}"
             );
         }
+    }
+
+    #[test]
+    fn startup_heal_and_scans_are_started_only_after_successful_frame_write() {
+        let source = include_str!("run.rs");
+        let frame_gate = source
+            .find("if let Some(first_written_at) = writer.take_first_successful_frame(")
+            .expect("successful terminal write gate");
+        let startup_heal = source[frame_gate..]
+            .find("crate::startup_heal::spawn(")
+            .map(|offset| frame_gate + offset)
+            .expect("startup heal spawn");
+        let event_loop = source
+            .find("async fn event_loop<T: Terminal>(")
+            .expect("event loop definition");
+        let before_gate = &source[event_loop..frame_gate];
+        for work in [
+            "crate::startup_heal::spawn(",
+            "crate::merge_sweep::spawn(",
+            "spawn_launch_sweep(",
+            "startup_gc_wanted(&current_config)",
+            "request_preview_scan(",
+            "thegn-crashscan",
+        ] {
+            assert!(
+                !before_gate.contains(work),
+                "startup work started before a successful write: {work}"
+            );
+        }
+        assert!(startup_heal > frame_gate);
     }
 }
 
@@ -33724,7 +34245,10 @@ mod bridge_tunnel_reconcile_tests {
             reconciled = true;
         });
 
-        assert!(reconciled, "tunnels reconcile before the connected-bridge return");
+        assert!(
+            reconciled,
+            "tunnels reconcile before the connected-bridge return"
+        );
         assert!(should_return, "the resident bridge stays connected");
     }
 }

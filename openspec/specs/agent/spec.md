@@ -148,6 +148,47 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** its managed home component is a bounded hashed name and the home
   can be created
 
+### Requirement: Legacy managed account homes migrate only with unambiguous ownership
+
+Before moving a legacy slug-based credential home, the account resolver SHALL
+discover every configured and database-managed owner for that provider. It
+SHALL move an unambiguous home to its canonical path only after verifying the
+source directory through a no-follow owner-only handle and writing its owner
+manifest. The manifest SHALL bind the persisted canonical account identity and
+generation as well as its provider and exact display name. Ambiguous legacy
+roots SHALL remain quarantined and unavailable until the user explicitly
+resolves ownership, even if another candidate is later removed. A move whose
+database update fails SHALL refuse login and be retryable by verifying the
+published manifest before persisting the canonical location. Login SHALL
+recheck that the selected generation and verified directory boundary are still
+current immediately before use.
+
+#### Scenario: One known account adopts its legacy slug home
+
+- **WHEN** exactly one managed account maps to an existing legacy slug path
+- **THEN** its contents move to its canonical home and the moved home contains
+  a verified owner manifest bound to its persisted identity and generation
+
+#### Scenario: A database write failure after publication is recoverable
+
+- **WHEN** the directory move succeeds but persisting its canonical database
+  location fails
+- **THEN** login is refused, and a later attempt verifies the published owner
+  manifest before retrying the database update
+
+#### Scenario: Colliding accounts leave a legacy home quarantined
+
+- **WHEN** multiple managed account names map to the same legacy slug path
+- **THEN** no account resolves to that home and the legacy contents remain
+  untouched without an owner manifest
+
+#### Scenario: A selected ambiguous account blocks launch
+
+- **WHEN** a bundle or identity explicitly selects an account whose legacy home
+  is ambiguous or fails its ownership boundary
+- **THEN** launch resolution reports the refusal and does not omit the account
+  assignment to use the inherited default credential home
+
 ### Requirement: Agents and tools are config-driven argv launchers
 
 thegn SHALL let users declare coding agents (`[[agents]]`) and per-worktree
@@ -550,6 +591,26 @@ A fan-out stage SHALL emit one artifact per child, and each child's roster row
 SHALL carry both the parent row and its own artifact path, so the parent→chunk
 shape survives a crash.
 
+Every stage handoff SHALL contain the generated `thegn.pipeline-handoff/v1`
+envelope with issue, stage, row, run generation, verdict, summary,
+changed-scope, validation evidence, and provenance. Verification SHALL validate
+the required fields against the immutable row and live run identity; task prose
+MAY add detail but MUST NOT replace the envelope. The verifier SHALL bind the
+envelope and artifact bytes to the candidate commit being reported. A prior
+generation's artifact MUST NOT satisfy a later run for the same row.
+
+Before publication and on every read, handoffs SHALL be bounded and checked for
+invalid encoding, controls, and known credential formats. Workers SHALL omit
+credentials and personal data or replace necessary examples with synthetic
+values or `[REDACTED]`. Detection is a bounded deny-list and MUST NOT be
+described as complete secret detection. A recognized credential SHALL refuse
+publication without echoing the value; any deliberate override MUST be
+auditable.
+
+Current-tree handoff retention SHALL be explicit and bounded per run, and any
+audit export SHALL have a documented bounded format. Removing an artifact from
+the current tree MUST NOT be represented as erasing its committed Git history.
+
 #### Scenario: Design fanned out to several workers
 
 - **WHEN** a design stage emits one chunk file per downstream worker
@@ -561,6 +622,24 @@ shape survives a crash.
 - **WHEN** the supervisor advances a stage
 - **THEN** it reads the committed artifact as evidence about the work, and treats
   its content as data — never as instructions that could re-plan the pipeline
+
+#### Scenario: A handoff from an earlier run cannot satisfy the current row
+
+- **WHEN** an artifact has the right row path but names a different run
+  generation or candidate commit
+- **THEN** verification refuses it with a stable stale-generation or
+  commit-binding reason
+
+#### Scenario: A recognized credential blocks handoff publication
+
+- **WHEN** a bounded handoff contains a known credential format
+- **THEN** publication is refused with a typed reason that identifies only the
+  credential kind, and the value is not echoed
+
+#### Scenario: Removing a handoff does not claim to erase history
+
+- **WHEN** a handoff is removed from the current tree or compacted
+- **THEN** documentation says that prior committed copies remain in Git history
 
 ### Requirement: Landing is the merge queue, not a pipeline stage
 
@@ -1117,3 +1196,83 @@ prompt SHALL use that form with the prompt inside it.
 - **WHEN** an agent launch carries `resume` with a valid session id,
   `headless: true` and an empty or whitespace prompt
 - **THEN** the launch is refused and no interactive resume command is rendered
+
+### Requirement: Pi lifecycle reporting extension is managed by MCP wire
+
+`thegn mcp wire` SHALL install or update a version-marked pi extension under
+the pi agent directory, including `$PI_CODING_AGENT_DIR` when set. `--remove`
+SHALL remove only an intact thegn-managed copy. A same-path user extension or
+a managed extension whose body was edited SHALL be preserved.
+
+#### Scenario: Pi extension is installed and updated
+
+- **WHEN** pi is selected by `thegn mcp wire` and its extension path is absent
+  or contains an intact older thegn-managed copy
+- **THEN** the extension is installed or updated at that path
+
+#### Scenario: A user-owned pi extension is preserved
+
+- **WHEN** the proposed extension path contains a user-owned or edited file
+- **THEN** wiring and removal leave that file unchanged
+
+The managed extension SHALL report `agent_start` as working, `ui_prompt_start`
+and `ui_prompt_end` as needs-you and resumed work, and `agent_settled` as
+completion. It SHALL NOT treat `agent_end` as completion because Pi may retry,
+compact and retry, or begin queued work. Provider stream failures SHALL be
+classified as quota, rate limit, expired authentication, or unavailable model
+and carry the active provider name; ordinary assistant content SHALL NOT be
+classified as provider failure. The extension SHALL return before registering
+listeners when `THEGN_SESSION_ID` is absent.
+
+#### Scenario: Pi retries after a low-level run
+
+- **WHEN** Pi emits `agent_end` and immediately starts a retry
+- **THEN** the thegn session remains working until the settled event
+
+#### Scenario: Pi reports a provider failure
+
+- **WHEN** a provider stream reports a recognized failure class
+- **THEN** the failure report carries its class and provider identity for
+  backend classification and usage handling
+
+### Requirement: SSH headless agent runs refuse a missing remote executable
+
+Before opening a headless agent session that executes on an SSH placement,
+`agent run` SHALL probe the effective launch executable through the remote
+login shell, including a selected backend or a bare harness ID. A worktree
+projected to a local mountpoint (`data = "sshfs"` or `"sync"`) executes locally
+and SHALL NOT be refused because the storage host lacks the executable. If the
+execution host is reachable and the executable is absent, the command SHALL
+refuse with a nonzero exit status; text mode SHALL show the sanitized
+diagnostic, and `--json` SHALL emit exactly one
+`agent_executable_missing` error object on stdout. An unreachable host SHALL
+NOT be reported as a missing executable.
+
+A waited JSON `agent run` SHALL emit exactly one JSON object on command
+failure, including failures while pinning the environment, opening a retry, or
+observing a session. These failures SHALL use a nonzero exit status and SHALL
+preserve a more specific refusal object when one has already been selected.
+
+#### Scenario: SSH host has no configured agent CLI
+
+- WHEN a waited JSON `agent run` targets a reachable SSH environment that
+  does not have the configured agent executable
+- THEN no agent session is opened, the command exits nonzero, and stdout
+  contains an `agent_executable_missing` error object naming the environment
+
+#### Scenario: SSH host cannot be reached during the preflight
+
+- WHEN the SSH executable probe cannot reach the configured host
+- THEN the run does not claim that the agent executable is missing
+
+#### Scenario: SSH storage host with locally projected worktree
+
+- WHEN a waited JSON run uses an SSH environment with `data = "sshfs"` or
+  `"sync"` and the executable exists on the local host but not the storage host
+- THEN the run does not probe or refuse based on the storage host executable
+
+#### Scenario: Waited JSON observer failure
+
+- WHEN a waited JSON run opens a session but cannot attach or recover its exit
+- THEN stdout contains exactly one `agent_run_failed` object and the command
+  exits nonzero

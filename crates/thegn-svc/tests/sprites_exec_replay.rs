@@ -632,6 +632,24 @@ async fn auth_rejection_is_not_retried() {
 }
 
 #[tokio::test]
+async fn missing_exec_websocket_route_returns_permanent_404() {
+    let mock = start_mock(vec![Script {
+        handshake: Hs::Status(404),
+        out: Vec::new(),
+    }]);
+    let started = Instant::now();
+    let error = match provider(&mock).run_exec("tgtest1", &["sh".into()], None, &[]).await {
+        Ok(_) => panic!("missing exec route unexpectedly succeeded"),
+        Err(error) => error,
+    };
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(requests(&mock).len(), 1, "a permanent 404 is not retried");
+    assert!(format!("{error:#}").contains("404"));
+    assert!(format!("{error:#}").contains("exec ws connect"));
+}
+
+#[tokio::test]
 async fn reattach_does_not_retry_a_cold_endpoint() {
     let mock = start_mock(vec![Script {
         handshake: Hs::Status(503),

@@ -249,6 +249,8 @@ mod preview_pane;
 mod preview_render;
 mod preview_retry;
 mod preview_watch;
+#[allow(dead_code)] // Consumed by the private-workspace importer integration follow-up.
+mod private_workspace_candidate;
 mod probe;
 mod proc_worker;
 #[cfg(test)]
@@ -481,6 +483,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::dispatch::Action,
     },
+    /// Plan a stop for work owned by a registered project or worktree.
+    Stop {
+        #[command(flatten)]
+        args: cmd::stop::Args,
+    },
     /// Pipeline supervisor: the mechanical half of a `[[pipeline.stages]]` chart
     /// — what it would validate, advance or land, and why. Read-only.
     Supervise {
@@ -500,6 +507,8 @@ pub enum Command {
     /// Workspace-wide search & replace (textual + structural; `--replace`
     /// prints a plan, `--apply` writes through the guarded path).
     Search(cmd::search::Args),
+    /// Check or rewrite private strings in worktree files.
+    Scrub(cmd::scrub::ScrubArgs),
     /// Theme interactive switcher.
     Theme {
         #[command(subcommand)]
@@ -708,6 +717,11 @@ pub enum Command {
     Host {
         #[command(subcommand)]
         action: cmd::host::Action,
+    },
+    /// Inspect configured SSH builders and decide whether they can take work.
+    Builder {
+        #[command(subcommand)]
+        action: cmd::builder::Action,
     },
     /// BugStalker debugger: list adapters, install/pin `bs`, inspect its path,
     /// or start a session (`debug run <program>` / `debug attach <pid>`).
@@ -1198,6 +1212,12 @@ fn user_error_message(error: &anyhow::Error) -> String {
     {
         return "The target repository has an invalid location descriptor; repair its registered location and retry.".to_string();
     }
+    if let Some(diagnostic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::ssh_seed::SshHomeDiagnostic>())
+    {
+        return format!("SSH setup failed: {diagnostic}");
+    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1267,11 +1287,16 @@ fn user_error_message(error: &anyhow::Error) -> String {
         message.push_str(". Retry after checking the merge queue database.");
         return message;
     }
+    if let Some(error) = error.downcast_ref::<crate::cmd::agent_spawn::SshAgentExecutableMissing>()
+    {
+        return error.to_string();
+    }
     "The command could not complete. Check the command options and current daemon state, then retry."
         .to_string()
 }
 
 fn main() -> std::process::ExitCode {
+    thegn_svc::install_ring_crypto_provider();
     match run_main() {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
         Err(error) => {
@@ -1463,6 +1488,45 @@ mod user_error_tests {
     fn broken_pipe_from_terminal_output_remains_a_clean_hangup() {
         let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         assert!(is_terminal_hangup(&error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_seed_home_probe_stderr_survives_cli_error_rendering() {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh_dir = tempfile::tempdir().unwrap();
+        let fake_ssh = ssh_dir.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nprintf '%s\\n' 'proxyjump connection refused' >&2\nexit 255\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+        let path = ssh_dir.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("PATH", &path)]);
+        let mut target =
+            thegn_core::remote::SshTarget::plain("user@build-host-1".into(), 22, false);
+        target.jump_host = Some("user@mac".into());
+        let error = crate::ssh_seed::remote_home_for_seed(&target).unwrap_err();
+        let message = user_error_message(&error);
+        assert!(
+            message.contains("proxyjump connection refused"),
+            "{message}"
+        );
+        assert!(message.contains("build-host-1"), "{message}");
+    }
+
+    #[test]
+    fn missing_ssh_agent_executable_keeps_its_sanitized_text_diagnostic() {
+        let error = crate::cmd::agent_spawn::SshAgentExecutableMissing {
+            program: "codex".into(),
+            env: "devvm-arm".into(),
+        };
+        let message = user_error_message(&anyhow::Error::new(error));
+        assert!(message.contains("codex not found on SSH environment devvm-arm"));
+        assert!(message.contains("install it on the remote host"));
     }
 }
 
@@ -1831,8 +1895,8 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
         // `thegn fleet list|cost|inspect` is stable for Sprites and Vercel envs
         // only: the verb is not gated here, `fleet_read::fleet_provider_allowed`
         // scopes what it reads to the stable providers.
-        // `thegn job` is stable: its selected runners are Sprites and Vercel
-        // only (`selected_runner::build_from`), which graduated to stable.
+        // `thegn job` is stable: selected runners include stable providers and
+        // plain SSH placements.
         #[cfg(feature = "iroh")]
         Command::Serve {
             iroh_direct: true, ..
@@ -2165,10 +2229,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Issue { action } => cmd::issue::run(&cfg, action, &config_path),
         Command::Kaneo { action } => cmd::kaneo::run(&cfg, action),
         Command::Dispatch { action } => cmd::dispatch::run(&cfg, action),
+        Command::Stop { args } => cmd::stop::run(&cfg, args),
         Command::Supervise { action } => cmd::supervise::run(&cfg, action),
         Command::Autopilot { action } => cmd::autopilot::run(&cfg, action),
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
+        Command::Scrub(args) => cmd::scrub::run(&cfg, args),
         Command::Theme { action } => {
             let p = thegn_core::config::Config::path();
             cmd::theme::run(&cfg, action, p)
@@ -2224,6 +2290,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),
+        Command::Builder { action } => cmd::builder::run(&cfg, action),
         Command::Sandbox { action } => cmd::sandbox::run(&cfg, action),
         Command::Debug { action } => cmd::debug::run(&cfg, action),
         Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),

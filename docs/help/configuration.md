@@ -44,6 +44,9 @@ CI autofix is only permitted in trusted user configuration:
 `[project.<slug>.ci] mode = "suggest"` or `"auto"`; a repo-authored file
 cannot enable it.
 
+`[worktree] auto_suspend_secs` sets the idle time before automatic worktree
+suspension. It defaults to `300` seconds; set it to `0` to disable.
+
 See [[notifications]] for the inbox, notification routes, and sound settings.
 
 `[project.<slug>]` in your own config refines settings for one repo —
@@ -129,9 +132,11 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
-Keyring operations have a bounded wait. If a read times out after starting,
-the broker reports an unknown outcome rather than treating the credential as
-missing or unavailable; presence checks do not cache that result as absent.
+Keyring operations have a bounded wait. If an operation times out after
+starting, the broker reports an unknown outcome; presence checks do not cache
+that result as absent. Mutations sharing one configured secrets directory are
+refused until the earlier operation finishes. Separate `THEGN_CONFIG_DIR`
+values do not yet share this lock.
 
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
@@ -257,6 +262,14 @@ build or test recipe. It must name an `[env.<name>]` whose provider is
 empty by default, and `thegn job run --runner <env>` overrides it for one run.
 The choice is explicit: there is no placement fallback to another runner.
 
+An SSH environment can declare build-host capacity floors in its trusted
+`[env.<name>.builder]` table. `min_free_ram_mib` and `min_free_disk_mib` are
+minimum free RAM and disk in MiB; `max_load` is the maximum one-minute load
+average. Each value defaults to zero, which disables that floor. When enabled,
+an unavailable measurement or a sample below a minimum (or at or above the load
+maximum) refuses admission. The SSH runner does not consume this policy until
+its integration lands.
+
 `[jobs] admission_timeout_secs` (default 30, `0` = no wait) bounds how long a
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
@@ -335,6 +348,15 @@ Press `Ctrl-q` again to confirm; any other key cancels. Daemon-backed panes
 survive a quit either way. Set it to `false` to quit at once. A change applies
 the next time you press `Ctrl-q` (no restart needed).
 
+## Interface language: `[ui] language`
+
+`[ui] language` accepts `en-US`, `ja-JP`, or `auto` (the default). `auto`
+uses the system locale when a supported catalog is available; an unsupported
+language falls back to English. Locale is selected once when the host starts,
+so restart thegn after changing this setting. The initial interface remains
+left-to-right; right-to-left languages are not shipped yet. Some TUI surfaces
+are still English while localization coverage is being completed.
+
 ## Background measurement: `[loc]` and `[disk]`
 
 Both scanners fill a cache in the state database. LOC recounts on first sight,
@@ -346,13 +368,13 @@ first sight, a filesystem-change signal, or a fixed ten-minute backstop; its
 due, not the backstop cadence. `max_scan_per_round` still means walks per round
 (defaults 2 and 4). Neither default changed.
 
-| key                                | applies to  | meaning                                                                                                                     |
-| ---------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| key                                | applies to  | meaning                                                                                                                             |
+| ---------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `[loc] scan_interval_secs` (900)   | all         | Per-row planner TTL; LOC backstop uses one quarter of the TTL, at least 60 s. Due background rows walk only when Git state changed. |
-| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).      |
-| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                               |
-| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL; disk's backstop stays at ten minutes. Disk walks use change signals; active `du` runs at most once per 120 s. |
-| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                       |
+| `[loc] max_scan_per_round` (2)     | background  | tokei walks per round. A background worktree is recounted only when its git state moved (root mtime, `HEAD`, `index`).              |
+| `[loc] watch_invalidate_secs` (60) | active only | Shortest gap between edit-triggered recounts.                                                                                       |
+| `[disk] scan_interval_secs` (45)   | all         | Per-row planner TTL; disk's backstop stays at ten minutes. Disk walks use change signals; active `du` runs at most once per 120 s.  |
+| `[disk] max_scan_per_round` (4)    | all         | `du` walks per round.                                                                                                               |
 
 How many rows a round may _examine_ (a few `stat`s each, no walk) adapts to the
 registry size, so the lanes reach an idle state. A file-watch event refreshes
@@ -425,6 +447,9 @@ Commands with an empty value are ignored. `timeout_secs` must be greater than
 zero and defaults to 120. `wait` defaults to `false` and is valid only for
 `post_create`; setting it holds the first pane behind the host-side
 post-create completion gate. It never blocks the compositor event loop.
+Timeout failures identify that the runner was waiting for the hook process to
+exit. The host diagnostic records that spawn completed and pipe draining had
+not started when the child-wait deadline expired.
 
 Failure defaults are `block` for `pre_create` and `pre_destroy`, and `warn`
 for the other four events. A blocking `pre_create` prevents the git checkout
@@ -755,6 +780,14 @@ the status line, in a toast and in the notification inbox, as above.
 Configured bundle dotfiles are prepared before a pane starts. If their staging,
 publication, or materialization-signature write fails, the configured launch is
 refused so no pane can use a HOME whose prepared state was not recorded.
+Managed bundle HOME paths use a versioned identity derived from the exact bundle
+name, owning zone, effective inherited bundle generation, and referenced
+identity policy, beneath a reserved
+namespace that cannot overlap legacy slug homes. If an existing legacy slug
+tree occupies the candidate identity, the launch is refused and the tree is
+preserved until its owner is resolved. Bundle names and inheritance references
+are validated before secret resolvers or HOME preparation; aliases, cycles,
+unknown parents, and cross-zone inheritance are rejected.
 
 Env overrides exist for the knobs a CI job or launcher would flip —
 `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,

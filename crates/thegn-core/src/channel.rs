@@ -130,7 +130,8 @@ pub enum Feature {
     PrivateCopy,
     /// In-pane escalation requests. Added by WS00-P1-01; gating owned by WS11.
     Escalation,
-    /// Agent-only cloud workers; experimental until the first provider graduates.
+    /// Agent-only cloud workers; stable only after the Claude Cloud worker
+    /// adapter and live release proofs are complete (THE-2868).
     CloudWorkers,
 }
 
@@ -358,5 +359,6 @@ mod tests {
         assert_eq!(Feature::ALL[15], Feature::CloudWorkers);
         assert_eq!(Feature::CloudWorkers.stability(), Stability::Experimental);
         assert!(!Feature::CloudWorkers.allowed_in(Channel::Stable));
+        assert!(Feature::CloudWorkers.allowed_in(Channel::Dev));
     }
 }

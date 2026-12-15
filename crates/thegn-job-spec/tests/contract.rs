@@ -684,3 +684,43 @@ fn restore_keys_are_literal_prefixes() {
         JobSpec::parse_yaml(&valid).unwrap();
     }
 }
+
+#[test]
+fn a_panicking_cancel_hook_does_not_skip_later_hooks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = SelectedCancel::new();
+    let ran = Arc::new(AtomicBool::new(false));
+    cancel.on_cancel(|| panic!("hook failed"));
+    let flag = ran.clone();
+    cancel.on_cancel(move || flag.store(true, Ordering::SeqCst));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()));
+    assert!(result.is_err());
+    assert!(ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn secondary_panic_payload_drop_does_not_skip_hooks_or_replace_first_panic() {
+    struct PanicsWhenDropped;
+    impl Drop for PanicsWhenDropped {
+        fn drop(&mut self) {
+            panic!("secondary payload drop failed");
+        }
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cancel = SelectedCancel::new();
+    let ran = Arc::new(AtomicBool::new(false));
+    cancel.on_cancel(|| std::panic::panic_any("first hook panic"));
+    cancel.on_cancel(|| std::panic::panic_any(PanicsWhenDropped));
+    let flag = ran.clone();
+    cancel.on_cancel(move || flag.store(true, Ordering::SeqCst));
+
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()));
+    let payload = result.expect_err("cancel rethrows the first hook panic");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"first hook panic"));
+    assert!(ran.load(Ordering::SeqCst));
+}

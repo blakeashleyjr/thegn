@@ -61,6 +61,12 @@ precondition.
 - **THEN** the plugin applies or rejects the captured task A binding without
   retargeting it
 
+#### Scenario: The user reselects the current choice
+
+- **WHEN** the user confirms the choice that already matches the field value
+- **THEN** the choice popup closes without emitting a draft-change event or
+  advancing the draft version
+
 ### Requirement: Reliable app events acknowledge completed local acceptance
 
 Reliable app events (action, activate, submit, cancel, invoke, sort) SHALL be
@@ -99,3 +105,9 @@ storage (8 records, 8 MiB).
 
 - **WHEN** the user changes the selected table column
 - **THEN** sorting that column starts from its default direction
+
+#### Scenario: An editable date field contains a nonempty value
+
+- **WHEN** a `Date` field has a nonempty editable value
+- **THEN** the value is accepted only when it is a valid calendar date with
+  ASCII digits in the `YYYY-MM-DD` format

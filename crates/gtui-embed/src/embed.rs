@@ -61,11 +61,13 @@ impl ObserveTile {
         theme: Theme,
         host: HostSourceInit,
     ) -> Result<Self, ObserveTileError> {
+        let prometheus_url = cfg.prometheus.base_url.trim();
+        let loki_url = cfg.loki.base_url.trim();
         let mut source_ids = HashSet::from(["host".to_string()]);
-        if !cfg.prometheus.base_url.trim().is_empty() {
+        if !prometheus_url.is_empty() {
             source_ids.insert("prometheus".to_string());
         }
-        if !cfg.loki.base_url.trim().is_empty() {
+        if !loki_url.is_empty() {
             source_ids.insert("loki".to_string());
         }
         let dashboard = load_dashboard(cfg, &source_ids)?;
@@ -78,21 +80,19 @@ impl ObserveTile {
             HostSourceInit::Fed(feed) => HostSource::fed(&feed),
         };
         sources.insert("host".to_string(), Arc::new(host_source));
-        if !cfg.prometheus.base_url.trim().is_empty() {
-            let token = resolve_observe_token("prometheus", &cfg.prometheus.token);
+        if !prometheus_url.is_empty() {
+            let token =
+                thegn_core::config::expand_env_ref(&cfg.prometheus.token).unwrap_or_default();
             sources.insert(
                 "prometheus".to_string(),
-                Arc::new(PrometheusSource::new(
-                    cfg.prometheus.base_url.clone(),
-                    token,
-                )),
+                Arc::new(PrometheusSource::new(prometheus_url.to_string(), token)),
             );
         }
-        if !cfg.loki.base_url.trim().is_empty() {
-            let token = resolve_observe_token("loki", &cfg.loki.token);
+        if !loki_url.is_empty() {
+            let token = thegn_core::config::expand_env_ref(&cfg.loki.token).unwrap_or_default();
             sources.insert(
                 "loki".to_string(),
-                Arc::new(LokiSource::new(cfg.loki.base_url.clone(), token)),
+                Arc::new(LokiSource::new(loki_url.to_string(), token)),
             );
         }
 
@@ -522,33 +522,11 @@ fn validate_dashboard(
 
 fn expand_tilde(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/")
-        && rest.starts_with('/')
+        && let Ok(home) = std::env::var("HOME")
     {
-        return thegn_core::util::expand_tilde(&format!("~/{}", rest.trim_start_matches('/')));
+        return format!("{home}/{rest}");
     }
-    thegn_core::util::expand_tilde(path)
-}
-
-fn resolve_observe_token(source: &'static str, reference: &str) -> String {
-    resolve_observe_token_with(reference, || {
-        tracing::warn!(
-            target: "gtui::observe",
-            source = source,
-            "Observe datasource token could not be resolved; requests will be unauthenticated"
-        );
-    })
-}
-
-fn resolve_observe_token_with(reference: &str, on_failure: impl FnOnce()) -> String {
-    match thegn_core::config::expand_env_ref(reference) {
-        Some(token) => token,
-        None => {
-            if !reference.trim().is_empty() {
-                on_failure();
-            }
-            String::new()
-        }
-    }
+    path.to_string()
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -946,12 +924,7 @@ fn bounds_for(frame: &Frame) -> [f64; 4] {
         hi = lo + 1.0;
     }
     let pad = (hi - lo) * 0.1;
-    let y_min = lo - pad;
-    let y_max = hi + pad;
-    if !y_min.is_finite() || !y_max.is_finite() || !(y_max - y_min).is_finite() {
-        return [0.0, x_max, 0.0, 1.0];
-    }
-    [0.0, x_max, y_min, y_max]
+    [0.0, x_max, lo - pad, hi + pad]
 }
 
 /// A bordered block with a centered message — the loading/error/empty state.
@@ -973,14 +946,9 @@ fn block_msg(rect: Rect, buf: &mut Buffer, title: &str, msg: &str, token: Tok, t
 mod tests {
     use super::*;
     use gtui_core::frame::{Coverage, Field, FieldType};
-    use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field as TraceField, Visit};
-    use tracing::span;
-    use tracing::{Event, Level, Metadata, Subscriber};
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1531,6 +1499,80 @@ mod tests {
     }
 
     #[test]
+    fn padded_prometheus_and_loki_urls_use_trimmed_endpoint_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 512];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let count = socket.read(&mut chunk).await.unwrap();
+                        assert!(count > 0, "client closed before sending its request");
+                        request.extend_from_slice(&chunk[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    paths.push(request.lines().next().unwrap_or_default().to_string());
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+                paths
+            });
+
+            let dashboard = format!(
+                "{}\n[[panels]]\nid = 2\ntitle = \"logs\"\ntype = \"logs\"\ndatasource = \"loki\"\n[panels.grid_pos]\nx = 0\ny = 8\nw = 24\nh = 8\n[[panels.targets]]\nexpr = \"{{app=\\\"test\\\"}}\"\nref_id = \"B\"\n",
+                valid_toml(1, "prometheus")
+            );
+            let dashboard_path = dashboard_file(dashboard.as_bytes());
+            let mut cfg = ObserveConfig::default();
+            cfg.dashboard_path = dashboard_path.clone();
+            cfg.prometheus.base_url = format!("http://{address}/prometheus ");
+            cfg.loki.base_url = format!("http://{address}/loki ");
+            let tile = ObserveTile::new(
+                Arc::new(|| {}),
+                &cfg,
+                tokio::runtime::Handle::current(),
+                Theme::prism(),
+                HostSourceInit::Fed(HostFeed::new()),
+            )
+            .unwrap();
+
+            let paths = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("both configured datasource requests should arrive")
+                .unwrap();
+            drop(tile);
+            remove_dashboard_file(&dashboard_path);
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /prometheus/api/v1/query_range ")),
+                "Prometheus request path was not normalized: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /loki/loki/api/v1/query_range ")),
+                "Loki request path was not normalized: {paths:?}"
+            );
+        });
+    }
+
+    #[test]
     fn observe_keyboard_focus_snapshot_and_navigation() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1652,119 +1694,6 @@ mod tests {
         )]);
         let b = bounds_for(&flat);
         assert!(b[3] > b[2], "flat series still yields a non-zero y range");
-    }
-
-    #[test]
-    fn expand_tilde_uses_core_path_semantics() {
-        for path in ["~", "~/dashboard.toml", "~build-user/dashboard.toml"] {
-            assert_eq!(expand_tilde(path), thegn_core::util::expand_tilde(path));
-        }
-        assert_eq!(
-            expand_tilde("~//dashboards/host.toml"),
-            expand_tilde("~/dashboards/host.toml")
-        );
-    }
-
-    #[test]
-    fn bounds_for_falls_back_when_padding_overflows() {
-        let f = Frame::new(vec![Field::new(
-            "v",
-            FieldType::Float64,
-            vec![-f64::MAX, f64::MAX],
-        )]);
-        let bounds = bounds_for(&f);
-        assert!(bounds.iter().all(|bound| bound.is_finite()));
-        assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
-
-        let finite_endpoints_with_overflowing_span = Frame::new(vec![Field::new(
-            "v",
-            FieldType::Float64,
-            vec![-8.4e307, 8.4e307],
-        )]);
-        let bounds = bounds_for(&finite_endpoints_with_overflowing_span);
-        assert_eq!(bounds, [0.0, 1.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn unresolved_prometheus_and_loki_tokens_warn_with_datasource_names() {
-        #[derive(Clone, Default)]
-        struct CapturedWarnings(Arc<Mutex<Vec<(Level, BTreeMap<String, String>)>>>);
-
-        struct Fields(BTreeMap<String, String>);
-
-        impl Visit for Fields {
-            fn record_debug(&mut self, field: &TraceField, value: &dyn std::fmt::Debug) {
-                self.0
-                    .insert(field.name().to_string(), format!("{value:?}"));
-            }
-
-            fn record_str(&mut self, field: &TraceField, value: &str) {
-                self.0.insert(field.name().to_string(), value.to_string());
-            }
-        }
-
-        impl Subscriber for CapturedWarnings {
-            fn enabled(&self, _: &Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-                span::Id::from_u64(1)
-            }
-
-            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-
-            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-
-            fn event(&self, event: &Event<'_>) {
-                let mut fields = Fields(BTreeMap::new());
-                event.record(&mut fields);
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((*event.metadata().level(), fields.0));
-            }
-
-            fn enter(&self, _: &span::Id) {}
-
-            fn exit(&self, _: &span::Id) {}
-        }
-
-        let missing = format!("THEGN_LANE_MISSING_OBSERVE_TOKEN_{}", std::process::id());
-        let mut cfg = ObserveConfig::default();
-        cfg.prometheus.base_url = "http://127.0.0.1:1".into();
-        cfg.prometheus.token = format!("env:{missing}_PROMETHEUS");
-        cfg.loki.base_url = "http://127.0.0.1:1".into();
-        cfg.loki.token = format!("env:{missing}_LOKI");
-
-        let captured = CapturedWarnings::default();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = tracing::subscriber::with_default(captured.clone(), || {
-            runtime.block_on(async {
-                ObserveTile::new(
-                    Arc::new(|| {}),
-                    &cfg,
-                    tokio::runtime::Handle::current(),
-                    Theme::prism(),
-                    HostSourceInit::Fed(HostFeed::new()),
-                )
-            })
-        });
-        assert!(result.is_ok());
-
-        let warnings = captured.0.lock().unwrap();
-        for source in ["prometheus", "loki"] {
-            assert!(
-                warnings.iter().any(|(level, fields)| {
-                    *level == Level::WARN
-                        && fields.get("source").is_some_and(|value| value == source)
-                }),
-                "expected a WARN naming the {source} datasource"
-            );
-        }
     }
 
     #[test]

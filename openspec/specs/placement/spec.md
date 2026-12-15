@@ -140,6 +140,15 @@ of the ordered template list; a create failure SHALL cool that lane down and
 subsequent requests SHALL try the next lane, with the cooled lane
 automatically eligible again when its cooldown expires. Budget/count ceilings
 (`max_hosts`, per-template `max`) MUST be enforced at decision time.
+The controller-wide `max_hosts` ceiling MUST also be enforced by a durable
+admission that counts registered Managed hosts and unresolved fixed-cost meter
+rows in one serialized operation before any provider create request. Metering
+MUST begin with that admission and remain live across restart or ambiguous
+create/destroy outcomes until remote deletion is confirmed.
+The controller ceiling MUST compose with the provider's independent
+per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
+the provider ceiling. An explicit provider refusal before submission retires
+the controller admission, while an ambiguous create result retains it.
 
 #### Scenario: Lane failure fails over and fails back
 
@@ -191,6 +200,13 @@ and report that idle engine hosts remain running and billing.
 - **THEN** a warning includes the failure and says idle engine hosts keep
   running and billing, with repeated warnings suppressed during the quiet
   interval
+
+#### Scenario: Admission survives interruption
+
+- **WHEN** a process is cancelled or restarted after managed-host admission
+  and before its create outcome is known
+- **THEN** the fixed-cost meter remains counted against `max_hosts` until
+  confirmed cleanup stops it
 
 ### Requirement: Only Managed hosts are ever destroyed
 
@@ -290,6 +306,15 @@ never be double-counted across the claim transition.
 - **WHEN** a ready spare is claimed by a new worktree
 - **THEN** the host's reserved totals are unchanged by the claim (the row is
   rebound, not re-added)
+
+#### Scenario: Destroy retains ownership until absence and cleanup commit
+
+- **WHEN** a pool spare is selected for destruction
+- **THEN** its ledger row and tenancy remain until the authenticated provider
+  confirms the resource is absent and the matching ledger generation and
+  tenancy release commit together
+- **AND** a failed destroy or a replaced ledger generation leaves the newer
+  ownership record untouched for retry
 
 ### Requirement: Fleet inventory defaults to actionable rows
 
@@ -627,3 +652,28 @@ least-trusted layer.
   with `overcommit = 16.0` and its own spillover list
 - **THEN** none of it reaches the resolved config (the overlay schema has no
   placement table) and the worktree still opens
+
+### Requirement: Pinned SSH job runners enforce builder resource floors
+
+When an SSH placement is selected for a pinned build or test job, thegn SHALL
+stage and verify the pinned source commit on the configured builder. After the
+job is admitted to the builder queue and before launching its recipe, thegn
+SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
+below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
+The job receipt SHALL report the recipe's observed exit status.
+
+#### Scenario: Builder is below or cannot report an enabled floor
+
+- **WHEN** an admitted SSH job's builder reports a resource value below its
+  configured floor, or omits that measurement
+- **THEN** thegn refuses to launch the recipe and reports the refusal
+
+#### Scenario: Pinned source changes before dispatch
+
+- **WHEN** the local worktree no longer matches the submitted source digest
+- **THEN** thegn refuses before contacting the SSH builder
+
+#### Scenario: Recipe exits unsuccessfully
+
+- **WHEN** the recipe exits with a nonzero status on the builder
+- **THEN** the SSH job receipt includes that observed status

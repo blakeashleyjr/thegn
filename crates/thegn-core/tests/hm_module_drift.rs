@@ -41,6 +41,18 @@ const OMITTED: &[(&str, &str)] = &[
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
     ("plugins", "plugin configuration is not exposed"),
+    (
+        "sidebar",
+        "sidebar presentation policy remains a local UI preference",
+    ),
+    (
+        "privacy",
+        "privacy scrub patterns name local users and hosts and are not exposed",
+    ),
+    (
+        "ui.sidebar_harness_worktree_patterns",
+        "machine-specific harness checkout paths are not exposed",
+    ),
     ("forges", "forge connections are not exposed"),
     ("editor", "editor integration is not exposed"),
     (
@@ -48,6 +60,10 @@ const OMITTED: &[(&str, &str)] = &[
         "per-medium network glyph table is not exposed",
     ),
     ("metrics", "metrics export is not exposed"),
+    (
+        "worktree",
+        "idle worktree auto-suspend is pending runtime work; not exposed",
+    ),
     ("update", "release-check preference is not exposed"),
     ("apps", "app ordering is not exposed"),
     ("bars", "status bar configuration is not exposed"),
@@ -121,10 +137,7 @@ const OMITTED: &[(&str, &str)] = &[
     ("media.mpd.password", "credentials are not exposed"),
     ("voice", "voice input is not exposed"),
     ("lead", "Lead meta agent is experimental and not exposed"),
-    (
-        "workers",
-        "cloud workers are dev-channel only and not exposed",
-    ),
+    ("workers", "cloud workers are experimental and not exposed"),
     (
         "usage.allow_network",
         "network opt-in awaits an owner decision",
@@ -833,7 +846,12 @@ fn hm_ui_family_is_fully_rendered() {
     let rendered = rendered_paths(&module_src());
     let mut missing: Vec<String> = properties
         .keys()
-        .filter(|key| !matches!(key.as_str(), "sidebar_width" | "sidebar_wide_ratio"))
+        .filter(|key| {
+            !matches!(
+                key.as_str(),
+                "sidebar_width" | "sidebar_wide_ratio" | "sidebar_harness_worktree_patterns"
+            )
+        })
         .filter_map(|key| {
             let path = format!("ui.{key}");
             (!rendered.contains(&path)).then_some(path)

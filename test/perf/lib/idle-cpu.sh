@@ -61,7 +61,7 @@ perf_idle_result_status() { # scenario, build, cores, ceiling, sample error -> 0
     echo "FAIL: required benchmark sample unavailable: $sample_error" >&2
     return 1
   fi
-  if [ "$scenario" = idle ] && [ "$build" != debug ] && [ "$cores" != null ]; then
+  if { [ "$scenario" = idle ] || [ "$scenario" = idle-remote ]; } && [ "$build" != debug ] && [ "$cores" != null ]; then
     perf_check_idle_cpu "$cores" "$ceiling"
   fi
 }

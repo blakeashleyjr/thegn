@@ -285,7 +285,11 @@ impl SshPlacement {
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
     /// Extra knobs are appended only when set, so a plain target is unchanged.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
+        let mux = if self.jump_host.is_some() {
+            crate::remote::ControlMux::Off(crate::remote::MuxOffReason::JumpHost)
+        } else {
+            control_mux(&self.host, self.port)
+        };
         self.ssh_base_mux(batch, self.forward_agent, &mux)
     }
 
@@ -956,12 +960,12 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         },
     );
     match outcome {
-        proc::ProcOutcome::Timeout => Err(format!(
+        proc::ProcOutcome::Timeout(_) => Err(format!(
             "`{}` timed out after {}s",
             argv.join(" "),
             timeout.as_secs()
         )),
-        proc::ProcOutcome::Spawn => Err(format!("`{}` could not run", argv.join(" "))),
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
@@ -1228,8 +1232,10 @@ mod tests {
             );
             assert!(p.is_provider(), "{kind}: provider placement expected");
             if let Some(reason) = p.transport_refusal() {
+                // Agent-only kinds (claude-cloud) refuse every pane transport.
                 assert!(
-                    reason.to_string().contains("no remote exec transport"),
+                    matches!(reason, TransportRefusal::AgentOnly { .. })
+                        || reason.to_string().contains("no remote exec transport"),
                     "{kind}: {reason}"
                 );
                 continue;
@@ -1795,6 +1801,7 @@ mod tests {
         s.identity = Some("/id".into());
         s.extra_args = vec!["-o".into(), "StrictHostKeyChecking=no".into()];
         let base = s.ssh_base(true);
+        assert!(base.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
         assert!(base.windows(2).any(|w| w == ["-F", "/cfg"]));
         assert!(base.windows(2).any(|w| w == ["-J", "bastion"]));
         assert!(base.windows(2).any(|w| w == ["-i", "/id"]));

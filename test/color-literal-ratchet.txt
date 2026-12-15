@@ -24,3 +24,6 @@ owl.rs
 queries.rs
 seg.rs
 workspace_picker.rs
+
+# rasterize.rs: TEST-ONLY `image::Rgb` pixel in a raster fixture (THE-364), not a theme color.
+rasterize.rs

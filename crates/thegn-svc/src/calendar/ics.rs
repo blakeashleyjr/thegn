@@ -211,7 +211,10 @@ impl IcsBackend {
                 )));
             }
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "ics") {
+            if path
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("ics"))
+            {
                 continue;
             }
             let meta = std::fs::symlink_metadata(&path)
@@ -430,6 +433,18 @@ mod tests {
 
         assert_eq!(page.mode(), PageMode::Reset);
         assert!(page.events().is_empty());
+    }
+
+    #[test]
+    fn vdir_reads_uppercase_ics_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:up\r\nDTSTART:20260814T090000Z\r\nDTEND:20260814T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(dir.path().join("EVENT.ICS"), text).unwrap();
+        let backend = IcsBackend::new(&local_account(dir.path()), test_admission());
+
+        let page = backend.read_all(test_window()).unwrap();
+
+        assert_eq!(page.events().len(), 1);
     }
 
     #[test]

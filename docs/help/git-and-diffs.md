@@ -33,19 +33,24 @@ and Esc retracts that drill. At Half, the inline preview follows the cursor.
 highlighted match), and `e` cycles panel width. Untracked files preview as all
 additions and are intent-added (`add -N`) only on the first stage. In staging,
 line discard is refused in the STAGED pane (unstage with `space`) and on an
-untracked file (`d` on its Changes row deletes the file).
+untracked file (`d` on its Changes row deletes the file). In staging, `/`
+searches the focused staged or unstaged diff; matches are highlighted, `n` and
+`N` move between them. Esc closes search first; later Esc presses clear an active
+list filter, then a line range, before another Esc leaves staging.
 In changes and the commit-files drill, `b` opens blame when available;
 untracked and added files are refused, and other unavailable blame states are
 reported. An empty stash message becomes `WIP on <branch>`. A commit with
 nothing staged is refused before the message box; partially staged changes
 and merge states are allowed.
 
-Three stash keys sit in changes. `s` stashes everything, untracked files
+Four stash keys sit in changes. `s` stashes everything, untracked files
 included. `S` stashes only the staged changes, which needs git 2.35 or newer;
 an older git refuses with a clear error. `U` stashes only the unstaged and
-untracked changes and leaves the index as it was. `S` with nothing staged
-reports `nothing staged to stash`, and `U` with nothing unstaged reports
-`no unstaged changes to stash`; neither opens the message box.
+untracked changes and leaves the index as it was. `I` stashes staged and
+unstaged tracked changes while leaving the staged changes applied in the index
+and worktree. `S` with nothing staged reports `nothing staged to stash`, and `U`
+with nothing unstaged reports `no unstaged changes to stash`; neither opens
+the message box.
 `U` is refused before the first commit and while a merge, cherry-pick or
 revert is in progress, because its temporary index commit would end that
 operation. A marker probe error also refuses the operation before any change.
@@ -77,9 +82,12 @@ custom patch; `W` diffs the selection against the mark. Merge commits show
 their diff against the first parent. If there are no changed files, the view
 says so; if commit files cannot be read, it reports that state. `E` edits
 (interactive rebase stopping at the commit); bare `e` is always the panel
-width cycle. Rebase `s` (squash), `f` (fixup), and `d` (drop) ask for
-confirmation first; `i` plans from the selected commit and refuses merge
-ranges. `B` marks the selected commit as a rebase base; press `B` on the
+width cycle. `r` rewords the selected commit; `u` opens author/date editing,
+where the author identity (`Name <email>`) and RFC3339 author timestamp can
+be changed independently by leaving either prompt blank. Rebase `s` (squash),
+`f` (fixup), and `d` (drop) ask for confirmation first; `i` plans from the
+selected commit and refuses merge ranges. `B` marks the selected commit as a
+rebase base; press `B` on the
 marked commit to clear it, or on another commit to move the mark. With a mark,
 `i` plans the commits after it up to HEAD and refuses if the mark is HEAD, is
 not an ancestor, or is gone (press `B` to
@@ -116,6 +124,8 @@ widens to Half. The selected ref's recent commits appear at Half and Full width.
 selected local branch without checking it out; `P` pushes HEAD or the selected
 local branch without changing its upstream. `n` opens the new-branch name input.
 The menu's pull and push actions still operate on HEAD only.
+`W` opens the read-only diff viewer for the selected branch ref, including
+staged and unstaged tracked changes, without changing the index.
 If reading a branch log fails, its block says `log unavailable` and shows the
 first error line. In the fused two-column view at Full and wide Half widths,
 clicking a row in either column moves the cursor to that row, and the wheel
@@ -157,21 +167,24 @@ rebase.
 
 The worktree's file tree; `/` filters it (directories stay while any
 descendant matches; Esc clears; at Half width the preview and `↵` follow the highlighted row), `S` stashes only staged changes and `U` only unstaged ones, `↵` previews a file inline, `o` pages it
-in bat, `O` opens your editor, `y` reveals it in yazi. A .docx shows its
-text (bounded, sanitized), falling back to its part listing with a note when
-the text cannot be read. A zip, jar, whl, tar, tgz or tar.gz (and other
-zip-based files such as xlsx, pptx and odt) previews as an entry listing
-(bounded, names sanitized); other unknown binaries preview as a hex dump of
-their first 4096 bytes.
+in bat, `O` opens your editor, `y` reveals it in yazi. A .docx shows bounded,
+sanitized paragraph text; heading styles and table layout are not preserved.
+If the text cannot be read, its part listing appears with a note. A zip, jar,
+whl, tar, tgz or tar.gz (and other zip-based files such as xlsx, pptx and odt)
+previews as a bounded entry listing with sanitized names and sizes; a corrupt
+archive shows an unavailable note and a bounded hex prefix. Other unknown
+binaries preview as a hex dump of their first 4096 bytes.
+Dragging a Files row onto a terminal pastes a shell-quoted path without running
+it; onto a Markdown editor it pastes a relative link. Read-only preview drops
+are ignored, and a click without pointer movement only selects the row.
 The local files list uses NUL-separated Git output, so names containing
 newlines or quotes remain intact as individual paths.
 PDF previews show the first page on a graphics-capable terminal, or extracted
-text otherwise. When `bwrap` is usable, PDF renderers run without network access
-in a read-only system view; home, `/tmp`, `/var/tmp` and `/run/user` are hidden,
-and only private scratch is writable. On Linux, PDF rendering is refused when
-`bwrap` is unavailable or unusable; Mermaid rendering is refused because it has
-no containment path and falls back to source text. On non-Linux platforms,
-uncontained previews are allowed and marked `(renderer ran uncontained)`.
+text otherwise. When `bwrap` is usable, PDF and Mermaid renderers run without
+network access in a read-only system view; home, `/tmp`, `/var/tmp` and `/run`
+are hidden, and only private scratch is writable. PDF and Mermaid rendering
+are refused when `bwrap` is unavailable or unusable, with a safe text fallback
+that reports containment as unavailable on every platform.
 
 Inside the git-family sections (changes/commits/branches/stash — not
 files), `?` shows that section's own key cheatsheet only after entering row

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 /// (`COMPLETE="zsh" thegn …`). Its presence means the script asks the binary at
 /// completion time and therefore *cannot* go stale, whatever it contains.
 ///
-/// Deliberately a local constant rather than a reach into [`crate::complete`]:
+/// Deliberately a local constant rather than a reach into `crate::complete`:
 /// this check must stay correct for a file written by any thegn version, which
 /// is a property of the emitted script, not of today's emitter.
 const SHIM_MARKER: &str = "COMPLETE=";

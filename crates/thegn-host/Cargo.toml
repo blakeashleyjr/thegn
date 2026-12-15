@@ -101,7 +101,7 @@ tokio = { workspace = true }
 # `nix-store --dump` NAR with constant memory; futures provides the Stream trait.
 axum = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { workspace = true, features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures = { workspace = true }
 portable-pty.workspace = true
@@ -119,10 +119,7 @@ ignore.workspace = true
 # Pure-Rust SIMD matcher for in-memory list fuzzing (palette/gitui/workspace picker).
 neo_frizbee.workspace = true
 notify = "=9.0.0"
-reqwest = { version = "0.12", default-features = false, features = [
-  "blocking",
-  "rustls-tls",
-] }
+reqwest = { workspace = true, features = ["blocking"] }
 # Optional in-process sampling profiler (the `profiling` feature). flamegraph
 # feature emits an SVG directly; protobuf would add pprof output.
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }

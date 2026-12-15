@@ -115,6 +115,30 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
   contract as SIGTERM/SIGHUP on unix — so session state persists before exit
 
+### Requirement: Long-lived process owners fail closed and verify job quiescence
+
+`thegn-proc::spawn_tree` on Windows SHALL return owned pipes and an owner only
+after the suspended child has been assigned to its kill-on-close Job Object
+and its initial thread has resumed successfully. Assignment or resume failure
+SHALL attempt to terminate and reap the suspended child without returning
+pipes or an owner; if exit cannot be confirmed, the error SHALL report
+incomplete cleanup. The owner SHALL retain the Job Object across leader exit,
+bound its grace, termination, and leader-reap phases, and report unverified job
+quiescence as `TreeStopState::Unverified`.
+
+#### Scenario: A leader exits while a job member holds a pipe
+
+- **WHEN** the owner is stopped after its leader exits while a descendant in
+  the Job Object still holds an owned pipe
+- **THEN** stopping terminates the job within its phase budgets and reports
+  whether the job was verified empty
+
+#### Scenario: Containment setup fails
+
+- **WHEN** Job Object assignment or initial thread resume fails
+- **THEN** `spawn_tree` returns an error, returns no owner or pipes, and the
+  suspended child cannot execute payload code
+
 ### Requirement: Daemon IPC rides one endpoint seam on both platforms
 
 Local daemon IPC (the pane daemon's listener, the control client's requests,

@@ -138,7 +138,11 @@ pub(crate) fn apply_share_persist(db: &thegn_core::db::Db, op: SharePersist) {
             if let Err(error) =
                 db.upsert_share(&worktree, port, generation, &provider, None, "failed")
             {
-                tracing::debug!(target: "thegn::db", %error, "share failure persist failed");
+                tracing::warn!(
+                    target: "thegn::db",
+                    %error,
+                    "share failure state could not be persisted"
+                );
             }
         }
         SharePersist::Upsert {
@@ -151,7 +155,11 @@ pub(crate) fn apply_share_persist(db: &thegn_core::db::Db, op: SharePersist) {
             if let Err(error) =
                 db.upsert_share(&worktree, port, generation, &provider, Some(&url), "up")
             {
-                tracing::debug!(target: "thegn::db", %error, "share persist failed");
+                tracing::warn!(
+                    target: "thegn::db",
+                    %error,
+                    "share lifecycle state could not be persisted"
+                );
             }
         }
         SharePersist::MarkStopping {
@@ -182,7 +190,11 @@ pub(crate) fn apply_share_persist(db: &thegn_core::db::Db, op: SharePersist) {
                 tracing::debug!(target: "thegn::db", %worktree, port, generation, "stale share delete left another generation intact")
             }
             Err(error) => {
-                tracing::debug!(target: "thegn::db", %error, "share delete persist failed")
+                tracing::warn!(
+                    target: "thegn::db",
+                    %error,
+                    "share lifecycle record could not be deleted"
+                )
             }
         },
     }
@@ -1350,6 +1362,7 @@ mod tests {
                     down_argv: Vec::new(),
                     scheme: "https".into(),
                     port: 3000,
+                    local_port: 3000,
                 },
             });
             let entered = Arc::new(std::sync::Barrier::new(2));
@@ -1545,6 +1558,7 @@ mod tests {
                 down_argv: vec!["tailscale".into(), "serve".into(), "off".into()],
                 scheme: "https".into(),
                 port: 443,
+                local_port: 3000,
             },
         });
         sup.instances.push(ShareInstance {
@@ -1592,6 +1606,7 @@ mod tests {
                 down_argv: Vec::new(),
                 scheme: "https".into(),
                 port: 443,
+                local_port: 443,
             },
         });
         let claimed = claim_teardown_for_stop(&shared).expect("claimed teardown");
