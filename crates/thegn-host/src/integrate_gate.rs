@@ -773,6 +773,15 @@ type GateSelection = (
     bool,
 );
 
+fn warn_reusable_gate_admission_unavailable(base: &Path, error: &anyhow::Error) {
+    tracing::warn!(
+        target: "thegn::merge_gate",
+        path = %base.display(),
+        error = %format!("{error:#}"),
+        "reused gate admission unavailable; selecting an isolated gate"
+    );
+}
+
 fn unique_selection(config: &MergeQueueConfig) -> Result<GateSelection> {
     // Once Git may populate the child, do not let TempDir::drop perform
     // recursive cleanup after a failed/replaced identity check.
@@ -858,14 +867,8 @@ impl Workspace {
                         Lock::acquire(&base.join("wt.lock")).context("gate lock unavailable")?;
                     Ok((parent, lock, base.clone()))
                 })()
-                .map_err(|error| {
-                    tracing::warn!(
-                        target: "thegn::merge_gate",
-                        path = %base.display(),
-                        error = %error,
-                        "reused gate admission unavailable; selecting an isolated gate"
-                    );
-                    error
+                .inspect_err(|error| {
+                    warn_reusable_gate_admission_unavailable(base, error);
                 })
                 .ok()
             });

@@ -77,6 +77,20 @@ re-asked.
 - **THEN** cargo-deny reports the split and the change either aligns the direct
   pin or extends the documented known-splits note
 
+### Requirement: Nix source roots cover external Rust includes
+
+Every `include_str!` and `include_bytes!` path in Rust sources under `crates/`
+or `vendor/` that resolves outside `crates/` SHALL be covered by a root in
+`nix/source.nix`. The Nix metadata preflight SHALL enforce this before the
+Cargo release checks run.
+
+#### Scenario: A compile-time include is omitted from the Nix source
+
+- **WHEN** an external Rust include path is not covered by a root in
+  `nix/source.nix`
+- **THEN** `just test-nix-metadata` fails and names the Rust source and missing
+  path
+
 ### Requirement: Render chokepoints are enforced
 
 Color and glyph literals SHALL appear only in the chokepoint modules (`wire.rs`, `caps.rs`, `theme*`, `glyphs`, the ratatui bridge) or in files pinned by `test/color-literal-ratchet.txt` / `test/glyph-literal-ratchet.txt`.
@@ -142,3 +156,16 @@ invocations remain recognized even though their command text is quoted.
 - **WHEN** an agent runs `git commit -m "run just ci before pushing"` or
   `grep -r "just test" docs/`
 - **THEN** the guard does not block the command
+
+### Requirement: Pre-push workspace checks are announced before execution
+
+The generated pre-push hook path SHALL expose a notice before starting local
+workspace checks, including the full test suite, so a push does not appear idle
+while those checks run. If a push targets a non-protected remote, the hook path
+MAY skip those checks instead.
+
+#### Scenario: A push announces its local checks
+
+- **WHEN** a push starts the generated pre-push hooks for a protected remote
+- **THEN** the user can see that workspace clippy, tests, and smoke checks are
+  running locally before the first check starts

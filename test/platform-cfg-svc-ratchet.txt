@@ -79,3 +79,11 @@ snapshot/fs.rs
 # TEST-ONLY cfg (fint-2 integration, THE-439-S3/THE-439-S1-S1): unix registry-file
 # mode fixtures; no production cfg.
 vps/registry.rs
+
+# fint-1 integration pins for new lane code:
+# lsp/mod.rs: per-OS language-server process handling added by THE-338.
+# Debt: move behind the ipc/platform seam.
+lsp/mod.rs
+# share/mod.rs: Unix owner-only share state directory permissions added by the
+# share lifecycle lanes (THE-327/330/331/341). Debt: move behind fsperm.
+share/mod.rs

@@ -122,7 +122,7 @@ impl TrackerHttpClient {
         budget: Arc<TrackerHttpBudget>,
         operation_timeout: Duration,
     ) -> Result<Self, IssueError> {
-        let client = Client::builder()
+        let client = crate::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
             .no_brotli()
@@ -209,7 +209,7 @@ static TRACKER_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 fn shared_client() -> Result<Client, IssueError> {
     TRACKER_CLIENT
         .get_or_init(|| {
-            Client::builder()
+            crate::reqwest_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
                 .no_brotli()
@@ -688,8 +688,9 @@ mod tests {
 
     #[test]
     fn issue_error_debug_redacts_reqwest_network_details() {
+        let client = crate::reqwest_client();
         let error = IssueError::Network(
-            reqwest::Client::new()
+            client
                 .get("https://[invalid]/?token=NETWORK_SENTINEL")
                 .build()
                 .expect_err("invalid request URL should produce a reqwest error"),

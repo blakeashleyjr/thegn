@@ -493,6 +493,12 @@ pub(crate) fn open_pty(
     let (argv, launch_env) =
         pin_outer_launcher(argv, launch_env, std::env::var_os("PATH").as_deref())
             .map_err(anyhow::Error::new)?;
+    let scope_probe_key = argv
+        .iter()
+        .take_while(|word| word.as_str() != "--")
+        .any(|word| word.rsplit('/').next() == Some("systemd-run"))
+        .then(|| thegn_core::sandbox_cpucap::scope_probe_key_for_argv(&argv, &launch_env))
+        .flatten();
 
     let pty = portable_pty::native_pty_system();
     let pair = pty
@@ -523,7 +529,11 @@ pub(crate) fn open_pty(
     for (k, v) in launch_env {
         cmd.env(k, v);
     }
-    let child = pair.slave.spawn_command(cmd).context("spawn child")?;
+    let child = thegn_core::sandbox_cpucap::scope_launch_attempt(
+        scope_probe_key.as_ref(),
+        || pair.slave.spawn_command(cmd),
+    )
+    .context("spawn child")?;
     // Capture the pid before `child` moves into the reader thread below —
     // it's the handle we use to read the pane's live cwd for persistence.
     let pid = child.process_id();

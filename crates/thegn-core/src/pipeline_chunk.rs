@@ -555,28 +555,51 @@ pub struct AfterIndex {
     pub ambiguous: BTreeMap<String, Vec<(i64, String)>>,
 }
 
-/// Resolve `after:` names against candidates already restricted to one stage.
-/// Newest means highest roster row id. Empty and non-UTF-8 stems are ignored.
+/// Resolve `after:` references against candidates already restricted to one
+/// stage. Canonical chunk paths are identities; a basename is accepted only
+/// when it names one distinct path. Newest means highest roster row id for a
+/// path. Empty and non-UTF-8 stems and non-canonical paths are ignored.
 pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
-    let mut by_name: HashMap<String, Vec<&AfterCandidate>> = HashMap::new();
+    let mut by_path: BTreeMap<String, Vec<&AfterCandidate>> = BTreeMap::new();
     for candidate in candidates {
-        let Some(name) = std::path::Path::new(&candidate.path)
+        let Some(path) = canonical_repo_relative_path(&candidate.path) else {
+            continue;
+        };
+        by_path.entry(path).or_default().push(candidate);
+    }
+
+    let mut by_name: HashMap<String, Vec<&AfterCandidate>> = HashMap::new();
+    let mut index = AfterIndex::default();
+    for (path, attempts) in by_path {
+        let Some(governing) = attempts.iter().max_by_key(|attempt| attempt.row) else {
+            continue;
+        };
+        index
+            .governing
+            .insert(path.clone(), (governing.row, governing.status));
+        if matches!(
+            governing.status,
+            crate::issue::AgentDispatchStatus::Done
+                | crate::issue::AgentDispatchStatus::Merged
+                | crate::issue::AgentDispatchStatus::Landed
+        ) {
+            index.done.insert(path);
+        }
+        let Some(name) = std::path::Path::new(&governing.path)
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|name| !name.is_empty())
         else {
             continue;
         };
-        by_name.entry(name.to_string()).or_default().push(candidate);
+        by_name
+            .entry(name.to_string())
+            .or_default()
+            .push(*governing);
     }
 
-    let mut index = AfterIndex::default();
     for (name, attempts) in by_name {
-        let mut paths = HashSet::new();
-        for attempt in &attempts {
-            paths.insert(attempt.path.as_str());
-        }
-        if paths.len() > 1 {
+        if attempts.len() > 1 {
             let mut rows: Vec<_> = attempts
                 .iter()
                 .map(|attempt| (attempt.row, attempt.path.clone()))
@@ -585,10 +608,11 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
             index.ambiguous.insert(name, rows);
             continue;
         }
-        if let Some(governing) = attempts.iter().max_by_key(|attempt| attempt.row) {
-            index
-                .governing
-                .insert(name.clone(), (governing.row, governing.status));
+        if let Some(governing) = attempts.first() {
+            index.governing.insert(
+                name.clone(),
+                (governing.row, governing.status),
+            );
             if matches!(
                 governing.status,
                 crate::issue::AgentDispatchStatus::Done
@@ -1192,6 +1216,41 @@ mod tests {
                 (12, "code/a/chunk-1.md".into()),
                 (15, "code/b/chunk-1.md".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn after_index_keeps_exact_path_and_extension_identities_distinct() {
+        let candidates = [
+            AfterCandidate {
+                row: 21,
+                path: "code/a/chunk-1.md".into(),
+                status: crate::issue::AgentDispatchStatus::Done,
+            },
+            AfterCandidate {
+                row: 22,
+                path: "review/a/chunk-1.rs".into(),
+                status: crate::issue::AgentDispatchStatus::Failed,
+            },
+        ];
+
+        let index = after_index(&candidates);
+
+        assert!(index.done.contains("code/a/chunk-1.md"));
+        assert!(!index.done.contains("review/a/chunk-1.rs"));
+        assert_eq!(
+            index.governing.get("code/a/chunk-1.md"),
+            Some(&(21, crate::issue::AgentDispatchStatus::Done))
+        );
+        assert_eq!(
+            index.governing.get("review/a/chunk-1.rs"),
+            Some(&(22, crate::issue::AgentDispatchStatus::Failed))
+        );
+        assert!(index.ambiguous.contains_key("chunk-1"));
+        assert!(after_unmet(&s(&["code/a/chunk-1.md"]), &index.done).is_empty());
+        assert_eq!(
+            after_unmet(&s(&["review/a/chunk-1.rs"]), &index.done),
+            s(&["review/a/chunk-1.rs"])
         );
     }
 

@@ -168,7 +168,6 @@ pub fn rule(verb: Verb) -> Rule {
         // argv, env, hook or free path.
         Verb::KillSession
         | Verb::RecordSession
-        | Verb::CalendarIngest
         | Verb::NotifyPush
         | Verb::McpProxyReload
         | Verb::ProjectCreate
@@ -197,7 +196,10 @@ pub fn rule(verb: Verb) -> Rule {
         // `issues_*_confined` path, which needs an owner approval per call.
         // (THE-2222): a profile's env is returned only for the Lead's own
         // profile; the daemon checks the label and the profile.
-        Verb::IssuesUpdate | Verb::IssuesComment | Verb::McpProxyProfileEnv => Rule::AllowIf,
+        Verb::IssuesCreate
+        | Verb::IssuesUpdate
+        | Verb::IssuesComment
+        | Verb::McpProxyProfileEnv => Rule::AllowIf,
         // THE-2878: the daemon's `workers_*_confined` path records the Lead as
         // the owner on spawn and refuses to drive a worker it does not own.
         Verb::WorkersSpawn | Verb::WorkersSend | Verb::WorkersInterrupt | Verb::WorkersCancel => {
@@ -423,7 +425,8 @@ pub fn check(verb: Verb, req: &RequestShape<'_>) -> Result<(), ConfineRefusal> {
                 crate::lead_input::check(bytes).map_err(ConfineRefusal::Input)
             }
             (
-                Verb::IssuesUpdate
+                Verb::IssuesCreate
+                | Verb::IssuesUpdate
                 | Verb::IssuesComment
                 | Verb::McpProxyProfileEnv
                 | Verb::WorkersSpawn
@@ -700,7 +703,6 @@ mod tests {
         (Verb::MergeClear, Allow),
         (Verb::CalendarEvents, Allow),
         (Verb::CalendarClocks, Allow),
-        (Verb::CalendarIngest, Allow),
         (Verb::Events, Allow),
         (Verb::LeaseStatus, Allow),
         (Verb::Me, Allow),
@@ -731,6 +733,7 @@ mod tests {
         (Verb::ProjectNewFeature, Refuse),
         (Verb::IssuesList, Allow),
         (Verb::IssuesGet, Allow),
+        (Verb::IssuesCreate, AllowIf),
         (Verb::IssuesUpdate, AllowIf),
         (Verb::IssuesComment, AllowIf),
         (Verb::DispatchesList, Allow),

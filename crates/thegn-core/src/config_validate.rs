@@ -158,6 +158,7 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "pipeline",
     "placement",
     "plugins",
+    "privacy",
     "pr",
     "pr_queue",
     "presets",
@@ -383,6 +384,20 @@ pub fn validate_diagnostics_with_policy(
                 severity: ValidationSeverity::Error,
                 message,
             });
+        }
+        if let Err(message) = crate::privacy_scrub::ordered_rules(&cfg.privacy.replacements) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message,
+            });
+        }
+        for hook in &cfg.privacy.hooks {
+            if !["pre-commit-lane", "brief", "report"].contains(&hook.as_str()) {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: ValidationSeverity::Error,
+                    message: format!("privacy.hooks contains unknown output class {hook:?}"),
+                });
+            }
         }
         for (index, mount) in cfg.sandbox.mounts.iter().enumerate() {
             if let Err(error) = crate::sandbox_mounts::parse_mount_checked(mount) {
@@ -777,8 +792,7 @@ fn mount_exposure_warnings(
             &workspace.sandbox_mounts,
         );
     }
-    let canonical_runtime = runtime_dir
-        .map(crate::sandbox_runtime_escape::canonical_or_normalized);
+    let canonical_runtime = runtime_dir.map(crate::sandbox_runtime_escape::canonical_or_normalized);
     let canonical_home = crate::sandbox_runtime_escape::canonical_or_normalized(home);
     let parsed: Vec<_> = labelled
         .iter()
@@ -2122,14 +2136,25 @@ mod tests {
         let misplaced = validate_str(
             "[env.cloud-dev]\nplacement = \"provider\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
         );
-        assert!(misplaced.iter().any(|error| {
-            error.contains("env.cloud-dev.placement") && error.contains("agent-only")
-        }), "{misplaced:#?}");
+        assert!(
+            misplaced.iter().any(|error| {
+                error.contains("env.cloud-dev.placement") && error.contains("agent-only")
+            }),
+            "{misplaced:#?}"
+        );
 
         let valid = validate_str(
             "[env.cloud-dev]\nplacement = \"agent-only\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
         );
         assert!(valid.is_empty(), "{valid:#?}");
+    }
+
+    #[test]
+    fn privacy_guard_and_hook_policy_are_strictly_validated() {
+        let errors =
+            validate_str("[privacy]\nguard = 'python3 test/guard.py'\nhooks = ['unknown']\n");
+        assert!(errors.iter().any(|error| error.contains("privacy.hooks")));
+        assert!(is_security_relevant_path("privacy.guard"));
     }
 
     #[test]
@@ -2547,6 +2572,8 @@ mod tests {
         // per-capability consent policy.
         // 116 → 117 (THE-801-S1): `[env.<name>.provider]` native pane credential
         // categories — trusted, per-provider-account grants for the native pane.
+        // 118 -> 119: `[sidebar] harness_worktrees` (HarnessWorktrees) -
+        // placement of detected harness-owned worktrees in the sidebar.
         assert_eq!(
             defs.len(),
             119,

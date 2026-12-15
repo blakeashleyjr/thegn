@@ -56,13 +56,14 @@ pub(crate) fn down_argv_for(
     Some(argv)
 }
 
-/// Compose projects use a path-specific suffix while ordinary OCI container
-/// names retain their historic slug-only form.
+/// Compose projects add a path-specific suffix to the already path-bound OCI
+/// name so service resources remain distinct from containers in other worktrees.
 pub(crate) fn hashed_project_name(name: &str, worktree: &Path) -> String {
-    format!(
-        "{name}-{}",
-        crate::util::short_hash(&worktree.to_string_lossy(), 6)
-    )
+    let suffix = worktree.to_str().map_or_else(
+        || crate::sandbox::worktree_name_token_for_path(worktree),
+        |worktree| crate::util::short_hash(worktree, 6),
+    );
+    format!("{name}-{suffix}")
 }
 
 fn adoption_record_path(state_home: &Path, name: &str, worktree: &Path) -> PathBuf {
@@ -202,7 +203,7 @@ fn probe_project(state_home: &Path, spec: &SandboxSpec, target: &ComposeTarget) 
 
 #[cfg(test)]
 pub(crate) fn teardown_projects_in(state_home: &Path, worktree: &Path) -> Vec<String> {
-    let name = crate::sandbox::container_name(&worktree.to_string_lossy());
+    let name = crate::sandbox::container_name_for_path(worktree);
     let mut projects = teardown_projects_for(state_home, &name, &[worktree]);
     for project in registered_projects_in(state_home, worktree) {
         if !projects.contains(&project) {
@@ -380,10 +381,19 @@ pub(crate) fn teardown_projects_for(
 /// A bounded Compose startup or verification failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ComposeError {
-    Unsupported { backend: &'static str },
+    Unsupported {
+        backend: &'static str,
+    },
     Spawn,
+    Supervise(thegn_proc::ProcError),
+    Wait(thegn_proc::ProcError),
+    Read(thegn_proc::ProcError),
     Timeout,
-    Exit { code: Option<i32>, stderr: String },
+    Exit {
+        code: Option<i32>,
+        stderr: String,
+        stderr_error: Option<thegn_proc::ProcError>,
+    },
     OutputLimit,
     NotRunning,
 }
@@ -395,12 +405,25 @@ impl fmt::Display for ComposeError {
                 write!(f, "Compose is unsupported for backend '{backend}'")
             }
             Self::Spawn => write!(f, "unable to run Compose command"),
+            Self::Supervise(error) => write!(f, "unable to supervise Compose command: {error}"),
+            Self::Wait(error) => write!(f, "unable to wait for Compose command: {error}"),
+            Self::Read(error) => write!(f, "unable to read Compose output: {error}"),
             Self::Timeout => write!(f, "Compose command timed out"),
-            Self::Exit { code, stderr } => write!(
-                f,
-                "Compose exited with status {code:?}: {:?}",
-                stderr.trim()
-            ),
+            Self::Exit {
+                code,
+                stderr,
+                stderr_error,
+            } => {
+                write!(
+                    f,
+                    "Compose exited with status {code:?}: {:?}",
+                    stderr.trim()
+                )?;
+                if let Some(error) = stderr_error {
+                    write!(f, " (stderr capture failed: {error})")?;
+                }
+                Ok(())
+            }
             Self::OutputLimit => write!(f, "Compose output exceeded its size limit"),
             Self::NotRunning => write!(f, "Compose started no running service"),
         }
@@ -408,6 +431,14 @@ impl fmt::Display for ComposeError {
 }
 
 impl std::error::Error for ComposeError {}
+
+fn compose_capture_failure(error: thegn_proc::ProcError) -> ComposeError {
+    match error {
+        thegn_proc::ProcError::OutputLimit(_) => ComposeError::OutputLimit,
+        error @ thegn_proc::ProcError::Read { .. } => ComposeError::Read(error),
+        error => ComposeError::Wait(error),
+    }
+}
 
 /// Host source in the effective Compose model reaches a path protected by thegn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,10 +980,20 @@ pub(crate) fn owner_label_override(services: &[String], owner: &str) -> Option<S
     owner_label_override_with_policy(services, owner, None)
 }
 
+#[cfg(test)]
 pub(crate) fn owner_label_override_with_policy(
     services: &[String],
     owner: &str,
     policy: Option<&str>,
+) -> Option<String> {
+    owner_label_override_for_worktree(services, owner, policy, None)
+}
+
+fn owner_label_override_for_worktree(
+    services: &[String],
+    owner: &str,
+    policy: Option<&str>,
+    worktree: Option<&Path>,
 ) -> Option<String> {
     let (managed_key, managed_value) = OWNED_LABEL.split_once('=')?;
     let mut labelled = serde_json::Map::new();
@@ -984,6 +1025,18 @@ pub(crate) fn owner_label_override_with_policy(
                 serde_json::Value::String(policy.into()),
             );
         }
+        if let Some(worktree) = worktree {
+            labels.insert(
+                crate::sandbox_manage::WORKTREE_LABEL_KEY.into(),
+                serde_json::Value::String(crate::sandbox_manage::worktree_label_value(
+                    worktree.as_os_str().as_encoded_bytes(),
+                )),
+            );
+            labels.insert(
+                crate::sandbox_manage::ROLE_LABEL_KEY.into(),
+                serde_json::Value::String(crate::sandbox_manage::MAIN_ROLE.into()),
+            );
+        }
         labelled.insert(service, serde_json::json!({"labels": labels}));
     }
     (!labelled.is_empty()).then(|| serde_json::json!({"services": labelled}).to_string())
@@ -1000,7 +1053,7 @@ fn labelled_compose(
     existing: Option<PathBuf>,
     write: impl FnOnce(&str) -> std::io::Result<PathBuf>,
 ) -> ComposeSpec {
-    labelled_compose_with_policy(compose, services_stdout, owner, existing, None, write)
+    labelled_compose_with_policy(compose, services_stdout, owner, existing, None, None, write)
 }
 
 fn labelled_compose_with_policy(
@@ -1009,6 +1062,7 @@ fn labelled_compose_with_policy(
     owner: &str,
     existing: Option<PathBuf>,
     policy: Option<&str>,
+    worktree: Option<&Path>,
     write: impl FnOnce(&str) -> std::io::Result<PathBuf>,
 ) -> ComposeSpec {
     let with_existing = || {
@@ -1029,7 +1083,7 @@ fn labelled_compose_with_policy(
         .filter(|service| !service.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let Some(body) = owner_label_override_with_policy(&services, owner, policy) else {
+    let Some(body) = owner_label_override_for_worktree(&services, owner, policy, worktree) else {
         return with_existing();
     };
     match write(&body) {
@@ -1117,9 +1171,9 @@ pub(crate) fn sweep_stale_adoption_records_in(
         }
     };
 
-    let live_slugs = live_worktrees
+    let live_worktree_tokens = live_worktrees
         .iter()
-        .map(|worktree| crate::util::slugify(worktree))
+        .map(|worktree| crate::sandbox::worktree_name_token_for_path(Path::new(worktree)))
         .collect::<Vec<_>>();
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1167,7 +1221,7 @@ pub(crate) fn sweep_stale_adoption_records_in(
         };
         let body = body.trim();
         if !body.starts_with(crate::sandbox::CONTAINER_PREFIX)
-            || !adoption_record_is_stale(body, &live_slugs)
+            || !adoption_record_is_stale(body, &live_worktree_tokens)
         {
             continue;
         }
@@ -1181,8 +1235,24 @@ pub(crate) fn sweep_stale_adoption_records_in(
     removed
 }
 
-fn adoption_record_is_stale(body: &str, live_slugs: &[String]) -> bool {
-    !live_slugs.iter().any(|slug| body.ends_with(slug))
+fn adoption_record_is_stale(body: &str, live_worktree_tokens: &[String]) -> bool {
+    if !body.starts_with(&format!("{}v2-", crate::sandbox::CONTAINER_PREFIX)) {
+        return false;
+    }
+    let mut parts = body.rsplit('-');
+    let Some(final_digest) = parts.next() else {
+        return false;
+    };
+    let live = match final_digest.len() {
+        32 => live_worktree_tokens
+            .iter()
+            .any(|token| final_digest.starts_with(token)),
+        28 => parts
+            .next()
+            .is_some_and(|token| live_worktree_tokens.iter().any(|live| live == token)),
+        _ => return false,
+    };
+    !live
 }
 
 fn remote_environment_policy_refusal(blocked_env: &[String]) -> Option<String> {
@@ -1498,7 +1568,11 @@ fn inspect_project(
             stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
         },
     );
-    let ps_success = matches!(&ps, ProcOutcome::Exited { status, .. } if status.success());
+    let ps_success = matches!(
+        &ps,
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+            if status.success()
+    );
     let ps = if ps_success {
         match ps.into_stdout() {
             Some((true, stdout)) => Some(stdout),
@@ -1526,7 +1600,11 @@ fn inspect_project(
                 stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
             },
         );
-        let success = matches!(&outcome, ProcOutcome::Exited { status, .. } if status.success());
+        let success = matches!(
+            &outcome,
+            ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+                if status.success()
+        );
         if success {
             match outcome.into_stdout() {
                 Some((true, stdout)) => Some(stdout),
@@ -1574,7 +1652,11 @@ fn attest_runtime(
                         stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
                     },
                 );
-                if !matches!(outcome, ProcOutcome::Exited { status, .. } if status.success()) {
+                if !matches!(
+                    outcome,
+                    ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. }
+                        if status.success()
+                ) {
                     tracing::warn!(target: "thegn::sandbox", project, "failed to stop refused Compose project");
                 }
             }
@@ -1903,24 +1985,28 @@ pub(crate) fn run_up_checked(
         },
     );
     let (up_success, up_code) = match &up_outcome {
-        ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
-        ProcOutcome::Timeout => return Err(ComposeError::Timeout),
-        ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
-            return Err(ComposeError::Spawn);
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. } => {
+            (status.success(), status.code())
         }
+        ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
+        ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
+        ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
+        ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
     };
     if !up_success {
-        let stderr = up_outcome
-            .into_stderr()
-            .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|| "<stderr truncated>".into());
+        let (stderr, stderr_error) = match up_outcome.try_into_stderr() {
+            Ok((_, stderr)) => (stderr, None),
+            Err(error) => (format!("<stderr capture failed: {error}>"), Some(error)),
+        };
         return Err(ComposeError::Exit {
             code: up_code,
             stderr,
+            stderr_error,
         });
     }
-    if up_outcome.into_stderr().is_none() {
-        return Err(ComposeError::OutputLimit);
+    if let Err(error) = up_outcome.try_into_stderr() {
+        return Err(compose_capture_failure(error));
     }
 
     let ps_outcome = run_bounded(
@@ -1932,23 +2018,29 @@ pub(crate) fn run_up_checked(
         },
     );
     let (ps_success, ps_code) = match &ps_outcome {
-        ProcOutcome::Exited { status, .. } => (status.success(), status.code()),
-        ProcOutcome::Timeout => return Err(ComposeError::Timeout),
-        ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
-            return Err(ComposeError::Spawn);
+        ProcOutcome::Exited { status, .. } | ProcOutcome::Read { status, .. } => {
+            (status.success(), status.code())
         }
+        ProcOutcome::Timeout(_) => return Err(ComposeError::Timeout),
+        ProcOutcome::OutputLimit(_) => return Err(ComposeError::OutputLimit),
+        ProcOutcome::Spawn(_) => return Err(ComposeError::Spawn),
+        ProcOutcome::Supervise(error) => return Err(ComposeError::Supervise(error.clone())),
+        ProcOutcome::Wait(error) => return Err(ComposeError::Wait(error.clone())),
     };
     if !ps_success {
-        let stderr = ps_outcome
-            .into_stderr()
-            .map(|(_, stderr)| stderr)
-            .unwrap_or_else(|| "<stderr truncated>".into());
+        let (stderr, stderr_error) = match ps_outcome.try_into_stderr() {
+            Ok((_, stderr)) => (stderr, None),
+            Err(error) => (format!("<stderr capture failed: {error}>"), Some(error)),
+        };
         return Err(ComposeError::Exit {
             code: ps_code,
             stderr,
+            stderr_error,
         });
     }
-    let (_, running) = ps_outcome.into_stdout().ok_or(ComposeError::OutputLimit)?;
+    let (_, running) = ps_outcome
+        .try_into_stdout()
+        .map_err(compose_capture_failure)?;
     if running.trim().is_empty() {
         return Err(ComposeError::NotRunning);
     }
@@ -1978,19 +2070,28 @@ fn up_attested(
     );
     let status = match &inspection {
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
-        ProcOutcome::Timeout | ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => None,
+        ProcOutcome::Read { status, .. } => Some((status.success(), status.code())),
+        ProcOutcome::Timeout(_)
+        | ProcOutcome::OutputLimit(_)
+        | ProcOutcome::Spawn(_)
+        | ProcOutcome::Supervise(_)
+        | ProcOutcome::Wait(_) => None,
     };
     let require_verified = blocked_env.is_some();
     let blocked_env = blocked_env.unwrap_or_default();
     if require_verified && !matches!(status, Some((true, _))) {
         return Err(anyhow::anyhow!(
-            "Compose environment policy could not be verified; refusing to launch while blocked environment keys are configured"
+            "Compose environment policy could not be verified ({}); refusing to launch while blocked environment keys are configured: {}",
+            inspection_failure(&inspection),
+            blocked_env.join(", ")
         ));
     }
     let mut inspected_config = None;
     let verified = match status {
-        Some((true, _)) => match inspection.into_stdout() {
-            Some((true, output)) => {
+        Some((true, _)) => {
+            let failure = inspection_failure(&inspection);
+            match inspection.try_into_stdout() {
+            Ok((true, output)) => {
                 match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                     Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
                     Ok(None) => {}
@@ -2025,20 +2126,27 @@ fn up_attested(
                 inspected_config = Some(output);
                 None
             }
-            Some((false, _)) | None => {
+            Ok((false, _)) => {
                 return Err(anyhow::anyhow!(
-                    "effective Compose config could not be verified: output exceeded its size limit"
+                    "effective Compose config inspection did not succeed: {}",
+                    failure
                 ));
             }
-        },
-        Some((false, code)) => Some(format!("Compose config exited with status {code:?}")),
-        None => match inspection {
-            ProcOutcome::Timeout => Some("Compose config inspection timed out".into()),
-            ProcOutcome::Spawn | ProcOutcome::Wait | ProcOutcome::Read => {
-                Some("Compose config inspection could not run".into())
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "effective Compose config could not be verified: {error}"
+                ));
             }
-            ProcOutcome::Exited { .. } => Some("Compose config inspection failed".into()),
-        },
+            }
+        }
+        Some((false, code)) => Some(format!(
+            "Compose config exited with status {code:?} ({})",
+            inspection_failure(&inspection)
+        )),
+        None => Some(format!(
+            "Compose config inspection failed: {}",
+            inspection_failure(&inspection)
+        )),
     };
     let (launch_up, launch_ps, pinned_file) =
         match (verified.is_none(), inspected_config.as_deref()) {
@@ -2059,6 +2167,23 @@ fn up_attested(
     Ok(EnsureReport {
         compose_unverified: verified,
     })
+}
+
+fn inspection_failure(outcome: &crate::sandbox::proc::ProcOutcome) -> String {
+    use crate::sandbox::proc::ProcOutcome;
+
+    match outcome {
+        ProcOutcome::Spawn(error)
+        | ProcOutcome::Timeout(error)
+        | ProcOutcome::OutputLimit(error)
+        | ProcOutcome::Supervise(error)
+        | ProcOutcome::Wait(error) => error.to_string(),
+        ProcOutcome::Read { error, .. } => error.to_string(),
+        ProcOutcome::Exited { status, .. } if !status.success() => {
+            format!("exited with status {:?}", status.code())
+        }
+        ProcOutcome::Exited { .. } => "captured output could not be verified".into(),
+    }
 }
 
 /// Start the declared project and verify its requested service is running.
@@ -2121,6 +2246,7 @@ pub(crate) fn up_and_verify(
             &owner_identity(),
             existing,
             Some(&policy),
+            Some(&spec.worktree),
             |body| {
                 let directory = crate::fsperm::ensure_private_dir_beneath(
                     &state_home,
@@ -2312,6 +2438,24 @@ mod tests {
             "unable to run Compose command"
         );
         assert_eq!(
+            ComposeError::Supervise(thegn_proc::ProcError::Supervise {
+                message: "waitid failed".into(),
+            })
+            .to_string(),
+            "unable to supervise Compose command: could not observe the process: waitid failed"
+        );
+        assert_eq!(
+            ComposeError::Wait(thegn_proc::ProcError::Cancelled).to_string(),
+            "unable to wait for Compose command: cancelled"
+        );
+        assert_eq!(
+            ComposeError::Read(thegn_proc::ProcError::Read {
+                which: thegn_proc::Which::Stderr,
+            })
+            .to_string(),
+            "unable to read Compose output: could not read stderr to EOF"
+        );
+        assert_eq!(
             ComposeError::Timeout.to_string(),
             "Compose command timed out"
         );
@@ -2319,9 +2463,21 @@ mod tests {
             ComposeError::Exit {
                 code: Some(2),
                 stderr: "  boom  ".into(),
+                stderr_error: None,
             }
             .to_string(),
             "Compose exited with status Some(2): \"boom\""
+        );
+        assert_eq!(
+            ComposeError::Exit {
+                code: Some(7),
+                stderr: "<stderr capture failed: stderr exceeded its byte cap>".into(),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
+            }
+            .to_string(),
+            "Compose exited with status Some(7): \"<stderr capture failed: stderr exceeded its byte cap>\" (stderr capture failed: stderr exceeded its byte cap)"
         );
         assert_eq!(
             ComposeError::OutputLimit.to_string(),
@@ -2501,6 +2657,45 @@ mod tests {
         assert!(parsed["services"].get("bad/name").is_none());
         assert_eq!(owner_label_override(&["bad/name".into()], "owner"), None);
         assert_eq!(owner_label_override(&[], "owner"), None);
+    }
+
+    #[test]
+    fn compose_service_labels_bind_worktree_and_main_role() {
+        let path = Path::new("/repo/live");
+        let body = owner_label_override_for_worktree(
+            &["web".into()],
+            "owner",
+            Some("policy-v1"),
+            Some(path),
+        )
+        .expect("valid service label override");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        let labels = &parsed["services"]["web"]["labels"];
+        let worktree_label = crate::sandbox_manage::worktree_label_value(
+            path.as_os_str().as_encoded_bytes(),
+        );
+        assert_eq!(
+            labels[crate::sandbox_manage::WORKTREE_LABEL_KEY].as_str(),
+            Some(worktree_label.as_str())
+        );
+        assert_eq!(
+            labels[crate::sandbox_manage::ROLE_LABEL_KEY].as_str(),
+            Some(crate::sandbox_manage::MAIN_ROLE)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_project_locator_preserves_non_utf8_worktree_identity() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xff".to_vec()));
+        let second = PathBuf::from(std::ffi::OsString::from_vec(b"/repo/a\xfe".to_vec()));
+        let name = "thegn-v2-repo-0123456789abcdef0123456789abcdef";
+        assert_ne!(
+            hashed_project_name(name, &first),
+            hashed_project_name(name, &second)
+        );
     }
 
     #[test]
@@ -2741,7 +2936,9 @@ mod tests {
 
     #[test]
     fn plan_gc_removes_labelled_compose_replica_of_dead_worktree() {
-        let all = vec!["thegn-dead-db-1".to_string()];
+        // THE-513 keeps legacy (non-v2) locators for explicit migration, so the
+        // removable replica uses the v2 locator form.
+        let all = vec!["thegn-v2-dead-db-1".to_string()];
         let mine = all.clone();
         let owned = crate::sandbox_manage::plan_gc(&[], &all, Some(&mine), None);
         assert_eq!(owned.remove, all);
@@ -2840,6 +3037,7 @@ mod tests {
             Err(ComposeError::Exit {
                 code: Some(3),
                 stderr: "boom\n".into(),
+                stderr_error: None,
             })
         );
     }
@@ -2990,15 +3188,21 @@ mod tests {
 
     #[test]
     fn adoption_record_is_stale_table() {
-        let live_slugs = vec!["live-wt".to_string(), "profile-live-wt".to_string()];
+        let live_tokens = vec![
+            crate::sandbox::worktree_name_token_for_path(Path::new("/live/wt")),
+            crate::sandbox::worktree_name_token_for_path(Path::new("/other/wt")),
+        ];
+        let live_default = crate::sandbox::container_name("/live/wt");
+        let live_profile = crate::sandbox::container_name_with_profile("/other/wt", Some("work"));
+        let gone = crate::sandbox::container_name("/gone/wt");
         for (body, expected) in [
-            ("thegn-gone", true),
-            ("thegn-live-wt", false),
-            ("thegn-profile-live-wt", false),
-            ("thegn-live-wt-extra", true),
+            ("thegn-legacy-live", false),
+            (gone.as_str(), true),
+            (live_default.as_str(), false),
+            (live_profile.as_str(), false),
         ] {
             assert_eq!(
-                adoption_record_is_stale(body, &live_slugs),
+                adoption_record_is_stale(body, &live_tokens),
                 expected,
                 "{body}"
             );
@@ -3032,6 +3236,25 @@ mod tests {
             Err(ComposeError::Exit {
                 code: Some(2),
                 stderr: "ps-failed\n".into(),
+                stderr_error: None,
+            })
+        );
+        assert_eq!(
+            run_up_checked(
+                &shell("true"),
+                &shell("head -c 70000 /dev/zero >&2; exit 9"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ),
+            Err(ComposeError::Exit {
+                code: Some(9),
+                stderr: format!(
+                    "<stderr capture failed: {}>",
+                    thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                ),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
             })
         );
     }
@@ -3048,7 +3271,13 @@ mod tests {
             ),
             Err(ComposeError::Exit {
                 code: Some(7),
-                stderr: "<stderr truncated>".into(),
+                stderr: format!(
+                    "<stderr capture failed: {}>",
+                    thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                ),
+                stderr_error: Some(thegn_proc::ProcError::OutputLimit(
+                    thegn_proc::Which::Stderr,
+                )),
             })
         );
     }
@@ -3078,6 +3307,15 @@ mod tests {
             run_up_checked(
                 &shell("true"),
                 &shell("head -c 5000 /dev/zero"),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ),
+            Err(ComposeError::OutputLimit)
+        );
+        assert_eq!(
+            run_up_checked(
+                &shell("head -c 70000 /dev/zero >&2"),
+                &shell("echo unused"),
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             ),
@@ -3362,6 +3600,14 @@ mod tests {
         )
         .unwrap();
         assert!(timed.compose_unverified.is_some());
+        assert!(
+            timed
+                .compose_unverified
+                .as_deref()
+                .unwrap()
+                .contains("timed out"),
+            "the unverified reason should preserve the timeout cause"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -3378,10 +3624,24 @@ mod tests {
             protected: Vec::new(),
             ..Default::default()
         };
-        for (config_script, expected) in [
+        let mut cases = vec![
             ("printf 'not-json'".to_owned(), "could not be verified"),
-            ("head -c 1048577 /dev/zero".to_owned(), "size limit"),
-        ] {
+            (
+                "head -c 1048577 /dev/zero".to_owned(),
+                "exceeded its byte cap",
+            ),
+        ];
+        if std::process::Command::new("setsid")
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            cases.push((
+                "setsid sleep 5 & exit 0".to_owned(),
+                "could not read stdout to EOF",
+            ));
+        }
+        for (config_script, expected) in cases {
             let error = up_attested(
                 &shell(&config_script),
                 &shell(&up_script),
@@ -3471,6 +3731,12 @@ mod tests {
         )
         .expect_err("hardened env policy must refuse if config is unavailable");
         assert!(uninspectable_explicit.to_string().contains("could not be verified"));
+        assert!(uninspectable_explicit.to_string().contains("GIT_DIR"));
+        assert!(
+            uninspectable_explicit
+                .to_string()
+                .contains("exited with status Some(1)")
+        );
         assert!(
             !marker.exists(),
             "up must not run without explicit environment attestation"

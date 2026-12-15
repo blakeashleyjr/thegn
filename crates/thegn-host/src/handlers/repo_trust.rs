@@ -588,6 +588,139 @@ mod tests {
     }
 
     #[test]
+    fn shared_checkout_uses_target_profile_approval_and_named_identity() {
+        use thegn_core::store::RepoTrustStore;
+
+        let shared = tempfile::tempdir().unwrap();
+        let source_profile = tempfile::tempdir().unwrap();
+        let target_profile = tempfile::tempdir().unwrap();
+        std::fs::write(
+            shared.path().join(".thegn.toml"),
+            "[sandbox]\nmounts = [\"/source-data\"]\n",
+        )
+        .unwrap();
+        let source_git_config = source_profile.path().join("identity/gitconfig");
+        let target_git_config = target_profile.path().join("identity/gitconfig");
+        let config_text = format!(
+            "[profiles.work]\nidentity = \"work-id\"\n\
+             [profiles.personal]\nidentity = \"personal-id\"\n\
+             [identities.work-id.git]\nconfig = {:?}\n\
+             [identities.personal-id.git]\nconfig = {:?}\n",
+            source_git_config.to_string_lossy(),
+            target_git_config.to_string_lossy(),
+        );
+        let cfg: thegn_core::config::Config = toml::from_str(&config_text).unwrap();
+
+        let source_db = thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db"))
+            .unwrap();
+        let target_db = thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db"))
+            .unwrap();
+        let shared_path = shared.path().to_string_lossy().into_owned();
+        let source_vars = [
+            ("THEGN_SESSION", shared_path.as_str()),
+            ("GH_TOKEN", "source-token"),
+            ("GITHUB_TOKEN", "source-token"),
+            ("GIT_CONFIG_GLOBAL", "/source-profile/gitconfig"),
+            ("SSH_AUTH_SOCK", "/tmp/source-agent.sock"),
+        ];
+        let clear = thegn_core::profile::switch_env_vars_to_clear(
+            source_vars
+                .iter()
+                .map(|(name, _)| (*name).to_string()),
+        );
+        let mut child = std::process::Command::new("thegn");
+        for (name, value) in source_vars {
+            child.env(name, value);
+        }
+        for name in clear {
+            child.env_remove(name);
+        }
+        for (name, _) in source_vars {
+            assert!(child.get_envs().any(|(child_name, value)| {
+                child_name == std::ffi::OsStr::new(name) && value.is_none()
+            }));
+        }
+
+        source_db
+            .repo_trust_decide(
+                &shared_path,
+                "source-approval",
+                r#"{"key":"sandbox.mounts","value":"/source-data"}"#,
+                "approved",
+                1,
+            )
+            .unwrap();
+        target_db
+            .repo_trust_decide(
+                &shared_path,
+                "target-different-approval",
+                r#"{"key":"sandbox.mounts","value":"/target-data"}"#,
+                "approved",
+                1,
+            )
+            .unwrap();
+
+        let source_environment = super::effective_environment_for_worktree(
+            &cfg,
+            Some(&source_db),
+            shared.path(),
+            shared.path(),
+            None,
+            &super::approvals_for(&source_db, &shared_path),
+        )
+        .unwrap();
+        let target_environment = super::effective_environment_for_worktree(
+            &cfg,
+            Some(&target_db),
+            shared.path(),
+            shared.path(),
+            None,
+            &super::approvals_for(&target_db, &shared_path),
+        )
+        .unwrap();
+
+        assert!(
+            source_environment
+                .sandbox
+                .mounts
+                .iter()
+                .any(|mount| mount == "/source-data")
+        );
+        assert!(
+            !target_environment
+                .sandbox
+                .mounts
+                .iter()
+                .any(|mount| mount == "/source-data")
+        );
+        let source_identity = thegn_core::identity::resolve(&cfg, &cfg.profiles["work"].identity)
+            .expect("source profile has its named identity");
+        let target_identity =
+            thegn_core::identity::resolve(&cfg, &cfg.profiles["personal"].identity)
+                .expect("target profile has its named identity");
+        assert_eq!(
+            thegn_core::identity::resolved(source_identity).git_config.as_deref(),
+            Some(source_git_config.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            thegn_core::identity::resolved(target_identity).git_config.as_deref(),
+            Some(target_git_config.to_string_lossy().as_ref())
+        );
+        let target_credentials = thegn_core::profile::credential_env(target_profile.path(), None);
+        assert!(target_credentials.iter().any(|(name, value)| {
+            *name == "GIT_CONFIG_GLOBAL"
+                && value.as_deref()
+                    == Some(
+                        target_profile
+                            .path()
+                            .join("config/git/config")
+                            .to_string_lossy()
+                            .as_ref(),
+                    )
+        }));
+    }
+
+    #[test]
     fn environment_from_reads_refuses_an_unreadable_selection() {
         let root = tempfile::tempdir().unwrap();
         let cfg = thegn_core::config::Config {

@@ -483,6 +483,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::dispatch::Action,
     },
+    /// Plan a stop for work owned by a registered project or worktree.
+    Stop {
+        #[command(flatten)]
+        args: cmd::stop::Args,
+    },
     /// Pipeline supervisor: the mechanical half of a `[[pipeline.stages]]` chart
     /// — what it would validate, advance or land, and why. Read-only.
     Supervise {
@@ -502,6 +507,8 @@ pub enum Command {
     /// Workspace-wide search & replace (textual + structural; `--replace`
     /// prints a plan, `--apply` writes through the guarded path).
     Search(cmd::search::Args),
+    /// Check or rewrite private strings in worktree files.
+    Scrub(cmd::scrub::ScrubArgs),
     /// Theme interactive switcher.
     Theme {
         #[command(subcommand)]
@@ -1140,14 +1147,12 @@ struct CliProfileEnv<'a> {
 impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
     fn get(&self, key: &str) -> Option<String> {
         if key == "THEGN_PROFILE" {
-            self.cli_profile
-                .map(str::to_owned)
-                .or_else(|| {
-                    <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
-                        &thegn_core::config::ProcessEnv,
-                        key,
-                    )
-                })
+            self.cli_profile.map(str::to_owned).or_else(|| {
+                <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                    &thegn_core::config::ProcessEnv,
+                    key,
+                )
+            })
         } else {
             <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
                 &thegn_core::config::ProcessEnv,
@@ -1200,6 +1205,12 @@ fn user_error_message(error: &anyhow::Error) -> String {
         .any(|cause| cause.is::<crate::merge_ops::InvalidTargetLocation>())
     {
         return "The target repository has an invalid location descriptor; repair its registered location and retry.".to_string();
+    }
+    if let Some(diagnostic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::ssh_seed::SshHomeDiagnostic>())
+    {
+        return format!("SSH setup failed: {diagnostic}");
     }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
@@ -1270,11 +1281,16 @@ fn user_error_message(error: &anyhow::Error) -> String {
         message.push_str(". Retry after checking the merge queue database.");
         return message;
     }
+    if let Some(error) = error.downcast_ref::<crate::cmd::agent_spawn::SshAgentExecutableMissing>()
+    {
+        return error.to_string();
+    }
     "The command could not complete. Check the command options and current daemon state, then retry."
         .to_string()
 }
 
 fn main() -> std::process::ExitCode {
+    thegn_svc::install_ring_crypto_provider();
     match run_main() {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
         Err(error) => {
@@ -1398,10 +1414,13 @@ mod user_error_tests {
     #[test]
     fn typed_not_found_is_displayed_at_the_cli_boundary() {
         let message = "no notification with id 999999";
-        let error = super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        let error =
+            super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
         assert_eq!(user_error_message(&error), "no notification with id 999999");
         assert_eq!(
-            error.downcast_ref::<crate::cmd::NotFound>().map(|_| crate::cmd::EXIT_NOT_FOUND),
+            error
+                .downcast_ref::<crate::cmd::NotFound>()
+                .map(|_| crate::cmd::EXIT_NOT_FOUND),
             Some(3)
         );
     }
@@ -1446,6 +1465,45 @@ mod user_error_tests {
     fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
         let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
         assert!(error.to_string().contains("needs -- before its command"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_seed_home_probe_stderr_survives_cli_error_rendering() {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh_dir = tempfile::tempdir().unwrap();
+        let fake_ssh = ssh_dir.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nprintf '%s\\n' 'proxyjump connection refused' >&2\nexit 255\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+        let path = ssh_dir.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("PATH", &path)]);
+        let mut target =
+            thegn_core::remote::SshTarget::plain("user@build-host-1".into(), 22, false);
+        target.jump_host = Some("user@mac".into());
+        let error = crate::ssh_seed::remote_home_for_seed(&target).unwrap_err();
+        let message = user_error_message(&error);
+        assert!(
+            message.contains("proxyjump connection refused"),
+            "{message}"
+        );
+        assert!(message.contains("build-host-1"), "{message}");
+    }
+
+    #[test]
+    fn missing_ssh_agent_executable_keeps_its_sanitized_text_diagnostic() {
+        let error = crate::cmd::agent_spawn::SshAgentExecutableMissing {
+            program: "codex".into(),
+            env: "devvm-arm".into(),
+        };
+        let message = user_error_message(&anyhow::Error::new(error));
+        assert!(message.contains("codex not found on SSH environment devvm-arm"));
+        assert!(message.contains("install it on the remote host"));
     }
 }
 
@@ -1572,9 +1630,7 @@ fn run_main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let profile_name = thegn_core::profile::normalize_name(&selected_profile);
     let read_only_state_command = match startup_mcp_config.as_ref() {
-        Some(cfg) => {
-            command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name)
-        }
+        Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
     if !is_stdio_bridge && !read_only_state_command {
@@ -1934,11 +1990,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         )
     });
     let intent = match mcp_scope_config.as_ref() {
-        Some(cfg) => command_intent::classify_with_config(
-            Some(&command),
-            cfg,
-            &thegn_core::profile::name(),
-        ),
+        Some(cfg) => {
+            command_intent::classify_with_config(Some(&command), cfg, &thegn_core::profile::name())
+        }
         None => command_intent::classify(Some(&command)),
     };
     let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
@@ -2140,10 +2194,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Issue { action } => cmd::issue::run(&cfg, action, &config_path),
         Command::Kaneo { action } => cmd::kaneo::run(&cfg, action),
         Command::Dispatch { action } => cmd::dispatch::run(&cfg, action),
+        Command::Stop { args } => cmd::stop::run(&cfg, args),
         Command::Supervise { action } => cmd::supervise::run(&cfg, action),
         Command::Autopilot { action } => cmd::autopilot::run(&cfg, action),
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
+        Command::Scrub(args) => cmd::scrub::run(&cfg, args),
         Command::Theme { action } => {
             let p = thegn_core::config::Config::path();
             cmd::theme::run(&cfg, action, p)
@@ -2210,12 +2266,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
         Command::Keys { action } => {
-            let repo_root = repo_context
-                .as_deref()
-                .and_then(thegn_core::repo::toplevel);
+            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
             let root = repo_root.as_deref();
             let slug = root.and_then(|path| {
-                let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
+                let db = thegn_core::db::Db::open_read_only_current()
+                    .ok()
+                    .flatten()?;
                 thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
                     .ok()
                     .flatten()

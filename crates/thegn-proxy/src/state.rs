@@ -74,7 +74,7 @@ impl AppState {
             limiter: Arc::new(RateLimiter::new()),
             inflight: Arc::new(InflightTracker::new()),
             metrics: Arc::new(Metrics::new()),
-            client: reqwest::Client::builder()
+            client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(deadlines.connect)
                 .build()
                 .expect("upstream deadline policy builds a reqwest client"),

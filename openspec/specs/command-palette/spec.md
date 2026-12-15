@@ -40,7 +40,11 @@ Terminal output and issue body matches SHALL require a literal smart-case
 substring. Smart case SHALL be decided once for the whole query: an uppercase
 letter anywhere in it makes every match pass, including each word of the
 word-prefix pass, case-sensitive. Frecency SHALL be ordered totally, with NaN
-values treated as 0.
+values treated as 0. Settings results SHALL use the generated
+configuration-reference page from the existing help registry. Settings matching
+SHALL use documented setting keys, their section names and the reference title,
+not arbitrary prose from the page. A matching setting row SHALL identify its key
+and open the generated reference when selected.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score

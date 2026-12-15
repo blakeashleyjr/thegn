@@ -160,13 +160,11 @@ pub enum Action {
 #[derive(clap::Subcommand, Clone)]
 pub enum SecretAction {
     /// Store a secret under a keyring account (a `keyring:<name>` ref resolves
-    /// to it at upstream spawn). Reads the value from stdin if omitted, so it
-    /// never lands in shell history.
+    /// to it at upstream spawn). Reads the value from stdin, so it never lands
+    /// in argv or shell history.
     Set {
         /// The keyring account name (the `<name>` in `keyring:<name>`).
         name: String,
-        /// The secret value (omit to read one line from stdin).
-        value: Option<String>,
     },
     /// Remove a keyring entry.
     Rm {
@@ -1418,7 +1416,6 @@ async fn fetch_state(
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
         "git.stage"
         | "git.commit"
-        | "calendar.ingest"
         | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
@@ -1470,7 +1467,7 @@ async fn fetch_state(
         }
         // Tracker writes: `write`, as `POST /v1/issues/{id}` and its comment
         // route require. `account`/`repo` travel in the query string.
-        "issues.update" | "issues.comment" => {
+        "issues.create" | "issues.update" | "issues.comment" => {
             let (method, path, body) = issue_write_call(cap, args)?;
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             c.call_raw(method, &path, body)
@@ -1569,9 +1566,7 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
                 let Some((key, _)) = part.split_once('=') else {
                     return part.to_string();
                 };
-                let key = key.trim_matches(|ch: char| {
-                    !ch.is_ascii_alphanumeric() && ch != '_'
-                });
+                let key = key.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
                 if !thegn_core::redact::is_sensitive(key) {
                     return part.to_string();
                 }
@@ -1600,9 +1595,7 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
             let mut key = Vec::new();
             let mut index = 0;
             while index < equal {
-                if ansi[start + index] == 0x1b
-                    && ansi.get(start + index + 1) == Some(&b'[')
-                {
+                if ansi[start + index] == 0x1b && ansi.get(start + index + 1) == Some(&b'[') {
                     index += 2;
                     while index < equal && !(b'@'..=b'~').contains(&ansi[start + index]) {
                         index += 1;
@@ -1894,9 +1887,7 @@ fn mcp_install_tool(
     source: &thegn_core::mcp::config::McpSource,
     name: &str,
 ) -> Result<thegn_core::managed_tool::ManagedTool> {
-    source
-        .validate_bin_name(name)
-        .map_err(anyhow::Error::msg)?;
+    source.validate_bin_name(name).map_err(anyhow::Error::msg)?;
     Ok(source.tool_for(name))
 }
 
@@ -1917,7 +1908,10 @@ fn install_mcp_source(
     let grants = Grants::new(srv.grants.clone());
     let action = source.install_action();
     if !grants.allows(&action) {
-        bail!("refusing to install `{name}`: {}", grants.deny_reason(&action));
+        bail!(
+            "refusing to install `{name}`: {}",
+            grants.deny_reason(&action)
+        );
     }
     install_tool(&tool)?;
     Ok(tool)
@@ -1943,8 +1937,8 @@ mod tests {
     use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
-    use super::issue_write_call;
     use super::install_mcp_source;
+    use super::issue_write_call;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
@@ -1980,7 +1974,10 @@ mod tests {
 
         let mut acquisitions = 0;
         let tool = install_mcp_source(&cfg, "git", |tool| {
-            assert!(tool.bin_path().ends_with("node_modules/.bin/mcp-server-git"));
+            assert!(
+                tool.bin_path()
+                    .ends_with("node_modules/.bin/mcp-server-git")
+            );
             assert!(tool.is_current_at(dir.path()));
             if !tool.is_current_at(dir.path()) {
                 acquisitions += 1;
@@ -2050,15 +2047,20 @@ mod tests {
             Ok(serde_json::json!({ "sessions": sessions_for_worktree(sessions.clone(), "/repo/current") }))
         })
         .with_worktree_scope(Some("/repo/current".to_string()));
-        let reply = router.call("sessions_list", &serde_json::json!({})).unwrap().unwrap();
-        let payload: serde_json::Value = serde_json::from_str(
-            reply["content"][0]["text"].as_str().unwrap(),
-        ).unwrap();
+        let reply = router
+            .call("sessions_list", &serde_json::json!({}))
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         let rows = payload["sessions"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["worktree"], "/repo/current");
         let rejected = router
-            .call("sessions_list", &serde_json::json!({"worktree":"/repo/other"}))
+            .call(
+                "sessions_list",
+                &serde_json::json!({"worktree":"/repo/other"}),
+            )
             .expect("known tool")
             .unwrap_err();
         assert_eq!(rejected.0, -32602);
@@ -2067,19 +2069,18 @@ mod tests {
     #[test]
     fn mcp_snapshot_redacts_credentials_in_text_and_ansi() {
         let original = "API_TOKEN=mcp-snapshot-secret".to_string();
-        let (text, ansi) = redact_snapshot_credentials(
-            original.clone(),
-            original.as_bytes().to_vec(),
-        );
-        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
-            Ok(serde_json::json!({
-                "text": text,
-                "ansi_b64": base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    ansi.clone(),
-                ),
-            }))
-        });
+        let (text, ansi) =
+            redact_snapshot_credentials(original.clone(), original.as_bytes().to_vec());
+        let router =
+            thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
+                Ok(serde_json::json!({
+                    "text": text,
+                    "ansi_b64": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        ansi.clone(),
+                    ),
+                }))
+            });
         let reply = router
             .call("sessions_snapshot", &serde_json::json!({"session":"s1"}))
             .unwrap()
@@ -2087,12 +2088,22 @@ mod tests {
         let encoded = reply["content"][0]["text"].as_str().unwrap();
         assert!(!encoded.contains("mcp-snapshot-secret"));
         let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
-        assert!(!payload["text"].as_str().unwrap().contains("mcp-snapshot-secret"));
+        assert!(
+            !payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
         let ansi = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             payload["ansi_b64"].as_str().unwrap(),
-        ).unwrap();
-        assert!(!String::from_utf8(ansi).unwrap().contains("mcp-snapshot-secret"));
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8(ansi)
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
     }
 
     #[test]
@@ -2171,7 +2182,6 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
-        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
         assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
         assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");
@@ -2587,7 +2597,7 @@ mod tests {
 
     #[test]
     fn issue_writes_need_write_like_http() {
-        for cap in ["issues.update", "issues.comment"] {
+        for cap in ["issues.create", "issues.update", "issues.comment"] {
             assert!(!READ_CAPS.contains(&cap), "{cap} must not be read-scoped");
             for scopes in ["none", "read", "git", "merge_add", "read,git", "exec"] {
                 assert!(
@@ -2602,6 +2612,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_create_maps_payload_and_account_to_the_create_route() {
+        let args = serde_json::json!({
+            "title": "Follow-up",
+            "body": "repro steps",
+            "parent_id": "linear:T-1",
+            "labels": ["bug"],
+            "priority": "high",
+            "project_id": "project-id",
+            "account": "work",
+            "repo": "/repo"
+        });
+        let (method, path, body) = issue_write_call("issues.create", &args).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/issues?repo=%2Frepo&account=work");
+        let draft: thegn_core::issue::IssueDraft = serde_json::from_value(body.unwrap()).unwrap();
+        assert_eq!(draft.title, "Follow-up");
+        assert_eq!(draft.body.as_deref(), Some("repro steps"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:T-1"));
+        assert_eq!(draft.labels, ["bug"]);
+        assert_eq!(draft.priority, thegn_core::issue::IssuePriority::High);
+        assert_eq!(draft.project_id.as_deref(), Some("project-id"));
+        assert!(!allowed_state_caps(ScopeSet::parse("read"), false).contains(&"issues.create"));
     }
 
     #[test]

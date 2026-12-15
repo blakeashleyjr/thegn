@@ -78,6 +78,44 @@ pub(crate) fn apply_pr_action_status(
     *statusbar_dirty = true;
 }
 
+fn forget_confirmed_gone_worktrees(
+    db: &thegn_core::db::Db,
+    repo_path: &str,
+    paths: &[String],
+    config: &thegn_core::config::Config,
+) -> Result<usize> {
+    let mut ambient_cache = std::collections::HashMap::new();
+    let mut git_cache = std::collections::HashMap::new();
+    let mut removed = 0usize;
+    for path in paths {
+        let Some(row) = db.worktree_record(path)? else {
+            continue;
+        };
+        if row.repo_root != repo_path {
+            continue;
+        }
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            config,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if remote {
+            continue;
+        }
+        let git_listed =
+            crate::hydrate::git_listing_probe(&row.repo_root, &row.worktree, &mut git_cache);
+        if crate::hydrate::confirmed_gone_forget(&row.worktree, &row.repo_root, git_listed)
+            && db.forget_worktree_record_if_unchanged(&row)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn try_admit_clipboard_paste(admitted: &std::sync::atomic::AtomicBool) -> bool {
     admitted
         .compare_exchange(
@@ -4161,6 +4199,13 @@ enum GitInputKind {
     Reword {
         sha: String,
     },
+    AmendAuthorIdentity {
+        sha: String,
+    },
+    AmendAuthorDate {
+        sha: String,
+        identity: Option<String>,
+    },
     StashPush {
         mode: crate::gitmut::StashMode,
     },
@@ -4387,6 +4432,11 @@ enum GitAfter {
     /// conflict-file resolution — the user resolves markers, saves, then
     /// stages the file normally).
     OpenEditor(String),
+    /// Open the read-only diff viewer against a selected branch ref.
+    OpenBranchDiff {
+        name: String,
+        tip: String,
+    },
     /// Write this text to the system clipboard (OSC 52) from the loop body.
     Clipboard(String),
 }
@@ -5270,6 +5320,17 @@ fn handle_git_msg(
                 ));
             }
         }
+        GitMsg::AmendAuthorDate => {
+            if let Some(c) = sel_commit(panel_ui, model) {
+                *ov.input = Some((
+                    menu::InputOverlay::new(
+                        format!("author {} (Name <email>; blank to keep)", c.short),
+                        "",
+                    ),
+                    GitInputKind::AmendAuthorIdentity { sha: c.sha },
+                ));
+            }
+        }
         GitMsg::Squash | GitMsg::Fixup => {
             if let Some((oldest, targets)) = gitui::commit_selection(&panel_ui.git, &model.panel) {
                 panel_ui.git.sel_anchor = None;
@@ -5527,6 +5588,15 @@ fn handle_git_msg(
                 }
             }
         },
+        GitMsg::CompareWorktree => {
+            if panel_ui.git.focus == GitView::Branches
+                && let Some((name, tip)) =
+                    crate::panel::gitfull::selected_branch(panel_ui, &model.panel)
+            {
+                return GitAfter::OpenBranchDiff { name, tip };
+            }
+            model.status = "select a branch to compare".into();
+        }
         GitMsg::ResetMenu => {
             let (sha, short) = match panel_ui.git.focus {
                 GitView::Files => ("HEAD".to_string(), "HEAD".to_string()),
@@ -5712,9 +5782,13 @@ fn handle_git_msg(
             }
         }
         // ---- stash --------------------------------------------------------
-        GitMsg::StashPush | GitMsg::StashStaged | GitMsg::StashUnstaged => {
+        GitMsg::StashPush
+        | GitMsg::StashStaged
+        | GitMsg::StashKeepIndex
+        | GitMsg::StashUnstaged => {
             let mode = match &msg {
                 GitMsg::StashStaged => crate::gitmut::StashMode::Staged,
+                GitMsg::StashKeepIndex => crate::gitmut::StashMode::KeepIndex,
                 GitMsg::StashUnstaged => crate::gitmut::StashMode::Unstaged,
                 _ => crate::gitmut::StashMode::All,
             };
@@ -5778,6 +5852,21 @@ fn handle_git_msg(
                 });
             } else {
                 model.status = "filter is not available in this view".into();
+            }
+        }
+        GitMsg::SearchStart => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = Some(gitui::StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+        }
+        GitMsg::SearchNext => panel_ui.git.step_stage_search(true, false),
+        GitMsg::SearchPrev => panel_ui.git.step_stage_search(false, false),
+        GitMsg::SearchCancel => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = None;
             }
         }
     }
@@ -6122,6 +6211,29 @@ fn handle_git_input_submit(
         GitInputKind::Reword { sha } => {
             if !require(model) {
                 enqueue(panel_ui, model, GitOp::Reword { sha, message: text });
+            }
+        }
+        GitInputKind::AmendAuthorIdentity { sha } => {
+            let identity = (!trimmed.is_empty()).then_some(trimmed);
+            *ov.input = Some((
+                menu::InputOverlay::new("author date (RFC3339; blank to keep)", ""),
+                GitInputKind::AmendAuthorDate { sha, identity },
+            ));
+        }
+        GitInputKind::AmendAuthorDate { sha, identity } => {
+            let date = (!trimmed.is_empty()).then_some(trimmed);
+            if identity.is_none() && date.is_none() {
+                model.status = "empty input — cancelled".into();
+            } else {
+                enqueue(
+                    panel_ui,
+                    model,
+                    GitOp::AmendAuthorDate {
+                        sha,
+                        identity,
+                        date,
+                    },
+                );
             }
         }
         GitInputKind::StashPush { mode } => {
@@ -8123,12 +8235,30 @@ async fn event_loop<T: Terminal>(
     // the loop drains it, persists the row, and re-syncs `model.shares`.
     let mut share_supervisor = crate::share::ShareSupervisor::new();
     let (share_tx, mut share_rx) = tokio_mpsc::unbounded_channel::<crate::share::ShareEvent>();
-    // Resurrect shares that were live last session (best-effort; a disabled
-    // config or a missing `bore` just leaves the row to be cleaned on next event).
+    // Restore shares that were live last session; lifecycle writes use the
+    // critical queue, which retains jobs while a database open is unavailable.
+    // A statement or commit failure after opening is reported, but is not retried.
+    if keymap.config().share.is_enabled() && startup_db.is_none() {
+        tracing::warn!(
+            target: "thegn::share",
+            "share restore skipped: could not open the lifecycle state database"
+        );
+    }
     if keymap.config().share.is_enabled()
         && let Some(db) = startup_db.as_ref()
     {
-        for row in db.list_shares().unwrap_or_default() {
+        let saved_shares = match db.list_shares() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::share",
+                    %error,
+                    "share restore skipped: could not read persisted lifecycle state"
+                );
+                Vec::new()
+            }
+        };
+        for row in saved_shares {
             match crate::share::restore_plan(
                 &row,
                 std::process::id(),
@@ -8138,7 +8268,7 @@ async fn event_loop<T: Terminal>(
                     tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore skipped: a live share start process owns it");
                 }
                 crate::share::RestorePlan::Start => match share_supervisor.start(
-                    // best-effort: restore: a failed share restart is re-attempted on the next launch
+                    // A failed restart is re-attempted on the next launch.
                     &keymap.config().share,
                     &row.worktree,
                     row.local_port,
@@ -8153,7 +8283,7 @@ async fn event_loop<T: Terminal>(
                             let worktree = row.worktree.clone();
                             let port = row.local_port;
                             let previous_generation = row.generation;
-                            crate::db_task::persist(move |db| {
+                            crate::db_task::persist_critical(move |db| {
                                 match db.rebind_share_generation(
                                     &worktree,
                                     port,
@@ -8162,10 +8292,10 @@ async fn event_loop<T: Terminal>(
                                 ) {
                                     Ok(true) => {}
                                     Ok(false) => {
-                                        tracing::debug!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
+                                        tracing::warn!(target: "thegn::db", %worktree, port, previous_generation, generation, "share resurrection generation rebind lost its compare-and-swap")
                                     }
                                     Err(error) => {
-                                        tracing::debug!(target: "thegn::db", %error, "share resurrection generation rebind failed")
+                                        tracing::warn!(target: "thegn::db", %error, "share resurrection generation rebind failed")
                                     }
                                 }
                             });
@@ -8173,32 +8303,32 @@ async fn event_loop<T: Terminal>(
                     }
                     Err(error) => {
                         tracing::debug!(target: "thegn::share", %error, worktree = %row.worktree, port = row.local_port, "share resurrection start failed");
-                        // best-effort: restore bookkeeping; git/provider is the truth
+                        // Keep the uncertain row visible for a later reconciliation.
                         let failed_row = row.clone();
-                        crate::db_task::persist(move |db| {
+                        crate::db_task::persist_critical(move |db| {
                             if let Err(error) = crate::share::mark_restored_row(
                                 db,
                                 &failed_row,
                                 thegn_core::share::ShareState::Unknown,
                             ) {
-                                tracing::debug!(target: "thegn::share", %error, "share restore could not record the unknown state")
+                                tracing::warn!(target: "thegn::share", %error, "share restore could not record the unknown state")
                             }
                         });
                     }
                 },
                 crate::share::RestorePlan::MarkFailed => {
-                    // best-effort: restore bookkeeping; git/provider is the truth
+                    // Keep the failed row visible for a later reconciliation.
                     let failed_row = row.clone();
-                    crate::db_task::persist(move |db| {
+                    crate::db_task::persist_critical(move |db| {
                         if let Err(error) = crate::share::mark_restored_row(
                             db,
                             &failed_row,
                             thegn_core::share::ShareState::Failed,
                         ) {
-                            tracing::debug!(target: "thegn::share", %error, "share restore could not record the failed state")
+                            tracing::warn!(target: "thegn::share", %error, "share restore could not record the failed state")
                         }
                     });
-                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; recorded as failed");
+                    tracing::debug!(target: "thegn::share", worktree = %row.worktree, port = row.local_port, "share restore: the owner of a starting share exited; marking it failed");
                 }
                 crate::share::RestorePlan::Leave => {}
             }
@@ -8416,6 +8546,29 @@ async fn event_loop<T: Terminal>(
                 zoom_keep_masthead,
                 zoom_keep_statusbar,
             )
+        };
+    }
+    // Pane navigation follows the normal tiled center even when fullscreen
+    // chrome has expanded that center across the window. Keep zone zooms, but
+    // leave the active tab's fullscreen state out of the navigation geometry.
+    macro_rules! navigation_center {
+        () => {
+            crate::handlers::pane_zoom::compute_chrome(
+                cols,
+                rows,
+                want_sidebar,
+                want_panel,
+                panel_forced,
+                panel_width,
+                sidebar_cols,
+                zoom,
+                &supervisor,
+                drawer_rows,
+                drawer_full,
+                zoom_keep_masthead,
+                zoom_keep_statusbar,
+            )
+            .center
         };
     }
     let mut chrome = recompute_chrome!();
@@ -9811,6 +9964,59 @@ async fn event_loop<T: Terminal>(
                         HostInputKind::RenameFolder { folder_id },
                     ));
                     model.status = "Rename folder: edit the name (Esc cancels)".into();
+                    dirty = true;
+                    continue;
+                }
+                SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    let count = paths.len();
+                    let forget_config = current_config.clone();
+                    let refresh = refresh_tx.clone();
+                    let forget_waker = waker.clone();
+                    let _forget_task = tokio::task::spawn_blocking(move || {
+                        let result = thegn_core::db::Db::open().and_then(|db| {
+                            forget_confirmed_gone_worktrees(
+                                &db,
+                                &repo_path,
+                                &paths,
+                                &forget_config,
+                            )
+                        });
+                        match result {
+                            Ok(removed) => {
+                                tracing::info!(
+                                    target: "thegn::sidebar",
+                                    count = removed,
+                                    repo = %repo_path,
+                                    "forgot gone worktree rows"
+                                );
+                                if let Err(error) = refresh.send(RefreshKind::Model) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not refresh after forgetting gone worktrees");
+                                }
+                                let noun = if removed == 1 { "row" } else { "rows" };
+                                if let Err(error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Forgot {removed} gone worktree {noun}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %error, "could not report forgotten worktree rows");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "thegn::sidebar", %error, "could not forget gone worktree rows");
+                                if let Err(send_error) = refresh.send(RefreshKind::PrActionStatus(
+                                    format!("Could not forget gone worktree rows: {error}"),
+                                )) {
+                                    tracing::debug!(target: "thegn::sidebar", %send_error, "could not report failed worktree forget");
+                                }
+                            }
+                        }
+                        if let Err(error) = forget_waker.wake() {
+                            tracing::debug!(target: "thegn::sidebar", %error, "could not wake after forgetting gone worktrees");
+                        }
+                    });
+                    model.status = if count == 1 {
+                        "Checking the gone worktree row…".into()
+                    } else {
+                        format!("Checking {count} gone worktree rows…")
+                    };
                     dirty = true;
                     continue;
                 }
@@ -13458,16 +13664,7 @@ async fn event_loop<T: Terminal>(
             }
             match doc {
                 GitDoc::Stage(state) => {
-                    if let Some(s) = panel_ui.git.staging.as_mut()
-                        && s.path == state.path
-                        && s.pane == state.pane
-                    {
-                        s.cursor = crate::panel::staging::clamp_cursor(&state.doc, s.cursor);
-                        if s.anchor.is_some_and(|a| a >= state.doc.lines.len()) {
-                            s.anchor = None;
-                        }
-                        panel_ui.git.stage_doc = Some(state);
-                    }
+                    panel_ui.git.accept_stage_doc(state);
                 }
                 GitDoc::CommitFiles { sha, result } => {
                     if !panel_ui.git.accept_commit_files(&sha, result) {
@@ -16992,6 +17189,7 @@ async fn event_loop<T: Terminal>(
                     // from cache whenever the panel is visible — cost stays ~0
                     // (cache reads + cold-miss-only fetch). Hidden panel: skip.
                     warm_git_summaries: want_panel,
+                    background_prefetch: false,
                 },
                 None,
             );
@@ -17745,7 +17943,9 @@ async fn event_loop<T: Terminal>(
                     crate::share::ShareEvent::Up { .. } => false,
                 };
                 if let Some(op) = crate::share::accepted_share_persist(&ev, other_generation_live) {
-                    crate::db_task::persist(move |db| crate::share::apply_share_persist(db, op));
+                    crate::db_task::persist_critical(move |db| {
+                        crate::share::apply_share_persist(db, op)
+                    });
                 }
                 model.shares = current_share_views(&share_supervisor, &session);
                 dirty = true;
@@ -24209,6 +24409,9 @@ async fn event_loop<T: Terminal>(
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
                                 }
+                                GitAfter::OpenBranchDiff { .. } => {
+                                    model.status = "branch comparison is unavailable here".into();
+                                }
                                 terminal @ GitAfter::Terminal { .. } => {
                                     queue_terminal_launch(
                                         terminal,
@@ -24294,6 +24497,10 @@ async fn event_loop<T: Terminal>(
                                         refresh_tab_model(&mut model, &session, &mut sb);
                                         need_relayout = true;
                                     }
+                                    GitAfter::OpenBranchDiff { .. } => {
+                                        model.status =
+                                            "branch comparison is unavailable here".into();
+                                    }
                                     terminal @ GitAfter::Terminal { .. } => {
                                         queue_terminal_launch(
                                             terminal,
@@ -24310,6 +24517,14 @@ async fn event_loop<T: Terminal>(
                     if forced_palette_action.is_none() {
                         continue;
                     }
+                }
+                // Staging search owns input while its query is being edited.
+                if focus.panel()
+                    && panel_ui.git.focus == GitView::Staging
+                    && panel_ui.git.edit_stage_search(&k.key, k.modifiers)
+                {
+                    dirty = true;
+                    continue;
                 }
                 // The git filter line eats printable keys while editing.
                 if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
@@ -26024,6 +26239,17 @@ async fn event_loop<T: Terminal>(
                             }
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
+                        }
+                        GitAfter::OpenBranchDiff { name, tip } => {
+                            diff_view = Some(crate::actions::open_diff_view_against_ref(
+                                keymap.config(),
+                                name,
+                                tip,
+                                &session,
+                                &mut diff_view_gen,
+                                &diff_view_tx,
+                                &waker,
+                            ));
                         }
                     }
                     if widen_for_drill(&mut panel_ui) {
@@ -29068,7 +29294,7 @@ async fn event_loop<T: Terminal>(
                             // Grown or tiled, moves follow the tiled geometry.
                             let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                 session.active_tab(),
-                                chrome.center,
+                                navigation_center!(),
                             );
                             action = match resolve_nav(in_center, dir, &pane_layout, cur_focused) {
                                 NavMove::Focus(Move::Left) => Action::FocusLeft,
@@ -31548,7 +31774,7 @@ async fn event_loop<T: Terminal>(
                                     // tiled geometry.
                                     let pane_layout = crate::handlers::pane_zoom::nav_layout(
                                         session.active_tab(),
-                                        chrome.center,
+                                        navigation_center!(),
                                     );
                                     let ctx = crate::focus::RouteCtx {
                                         sidebar_visible: want_sidebar && chrome.sidebar.is_some(),

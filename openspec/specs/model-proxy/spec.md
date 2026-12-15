@@ -484,6 +484,51 @@ cannot poison aggregate spend.
 - **WHEN** an accounting query fails while `/stats` reads its rollup
 - **THEN** `/stats` responds with HTTP 500 and reports that stats are unavailable
 
+### Requirement: Derived reuse and compression require scoped fidelity policy
+
+Exact response reuse and context compression SHALL remain disabled unless an
+explicit policy enables them for the verified caller scope. Reuse identity
+SHALL include the tenant/worktree trust domain, effective authorization and
+configuration generation, immutable provider/model revision, wire operation,
+ordered effective request representation, generation settings, tools, policy,
+and transform version. Unknown, mutable, external, or stateful tools and
+requests without qualified deterministic behavior SHALL bypass reuse. A hit
+SHALL avoid provider dispatch, record zero upstream charge, and identify the
+source response in its receipt.
+
+Derived response content SHALL be stored only under that explicit policy and
+bound to its source transcript and live authorization scope. Transcript purge
+or scope revocation SHALL invalidate derived entries. Lookup and publication
+SHALL be fenced against invalidation, including completions already in flight.
+Reversal SHALL be offered only when the original remains retained and currently
+authorized; otherwise the UI SHALL give the reason that reversal is
+unavailable. The metadata-only audit contract above remains in force when the
+policy is disabled.
+
+Compression SHALL run at the scoped provider dispatch boundary and publish a
+disclosure with before/after model-aware token counts (or a defensible bound on
+the complete request context), affected segments, and the context-ceiling
+decision. A context that remains over the selected provider's ceiling SHALL be
+rejected or routed through the existing explicit fallback policy; it SHALL NOT
+be silently sent over the ceiling. Tool-call/result identifiers and ordering
+and opaque or signed blocks SHALL be preserved byte-for-byte. Read collapse
+SHALL require matching provenance and unchanged content, and SHALL only occur
+when it reduces the dispatched representation.
+
+#### Scenario: Invalidated work cannot republish a derived response
+
+- **WHEN** a transcript is purged or its authorization scope is revoked while
+  an eligible provider request is in flight
+- **THEN** the completion cannot publish a reusable entry under the invalidated
+  scope, and later lookup misses
+
+#### Scenario: Compression cannot hide a context-ceiling failure
+
+- **WHEN** a transformed complete request still exceeds the selected
+  provider's context ceiling
+- **THEN** the disclosure reports the measured bound and the gateway follows
+  its explicit rejection or fallback policy without dispatching that request
+
 ### Requirement: Per-scope budgets alert through the usage path and optionally enforce
 
 `[model_proxy.budget]` SHALL define spend ceilings per scope over rolling
@@ -710,8 +755,12 @@ reporting the number suppressed in the next window. Signal data SHALL contain
 only the worktree, route, and signal categories; argument values and tool-call
 names MUST NOT be logged. Signals are review context only: they MUST NOT
 dispatch a tool, change sandbox permissions, or authorize a proposal. The
-process-local log cap resets on proxy restart; it does not bound signal
-generation or provide durable notification delivery.
+process-local cap applies to stderr events and operator notifications and
+resets on proxy restart. On the normal supervised launch path, each permitted
+signal is also written to the notification inbox with only the worktree, route,
+signal categories, and suppressed count. Operators can inspect these entries in
+the notification panel or with `thegn notify list`; delivery failure is
+advisory and MUST NOT fail or alter the model request.
 
 #### Scenario: Completed injection-like proposal is flagged without disclosure
 
@@ -730,4 +779,11 @@ generation or provide durable notification delivery.
 
 - **WHEN** more than 20 completions produce signals in one process-local minute
 - **THEN** only 20 events are logged in that window and the next emitted event
-  reports the suppressed count
+  reports the suppressed count in stderr and the notification inbox
+
+#### Scenario: Review signals reach the operator without proposal content
+
+- **WHEN** a permitted review signal is produced by the supervised proxy
+- **THEN** the notification inbox contains the worktree, route, category, and
+  suppression metadata, with no tool name or argument values
+- **AND** an inbox write error does not alter the request outcome

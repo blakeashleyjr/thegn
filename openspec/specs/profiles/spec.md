@@ -73,19 +73,44 @@ The profile switcher SHALL launch the selected profile from the shared,
 unrerooted thegn directory and pre-profile state home, regardless of the source
 profile.
 The terminal launch SHALL clear recognized source-profile credential path
-selectors, SSH agent sockets, and credential-shaped ambient variables before
-starting the target process.
+selectors, SSH agent sockets, `THEGN_SESSION`, and credential-shaped ambient
+variables before starting the target process. The target SHALL resolve its
+active workspace from its own state rather than the source session selector.
 The target process SHALL resolve its own profile configuration, named identity,
 workspace admission, and credentials; switching profiles SHALL NOT copy
 workspace files or source-profile identity bindings.
+
+Workspace paths that already exist on disk remain in place across the switch.
+The terminal launch inherits its current working directory. An empty target
+profile MAY use that directory during startup to seed and register its initial
+workspace, and startup healing MAY modify the checkout before pane launch.
+This startup access does not transfer source-profile approvals or identity
+bindings. When panes launch from a shared checkout, the target profile SHALL
+resolve repo-authored configuration against its own approvals and SHALL use its
+own named identity and credential paths; source-profile approvals and identity
+bindings MUST NOT affect that decision. The shared checkout remains accessible
+as a workspace even when a repo-authored request is not approved.
 
 #### Scenario: Switching between named profiles selects the target roots
 
 - **WHEN** a user switches from one named profile to another
 - **THEN** the new process resolves its state and configuration from the shared
   base, applies the target profile's identity and workspace policy, and receives
-  no recognized source-profile credential path selectors or credential-shaped
-  ambient variables
+  no recognized source-profile credential path selectors, source `THEGN_SESSION`
+  selector, or credential-shaped ambient variables
+- **AND** the target chooses its active workspace from the target profile's DB
+
+#### Scenario: An empty target starts from a shared workspace
+
+- **WHEN** a user switches to an empty profile while the terminal is in a
+  workspace shared with the source profile
+- **THEN** target startup may seed/register that inherited cwd and startup
+  healing may modify the checkout before panes launch
+- **AND** pane launch resolves repo-authored requests using only the target
+  profile's approvals and uses the target profile's named identity and
+  credential paths
+- **AND** an unapproved repo-authored request remains clamped without blocking
+  access to the shared checkout
 
 ### Requirement: A subprofile scopes one subsystem in-process
 

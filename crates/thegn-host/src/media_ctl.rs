@@ -414,7 +414,7 @@ async fn run_transport_op(
         }
         Ok(Some(Err(error))) => {
             tracing::warn!(target: "thegn::media", error = %error, "media op {op:?} failed");
-            record_outcome(outcome, MediaOpOutcome::Failed);
+            record_outcome(outcome, media_error_outcome(&error));
         }
         Ok(Some(Ok(()))) | Ok(None) => {}
     }
@@ -529,7 +529,25 @@ fn op_supported(
         MediaOp::PlayQueueItem(_) => caps.queue,
         MediaOp::ChapterNext | MediaOp::ChapterPrev => caps.chapters,
         MediaOp::FullscreenToggle => caps.fullscreen,
-        MediaOp::PlayPause | MediaOp::Next | MediaOp::Previous => true,
+        MediaOp::PlayPause => state.is_some(),
+        MediaOp::Next => state.is_some_and(|state| state.can_go_next),
+        MediaOp::Previous => state.is_some_and(|state| state.can_go_previous),
+    }
+}
+
+fn media_error_outcome(error: &thegn_media::MediaError) -> MediaOpOutcome {
+    match error {
+        thegn_media::MediaError::NoPlayer => MediaOpOutcome::Refused("state"),
+        thegn_media::MediaError::Unsupported(_) => MediaOpOutcome::Unsupported,
+        thegn_media::MediaError::Stale(_) => MediaOpOutcome::Stale,
+        thegn_media::MediaError::Unavailable(_) | thegn_media::MediaError::Backend(_) => {
+            MediaOpOutcome::Failed
+        }
+        thegn_media::MediaError::Busy(_) => MediaOpOutcome::Busy,
+        thegn_media::MediaError::Timeout(_) => MediaOpOutcome::TimedOut,
+        thegn_media::MediaError::Cancelled(_) | thegn_media::MediaError::Shutdown(_) => {
+            MediaOpOutcome::Failed
+        }
     }
 }
 
@@ -928,13 +946,16 @@ pub(crate) fn spawn_media_playlist(
                         pulse(&outcome_waker);
                         return;
                     }
-                    if !client.caps().playlists {
-                        tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
-                        publish_outcome(MediaOpOutcome::Unsupported, &outcome_waker);
-                        return;
-                    }
                     match bounded_read(&client, "playlist preflight").await {
                         Ok(current) => {
+                            if !current
+                                .as_ref()
+                                .is_some_and(|snapshot| snapshot.caps.playlists)
+                            {
+                                tracing::debug!(target: "thegn::media", playlist = %lease.id, "playlist activation is unsupported by the selected player");
+                                publish_outcome(MediaOpOutcome::Unsupported, &outcome_waker);
+                                return;
+                            }
                             if let Err(outcome) =
                                 playlist_lease_check(&lease, captured_generation, current.as_ref())
                             {
@@ -961,7 +982,7 @@ pub(crate) fn spawn_media_playlist(
                     }
                     if let Err(e) = client.activate_playlist(&lease.id).await {
                         tracing::warn!(target: "thegn::media", error = %e, "playlist {} activation failed", lease.id);
-                        publish_outcome(MediaOpOutcome::Failed, &outcome_waker);
+                        publish_outcome(media_error_outcome(&e), &outcome_waker);
                     }
                     if let Some(delivery) = delivery_from_read(
                         captured_generation,
@@ -1569,9 +1590,34 @@ mod tests {
             &seek_caps,
             Some(&MediaState::default())
         ));
-        for op in [MediaOp::PlayPause, MediaOp::Next, MediaOp::Previous] {
-            assert!(op_supported(&op, &MediaCaps::default(), None));
-        }
+        assert!(op_supported(
+            &MediaOp::PlayPause,
+            &MediaCaps::default(),
+            Some(&MediaState::default())
+        ));
+        assert!(!op_supported(
+            &MediaOp::PlayPause,
+            &MediaCaps::default(),
+            None
+        ));
+        assert!(!op_supported(
+            &MediaOp::Next,
+            &MediaCaps::default(),
+            Some(&MediaState::default())
+        ));
+        assert!(!op_supported(
+            &MediaOp::Previous,
+            &MediaCaps::default(),
+            Some(&MediaState::default())
+        ));
+        assert!(op_supported(
+            &MediaOp::Next,
+            &MediaCaps::default(),
+            Some(&MediaState {
+                can_go_next: true,
+                ..MediaState::default()
+            })
+        ));
     }
 
     #[test]

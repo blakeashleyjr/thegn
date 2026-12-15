@@ -80,8 +80,8 @@ pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v132: persist secret-free route credential publication progress.
-pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
+/// v133: persist secret-free route credential publication progress.
+pub(crate) fn migrate_v133(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS route_credential_rotations (
             operation_id TEXT PRIMARY KEY,
@@ -101,7 +101,7 @@ pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_v133_schema(conn: &Connection) -> Result<()> {
     conn.prepare(
         "SELECT operation_id, owner, worktree, generation, predecessor_pairing_id, \
          successor_pairing_id, state, updated_at FROM route_credential_rotations LIMIT 0",
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn route_rotation_progress_round_trips_without_secret_fields() {
         let db = Db::open_memory().unwrap();
-        migrate_v132(db.conn()).unwrap();
+        migrate_v133(db.conn()).unwrap();
         let pending = RouteCredentialRotation {
             operation_id: "pairing-public-id".into(),
             owner: "owner-label".into(),

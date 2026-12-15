@@ -49,6 +49,20 @@ pty_run_to() {
   fi
 }
 
+# Run the first-run quit flow under a PTY. Keep the pipe open until the welcome
+# frame is visible, then dismiss it, request quit, and accept the default
+# confirmation. The caller's timeout bounds both a missing frame and a stuck
+# child, and script receives EOF only after the full sequence.
+pty_run_welcome_quit_to() {
+  local log="$1" cmd="$2"
+  local tracked_cmd="${cmd}; rc=\$?; printf '\\n__FIRST_RUN_CHILD_EXIT:%s\\n' \"\$rc\"; exit \"\$rc\""
+  if _pty_is_util_linux; then
+    { bash -c 'while ! grep -Fq "thegn welcome tour" "$1"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log"; } | script -qec "$tracked_cmd" "$log"
+  else
+    { bash -c 'while ! grep -Fq "thegn welcome tour" "$1"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log"; } | script -q "$log" /bin/sh -c "$tracked_cmd"
+  fi
+}
+
 # Run "$1" under a PTY, discarding the typescript.
 pty_run() {
   pty_run_to /dev/null "$1"

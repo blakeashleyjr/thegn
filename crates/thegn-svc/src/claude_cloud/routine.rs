@@ -94,7 +94,7 @@ async fn fire_at(
             "routine_endpoint_invalid: trigger URL omitted the routine identity".to_string()
         })?;
     reserve_rate_slot(opts.account, routine_id)?;
-    let client = reqwest::Client::builder()
+    let client = crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "routine_unavailable: could not create the routine client".to_string())?;

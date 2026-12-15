@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use thegn_core::config::{
     BoreConfig, FrpConfig, FrpProxyType, IrohShareConfig, TailscaleShareConfig, expand_env_ref,
@@ -452,6 +452,14 @@ impl fmt::Debug for UrlRule {
 }
 
 impl UrlRule {
+    fn might_match(&self, line: &[u8]) -> bool {
+        let marker = match self {
+            UrlRule::AfterMarker { marker, .. } | UrlRule::AfterMarkerRaw { marker } => marker,
+            UrlRule::Fixed(_) => return false,
+        };
+        !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker.as_bytes())
+    }
+
     /// Apply the rule to one output line, returning the URL if this line matches.
     /// `Fixed` never matches a line (it's resolved at spawn time, see [`start`]).
     pub fn apply(&self, line: &str) -> Option<PublicEndpoint> {
@@ -611,6 +619,7 @@ pub struct ServePlan {
     pub down_argv: Vec<String>,
     pub scheme: String,
     pub port: u16,
+    pub local_port: u16,
 }
 
 mod sealed {
@@ -1004,6 +1013,7 @@ fn plan_tailscale(spec: &ShareSpec, t: &TailscaleShareConfig) -> ServePlan {
         down_argv,
         scheme: "https".into(),
         port,
+        local_port: spec.local_port,
     }
 }
 
@@ -1268,7 +1278,7 @@ fn serve_up_verify(
         bail!("share: could not read tailscale serve status");
     }
     let funnel = serve.up_argv.get(1).map(String::as_str) == Some("funnel");
-    if !serve_status_shows_url(&out, &dns, serve.port, funnel)? {
+    if !serve_status_shows_url(&out, &dns, serve.port, serve.local_port, funnel)? {
         bail!("share: tailscale serve status does not show {url}");
     }
     Ok(endpoint)
@@ -1335,9 +1345,6 @@ fn serve_down_with(
 fn serve_status_has_port(json: &str, port: u16) -> Result<bool> {
     use serde_json::Value;
 
-    if json.trim().is_empty() || json.trim() == "{}" {
-        return Ok(false);
-    }
     let status: Value =
         serde_json::from_str(json).context("share: parse tailscale serve status")?;
     if !status.is_object() {
@@ -1365,11 +1372,23 @@ fn serve_status_has_port(json: &str, port: u16) -> Result<bool> {
     if !found_section {
         bail!("share: unexpected tailscale serve status shape")
     }
+    if !status.get("TCP").is_some_and(Value::is_object)
+        || !status.get("Web").is_some_and(Value::is_object)
+        || !status.get("AllowFunnel").is_some_and(Value::is_object)
+    {
+        bail!("share: incomplete tailscale serve status shape")
+    }
     Ok(false)
 }
 
-/// Return whether status reports the exact public host and port for this serve.
-fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Result<bool> {
+/// Return whether status reports the exact host, HTTPS handler, target and exposure.
+fn serve_status_shows_url(
+    json: &str,
+    dns: &str,
+    port: u16,
+    local_port: u16,
+    funnel: bool,
+) -> Result<bool> {
     use serde_json::Value;
 
     let status: Value =
@@ -1378,11 +1397,26 @@ fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Res
         bail!("share: unexpected tailscale serve status shape")
     }
     let key = format!("{dns}:{port}");
-    let shows_url = status
+    let web = status
         .get("Web")
         .and_then(Value::as_object)
-        .is_some_and(|entries| entries.contains_key(&key));
-    if !shows_url {
+        .and_then(|entries| entries.get(&key));
+    let target = format!("http://127.0.0.1:{local_port}");
+    let shows_target = web
+        .and_then(|config| config.get("Handlers"))
+        .and_then(Value::as_object)
+        .and_then(|handlers| handlers.get("/"))
+        .and_then(|handler| handler.get("Proxy"))
+        .and_then(Value::as_str)
+        .is_some_and(|proxy| proxy.trim_end_matches('/') == target);
+    let https = status
+        .get("TCP")
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(&port.to_string()))
+        .and_then(|handler| handler.get("HTTPS"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !shows_target || !https {
         return Ok(false);
     }
     if funnel {
@@ -1393,7 +1427,12 @@ fn serve_status_shows_url(json: &str, dns: &str, port: u16, funnel: bool) -> Res
             .and_then(Value::as_bool)
             == Some(true));
     }
-    Ok(true)
+    Ok(status
+        .get("AllowFunnel")
+        .and_then(Value::as_object)
+        .and_then(|entries| entries.get(&key))
+        .and_then(Value::as_bool)
+        != Some(true))
 }
 
 /// Read the node's MagicDNS name from `tailscale status --json` in the sidecar.
@@ -1489,17 +1528,15 @@ impl RunningShare {
         self.endpoint_tracker.conflict.load(Ordering::Acquire)
     }
 
-    /// Run `hook` once when a changed endpoint announcement is observed.
-    /// Installing after the conflict was observed still runs it immediately.
+    /// Dispatch `hook` once when a changed endpoint announcement is observed.
+    /// Installing after an observed conflict still dispatches the pending hook.
     pub fn on_endpoint_conflict(&self, hook: ConflictHook) {
-        let mut hook_slot = self.endpoint_tracker.conflict_hook.lock().unwrap();
-        *hook_slot = Some(hook);
-        if self.endpoint_tracker.conflict.load(Ordering::Acquire)
-            && let Some(hook) = hook_slot.take()
-        {
-            drop(hook_slot);
-            hook();
-        }
+        *self
+            .endpoint_tracker
+            .conflict_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+        self.endpoint_tracker.start_conflict_dispatcher();
     }
 
     /// Best-effort terminate the child.
@@ -1538,6 +1575,7 @@ impl RunningShare {
     pub fn stop_verified(mut self) -> ShareTeardown {
         let outcome = self.child.stop();
         let outcome = self.reap(outcome);
+        self.endpoint_tracker.close_updates();
         let leaked_readers = self.join_readers();
         self.cleanup_files();
         let truncated_lines = self
@@ -1560,6 +1598,7 @@ impl RunningShare {
 
     pub fn wait_verified(mut self) -> ShareTeardown {
         let outcome = self.reap(StopOutcome::AlreadyExited);
+        self.endpoint_tracker.close_updates();
         let leaked_readers = self.join_readers();
         self.cleanup_files();
         let truncated_lines = self
@@ -1693,16 +1732,63 @@ pub struct ShareTeardown {
 }
 
 /// Carries endpoint coordination and shared reader output-bound counters.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct EndpointTracker {
     accepted: Arc<OnceLock<String>>,
     conflict: Arc<AtomicBool>,
     conflict_hook: Arc<Mutex<Option<ConflictHook>>>,
+    conflict_dispatcher: Arc<Mutex<Option<ConflictDispatcher>>>,
+    update_gate: Arc<(Mutex<UpdateGate>, Condvar)>,
+    update_open_flag: Arc<AtomicBool>,
+    diagnostics_enabled: Arc<AtomicBool>,
     forwarded_bytes: Arc<std::sync::atomic::AtomicUsize>,
     truncated_lines: Arc<std::sync::atomic::AtomicUsize>,
     dropped_lines: Arc<std::sync::atomic::AtomicUsize>,
     budget_dropped_bytes: Arc<std::sync::atomic::AtomicUsize>,
     diagnostic_budget: Arc<Mutex<DiagnosticBudget>>,
+}
+
+impl Default for EndpointTracker {
+    fn default() -> Self {
+        Self {
+            accepted: Arc::new(OnceLock::new()),
+            conflict: Arc::new(AtomicBool::new(false)),
+            conflict_hook: Arc::new(Mutex::new(None)),
+            conflict_dispatcher: Arc::new(Mutex::new(None)),
+            update_gate: Arc::new((
+                Mutex::new(UpdateGate {
+                    open: true,
+                    conflict_pending: false,
+                    conflict_in_flight: false,
+                }),
+                Condvar::new(),
+            )),
+            update_open_flag: Arc::new(AtomicBool::new(true)),
+            diagnostics_enabled: Arc::new(AtomicBool::new(true)),
+            forwarded_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            truncated_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dropped_lines: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            budget_dropped_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            diagnostic_budget: Arc::new(Mutex::new(DiagnosticBudget::default())),
+        }
+    }
+}
+
+#[derive(Default)]
+struct UpdateGate {
+    open: bool,
+    conflict_pending: bool,
+    conflict_in_flight: bool,
+}
+
+struct ConflictDispatcher {
+    tx: mpsc::SyncSender<ConflictSignal>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+enum ConflictSignal {
+    Notify,
+    Stop,
 }
 
 struct DiagnosticBudget {
@@ -1720,11 +1806,55 @@ impl Default for DiagnosticBudget {
 }
 
 impl EndpointTracker {
-    fn observe(&self, endpoint: &PublicEndpoint) {
+    fn close_updates(&self) {
+        let (gate_lock, settled) = &*self.update_gate;
+        let mut gate = gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.open = false;
+        self.update_open_flag.store(false, Ordering::Release);
+        gate.conflict_pending = false;
+        while gate.conflict_in_flight {
+            gate = settled
+                .wait(gate)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(gate);
+        if let Some(dispatcher) = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            if dispatcher.tx.send(ConflictSignal::Stop).is_err() {
+                tracing::debug!("share conflict dispatcher stopped before teardown");
+            }
+            if dispatcher.thread.join().is_err() {
+                tracing::debug!("share conflict dispatcher panicked");
+            }
+        }
+    }
+
+    fn updates_open(&self) -> bool {
+        self.update_open_flag.load(Ordering::Acquire)
+    }
+
+    fn record_truncated_line(&self) {
+        let open = self
+            .update_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if open.open {
+            self.truncated_lines.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn observe(&self, endpoint: &PublicEndpoint) -> bool {
         let canonical = endpoint.canonical();
         if let Some(accepted) = self.accepted.get() {
             if accepted != &canonical {
-                self.signal_conflict();
+                return self.signal_conflict();
             }
         } else if self.accepted.set(canonical.clone()).is_err()
             && self
@@ -1732,14 +1862,13 @@ impl EndpointTracker {
                 .get()
                 .is_some_and(|accepted| accepted != &canonical)
         {
-            self.signal_conflict();
+            return self.signal_conflict();
         }
+        false
     }
 
-    fn signal_conflict(&self) {
-        if !self.conflict.swap(true, Ordering::AcqRel) {
-            self.run_conflict_hook();
-        }
+    fn signal_conflict(&self) -> bool {
+        !self.conflict.swap(true, Ordering::AcqRel)
     }
 
     fn admit_diagnostic(&self) -> bool {
@@ -1759,9 +1888,80 @@ impl EndpointTracker {
     }
 
     fn run_conflict_hook(&self) {
-        let hook = self.conflict_hook.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
+        if let Some(dispatcher) = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            match dispatcher.tx.try_send(ConflictSignal::Notify) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    tracing::debug!("share conflict dispatcher disconnected");
+                }
+            }
+        }
+    }
+
+    fn start_conflict_dispatcher(&self) {
+        let mut dispatcher = self
+            .conflict_dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dispatcher.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let tracker = self.clone();
+        let thread = thegn_core::thread_name::spawn_named("thegn-share-cf", move || {
+            while let Ok(signal) = rx.recv() {
+                match signal {
+                    ConflictSignal::Notify => tracker.deliver_conflict(),
+                    ConflictSignal::Stop => return,
+                }
+            }
+        });
+        *dispatcher = Some(ConflictDispatcher { tx, thread });
+        let conflict_pending = self
+            .update_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .conflict_pending;
+        drop(dispatcher);
+        if conflict_pending {
+            self.run_conflict_hook();
+        }
+    }
+
+    fn deliver_conflict(&self) {
+        let (gate_lock, settled) = &*self.update_gate;
+        let mut gate = gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gate.open || !gate.conflict_pending || gate.conflict_in_flight {
+            return;
+        }
+        gate.conflict_pending = false;
+        let hook = self
+            .conflict_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(hook) = hook else {
+            gate.conflict_pending = true;
+            return;
+        };
+        gate.conflict_in_flight = true;
+        drop(gate);
+        let hook_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
+        let mut gate = gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.conflict_in_flight = false;
+        settled.notify_all();
+        if hook_result.is_err() {
+            tracing::warn!("share endpoint-conflict hook panicked");
         }
     }
 }
@@ -1797,10 +1997,18 @@ fn share_state_dir_at(
     port: u16,
     generation: u64,
 ) -> Result<std::path::PathBuf> {
-    let canonical = match std::fs::canonicalize(worktree) {
-        Ok(path) => path,
-        Err(_) => std::path::absolute(worktree).context("share: absolutize worktree identity")?,
-    };
+    share_state_dir_at_with_staged_hook(base, worktree, provider, port, generation, || {})
+}
+
+fn share_state_dir_at_with_staged_hook(
+    base: &std::path::Path,
+    worktree: &std::path::Path,
+    provider: &str,
+    port: u16,
+    generation: u64,
+    staged_hook: impl FnOnce(),
+) -> Result<std::path::PathBuf> {
+    let canonical = canonical_worktree_identity(worktree)?;
     let path_bytes = canonical.as_os_str().as_encoded_bytes();
     let repo_bytes = repository_identity(&canonical);
     let mut identity = format!(
@@ -1845,82 +2053,116 @@ fn share_state_dir_at(
     let parent = dir.parent().context("share: state dir has no parent")?;
     thegn_core::fsperm::ensure_private_dir(parent)
         .with_context(|| format!("share: state parent {}", parent.display()))?;
-    let created = match std::fs::create_dir(&dir) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("share: create state dir {}", dir.display()));
+    let created = {
+        let staged = tempfile::Builder::new()
+            .prefix(".share-state-")
+            .tempdir_in(parent)
+            .context("share: stage owner manifest")?;
+        {
+            thegn_core::fsperm::ensure_private_dir(staged.path())
+                .with_context(|| format!("share: staged state dir {}", staged.path().display()))?;
+            let manifest = staged.path().join("owner.manifest");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest)
+                .context("share: create owner manifest")?;
+            file.write_all(identity.as_bytes())
+                .context("share: write owner manifest")?;
+            file.sync_all().context("share: sync owner manifest")?;
+            staged_hook();
+            let exists = match std::fs::symlink_metadata(&dir) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error).context("share: inspect state dir before publish"),
+            };
+            if exists {
+                false
+            } else {
+                match std::fs::rename(staged.path(), &dir) {
+                    Ok(()) => {
+                        drop(staged.keep());
+                        true
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+                    Err(error) => return Err(error).context("share: publish state directory"),
+                }
+            }
         }
     };
-    let metadata = std::fs::symlink_metadata(&dir).context("share: inspect state dir")?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        anyhow::bail!("share: refusing non-directory state path");
-    }
-    let manifest = dir.join("owner.manifest");
-    if created {
+    if !created {
+        verify_existing_share_state(&dir, &identity)?;
         thegn_core::fsperm::ensure_private_dir(&dir)
             .with_context(|| format!("share: state dir {}", dir.display()))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest)
-            .context("share: create owner manifest")?;
-        file.write_all(identity.as_bytes())
-            .context("share: write owner manifest")?;
-        file.sync_all().context("share: sync owner manifest")?;
     } else {
-        let manifest_meta = match std::fs::symlink_metadata(&manifest) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Another creator may have won mkdir and be writing its manifest.
-                let mut found = false;
-                for _ in 0..50 {
-                    match std::fs::symlink_metadata(&manifest) {
-                        Ok(_) => {
-                            found = true;
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            std::thread::sleep(Duration::from_millis(2))
-                        }
-                        Err(e) => return Err(e).context("share: inspect owner manifest"),
-                    }
-                }
-                if !found {
-                    anyhow::bail!("share: existing state directory has no owner manifest");
-                }
-                std::fs::symlink_metadata(&manifest).context("share: inspect owner manifest")?
-            }
-            Err(error) => return Err(error).context("share: inspect owner manifest"),
-        };
-        if !manifest_meta.file_type().is_file() {
-            anyhow::bail!("share: refusing non-regular owner manifest");
-        }
-        let mut matches = false;
-        for _ in 0..50 {
-            let mut existing = String::new();
-            thegn_core::fsperm::open_regular_file_nofollow(&manifest)
-                .context("share: open owner manifest")?
-                .read_to_string(&mut existing)?;
-            if existing == identity {
-                matches = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if !matches {
-            anyhow::bail!("share: state directory ownership manifest mismatch");
-        }
         thegn_core::fsperm::ensure_private_dir(&dir)
             .with_context(|| format!("share: state dir {}", dir.display()))?;
     }
     Ok(dir)
 }
 
-/// Identify the repository shared by linked worktrees. If `.git` cannot be
-/// decoded, retain the canonical worktree path as the repository identity;
-/// the worktree bytes below still distinguish it losslessly.
+fn verify_existing_share_state(dir: &std::path::Path, identity: &str) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(dir).context("share: inspect state dir")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        anyhow::bail!("share: refusing non-directory state path");
+    }
+    let manifest = dir.join("owner.manifest");
+    let manifest_meta = match std::fs::symlink_metadata(&manifest) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("share: existing state directory has no owner manifest")
+        }
+        Err(error) => return Err(error).context("share: inspect owner manifest"),
+    };
+    if !manifest_meta.file_type().is_file() {
+        anyhow::bail!("share: refusing non-regular owner manifest");
+    }
+    let mut existing = String::new();
+    thegn_core::fsperm::open_regular_file_nofollow(&manifest)
+        .context("share: open owner manifest")?
+        .read_to_string(&mut existing)?;
+    if existing != identity {
+        anyhow::bail!("share: state directory ownership manifest mismatch");
+    }
+    Ok(())
+}
+
+fn canonical_worktree_identity(worktree: &std::path::Path) -> Result<std::path::PathBuf> {
+    match std::fs::canonicalize(worktree) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let absolute =
+                std::path::absolute(worktree).context("share: absolutize worktree identity")?;
+            let mut prefix = absolute.as_path();
+            let mut suffix = Vec::new();
+            loop {
+                match std::fs::canonicalize(prefix) {
+                    Ok(mut canonical) => {
+                        for component in suffix.into_iter().rev() {
+                            canonical.push(component);
+                        }
+                        return Ok(canonical);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = prefix.file_name() else {
+                            return Err(error).context("share: resolve missing worktree identity");
+                        };
+                        suffix.push(name.to_os_string());
+                        let Some(parent) = prefix.parent() else {
+                            return Err(error).context("share: resolve missing worktree identity");
+                        };
+                        prefix = parent;
+                    }
+                    Err(error) => return Err(error).context("share: resolve worktree identity"),
+                }
+            }
+        }
+        Err(error) => Err(error).context("share: resolve worktree identity"),
+    }
+}
+
+/// Identify the repository shared by linked worktrees using bounded native paths.
 fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
     let dot_git = worktree.join(".git");
     let Ok(metadata) = std::fs::metadata(&dot_git) else {
@@ -1935,9 +2177,9 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
             }
         }
     } else {
-        match std::fs::read_to_string(&dot_git) {
-            Ok(contents) => match contents.trim().strip_prefix("gitdir:") {
-                Some(raw) => match std::fs::canonicalize(worktree.join(raw.trim())) {
+        match read_bounded_regular_file(worktree, ".git", 4096) {
+            Ok(Some(contents)) => match strip_git_directive(&contents, b"gitdir:") {
+                Some(raw) => match std::fs::canonicalize(worktree.join(native_path(raw))) {
                     Ok(path) => Some(path),
                     Err(error) => {
                         tracing::trace!(%error, "could not canonicalize worktree git directory");
@@ -1946,20 +2188,60 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
                 },
                 None => None,
             },
-            Err(_) => None,
+            Ok(None) | Err(_) => None,
         }
     };
     let Some(git_dir) = git_dir else {
         return worktree.as_os_str().as_encoded_bytes().to_vec();
     };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) => match std::fs::canonicalize(git_dir.join(raw.trim())) {
+    let common_dir = match read_bounded_regular_file(&git_dir, "commondir", 4096) {
+        Ok(Some(raw)) => match std::fs::canonicalize(git_dir.join(native_path(trim_ascii(&raw)))) {
             Ok(path) => path,
             Err(_) => git_dir.clone(),
         },
         Err(_) => git_dir,
+        Ok(None) => git_dir,
     };
     common_dir.as_os_str().as_encoded_bytes().to_vec()
+}
+
+fn read_bounded_regular_file(
+    dir: &std::path::Path,
+    name: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let rooted = thegn_core::fsperm::open_rooted_dir(dir).context("share: open Git metadata dir")?;
+    rooted
+        .read_regular_entry(name, limit as u64)
+        .map(|entry| entry.map(|(bytes, _)| bytes))
+        .context("share: read bounded Git metadata")
+}
+
+fn strip_git_directive<'a>(bytes: &'a [u8], directive: &[u8]) -> Option<&'a [u8]> {
+    let bytes = trim_ascii(bytes);
+    let value = bytes.strip_prefix(directive)?;
+    Some(trim_ascii(value))
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+#[cfg(unix)]
+fn native_path(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn native_path(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
 }
 
 #[derive(Clone, Copy)]
@@ -2213,7 +2495,7 @@ fn start_inner(
         .spawn()
         .with_context(|| format!("share: failed to spawn '{}'", plan.program))?;
 
-    let (tx, rx) = mpsc::sync_channel::<String>(64);
+    let (tx, rx) = mpsc::sync_channel::<String>(1);
     // URL discovery has a separate bounded signal so noisy diagnostics cannot
     // consume the only startup result.
     let (url_tx, url_rx) = mpsc::sync_channel::<PublicEndpoint>(2);
@@ -2270,6 +2552,7 @@ fn start_inner(
             abort_child(child, grouping);
             return Err(ShareStartCancelled.into());
         }
+        endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
         return Ok(RunningShare {
             readers,
             child: StopHandle {
@@ -2321,6 +2604,7 @@ fn start_inner(
                 abort_child(child, grouping);
                 return Err(ShareStartCancelled.into());
             }
+            endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
             return Ok(RunningShare {
                 readers,
                 child: StopHandle {
@@ -2360,6 +2644,7 @@ fn start_inner(
                         abort_child(child, grouping);
                         return Err(ShareStartCancelled.into());
                     }
+                    endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
                     return Ok(RunningShare {
                         readers,
                         child: StopHandle {
@@ -2537,7 +2822,7 @@ const MAX_FORWARDED_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 
 /// Drain a provider stream for the child's full lifetime without retaining an
 /// unbounded line or queue. Oversized lines are discarded through newline;
-/// diagnostics use a bounded best-effort queue while URL matches use a
+/// diagnostics use one coalesced pending slot while URL matches use a
 /// separate bounded priority signal.
 fn drain_stream(
     stream: Streamable,
@@ -2563,6 +2848,9 @@ fn drain_reader<R: Read>(
     let mut line = Vec::with_capacity(MAX_PROVIDER_LINE);
     let mut oversized = false;
     loop {
+        if !endpoint_tracker.updates_open() {
+            return;
+        }
         let count = match reader.read(&mut bytes) {
             Ok(0) => {
                 emit_line(
@@ -2579,7 +2867,15 @@ fn drain_reader<R: Read>(
             Err(_) => return,
             Ok(count) => count,
         };
+        // A stop may close the gate while read is blocked. Discard that read
+        // without framing it or beginning another read after cancellation.
+        if !endpoint_tracker.updates_open() {
+            return;
+        }
         for byte in &bytes[..count] {
+            if !endpoint_tracker.updates_open() {
+                return;
+            }
             if *byte == b'\n' {
                 emit_line(
                     &mut line,
@@ -2592,9 +2888,7 @@ fn drain_reader<R: Read>(
             } else if !oversized {
                 if line.len() == MAX_PROVIDER_LINE {
                     oversized = true;
-                    endpoint_tracker
-                        .truncated_lines
-                        .fetch_add(1, Ordering::Relaxed);
+                    endpoint_tracker.record_truncated_line();
                     line.clear();
                 } else {
                     line.push(*byte);
@@ -2625,43 +2919,86 @@ fn emit_line(
     url_rule: &UrlRule,
     endpoint_tracker: &EndpointTracker,
 ) {
+    if !endpoint_tracker.updates_open() {
+        line.clear();
+        *oversized = false;
+        return;
+    }
+    let mut url = None;
+    let mut text = None;
     if !*oversized && !line.is_empty() {
-        let text = bounded_lossy(line);
-        if let Some(url) = url_rule.apply(&text) {
-            endpoint_tracker.observe(&url);
-            let _ = url_tx.try_send(url);
+        let diagnostic_admitted = endpoint_tracker.diagnostics_enabled.load(Ordering::Acquire)
+            && endpoint_tracker.admit_diagnostic();
+        // Diagnostic rate admission happens before lossy conversion. A
+        // candidate URL still gets the bounded conversion needed for parsing.
+        if diagnostic_admitted || url_rule.might_match(line) {
+            let converted = bounded_lossy(line);
+            if url_rule.might_match(line) {
+                url = url_rule.apply(&converted);
+            }
+            if diagnostic_admitted {
+                text = Some(converted);
+            }
         }
+    }
+    let mut notify_conflict = false;
+    let mut gate = endpoint_tracker
+        .update_gate
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !gate.open {
+        line.clear();
+        *oversized = false;
+        return;
+    }
+    if let Some(url) = url {
+        let first_endpoint = endpoint_tracker.accepted.get().is_none();
+        notify_conflict = endpoint_tracker.observe(&url);
+        if notify_conflict {
+            gate.conflict_pending = true;
+        } else if first_endpoint {
+            // The bounded startup signal carries only the first accepted URL.
+            match url_tx.try_send(url) {
+                Ok(())
+                | Err(mpsc::TrySendError::Full(_))
+                | Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+    if let Some(text) = text {
         let text_len = text.len();
         if endpoint_tracker
             .forwarded_bytes
             .load(Ordering::Relaxed)
             .saturating_add(text_len)
             > MAX_FORWARDED_DIAGNOSTIC_BYTES
-            || !endpoint_tracker.admit_diagnostic()
         {
             endpoint_tracker
                 .budget_dropped_bytes
                 .fetch_add(text_len, Ordering::Relaxed);
-            line.clear();
-            *oversized = false;
-            return;
-        }
-        match tx.try_send(text) {
-            Ok(()) => {
-                endpoint_tracker
-                    .forwarded_bytes
-                    .fetch_add(text_len, Ordering::Relaxed);
+        } else {
+            match tx.try_send(text) {
+                Ok(()) => {
+                    endpoint_tracker
+                        .forwarded_bytes
+                        .fetch_add(text_len, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    endpoint_tracker.dropped_lines.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
-            Err(mpsc::TrySendError::Full(_)) => {
-                endpoint_tracker
-                    .dropped_lines
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            // The receiver is dropped once startup returns, so post-startup
-            // diagnostics are discarded by design.
-            Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
+    } else if !line.is_empty() {
+        endpoint_tracker
+            .budget_dropped_bytes
+            .fetch_add(line.len(), Ordering::Relaxed);
     }
+    drop(gate);
     line.clear();
     *oversized = false;
+    if notify_conflict {
+        endpoint_tracker.run_conflict_hook();
+    }
 }

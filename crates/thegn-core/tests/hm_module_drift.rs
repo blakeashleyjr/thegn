@@ -41,6 +41,18 @@ const OMITTED: &[(&str, &str)] = &[
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
     ("plugins", "plugin configuration is not exposed"),
+    (
+        "sidebar",
+        "sidebar presentation policy remains a local UI preference",
+    ),
+    (
+        "privacy",
+        "privacy scrub patterns name local users and hosts and are not exposed",
+    ),
+    (
+        "ui.sidebar_harness_worktree_patterns",
+        "machine-specific harness checkout paths are not exposed",
+    ),
     ("forges", "forge connections are not exposed"),
     ("editor", "editor integration is not exposed"),
     (
@@ -834,7 +846,12 @@ fn hm_ui_family_is_fully_rendered() {
     let rendered = rendered_paths(&module_src());
     let mut missing: Vec<String> = properties
         .keys()
-        .filter(|key| !matches!(key.as_str(), "sidebar_width" | "sidebar_wide_ratio"))
+        .filter(|key| {
+            !matches!(
+                key.as_str(),
+                "sidebar_width" | "sidebar_wide_ratio" | "sidebar_harness_worktree_patterns"
+            )
+        })
         .filter_map(|key| {
             let path = format!("ui.{key}");
             (!rendered.contains(&path)).then_some(path)

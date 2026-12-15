@@ -10,15 +10,19 @@
 //! 2. [`KeepReason::TargetBranch`] — the worktree holds the merge target itself.
 //! 3. [`KeepReason::ProviderSandbox`] — a provider sandbox must be landed or
 //!    taken down explicitly.
-//! 4. [`KeepReason::DetachedHead`] — no branch to prove merged.
-//! 5. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
+//! 4. [`KeepReason::Locked`] — Git has locked the worktree.
+//! 5. [`KeepReason::DetachedHead`] — no branch to prove merged.
+//! 6. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
 //!    enabled patch-equivalent or empty branch (or Git could not say).
-//! 6. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
+//! 7. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
 //!    cherry-aware mode is disabled.
-//! 7. [`KeepReason::Dirty`] — uncommitted or untracked files.
-//! 8. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
-//! 9. [`KeepReason::LiveSession`] — held by a live session, active dispatch, or
-//!    explicitly pinned lane.
+//! 8. [`KeepReason::Dirty`] — uncommitted or untracked files other than
+//!    explicitly ignored untracked `.thegn/` metadata.
+//! 9. [`KeepReason::QueuedLane`] — a queued or running fleet lane uses it.
+//! 10. [`KeepReason::MergeQueueRow`] — it has a merge-queue row.
+//! 11. [`KeepReason::LiveProcess`] — a process has its cwd inside the worktree.
+//! 12. [`KeepReason::LiveSession`] — held by a live session, active dispatch,
+//!     or explicitly pinned lane.
 
 /// Facts about one worktree, gathered by the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +34,12 @@ pub struct PruneFacts {
     pub is_primary: bool,
     /// The worktree's branch is the merge target.
     pub is_target_branch: bool,
+    /// Git has locked this worktree against removal.
+    pub locked: bool,
     /// The branch is an ancestor of the target (unknown counts as `false`).
     pub ancestor_of_target: bool,
+    /// The branch is an ancestor of at least one explicitly selected base.
+    pub merged_into_any: bool,
     /// Every unique commit has an equivalent patch in the target.
     pub patch_equivalent: bool,
     /// The branch has no commits beyond the target.
@@ -40,39 +48,78 @@ pub struct PruneFacts {
     pub cherry_enabled: bool,
     /// The branch tip is the very commit the target points at.
     pub tip_equals_target: bool,
-    /// No user changes remain after ignoring untracked root `.thegn/` files.
+    /// No user changes remain after ignoring `.thegn/` metadata.
     pub tree_clean: bool,
+    /// The only remaining dirt is inside the worktree's `.thegn/` metadata.
+    pub only_thegn_dirty: bool,
     /// First path reported as dirty, for explaining a refusal.
     pub dirty_path: Option<String>,
     /// Pids whose cwd lies inside the worktree.
     pub live_cwd_pids: Vec<u32>,
     /// Held by a running session or an active queue row.
     pub held_by_session: bool,
+    /// A queued or running fleet lane refers to this worktree.
+    pub queued_or_running_lane: bool,
+    /// A merge-queue row refers to this worktree, regardless of status.
+    pub merge_queue_row: bool,
     /// Bound to a provider sandbox, which prune never destroys.
     pub provider_sandbox: bool,
 }
 
 /// Return the first status path that should keep a worktree from pruning.
-/// Untracked files inside thegn's root metadata directory are disposable state;
-/// every other porcelain entry, including tracked changes under `.thegn/`, is
-/// still dirty.
-pub fn status_dirty_path(status: &str) -> Option<String> {
-    status.lines().find_map(|line| {
-        if line.is_empty() {
-            return None;
+/// Only explicitly ignored untracked files inside the root metadata directory
+/// are disposable; tracked changes and every other path remain dirty.
+pub fn status_dirty_path(status: &str, ignore_thegn_metadata: bool) -> Option<String> {
+    let entries = if status.contains('\0') {
+        status.split('\0').collect::<Vec<_>>()
+    } else {
+        status.lines().collect::<Vec<_>>()
+    };
+    entries
+        .into_iter()
+        .filter(|entry| !entry.is_empty())
+        .find_map(|line| {
+            if line.is_empty() {
+                return None;
+            }
+            let Some((code, path)) = line.split_at_checked(2) else {
+                return Some(line.to_string());
+            };
+            let path = path.strip_prefix(' ').unwrap_or(path);
+            if ignore_thegn_metadata && code == "??" && path.starts_with(".thegn/") {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        })
+}
+
+/// Whether the status output contains dirt and every changed path is under
+/// the worktree's own `.thegn/` metadata directory.
+pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
+    if !ignore_thegn_metadata {
+        return false;
+    }
+    let mut saw_change = false;
+    let entries = if status.contains('\0') {
+        status.split('\0').collect::<Vec<_>>()
+    } else {
+        status.lines().collect::<Vec<_>>()
+    };
+    for line in entries.into_iter().filter(|line| !line.is_empty()) {
+        if !line.starts_with("??") {
+            return false;
         }
-        let Some((code, path)) = line.split_at_checked(2) else {
-            return Some(line.to_string());
+        let Some((_, rest)) = line.split_at_checked(2) else {
+            return false;
         };
-        let Some(path) = path.strip_prefix(' ') else {
-            return Some(line.to_string());
-        };
-        if code == "??" && path.starts_with(".thegn/") {
-            None
-        } else {
-            Some(path.to_string())
+        let path = rest.strip_prefix(' ').unwrap_or(rest);
+        if !path.starts_with(".thegn/") {
+            return false;
         }
-    })
+        saw_change = true;
+    }
+    saw_change
 }
 
 /// Why a worktree is kept.
@@ -84,9 +131,12 @@ pub enum KeepReason {
     NotMerged,
     NoWork,
     Dirty,
+    QueuedLane,
+    MergeQueueRow,
     LiveProcess,
     LiveSession,
     ProviderSandbox,
+    Locked,
 }
 
 impl KeepReason {
@@ -99,9 +149,12 @@ impl KeepReason {
             Self::NotMerged => "not-merged",
             Self::NoWork => "no-work",
             Self::Dirty => "dirty",
+            Self::QueuedLane => "queued-lane",
+            Self::MergeQueueRow => "merge-queue-row",
             Self::LiveProcess => "live-process",
             Self::LiveSession => "live-session",
             Self::ProviderSandbox => "provider-sandbox",
+            Self::Locked => "locked",
         }
     }
 
@@ -114,11 +167,14 @@ impl KeepReason {
             Self::NotMerged => "not merged into the target",
             Self::NoWork => "branch tip equals the target (no work on it yet)",
             Self::Dirty => "uncommitted or untracked changes",
+            Self::QueuedLane => "used by a queued or running lane",
+            Self::MergeQueueRow => "has a merge-queue row",
             Self::LiveProcess => "a process is running inside it",
             Self::LiveSession => "held by a live session or pinned dispatch",
             Self::ProviderSandbox => {
                 "bound to a provider sandbox: `thegn land --release-sandbox` or `thegn env down --worktree <wt>` first (prune never destroys a sandbox)"
             }
+            Self::Locked => "locked in Git",
         }
     }
 }
@@ -145,17 +201,29 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
     if f.provider_sandbox {
         return PruneDecision::Keep(ProviderSandbox);
     }
+    if f.locked {
+        return PruneDecision::Keep(Locked);
+    }
     if f.branch.as_deref().is_none_or(str::is_empty) {
         return PruneDecision::Keep(DetachedHead);
     }
-    if !f.ancestor_of_target && !(f.cherry_enabled && (f.patch_equivalent || f.empty)) {
+    if !f.ancestor_of_target
+        && !f.merged_into_any
+        && !(f.cherry_enabled && (f.patch_equivalent || f.empty))
+    {
         return PruneDecision::Keep(NotMerged);
     }
-    if f.tip_equals_target && !(f.cherry_enabled && f.empty) {
+    if f.tip_equals_target && !f.merged_into_any && !(f.cherry_enabled && f.empty) {
         return PruneDecision::Keep(NoWork);
     }
-    if !f.tree_clean {
+    if !f.tree_clean && !f.only_thegn_dirty {
         return PruneDecision::Keep(Dirty);
+    }
+    if f.queued_or_running_lane {
+        return PruneDecision::Keep(QueuedLane);
+    }
+    if f.merge_queue_row {
+        return PruneDecision::Keep(MergeQueueRow);
     }
     if !f.live_cwd_pids.is_empty() {
         return PruneDecision::Keep(LiveProcess);
@@ -210,15 +278,20 @@ mod tests {
             branch: Some("tg/a".into()),
             is_primary: false,
             is_target_branch: false,
+            locked: false,
             ancestor_of_target: true,
+            merged_into_any: false,
             patch_equivalent: false,
             empty: false,
             cherry_enabled: false,
             tip_equals_target: false,
             tree_clean: true,
+            only_thegn_dirty: false,
             dirty_path: None,
             live_cwd_pids: vec![],
             held_by_session: false,
+            queued_or_running_lane: false,
+            merge_queue_row: false,
             provider_sandbox: false,
         }
     }
@@ -234,9 +307,17 @@ mod tests {
     }
 
     #[test]
+    fn merged_into_any_selected_base_is_removable() {
+        let mut facts = removable();
+        facts.ancestor_of_target = false;
+        facts.merged_into_any = true;
+        assert!(matches!(decide(&facts), PruneDecision::Remove { .. }));
+    }
+
+    #[test]
     fn plan_removes_worktree_with_only_thegn_metadata_untracked() {
         let status = "?? .thegn/state.json\n?? .thegn/cache/item";
-        let dirty_path = status_dirty_path(status);
+        let dirty_path = status_dirty_path(status, true);
         assert_eq!(dirty_path, None);
         let mut facts = removable();
         facts.tree_clean = dirty_path.is_none();
@@ -249,12 +330,13 @@ mod tests {
 
     #[test]
     fn plan_keeps_worktree_with_other_untracked_file_and_names_it() {
-        let dirty_path = status_dirty_path("?? user-data.txt");
+        let dirty_path = status_dirty_path("?? user-data.txt", true);
         assert_eq!(dirty_path.as_deref(), Some("user-data.txt"));
         assert_eq!(
-            status_dirty_path(" M .thegn/state.json").as_deref(),
+            status_dirty_path(" M .thegn/state.json", true).as_deref(),
             Some(".thegn/state.json")
         );
+        assert!(!only_thegn_dirt(" M .thegn/state.json", true));
         let mut facts = removable();
         facts.tree_clean = dirty_path.is_none();
         facts.dirty_path = dirty_path;
@@ -262,6 +344,37 @@ mod tests {
         assert_eq!(
             plan(vec![facts])[0].1,
             PruneDecision::Keep(KeepReason::Dirty)
+        );
+    }
+
+    #[test]
+    fn tracked_and_untracked_metadata_dirt_is_separately_identified() {
+        assert!(only_thegn_dirt(
+            "?? .thegn/state.json\n?? .thegn/cache/item",
+            true
+        ));
+        assert!(!only_thegn_dirt(
+            " M .thegn/state.json\n?? user-data.txt",
+            true
+        ));
+        assert!(!only_thegn_dirt("", true));
+        let mut facts = removable();
+        facts.tree_clean = false;
+        facts.only_thegn_dirty = true;
+        assert!(matches!(decide(&facts), PruneDecision::Remove { .. }));
+    }
+
+    #[test]
+    fn nul_porcelain_checks_each_path_and_requires_metadata_opt_in() {
+        let metadata = "?? .thegn/state.json\0";
+        assert_eq!(status_dirty_path(metadata, true), None);
+        assert_eq!(
+            status_dirty_path(metadata, false).as_deref(),
+            Some(".thegn/state.json")
+        );
+        assert_eq!(
+            status_dirty_path("R  .thegn/old\0user-file\0", true).as_deref(),
+            Some(".thegn/old")
         );
     }
 
@@ -279,6 +392,7 @@ mod tests {
                 Box::new(|f| f.is_target_branch = true),
                 KeepReason::TargetBranch,
             ),
+            (Box::new(|f| f.locked = true), KeepReason::Locked),
             (Box::new(|f| f.branch = None), KeepReason::DetachedHead),
             (
                 Box::new(|f| f.branch = Some(String::new())),
@@ -290,6 +404,14 @@ mod tests {
             ),
             (Box::new(|f| f.tip_equals_target = true), KeepReason::NoWork),
             (Box::new(|f| f.tree_clean = false), KeepReason::Dirty),
+            (
+                Box::new(|f| f.queued_or_running_lane = true),
+                KeepReason::QueuedLane,
+            ),
+            (
+                Box::new(|f| f.merge_queue_row = true),
+                KeepReason::MergeQueueRow,
+            ),
             (
                 Box::new(|f| f.live_cwd_pids = vec![7]),
                 KeepReason::LiveProcess,
@@ -315,21 +437,27 @@ mod tests {
         let mut f = removable();
         f.is_primary = true;
         f.is_target_branch = true;
+        f.locked = true;
         f.provider_sandbox = true;
         f.branch = None;
         f.ancestor_of_target = false;
         f.tip_equals_target = true;
         f.tree_clean = false;
+        f.queued_or_running_lane = true;
+        f.merge_queue_row = true;
         f.live_cwd_pids = vec![1];
         f.held_by_session = true;
         let order = [
             KeepReason::PrimaryCheckout,
             KeepReason::TargetBranch,
             KeepReason::ProviderSandbox,
+            KeepReason::Locked,
             KeepReason::DetachedHead,
             KeepReason::NotMerged,
             KeepReason::NoWork,
             KeepReason::Dirty,
+            KeepReason::QueuedLane,
+            KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
             KeepReason::LiveSession,
         ];
@@ -338,11 +466,14 @@ mod tests {
             match want {
                 KeepReason::PrimaryCheckout => f.is_primary = false,
                 KeepReason::TargetBranch => f.is_target_branch = false,
+                KeepReason::Locked => f.locked = false,
                 KeepReason::ProviderSandbox => f.provider_sandbox = false,
                 KeepReason::DetachedHead => f.branch = Some("b".into()),
                 KeepReason::NotMerged => f.ancestor_of_target = true,
                 KeepReason::NoWork => f.tip_equals_target = false,
                 KeepReason::Dirty => f.tree_clean = true,
+                KeepReason::QueuedLane => f.queued_or_running_lane = false,
+                KeepReason::MergeQueueRow => f.merge_queue_row = false,
                 KeepReason::LiveProcess => f.live_cwd_pids.clear(),
                 KeepReason::LiveSession => f.held_by_session = false,
             }
@@ -384,11 +515,14 @@ mod tests {
         let all = [
             KeepReason::PrimaryCheckout,
             KeepReason::TargetBranch,
+            KeepReason::Locked,
             KeepReason::ProviderSandbox,
             KeepReason::DetachedHead,
             KeepReason::NotMerged,
             KeepReason::NoWork,
             KeepReason::Dirty,
+            KeepReason::QueuedLane,
+            KeepReason::MergeQueueRow,
             KeepReason::LiveProcess,
             KeepReason::LiveSession,
         ];

@@ -112,7 +112,9 @@ pub static ROUTES: &[Route] = &[
         post(http::open_editor)
     }),
     // --- agent orchestration (THE-57) ---------------------------------------
-    route("/v1/issues", &["issues.list"], || get(http::issues_list)),
+    route("/v1/issues", &["issues.list", "issues.create"], || {
+        get(http::issues_list).post(http::issue_create)
+    }),
     route("/v1/issues/{id}", &["issues.get", "issues.update"], || {
         get(http::issue_get).post(http::issue_update)
     }),
@@ -261,11 +263,6 @@ pub static ROUTES: &[Route] = &[
     route("/v1/calendar/clocks", &["calendar.clocks"], || {
         get(http::calendar_clocks)
     }),
-    route(
-        "/v1/calendar/sources/{account}/events",
-        &["calendar.ingest"],
-        || post(http::calendar_ingest),
-    ),
     route("/v1/pairings", &["pairings.list", "pairings.issue"], || {
         get(http::list_pairings).post(http::issue_pairing)
     }),
@@ -326,6 +323,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("skills.list", "GET", "/v1/skills"),
     ("editor.open", "POST", "/v1/editor/open"),
     ("issues.list", "GET", "/v1/issues"),
+    ("issues.create", "POST", "/v1/issues"),
     ("issues.get", "GET", "/v1/issues/{id}"),
     ("issues.update", "POST", "/v1/issues/{id}"),
     ("issues.comment", "POST", "/v1/issues/{id}/comment"),
@@ -386,11 +384,6 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("plugins.status", "GET", "/v1/plugins/status"),
     ("calendar.events", "GET", "/v1/calendar/events"),
     ("calendar.clocks", "GET", "/v1/calendar/clocks"),
-    (
-        "calendar.ingest",
-        "POST",
-        "/v1/calendar/sources/{account}/events",
-    ),
     ("pairings.list", "GET", "/v1/pairings"),
     ("pairings.issue", "POST", "/v1/pairings"),
     ("pairings.revoke", "DELETE", "/v1/pairings/{id}"),
@@ -408,7 +401,7 @@ pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
 
 fn api_query_fields(cap: &str) -> &'static [&'static str] {
     match cap {
-        "issues.update" | "issues.comment" => &["account", "repo"],
+        "issues.create" | "issues.update" | "issues.comment" => &["account", "repo"],
         _ => &[],
     }
 }
@@ -442,7 +435,10 @@ pub fn build_call(
                 return Err(format!("issues.list filter `{key}` must be a string"));
             }
         }
-        if params.get("limit").is_some_and(|value| value.as_u64().is_none()) {
+        if params
+            .get("limit")
+            .is_some_and(|value| value.as_u64().is_none())
+        {
             return Err("issues.list filter `limit` must be a non-negative integer".into());
         }
         if params.get("cursor").and_then(serde_json::Value::as_str) == Some("") {

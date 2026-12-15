@@ -2383,7 +2383,8 @@ pub struct GitCommand {
 // UI/presentation (`[ui]`) settings live in the `config_ui` sibling module;
 // re-exported so `config::UiConfig` keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
+    TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -4112,8 +4113,8 @@ pub use crate::config_env_tables::{
     EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
     MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials,
     NativePaneCredentialCategory, NativePaneCredentialGrant, NixInstaller, ProviderConnect,
-    ProviderExecMode, SandboxEgress, provider_scale_to_zero,
-    provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
+    ProviderExecMode, SandboxEgress, provider_scale_to_zero, provider_self_suspends,
+    ssh_reached_provider_kind, vps_provider_kind,
 };
 
 /// `[sandbox]` — containerize/sandbox a worktree's interactive process. On by
@@ -5663,6 +5664,8 @@ pub struct Config {
     pub ui: UiConfig,
     /// `[worktree]` automatic idle suspension policy.
     pub worktree: WorktreeConfig,
+    /// Harness-owned worktree presentation (`[sidebar]`).
+    pub sidebar: SidebarConfig,
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
@@ -5694,6 +5697,8 @@ pub struct Config {
     pub database: DatabaseConfig,
     /// `[client]` — client identity, consent and surface placement policy.
     pub client: ClientConfig,
+    /// `[privacy]` replacement rules and outgoing lane scrub hooks.
+    pub privacy: crate::config_privacy::PrivacyConfig,
     pub sandbox: SandboxConfig,
     /// `[workers]` — routing and budget policy for agent-only providers.
     pub workers: crate::config_workers::WorkersConfig,
@@ -5941,6 +5946,7 @@ impl Default for Config {
             repo_roots: Vec::new(),
             repo_scan_depth: 5,
             ui: UiConfig::default(),
+            sidebar: SidebarConfig::default(),
             agents: Vec::new(),
             tools: Vec::new(),
             accounts: Vec::new(),
@@ -5971,6 +5977,7 @@ impl Default for Config {
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
             client: ClientConfig::default(),
+            privacy: crate::config_privacy::PrivacyConfig::default(),
             sandbox: SandboxConfig::default(),
             workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),

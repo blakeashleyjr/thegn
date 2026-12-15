@@ -11,6 +11,7 @@
 
 pub mod account;
 pub mod activity;
+pub mod agent_worktree;
 // The activity FSM's pure transition; see the module's own docs. Public because
 // it has two observers: the compositor's worktree-keyed `activity::poll` and the
 // pane daemon's session-keyed `session_activity` — one decision function, so the
@@ -48,6 +49,7 @@ pub mod calendar;
 pub mod capabilities;
 pub mod capability;
 pub mod capacity;
+pub mod cgroup_placement;
 pub mod channel;
 pub mod ci;
 pub mod ci_log;
@@ -92,6 +94,7 @@ pub mod config_placement;
 pub mod config_pr_queue;
 pub mod config_presets;
 pub mod config_preview;
+pub mod config_privacy;
 pub mod config_push;
 pub mod config_remote;
 pub mod config_repo;
@@ -311,11 +314,13 @@ pub mod push_inbox;
 pub mod quarantine;
 // `OSC 9` / `OSC 777` attention signalling: how a process says "I need you"
 // instead of thegn guessing from CPU and silence.
+pub mod lane_feeder;
 pub mod osc_attention;
 pub mod out;
 pub mod output_match;
 pub mod outward_gate;
 // Pure lane attempt transitions and queue scheduling policy.
+pub mod lane_status;
 pub mod lanes;
 pub mod overview;
 pub mod pane_memwatch;
@@ -347,6 +352,7 @@ pub mod pr_merge_outcome;
 pub mod pr_queue;
 pub mod pr_review_tasks;
 pub mod preview;
+pub mod privacy_scrub;
 pub mod proc_registry;
 pub mod producer_arm;
 pub mod producer_lease;
@@ -458,6 +464,7 @@ pub mod sprite_hold;
 pub mod ssh_creds;
 pub mod stage_land;
 pub mod startup;
+pub mod stop;
 pub mod store;
 pub mod submodule;
 pub mod syncstate;

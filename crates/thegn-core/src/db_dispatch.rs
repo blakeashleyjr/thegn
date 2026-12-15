@@ -32,6 +32,8 @@ fn resolve_lane_attention(
 
 pub const MIN_LEASE_TTL_SECS: i64 = 5;
 pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
+/// Maximum persisted lease rows, including expired rows awaiting bounded cleanup.
+pub const MAX_PIPELINE_LEASE_ROWS: i64 = 10_000;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
 
@@ -100,18 +102,18 @@ impl std::fmt::Display for LeadLeaseConflict {
         match self {
             Self::NotHeld { lease, holder } => write!(
                 f,
-                "Lead lease {lease:?} is not held by the presented owner{}; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`",
+                "Lead lease {lease:?} is not held by the presented owner{}; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`",
                 holder
                     .as_ref()
                     .map_or_else(String::new, |owner| format!(" (current holder: {owner})"))
             ),
             Self::Required { lease } => write!(
                 f,
-                "Lead lease {lease:?} is required; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
+                "Lead lease {lease:?} is required; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
             ),
             Self::Mismatch { bound, presented } => write!(
                 f,
-                "dispatch row is bound to Lead lease {bound:?}, not {presented:?}; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
+                "dispatch row is bound to Lead lease {bound:?}, not {presented:?}; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
             ),
             Self::StaleGeneration {
                 lease,
@@ -682,7 +684,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
+    pub fn pipeline_issue_spellings(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn()
             .prepare("SELECT issue_id FROM agent_dispatches")?;
@@ -1077,7 +1079,7 @@ impl Db {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
             let issue_id = if new.stage.is_some() {
-                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                let mut existing_issue_ids = self.pipeline_issue_spellings()?;
                 if let Some(parent_id) = new.parent_id
                     && let Some(parent_issue) = conn
                         .query_row(
@@ -1717,19 +1719,21 @@ impl Db {
                 reason: "outside the admitted lease TTL range",
             }));
         }
-        let now = util::now_ms();
-        let expires = ttl_secs
-            .checked_mul(1000)
-            .and_then(|ttl_ms| now.checked_add(ttl_ms))
-            .ok_or_else(|| {
-                anyhow::Error::new(LeaseInputError {
-                    field: "ttl",
-                    reason: "expiry is outside the supported timestamp range",
-                })
-            })?;
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<std::result::Result<i64, String>> {
+            // Sample after obtaining SQLite's write lock so lock contention
+            // cannot consume an accepted lease's lifetime.
+            let now = util::now_ms();
+            let expires = ttl_secs
+                .checked_mul(1000)
+                .and_then(|ttl_ms| now.checked_add(ttl_ms))
+                .ok_or_else(|| {
+                    anyhow::Error::new(LeaseInputError {
+                        field: "ttl",
+                        reason: "expiry is outside the supported timestamp range",
+                    })
+                })?;
             let current: Option<(String, i64, i64)> = conn
                 .query_row(
                     "SELECT owner, expires_at_ms, generation FROM pipeline_leases WHERE name=?1",
@@ -1744,6 +1748,29 @@ impl Db {
                 return Ok(Err(held.clone()));
             }
 
+            // During the v123-to-canonical-key transition, a live legacy key
+            // may still fence a Lead whose dispatch rows reference that key.
+            // Until those claims expire, fail closed for new canonical claims
+            // rather than grant a parallel lease under the new spelling.
+            if crate::pipeline_identity::is_canonical_pipeline_lease_name(name) {
+                let legacy_holder: Option<String> = conn
+                    .query_row(
+                        "SELECT owner FROM pipeline_leases \
+                         WHERE expires_at_ms > ?1 AND name <> ?2 \
+                         AND NOT (length(name)=109 AND substr(name,1,4)='pl1:' \
+                           AND substr(name,5,64) NOT GLOB '*[^0-9a-fA-F]*' \
+                           AND substr(name,69,1)=':' \
+                           AND substr(name,70,40) NOT GLOB '*[^0-9a-fA-F]*') \
+                         ORDER BY expires_at_ms DESC LIMIT 1",
+                        rusqlite::params![now, name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(holder) = legacy_holder {
+                    return Ok(Err(holder));
+                }
+            }
+
             conn.execute(
                 "DELETE FROM pipeline_leases
                  WHERE rowid IN (
@@ -1753,6 +1780,16 @@ impl Db {
                  )",
                 rusqlite::params![now, name],
             )?;
+            if current.is_none() {
+                let row_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pipeline_leases",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if row_count >= MAX_PIPELINE_LEASE_ROWS {
+                    anyhow::bail!("pipeline lease table is at its {MAX_PIPELINE_LEASE_ROWS}-row limit");
+                }
+            }
             let generation = match current {
                 Some((_, expires_at_ms, generation)) if expires_at_ms > now && generation > 0 => {
                     generation
@@ -1829,19 +1866,19 @@ impl Db {
                 reason: "outside the admitted lease TTL range",
             }));
         }
-        let now = util::now_ms();
-        let expires = ttl_secs
-            .checked_mul(1000)
-            .and_then(|ttl_ms| now.checked_add(ttl_ms))
-            .ok_or_else(|| {
-                anyhow::Error::new(LeaseInputError {
-                    field: "ttl",
-                    reason: "expiry is outside the supported timestamp range",
-                })
-            })?;
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<std::result::Result<i64, Option<(String, i64)>>> {
+            let now = util::now_ms();
+            let expires = ttl_secs
+                .checked_mul(1000)
+                .and_then(|ttl_ms| now.checked_add(ttl_ms))
+                .ok_or_else(|| {
+                    anyhow::Error::new(LeaseInputError {
+                        field: "ttl",
+                        reason: "expiry is outside the supported timestamp range",
+                    })
+                })?;
             let row = conn
                 .query_row(
                     "SELECT owner, expires_at_ms FROM pipeline_leases WHERE name=?1",
@@ -2041,7 +2078,7 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-            let mut existing_issue_ids = self.dispatch_issue_ids()?;
+            let mut existing_issue_ids = self.pipeline_issue_spellings()?;
             if let Some(parent_id) = new.parent_id
                 && let Some(parent_issue) = conn
                     .query_row(
@@ -2140,6 +2177,18 @@ impl Db {
                     let verdict =
                         crate::pipeline_chunk::verdict(&prepared.scope, &active, &after.done);
                     let mut reasons = Vec::new();
+                    let new_stem = std::path::Path::new(&prepared.path)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str());
+                    for reference in &prepared.scope.after {
+                        if reference == &prepared.path
+                            || new_stem.is_some_and(|stem| reference == stem)
+                        {
+                            reasons.push(format!(
+                                "after {reference} refers to the claimed chunk itself"
+                            ));
+                        }
+                    }
                     match verdict {
                         crate::pipeline_chunk::ScopeVerdict::Conflict { overlaps } => {
                             for (i, pairs) in overlaps {
@@ -2359,7 +2408,7 @@ impl Db {
                 }
 
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                let mut existing_issue_ids = self.pipeline_issue_spellings()?;
                 existing_issue_ids.push(source_issue);
                 let issue_id =
                     crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
@@ -3001,6 +3050,89 @@ mod tests {
     }
 
     #[test]
+    fn canonical_issue_spellings_contend_for_one_pipeline_lease() {
+        let db = Db::open_memory().unwrap();
+        let repository = crate::identity::RepositoryId::from_bytes([9; 32]);
+        let first = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("LINEAR:THE-74"),
+        )
+        .unwrap();
+        let alias = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("linear:the-74"),
+        )
+        .unwrap();
+
+        assert_eq!(first, alias);
+        assert_eq!(
+            db.acquire_pipeline_lease(&first, "lead-a", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.acquire_pipeline_lease(&alias, "lead-b", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Err("lead-a".to_string())
+        );
+    }
+
+    #[test]
+    fn canonical_acquire_waits_for_live_legacy_lease_then_takes_over_after_expiry() {
+        let db = Db::open_memory().unwrap();
+        let dispatch = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-74",
+                "/wt/legacy-bound",
+                "claude",
+            ))
+            .unwrap();
+        let legacy_name = "repo:linear:THE-74";
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
+                rusqlite::params![legacy_name, dispatch],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms, generation)
+                 VALUES (?1, 'legacy-lead', ?2, ?3, 7)",
+                rusqlite::params![legacy_name, util::now_ms(), util::now_ms() + 60_000],
+            )
+            .unwrap();
+        let canonical = crate::pipeline_identity::canonical_pipeline_lease_name(
+            crate::identity::RepositoryId::from_bytes([9; 32]),
+            crate::pipeline_identity::PipelineLeaseScope::Issue("linear:THE-74"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.acquire_pipeline_lease_fenced(&canonical, "new-lead", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Err("legacy-lead".into())
+        );
+        let bound: String = db
+            .conn()
+            .query_row(
+                "SELECT lead_lease FROM agent_dispatches WHERE id=?1",
+                [dispatch],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, legacy_name);
+        db.conn()
+            .execute(
+                "UPDATE pipeline_leases SET expires_at_ms=1 WHERE name=?1",
+                [legacy_name],
+            )
+            .unwrap();
+        assert!(db
+            .acquire_pipeline_lease_fenced(&canonical, "new-lead", MIN_LEASE_TTL_SECS)
+            .unwrap()
+            .is_ok());
+    }
+
+    #[test]
     fn lease_acquisition_prunes_expired_foreign_rows() {
         let db = Db::open_memory().unwrap();
         db.conn()
@@ -3601,6 +3733,47 @@ mod tests {
             db.dispatch_chunk_scope(id).unwrap(),
             Some(vec!["src/forced.rs".into()])
         );
+    }
+
+    #[test]
+    fn transactional_chunk_claim_rejects_self_dependency_by_path_or_alias() {
+        let db = Db::open_memory().unwrap();
+        for (path, reference) in [
+            ("code/chunk-1.md", "code/chunk-1.md"),
+            ("code/chunk-1.md", "chunk-1"),
+        ] {
+            let prepared = crate::pipeline_chunk::PreparedChunkAdmission {
+                path: path.into(),
+                scope: crate::pipeline_chunk::ChunkScope {
+                    after: vec![reference.into()],
+                    ..Default::default()
+                },
+                siblings: vec![],
+            };
+            let result = db
+                .claim_dispatch_admitted(
+                    crate::issue::NewDispatch {
+                        stage: Some("code"),
+                        chunk_path: Some(path),
+                        ..crate::issue::NewDispatch::new(
+                            "linear:THE-504",
+                            "/wt/self-dependency",
+                            "claude",
+                        )
+                    },
+                    10,
+                    None,
+                    Some(&prepared),
+                    None,
+                )
+                .unwrap()
+                .unwrap_err();
+            let DispatchAdmissionDecision::ScopeRefused(reason) = result else {
+                panic!("expected a self-dependency refusal, got {result:?}");
+            };
+            assert!(reason.contains("refers to the claimed chunk itself"), "{reason}");
+        }
+        assert!(db.list_dispatches().unwrap().is_empty());
     }
 
     #[test]

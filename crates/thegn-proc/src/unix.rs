@@ -1,7 +1,7 @@
 use crate::{
     BACKOFF_CAP, Capture, Containment, End, GroupState, InputFeed, Leader, LeaderExit, Limits,
-    POLL_INTERVAL, Run, StdinHandoff, Stream, StreamConsumer, TreeOwner, TreeStopOutcome,
-    TreeStopState, Which, aggregate_fit,
+    OwnedChild, OwnedPipeRequest, OwnedPipes, POLL_INTERVAL, Run, StdinHandoff, Stream,
+    StreamConsumer, TreeOwner, TreeStopOutcome, TreeStopState, Which, aggregate_fit,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{OwnedChild, OwnedPipeRequest, OwnedPipes};
@@ -517,6 +517,79 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
             continue;
         };
         let stat = match proc_read(&entry.path().join("stat")) {
+            Ok(stat) => stat,
+            // A process can exit between readdir and stat. Treat ENOENT as a
+            // vanished member; any other failure makes the observation incomplete.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
+        if state != b'Z' && state != b'X' && pgrp == pid {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn owner_identity_is_pinned(guard: &Guard) -> bool {
+    guard.generation_bound && guard.reaped.is_none() && leader_exited(guard.pid).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn owner_group_empty(guard: &Guard) -> Option<bool> {
+    #[cfg(test)]
+    if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
+        return Some(false);
+    }
+    #[cfg(test)]
+    if OWNER_OBSERVATION_INCOMPLETE.with(std::cell::Cell::get) {
+        return None;
+    }
+    match leader_exited(guard.pid) {
+        Ok(false) => Some(false),
+        Err(_) => None,
+        Ok(true) => owner_group_scan(Path::new("/proc"), guard.pid).map(|live| !live),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn owner_group_empty(guard: &Guard) -> Option<bool> {
+    #[cfg(test)]
+    if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
+        return Some(false);
+    }
+    #[cfg(test)]
+    if OWNER_OBSERVATION_INCOMPLETE.with(std::cell::Cell::get) {
+        return None;
+    }
+    let exited = match leader_exited(guard.pid) {
+        Ok(exited) => exited,
+        Err(_) => return None,
+    };
+    Some(!macos_group_has_live_members(
+        guard.pid,
+        exited.then_some(guard.pid),
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn owner_group_empty(_guard: &Guard) -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
+    let entries = proc_read_dir(proc_root).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let Some(_member) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let stat = match proc_read_to_string(&entry.path().join("stat")) {
             Ok(stat) => stat,
             // A process can exit between readdir and stat. Treat ENOENT as a
             // vanished member; any other failure makes the observation incomplete.
@@ -1699,6 +1772,27 @@ mod tests {
     fn owner_suppresses_signal_when_leader_identity_is_lost() {
         let guard = Guard {
             pid: libc::pid_t::MAX,
+            active: true,
+            generation_bound: true,
+            reaped: None,
+        };
+        assert!(!owner_signal_group(&guard, Signal::SIGTERM));
+        drop(guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_proc_scan_does_not_call_an_unreadable_scan_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("unavailable-proc-root");
+        assert_eq!(owner_group_scan(&missing, 1234), None);
+        assert!(global_group_scan(&missing, 1234));
+    }
+
+    #[test]
+    fn owner_suppresses_signal_when_leader_identity_is_lost() {
+        let guard = Guard {
+            pid: i32::MAX as libc::pid_t,
             active: true,
             generation_bound: true,
             reaped: None,

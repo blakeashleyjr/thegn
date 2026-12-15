@@ -5,13 +5,13 @@
 //! A null current session is a healthy empty result; any other lookup failure
 //! is a typed backend error.
 //!
-//! Push mode (`caps.signals = true`): a [`SmtcWatch`] subscribes to the session
+//! Push mode: a [`SmtcWatch`] subscribes to the session
 //! manager's `CurrentSessionChanged` and the current session's
 //! `PlaybackInfoChanged`/`MediaPropertiesChanged`, and rebinds to the new session
 //! whenever the active app changes — so the badge updates event-driven (the
 //! ~0%-idle contract) instead of polling.
-//! Rebinds are generation-fenced outside the bind lock, and a failed rebind ends
-//! the watch so the host reconnects instead of trusting stale signal capability.
+//! Rebinds are generation-fenced outside the bind lock and run on the owned
+//! worker after a callback posts a coalesced wakeup.
 //!
 //! WinRT calls run on the single `thegn-smtc` worker with a bounded queue and a
 //! per-op deadline (`MEDIA_OP_BUDGET`), and return plain owned data
@@ -20,7 +20,7 @@
 //! refused rather than stacking threads. The pure enum/tick decoding lives in
 //! `crate::smtc_decode` (Linux-testable).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -37,9 +37,10 @@ use crate::MediaWatch;
 use crate::model::{LoopMode, MediaState};
 use crate::smtc_decode::{
     BindState, ControlFlags, SessionAction, accepted, base_caps, decode_metadata, lock_unpoisoned,
-    loop_from_repeat, loop_to_repeat, manager_unavailable, playback_state_from_status,
-    register_pair, relative_seek_target, require_action, session_caps, session_lookup_error,
-    snapshot_caps, ticks_from_duration, timeline,
+    loop_from_repeat, loop_to_repeat, manager_unavailable, notify_session_change, notify_wake,
+    pending_generation, playback_state_from_status, register_pair, relative_seek_target,
+    require_action, session_caps, session_lookup_error, snapshot_caps, ticks_from_duration,
+    timeline,
 };
 use crate::{MediaBackend, MediaCaps, MediaError, MediaSnapshot};
 
@@ -101,6 +102,7 @@ impl Smtc {
             _sub: sub,
             rx,
             failed,
+            seen_session_generation: 0,
         })
     }
 
@@ -336,10 +338,12 @@ fn detach(binding: SessionBind) -> Result<(), String> {
 
 /// Live SMTC subscription — kept alive by [`SmtcWatch`]; drop detaches handlers.
 struct Subscription {
-    manager: Manager,
+    manager: Arc<Manager>,
     session_changed_token: Option<i64>,
     bind: Arc<Mutex<BindState<SessionBind>>>,
     failed: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::Sender<()>,
+    session_generation: Arc<AtomicU64>,
 }
 
 impl Drop for Subscription {
@@ -364,8 +368,9 @@ fn rebind(
     manager: &Manager,
     bind: &Arc<Mutex<BindState<SessionBind>>>,
     tx: &tokio::sync::mpsc::Sender<()>,
+    notified_generation: u64,
 ) -> Result<(), MediaError> {
-    let Some((generation, old)) = lock_unpoisoned(bind).begin() else {
+    let Some(old) = lock_unpoisoned(bind).begin(notified_generation) else {
         return Ok(());
     };
     if let Some(old) = old
@@ -382,7 +387,7 @@ fn rebind(
         || {
             session
                 .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx_info.try_send(()); // best-effort: Full means a wake is already pending; Closed means listener is gone
+                    notify_wake(&tx_info);
                     Ok(())
                 }))
                 .map_err(|error| error.to_string())
@@ -390,7 +395,7 @@ fn rebind(
         || {
             session
                 .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                    let _ = tx_props.try_send(()); // best-effort: Full means a wake is already pending; Closed means listener is gone
+                    notify_wake(&tx_props);
                     Ok(())
                 }))
                 .map_err(|error| error.to_string())
@@ -406,7 +411,7 @@ fn rebind(
         info_token,
         props_token,
     };
-    let installed = lock_unpoisoned(bind).install(generation, new);
+    let installed = lock_unpoisoned(bind).install(notified_generation, new);
     if let Err(stale) = installed
         && let Err(error) = detach(stale)
     {
@@ -415,22 +420,19 @@ fn rebind(
     Ok(())
 }
 
-/// Build the full subscription: bind the current session now, then subscribe to
-/// `CurrentSessionChanged` to rebind + tick on app swaps.
+/// Register the manager callback before reading the current session, closing
+/// the lookup/subscription race. `changed()` reconciles the generation after
+/// setup, including notifications delivered while this function was running.
 fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaError> {
     let manager = manager().map_err(|error| manager_unavailable(&error.to_string()))?;
     let bind = Arc::new(Mutex::new(BindState::<SessionBind>::default()));
     let failed = Arc::new(AtomicBool::new(false));
+    let session_generation = Arc::new(AtomicU64::new(0));
 
-    let mgr_for_handler = manager.clone();
-    let bind_for_handler = bind.clone();
-    let failed_for_handler = failed.clone();
+    let generation_for_handler = Arc::clone(&session_generation);
+    let tx_for_handler = tx.clone();
     let handler = TypedEventHandler::new(move |_, _| {
-        if let Err(error) = rebind(&mgr_for_handler, &bind_for_handler, &tx) {
-            tracing::warn!(target: "thegn::media", %error, "smtc session rebind failed; ending watcher");
-            failed_for_handler.store(true, Ordering::Release);
-        }
-        let _ = tx.try_send(()); // best-effort: Full means a wake is already pending; Closed means listener is gone
+        notify_session_change(&generation_for_handler, &tx_for_handler);
         Ok(())
     });
     let session_changed_token = crate::smtc_decode::register_before_initialize(
@@ -451,11 +453,25 @@ fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaErr
         },
     )?;
 
+    let generation = session_generation.load(Ordering::Acquire);
+    if let Err(error) = rebind(&manager, &bind, &tx, generation) {
+        if let Err(removal_error) = manager.RemoveCurrentSessionChanged(session_changed_token) {
+            tracing::warn!(target: "thegn::media", error = %removal_error, "smtc manager handler rollback failed");
+        }
+        return Err(error);
+    }
+    // Ensure the first poll reconciles any change racing the initial bind.
+    if session_generation.load(Ordering::Acquire) != generation {
+        notify_wake(&tx);
+    }
+
     Ok(Subscription {
-        manager,
+        manager: Arc::new(manager),
         session_changed_token: Some(session_changed_token),
         bind,
         failed,
+        tx,
+        session_generation,
     })
 }
 
@@ -465,6 +481,7 @@ pub struct SmtcWatch {
     _sub: Subscription,
     rx: tokio::sync::mpsc::Receiver<()>,
     failed: Arc<AtomicBool>,
+    seen_session_generation: u64,
 }
 
 impl MediaWatch for SmtcWatch {
@@ -472,9 +489,37 @@ impl MediaWatch for SmtcWatch {
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
-            !self.failed.load(Ordering::Acquire)
-                && self.rx.recv().await.is_some()
-                && !self.failed.load(Ordering::Acquire)
+            loop {
+                if self.failed.load(Ordering::Acquire) {
+                    return false;
+                }
+                let latest_generation = self._sub.session_generation.load(Ordering::Acquire);
+                if let Some(generation) =
+                    pending_generation(latest_generation, self.seen_session_generation)
+                {
+                    let manager = Arc::clone(&self._sub.manager);
+                    let bind = Arc::clone(&self._sub.bind);
+                    let tx = self._sub.tx.clone();
+                    if let Err(error) =
+                        run_blocking(move || rebind(&manager, &bind, &tx, generation)).await
+                    {
+                        tracing::warn!(target: "thegn::media", %error, "smtc session rebind failed; ending watcher");
+                        self.failed.store(true, Ordering::Release);
+                        return false;
+                    }
+                    // A newer callback may have arrived during registration. Do
+                    // not acknowledge it; loop immediately while the wake remains
+                    // level-triggered in the generation counter.
+                    if self._sub.session_generation.load(Ordering::Acquire) == generation {
+                        self.seen_session_generation = generation;
+                        return !self.failed.load(Ordering::Acquire);
+                    }
+                    continue;
+                }
+                if self.rx.recv().await.is_none() {
+                    return false;
+                }
+            }
         })
     }
 }

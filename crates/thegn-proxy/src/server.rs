@@ -695,7 +695,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let client = reqwest::Client::new();
+        let client = thegn_svc::reqwest_client();
         let mut request = client
             .post(format!("http://{address}{endpoint}"))
             .header("content-type", "application/json");
@@ -775,7 +775,7 @@ mod tests {
         let service = tokio::spawn(async move {
             axum::serve(listener, app(served)).await.unwrap();
         });
-        let client = reqwest::Client::new();
+        let client = thegn_svc::reqwest_client();
         let push = |key: Option<String>, percent: f32| {
             let mut request = client
                 .post(format!("http://{address}/usage"))

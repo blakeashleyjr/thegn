@@ -179,6 +179,26 @@ remote-tracking and tag rows.
 - **THEN** local branch write actions such as checkout, delete, push, and
   fast-forward are not dispatched
 
+### Requirement: Git panel offers a keep-index stash
+
+The Git panel SHALL offer a named keep-index stash choice that invokes
+`git stash push --keep-index`. The operation SHALL capture staged and
+unstaged changes in the stash while leaving the staged changes applied in the
+index and worktree. The staged-only and unstaged-only choices SHALL retain
+their separate semantics.
+
+#### Scenario: Keep-index stash with staged and unstaged changes
+
+- **WHEN** the user chooses keep-index in a worktree with staged and unstaged
+  changes
+- **THEN** both changes are captured in the stash and the staged change
+  remains applied in the index and worktree
+
+#### Scenario: Keep-index stash cannot start
+
+- **WHEN** the keep-index stash cannot acquire the repository mutation lock
+- **THEN** it fails without changing the stash, index, or worktree
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept
@@ -242,6 +262,8 @@ thegn SHALL surgically strip a stray `core.worktree` from a main checkout's shar
 ### Requirement: Serialize concurrent git mutations with a cross-process lock
 
 Mutating git operations SHALL take an advisory `flock` on `<git-common>/thegn-git.lock` so concurrent thegn/agent processes on the same repo serialize their writes, while reads remain lock-free. A required mutation SHALL fail closed when lock acquisition or repository identity validation fails. A logical multi-step operation SHALL hold one bounded mutation transaction across its observations, planning, commands, recovery, and cleanup; nested helpers on the same thread and repository SHALL reuse that transaction.
+Worktree creation SHALL hold the repository mutation lock only while checking shared repository state and registering the new worktree and branch. It SHALL defer checkout materialization until after releasing the lock so concurrent creates can proceed while Git populates independent worktree directories.
+Within one thegn process, concurrent repository mutations SHALL enter the lock in FIFO order. A queued caller's lock wait budget SHALL scale with its queue position so a burst can drain without every caller racing the same fixed deadline. The cross-process advisory lock remains authoritative for serialization with other thegn processes.
 The push, fetch-all, remote branch delete and tag push operations SHALL run
 outside the lock. A non-current local fast-forward SHALL take the lock only
 for the local ref update. Pull SHALL remain a single locked operation.
@@ -258,6 +280,18 @@ ordinary Git processes do not honor the thegn advisory lock.
 - **WHEN** two processes attempt git mutations on the same repo at once
 - **THEN** they acquire the lock in turn rather than clobbering the shared
   index/refs
+
+#### Scenario: Worktree checkout does not block another repository mutation
+
+- **WHEN** Git is still materializing files for a newly registered worktree
+- **THEN** another worktree create can acquire the repository mutation lock
+  and register its own branch and worktree
+
+#### Scenario: Concurrent worktree creates queue fairly
+
+- **WHEN** multiple creates for one repository contend in the same thegn process
+- **THEN** they enter the mutation lock in arrival order and each receives a
+  wait budget scaled to its queue position
 
 #### Scenario: Selected integration fold holds one transaction
 
@@ -413,3 +447,25 @@ thegn to recover it with `z`.
 
 - **WHEN** selected text is removed from a commit that also updates a gitlink
 - **THEN** the gitlink remains in the rewritten commit and no change remains staged
+
+### Requirement: Staging diffs support search
+
+The staging view SHALL support case-insensitive search within the focused
+staged or unstaged document. Search SHALL highlight matching cursorable lines;
+`n` and `N` SHALL move forward and backward through matches with wraparound.
+Search input and Escape SHALL not stage, discard, or leave the staging view;
+when search is active, Escape SHALL close search first. Subsequent Escape
+presses SHALL clear an active list filter, then a line range, before a later
+Escape leaves staging.
+
+#### Scenario: Search the focused staging pane
+
+- **WHEN** a user searches a staged or unstaged diff and navigates matches
+- **THEN** matching lines are highlighted and the cursor moves between them
+  without applying a staging or discard operation
+
+#### Scenario: Escape closes search before staging
+
+- **WHEN** search is active in the staging view
+- **THEN** Escape closes search while keeping staging open, and later Escape
+  presses clear the list filter and line range before leaving staging

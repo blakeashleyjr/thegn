@@ -274,15 +274,18 @@ case_legacy_home() {
 case_runner_wipes() {
   local rendered
   rendered="$(render_runner_loop)"
-  grep -Fq 'rm -rf -- "$work" "$job_home"' <<<"$rendered" &&
-    grep -Fq 'install -d -m 0700 -o "$runner_user" -g "$runner_group" "$work" "$job_home"' <<<"$rendered"
+  grep -Fq 'RuntimeDirectoryPreserve=no' <<<"$rendered" &&
+    grep -Fq 'rm -rf -- "$dir"' <<<"$rendered" &&
+    grep -Fq 'rm -rf "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"' <<<"$rendered" &&
+    grep -Fq 'cp -R --no-preserve=ownership' <<<"$rendered"
 }
 # shellcheck disable=SC2016  # literal text of the rendered loop
 case_runner_jit() {
   local rendered
   rendered="$(render_runner_loop)"
   grep -Fq '/generate-jitconfig' <<<"$rendered" &&
-    grep -Fq -- '--jitconfig "$jit"' <<<"$rendered" &&
+    grep -Fq -- '--jitconfig' <<<"$rendered" &&
+    grep -Fq 'CREDENTIALS_DIRECTORY/jitconfig' <<<"$rendered" &&
     ! grep -Fq -- '--replace' <<<"$rendered"
 }
 # shellcheck disable=SC2016  # literal text of the rendered loop
@@ -290,9 +293,77 @@ case_runner_unit() {
   local rendered
   rendered="$(render_runner_loop)"
   grep -Fq 'systemd-run --wait' <<<"$rendered" &&
-    grep -Fq -- '--uid="$runner_user"' <<<"$rendered" &&
     grep -Fq -- '--unit="thegn-ci-job-$index"' <<<"$rendered" &&
-    grep -Fq -- '-p PrivateTmp=yes -p ProtectHome=read-only -p NoNewPrivileges=yes' <<<"$rendered"
+    grep -Fq -- '-p DynamicUser=yes' <<<"$rendered" &&
+    grep -Fq -- '-p KillMode=control-group' <<<"$rendered" &&
+    grep -Fq -- '-p ProtectSystem=strict' <<<"$rendered"
+}
+case_isolation_preflight_covers_runtime_properties() {
+  local probe
+  probe="$(render_job_isolation_probe)"
+  [[ $probe == *'DynamicUser=yes'* && $probe == *'RuntimeDirectoryPreserve=no'* &&
+    $probe == *'ProtectSystem=strict'* && $probe == *'InaccessiblePaths=/home /root /run/user'* &&
+    $probe == *'KillMode=control-group'* && $probe == *'RuntimeMaxSec=60min'* &&
+    $probe == *'-/run/thegn'* && $probe == *'/nix/var/nix/daemon-socket/socket' ]]
+}
+case_systemd_preflight_is_strict_and_launches_credential_free_probe() {
+  local setup
+  setup="$(<"$ROOT/scripts/ci/ageless-runner-setup.sh")"
+  [[ $setup == *'--recursive-errors=all verify'* &&
+    $setup == *'cannot create a temporary systemd isolation unit'* &&
+    $setup == *'probe_job_isolation_launch'* && $setup == *'-- /usr/bin/env -i'* &&
+    $setup == *'required isolation may not be effective'* ]]
+}
+case_systemd_verify_warning_is_fatal() {
+  cat >"$STUB_BIN/systemd-analyze" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$TEST_ROOT/systemd-analyze-argv"
+printf 'WARNING: required isolation directive ignored\n' >&2
+exit 1
+STUB
+  chmod 700 "$STUB_BIN/systemd-analyze"
+  if verify_job_isolation_support >"$TEST_ROOT/output" 2>&1; then
+    rm -f "$STUB_BIN/systemd-analyze"
+    return 1
+  fi
+  local args
+  args="$(<"$TEST_ROOT/systemd-analyze-argv")"
+  rm -f "$STUB_BIN/systemd-analyze"
+  [[ $args == '--recursive-errors=all verify '* ]] &&
+    grep -Fq 'systemd rejected one or more required' "$TEST_ROOT/output"
+}
+case_launch_probe_refuses_ineffective_isolation() {
+  cat >"$STUB_BIN/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >"$TEST_ROOT/systemd-run-argv"
+exit 1
+STUB
+  chmod 700 "$STUB_BIN/systemd-run"
+  if probe_job_isolation_launch >"$TEST_ROOT/output" 2>&1; then
+    rm -f "$STUB_BIN/systemd-run"
+    return 1
+  fi
+  local args
+  args="$(<"$TEST_ROOT/systemd-run-argv")"
+  rm -f "$STUB_BIN/systemd-run"
+  [[ $args == *'ProtectSystem=strict'* && $args == *'-/run/thegn'* &&
+    $args == *'/nix/var/nix/daemon-socket/socket'* ]] &&
+    grep -Fq 'required isolation may not be effective' "$TEST_ROOT/output"
+}
+case_runner_registration_fails_closed() {
+  RUNNER_REGISTRATION_ENABLED=1
+  if runner_admission_preflight >"$TEST_ROOT/output" 2>&1; then return 1; fi
+  grep -Fq 'workflow admission is not verified' "$TEST_ROOT/output"
+}
+case_isolation_canary_checks_host_and_cross_job_boundaries() {
+  local canary="$ROOT/test/fixtures/ci-runner/isolation-canary.sh"
+  grep -Fq 'CARGO_HOME' "$canary" &&
+    grep -Fq 'GH_PAT' "$canary" &&
+    grep -Fq 'registration.token' "$canary" &&
+    grep -Fq '/var/lib/thegn-ci/runners/runner-1' "$canary" &&
+    grep -Fq '/run/thegn' "$canary" &&
+    grep -Fq 'thegn-canary-write-probe' "$canary" &&
+    grep -Fq 'a file persisted into the next job HOME' "$canary"
 }
 case_runner_no_token_to_job() {
   local rendered job_line
@@ -537,10 +608,13 @@ case_runner_token_off_argv() {
   # shellcheck disable=SC2016  # token and Bearer are literal argv leak markers
   ! grep -E 'curl.*(\$token|Bearer)|(\$token|Bearer).*curl' <<<"$rendered"
 }
-case_unit_root() {
+case_root_broker_blocked_without_admission_proof() {
   local rendered
   rendered="$(render_runner_unit)"
-  [[ $rendered == *'User=root'* && $rendered == *'ExecStart=/usr/local/libexec/thegn-ci/runner-loop %i'* ]]
+  local setup
+  setup="$(<"$ROOT/scripts/ci/ageless-runner-setup.sh")"
+  [[ $rendered == *'User=root'* && $setup == *'runner_admission_preflight || return 1'* &&
+    $setup == *'workflow admission is not verified'* ]]
 }
 
 assert_case preflight_refuses_runner_equal_to_operator case_runner_equal_operator
@@ -560,6 +634,12 @@ assert_case preflight_refuses_legacy_home case_legacy_home
 assert_case runner_loop_wipes_work_and_home case_runner_wipes
 assert_case runner_loop_uses_jitconfig_not_replace case_runner_jit
 assert_case runner_loop_runs_job_in_transient_unit case_runner_unit
+assert_case setup_preflights_required_systemd_isolation_properties case_isolation_preflight_covers_runtime_properties
+assert_case systemd_preflight_rejects_warnings_and_runs_launch_probe case_systemd_preflight_is_strict_and_launches_credential_free_probe
+assert_case systemd_verification_warning_is_fatal case_systemd_verify_warning_is_fatal
+assert_case ineffective_isolation_launch_is_refused case_launch_probe_refuses_ineffective_isolation
+assert_case runner_registration_stays_disabled_without_group_admission_proof case_runner_registration_fails_closed
+assert_case isolation_canary_covers_host_and_cross_job_boundaries case_isolation_canary_checks_host_and_cross_job_boundaries
 assert_case runner_loop_keeps_token_off_argv case_runner_token_off_argv
 assert_case pinned_installer_executes_only_matching_bytes case_verified_installer_runs_matching_bytes
 assert_case nix_bootstrap_uses_reviewed_version_size_and_digest case_nix_bootstrap_uses_reviewed_pin
@@ -591,7 +671,7 @@ else
 fi
 assert_case runner_loop_never_passes_token_to_job case_runner_no_token_to_job
 assert_case runner_env_has_no_shared_cargo_cache case_runner_env_clean
-assert_case unit_runs_loop_as_root_template case_unit_root
+assert_case root_broker_is_blocked_without_admission_proof case_root_broker_blocked_without_admission_proof
 
 if [ "$failures" -ne 0 ]; then
   exit 1

@@ -127,6 +127,102 @@ pub fn spawn_tree(_cmd: &mut Command, _pipes: OwnedPipeRequest) -> io::Result<Ow
     ))
 }
 
+/// Selects which standard pipes are transferred to the caller by [`spawn_tree`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnedPipeRequest {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+/// Standard pipes requested when a child tree is spawned.
+#[derive(Debug)]
+pub struct OwnedPipes {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+/// Result of stopping an owned process tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeStopState {
+    /// Every member of the spawned process group was observed to have exited
+    /// before a signal was needed.
+    Drained,
+    /// Every member of the spawned process group was observed to have exited
+    /// after termination signals.
+    Terminated,
+    /// The spawned process group could not be verified empty within the supplied phase budgets.
+    Unverified,
+}
+
+/// Typed result from stopping a process tree. `Unverified` means callers must
+/// treat descendants as potentially live.
+#[derive(Debug)]
+pub struct TreeStopOutcome {
+    pub state: TreeStopState,
+    pub leader: Leader,
+}
+
+/// Owns one successfully contained child generation. Dropping it best-effort
+/// kills its process group and reaps its leader, and may block. Call
+/// [`TreeOwner::stop`] to observe a typed result from bounded teardown phases.
+pub struct TreeOwner {
+    #[cfg(unix)]
+    inner: unix::TreeOwnerInner,
+    #[cfg(not(unix))]
+    _private: (),
+}
+
+impl TreeOwner {
+    /// Send SIGTERM for at most `term_grace`, then SIGKILL for at most
+    /// `kill_settle`. Leader reaping gets a separate `kill_settle` bound.
+    /// Each supplied phase is capped at 30 seconds. The owner is consumed to
+    /// prevent stale-generation signals from later calls. Outcomes describe
+    /// members of the spawned process group; descendants that leave it are
+    /// outside the guarantee even if they retain a pipe.
+    pub fn stop(self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
+        #[cfg(unix)]
+        {
+            self.inner.stop(term_grace, kill_settle)
+        }
+        #[cfg(not(unix))]
+        {
+            let _owner = self;
+            let _budgets = (term_grace, kill_settle);
+            TreeStopOutcome {
+                state: TreeStopState::Unverified,
+                leader: Leader::NotSpawned,
+            }
+        }
+    }
+}
+
+/// A contained child with its requested pipes and generation-bound owner.
+pub struct OwnedChild {
+    pub owner: TreeOwner,
+    pub pipes: OwnedPipes,
+}
+
+/// Spawn a child in a verified process container and transfer ownership of
+/// the requested standard pipes. Unix uses a fresh process group. Other
+/// backends currently return `io::ErrorKind::Unsupported` and do not spawn.
+///
+/// As with the synchronous runner, call lifecycle operations from a worker
+/// thread rather than the host event loop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn spawn_tree(cmd: &mut Command, pipes: OwnedPipeRequest) -> io::Result<OwnedChild> {
+    unix::spawn_tree(cmd, pipes)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn spawn_tree(_cmd: &mut Command, _pipes: OwnedPipeRequest) -> io::Result<OwnedChild> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "verified process-tree ownership is unsupported on this platform",
+    ))
+}
+
 #[cfg(target_os = "linux")]
 pub use unix::group_has_live_members;
 
@@ -395,6 +491,9 @@ pub enum ProcError {
     TimedOut,
     Cancelled,
     OutputLimit(Which),
+    Read {
+        which: Which,
+    },
     Supervise {
         message: String,
     },
@@ -413,6 +512,12 @@ impl std::fmt::Display for ProcError {
             Self::Cancelled => formatter.write_str("cancelled"),
             Self::OutputLimit(Which::Stdout) => formatter.write_str("stdout exceeded its byte cap"),
             Self::OutputLimit(Which::Stderr) => formatter.write_str("stderr exceeded its byte cap"),
+            Self::Read {
+                which: Which::Stdout,
+            } => formatter.write_str("could not read stdout to EOF"),
+            Self::Read {
+                which: Which::Stderr,
+            } => formatter.write_str("could not read stderr to EOF"),
             Self::Supervise { message } => {
                 write!(formatter, "could not observe the process: {message}")
             }

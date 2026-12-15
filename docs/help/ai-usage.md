@@ -263,6 +263,14 @@ scope, rolling-window anchor, and token/cost dimension. These configured spend
 caps are separate from the provider quota windows and `[usage.alerts]` warnings
 described above; no new usage-budget key is involved.
 
+Completed tool proposals can also raise a review flag when the tool category or
+argument text looks risky, or when arguments are incomplete or unknown. These
+flags are advisory: they never run a tool or change sandbox permissions. The
+supervised proxy writes permitted flags to the notification panel and
+`thegn notify list`; entries contain only the worktree, route, category, and
+suppressed-event count. A process-wide limit allows 20 flags per minute, and
+the next delivered flag reports how many were suppressed.
+
 Upstream calls have a 10-second connection limit. Buffered calls must receive
 headers within `[model_proxy] first_byte_timeout_secs` (45 seconds by default),
 receive each body chunk within `idle_timeout_secs` (120 seconds by default),

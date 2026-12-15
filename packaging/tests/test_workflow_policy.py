@@ -330,6 +330,132 @@ class WorkflowPolicyTests(unittest.TestCase):
                             expect_prerelease, "--prerelease" in release_calls[0]
                         )
 
+    def test_release_creation_and_upload_rehearsal_preserves_generation_state(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release broker rehearsal")
+        workflow = read_workflow("release.yml")
+        create_step = next(
+            step
+            for step in workflow["jobs"]["create-release"]["steps"]
+            if step.get("name") == "Create the draft release only if absent"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            state_path = root / "release.json"
+            log_path = root / "mutations.log"
+            stub = bindir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import hashlib, json, os, pathlib, sys\n"
+                "state_path = pathlib.Path(os.environ['STATE_PATH'])\n"
+                "state = json.loads(state_path.read_text())\n"
+                "args = sys.argv[1:]\n"
+                "def save(): state_path.write_text(json.dumps(state))\n"
+                "def mutation(value):\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write(value + '\\n')\n"
+                "if args[0] == 'api' and any('releases?per_page=100' in x for x in args):\n"
+                "    release = state.get('release')\n"
+                "    if release: print(f\"{release['tag']}\\t{str(not release['draft']).lower()}\")\n"
+                "elif args[:2] == ['release', 'create']:\n"
+                "    mutation('create ' + ' '.join(args[2:]))\n"
+                "    state['release'] = {'id': 77, 'tag': args[2], 'draft': True, 'notes': '', 'assets': []}\n"
+                "    save()\n"
+                "elif args[:2] == ['release', 'view']:\n"
+                "    release = state['release']\n"
+                "    if '--jq' in args:\n"
+                "        field = args[args.index('--jq') + 1]\n"
+                "        key = field.removeprefix('.')\n"
+                "        print(str(release.get(key, False)).lower() if isinstance(release.get(key), bool) else release[key])\n"
+                "    elif 'assets' in args[args.index('--json') + 1].split(','):\n"
+                "        print(json.dumps({'isDraft': release['draft'], 'assets': release['assets']}))\n"
+                "elif args[0] == 'api' and any(x.endswith('/assets?per_page=100') for x in args):\n"
+                "    print(json.dumps([state['release']['assets']]))\n"
+                "elif args[:2] == ['release', 'upload']:\n"
+                "    names = args[3:]\n"
+                "    mutation('upload ' + ' '.join(pathlib.Path(name).name for name in names))\n"
+                "    release = state['release']\n"
+                "    for name in names:\n"
+                "        path = pathlib.Path(name)\n"
+                "        release['assets'].append({'name': path.name, 'digest': 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()})\n"
+                "    save()\n"
+                "elif args[:2] == ['release', 'delete'] or (args[0] == 'api' and '--method' in args and args[args.index('--method') + 1] == 'DELETE'):\n"
+                "    mutation('forbidden ' + ' '.join(args)); sys.exit(1)\n"
+                "else:\n"
+                "    print('unexpected gh invocation: ' + repr(args), file=sys.stderr); sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+                    "STATE_PATH": str(state_path),
+                    "MUTATION_LOG": str(log_path),
+                    "GH_REPO": "example/project",
+                    "GH_TOKEN": "fixture-token",
+                    "TAG": "v1.2.3",
+                    "RUNNER_TEMP": str(root),
+                }
+            )
+
+            def run_create() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", create_step["run"]], cwd=ROOT, env=env,
+                    check=False, capture_output=True, text=True,
+                )
+
+            def run_upload(*paths: Path) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", str(ROOT / ".github/scripts/upload-release-assets.sh"), *(str(path) for path in paths)],
+                    cwd=ROOT, env=env, check=False, capture_output=True, text=True,
+                )
+
+            (root / "first.tar.gz").write_bytes(b"first generation")
+            (root / "second.tar.gz").write_bytes(b"second generation")
+            (root / "thegn-v1.2.3-release.json").write_bytes(b"run 100")
+            state_path.write_text("{}", encoding="utf-8")
+            self.assertEqual(0, run_create().returncode)
+            self.assertEqual(0, run_upload(root / "first.tar.gz", root / "thegn-v1.2.3-release.json").returncode)
+            # Reordered retry sees the already uploaded bytes and adds only the missing asset.
+            self.assertEqual(0, run_upload(root / "second.tar.gz", root / "first.tar.gz").returncode)
+            mutations = log_path.read_text(encoding="utf-8").splitlines()
+            upload_mutations = [entry for entry in mutations if entry.startswith("upload ")]
+            self.assertEqual(2, len(upload_mutations))
+            self.assertEqual("upload second.tar.gz", upload_mutations[-1])
+
+            # A different run cannot append assets when its generation record conflicts.
+            competitor_record = root / "thegn-v1.2.3-release.json"
+            competitor_record.write_bytes(b"run 101")
+            extra_asset = root / "thegn-v1.2.3-new.tar.gz"
+            extra_asset.write_bytes(b"competitor-only")
+            before = log_path.read_text(encoding="utf-8")
+            conflict = run_upload(extra_asset, competitor_record)
+            self.assertNotEqual(0, conflict.returncode)
+            self.assertIn("conflicts with this generation", conflict.stderr)
+            self.assertEqual(before, log_path.read_text(encoding="utf-8"))
+            uploaded_names = {
+                asset["name"] for asset in json.loads(state_path.read_text())["release"]["assets"]
+            }
+            self.assertNotIn(extra_asset.name, uploaded_names)
+
+            # A new dispatch against a published release is read-only and preserves notes/assets.
+            published = {
+                "release": {
+                    "id": 88, "tag": "v1.2.3", "draft": False,
+                    "notes": "owner release notes", "assets": [{"name": "kept.tar.gz", "digest": "sha256:abc"}],
+                }
+            }
+            state_path.write_text(json.dumps(published), encoding="utf-8")
+            before = log_path.read_text(encoding="utf-8")
+            create = run_create()
+            self.assertNotEqual(0, create.returncode)
+            upload = run_upload(root / "first.tar.gz")
+            self.assertNotEqual(0, upload.returncode)
+            self.assertEqual(before, log_path.read_text(encoding="utf-8"))
+            self.assertEqual(published, json.loads(state_path.read_text()))
+
     def test_break_glass_retirement_is_separate_and_confirmed(self) -> None:
         workflow = read_workflow("retire-release.yml")
         job = workflow["jobs"]["retire-release"]
@@ -346,6 +472,13 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         script_path = ROOT / ".github/scripts/retract-release.sh"
         script = script_path.read_text(encoding="utf-8")
+        self.assertIn("GITHUB_STEP_SUMMARY", script)
+        self.assertIn("Break-glass release retraction", script)
+        self.assertIn("The Git tag was retained.", script)
+        runbook = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
+        self.assertIn("Treat the policy as unqualified until the", runbook)
+        self.assertIn("records the confirmation and date", runbook)
+        self.assertIn("Keep the workflow run URL with that record", runbook)
         self.assertIn(
             'gh api --method DELETE "repos/$repository/releases/$release_id"', script
         )
@@ -375,6 +508,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             environment = os.environ.copy()
+            summary_path = root / "summary.md"
             environment.update(
                 {
                     "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
@@ -382,6 +516,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     "TAG": "v1.2.3",
                     "RELEASE_PATH": str(release_path),
                     "GH_LOG": str(log_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
                 }
             )
             published = {"databaseId": 123, "tagName": "v1.2.3", "isDraft": False}
@@ -403,6 +538,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     )
                     environment["CONFIRMATION"] = confirmation
                     log_path.write_text("", encoding="utf-8")
+                    summary_path.write_text("", encoding="utf-8")
                     result = subprocess.run(
                         ["bash", str(script_path)],
                         env=environment,
@@ -413,6 +549,14 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertEqual(expected_status, result.returncode, result.stderr)
                     operations = log_path.read_text(encoding="utf-8").splitlines()
                     self.assertEqual(expected_deletes, len(operations))
+                    summary = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+                    if expected_deletes:
+                        self.assertIn("Break-glass release retraction", summary)
+                        self.assertIn("v1.2.3", summary)
+                        self.assertIn("release ID `123`", summary)
+                        self.assertIn("The Git tag was retained.", summary)
+                    else:
+                        self.assertEqual("", summary)
                     if operations:
                         self.assertEqual(
                             "api --method DELETE repos/example/project/releases/123",
@@ -424,6 +568,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 environment["CONFIRMATION"] = "RETRACT v1.2.3-é"
                 environment["LC_ALL"] = "en_US.UTF-8"
                 log_path.write_text("", encoding="utf-8")
+                summary_path.write_text("", encoding="utf-8")
                 result = subprocess.run(
                     ["bash", str(script_path)],
                     env=environment,
@@ -433,6 +578,362 @@ class WorkflowPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertEqual([], log_path.read_text(encoding="utf-8").splitlines())
+                self.assertEqual("", summary_path.read_text(encoding="utf-8"))
+
+    def test_publish_release_download_gate_rejects_incomplete_stale_and_changed_assets(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release publication rehearsal")
+        import tomllib
+
+        workflow = read_workflow("release.yml")
+        job = workflow["jobs"]["publish-release"]
+        step = next(
+            item
+            for item in job["steps"]
+            if item.get("name") == "Download and verify the exact release asset set"
+        )
+        script = step["run"]
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        tag = "v" + workspace["workspace"]["package"]["version"]
+        manifest_config = json.loads(
+            (ROOT / "packaging" / "release.json").read_text(encoding="utf-8")
+        )
+        expected_names = []
+        for target, config in manifest_config["targets"].items():
+            if config["enabled"]:
+                stem = manifest_config["archive"]["stem"].format(tag=tag, target=target)
+                suffix = manifest_config["archive"]["formats"][config["platform"]]
+                checksum_suffix = manifest_config["archive"]["checksum_suffix"]
+                expected_names.extend((f"{stem}.{suffix}", f"{stem}{checksum_suffix}"))
+        expected_names.extend(
+            (
+                f"thegn-{tag}-completions.tar.gz",
+                f"thegn-{tag}-completions.tar.gz.sha256",
+                f"thegn-{tag}-release.json",
+                f"thegn-{tag}-homebrew.rb",
+                f"thegn-{tag}-PKGBUILD",
+                f"thegn-{tag}-deb.nfpm.yaml",
+                f"thegn-{tag}-rpm.nfpm.yaml",
+                "SHA256SUMS",
+                f"thegn-{tag}-THIRD_PARTY_NOTICES.md",
+                f"thegn_{tag[1:]}_amd64.deb",
+                f"thegn-{tag[1:]}-1.x86_64.rpm",
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            assets = {}
+            for name in expected_names:
+                content = f"release fixture: {name}\n".encode()
+                (fixtures / name).write_bytes(content)
+                assets[name] = {
+                    "name": name,
+                    "size": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+            manifest_name = f"thegn-{tag}-manifest.json"
+            manifest = {
+                "schema_version": 1,
+                "tag": tag,
+                "commit": "a" * 40,
+                "tag_object": "b" * 40,
+                "workflow_sha": "c" * 40,
+                "run_id": "12345",
+                "assets": [assets[name] for name in sorted(assets)],
+            }
+            manifest_bytes = json.dumps(manifest).encode()
+            (fixtures / manifest_name).write_bytes(manifest_bytes)
+            manifest_asset = {
+                "name": manifest_name,
+                "size": len(manifest_bytes),
+                "sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            }
+            inventory = [assets[name] for name in sorted(assets)] + [manifest_asset]
+            inventory_path = root / "inventory.json"
+            inventory_path.write_text(
+                json.dumps({"isDraft": True, "assets": inventory}), encoding="utf-8"
+            )
+            stub_dir = root / "bin"
+            stub_dir.mkdir()
+            stub = stub_dir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1 $2" == "release view" ]]; then cat "$GH_INVENTORY"; exit 0; fi\n'
+                'if [[ "$1 $2" == "release download" ]]; then\n'
+                '  destination=""; while (($#)); do\n'
+                '    if [[ "$1" == "--dir" ]]; then destination="$2"; shift 2; else shift; fi\n'
+                '  done\n'
+                '  cp "$GH_FIXTURES"/* "$destination/"; exit 0\n'
+                "fi\nexit 2\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                    "RUNNER_TEMP": str(root),
+                    "GITHUB_ENV": str(root / "github-env"),
+                    "GITHUB_TOKEN": "fixture-token",
+                    "TAG": tag,
+                    "GH_INVENTORY": str(inventory_path),
+                    "GH_FIXTURES": str(fixtures),
+                }
+            )
+
+            def run_gate() -> subprocess.CompletedProcess[str]:
+                (root / "github-env").write_text("", encoding="utf-8")
+                return subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=ROOT,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            self.assertEqual(0, run_gate().returncode)
+
+            for missing_name in (
+                f"thegn-{tag}-completions.tar.gz",
+                f"thegn-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            ):
+                with self.subTest(missing=missing_name):
+                    (fixtures / missing_name).unlink()
+                    incomplete_inventory = [
+                        item for item in inventory if item["name"] != missing_name
+                    ]
+                    inventory_path.write_text(
+                        json.dumps({"isDraft": True, "assets": incomplete_inventory}),
+                        encoding="utf-8",
+                    )
+                    result = run_gate()
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("release asset files do not exactly match the manifest", result.stderr)
+                    self.assertIn(missing_name, result.stderr)
+                    (fixtures / missing_name).write_bytes(
+                        f"release fixture: {missing_name}\n".encode()
+                    )
+                    inventory_path.write_text(
+                        json.dumps({"isDraft": True, "assets": inventory}),
+                        encoding="utf-8",
+                    )
+
+            stale_name = f"thegn-{tag}-old-x86_64-unknown-linux-gnu.tar.gz"
+            with self.subTest(extra=stale_name):
+                (fixtures / stale_name).write_bytes(b"stale generation")
+                stale_inventory = inventory + [
+                    {
+                        "name": stale_name,
+                        "size": len(b"stale generation"),
+                        "digest": {"sha256": hashlib.sha256(b"stale generation").hexdigest()},
+                    }
+                ]
+                inventory_path.write_text(
+                    json.dumps({"isDraft": True, "assets": stale_inventory}), encoding="utf-8"
+                )
+                result = run_gate()
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(f"{stale_name} is not in the release manifest", result.stderr)
+                (fixtures / stale_name).unlink()
+                inventory_path.write_text(
+                    json.dumps({"isDraft": True, "assets": inventory}), encoding="utf-8"
+                )
+
+            changed_name = expected_names[0]
+            with self.subTest(changed_digest=changed_name):
+                (fixtures / changed_name).write_bytes(b"x" * assets[changed_name]["size"])
+                result = run_gate()
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("does not match the release manifest", result.stderr)
+
+    def test_publish_release_rehearsal_keeps_draft_until_all_checks_pass(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required for the release publication rehearsal")
+        workflow = read_workflow("release.yml")
+        steps = workflow["jobs"]["publish-release"]["steps"]
+        verify_script = next(
+            step["run"] for step in steps
+            if step.get("name") == "Download and verify the exact release asset set"
+        )
+        identity_script = next(
+            step["run"] for step in steps
+            if step.get("name") == "Reverify signed release identity and live tag"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            fixture_dir = root / "assets"
+            fixture_dir.mkdir()
+            state_path = root / "release-state.json"
+            api_run_path = root / "workflow-run.json"
+            verification_path = root / "attestation.json"
+            inventory_path = root / "release.json"
+            mutation_log = root / "mutations.log"
+            tag = "v1.2.3"
+            run_id = "12345"
+            commit = "a" * 40
+            tag_object = "b" * 40
+            workflow_sha = "c" * 40
+            names = (f"thegn-{tag}-x.tar.gz", f"thegn-{tag}-completions.tar.gz")
+
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, shutil, sys\n"
+                "args = sys.argv[1:]\n"
+                "def read(name): return json.loads(pathlib.Path(os.environ[name]).read_text())\n"
+                "state_path = pathlib.Path(os.environ['STATE_PATH'])\n"
+                "state = json.loads(state_path.read_text())\n"
+                "if args[:2] == ['release', 'view']:\n"
+                "    if '--jq' in args: print(str(state['draft']).lower())\n"
+                "    else: print(json.dumps({'isDraft': state['draft'], 'assets': read('INVENTORY_PATH')['assets']}))\n"
+                "elif args[:2] == ['release', 'download']:\n"
+                "    destination = pathlib.Path(args[args.index('--dir') + 1])\n"
+                "    for path in pathlib.Path(os.environ['FIXTURE_DIR']).iterdir(): shutil.copy2(path, destination / path.name)\n"
+                "elif args[:2] == ['release', 'edit']:\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write('publish\\n')\n"
+                "    state['draft'] = False; state_path.write_text(json.dumps(state))\n"
+                "elif args[:2] == ['release', 'delete'] or (args[0] == 'api' and '--method' in args and args[args.index('--method') + 1] in ('DELETE', 'PATCH', 'POST')):\n"
+                "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write('forbidden ' + ' '.join(args) + '\\n')\n"
+                "    sys.exit(1)\n"
+                "elif args[0] == 'api' and 'actions/runs/' in args[-1]: print(pathlib.Path(os.environ['API_RUN_PATH']).read_text())\n"
+                "elif args[:2] == ['attestation', 'verify']:\n"
+                "    if os.environ.get('MISSING_ATTESTATION') == '1': sys.exit(1)\n"
+                "    print(pathlib.Path(os.environ['VERIFICATION_PATH']).read_text())\n"
+                "else: print('unexpected gh invocation: ' + repr(args), file=sys.stderr); sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            git = bindir / "git"
+            git.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[-3:] == ['rev-parse', '--verify', 'HEAD']: print(os.environ['WORKFLOW_SHA'])\n"
+                "elif 'ls-remote' in args:\n"
+                "    print(os.environ['LIVE_TAG_OBJECT'] + '\\trefs/tags/v1.2.3')\n"
+                "    print(os.environ['LIVE_COMMIT'] + '\\trefs/tags/v1.2.3^{}')\n"
+                "else: sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            git.chmod(0o755)
+
+            def prepare(case: str) -> None:
+                Path(environment["GITHUB_ENV"]).write_text("", encoding="utf-8")
+                for child in fixture_dir.iterdir():
+                    child.unlink()
+                contents = {name: ("archive bytes" if name.endswith("x.tar.gz") else "completion bytes").encode() for name in names}
+                manifest_assets = []
+                for name, data in contents.items():
+                    (fixture_dir / name).write_bytes(data)
+                    manifest_assets.append({"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+                manifest = {
+                    "schema_version": 1, "tag": tag, "commit": commit,
+                    "tag_object": tag_object, "workflow_sha": workflow_sha,
+                    "run_id": run_id, "assets": manifest_assets,
+                }
+                manifest_path = fixture_dir / f"thegn-{tag}-manifest.json"
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                manifest_asset = {"name": manifest_path.name, "size": manifest_path.stat().st_size, "digest": "sha256:" + hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
+                inventory = [{"name": name, "size": (fixture_dir / name).stat().st_size} for name in names] + [manifest_asset]
+                if case == "missing_manifest":
+                    inventory.pop()
+                    manifest_path.unlink()
+                elif case == "duplicate_assets":
+                    inventory.append(dict(inventory[0]))
+                elif case == "missing_completion":
+                    inventory = [asset for asset in inventory if asset["name"] != names[1]]
+                    (fixture_dir / names[1]).unlink()
+                elif case == "extra_asset":
+                    extra = f"thegn-{tag}-stale.tar.gz"
+                    (fixture_dir / extra).write_bytes(b"stale")
+                    inventory.append({"name": extra, "size": 5})
+                elif case == "changed_digest":
+                    (fixture_dir / names[0]).write_bytes(b"altered bytes")
+                inventory_path.write_text(json.dumps({"assets": inventory}), encoding="utf-8")
+                state_path.write_text(json.dumps({"draft": True, "notes": "release notes", "assets": inventory}), encoding="utf-8")
+                workflow_run = {
+                    "id": int(run_id), "run_attempt": 1, "status": "completed",
+                    "conclusion": "failure" if case == "failed_matrix" else "success",
+                    "path": ".github/workflows/release.yml",
+                    "head_repository": {"full_name": "example/project"}, "head_sha": commit,
+                }
+                api_run_path.write_text(json.dumps(workflow_run), encoding="utf-8")
+                verification = [{"verificationResult": {
+                    "signature": {"certificate": {
+                        "sourceRepositoryURI": "https://github.com/example/project",
+                        "buildSignerURI": "https://github.com/example/project/.github/workflows/release.yml@refs/tags/v1.2.3",
+                        "sourceRepositoryDigest": commit, "runnerEnvironment": "github-hosted",
+                        "runInvocationURI": f"https://github.com/example/project/actions/runs/{run_id}/attempts/1",
+                    }},
+                    "statement": {"subject": [{"name": manifest_path.name, "digest": {"sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.exists() else "0" * 64}}]},
+                }}]
+                verification_path.write_text(json.dumps(verification), encoding="utf-8")
+                mutation_log.write_text("", encoding="utf-8")
+
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                "STATE_PATH": str(state_path), "API_RUN_PATH": str(api_run_path),
+                "VERIFICATION_PATH": str(verification_path), "INVENTORY_PATH": str(inventory_path),
+                "FIXTURE_DIR": str(fixture_dir), "MUTATION_LOG": str(mutation_log),
+                "GITHUB_ENV": str(root / "github-env"),
+                "GITHUB_WORKSPACE": str(ROOT), "GITHUB_REPOSITORY": "example/project",
+                "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SHA": workflow_sha, "EXPECTED_WORKFLOW_SHA": workflow_sha,
+                "WORKFLOW_SHA": workflow_sha, "LIVE_TAG_OBJECT": tag_object,
+                "LIVE_COMMIT": commit, "RUNNER_TEMP": str(root),
+                "GH_TOKEN": "fixture-token", "GITHUB_TOKEN": "fixture-token", "TAG": tag,
+            })
+
+            faults = (
+                "missing_manifest", "duplicate_assets", "failed_matrix", "missing_attestation",
+                "missing_completion", "extra_asset", "changed_digest", "moved_tag_object", "moved_commit",
+            )
+            for case in (*faults, "valid"):
+                with self.subTest(case=case):
+                    prepare(case)
+                    environment.pop("MISSING_ATTESTATION", None)
+                    environment["LIVE_TAG_OBJECT"] = "d" * 40 if case == "moved_tag_object" else tag_object
+                    environment["LIVE_COMMIT"] = "e" * 40 if case == "moved_commit" else commit
+                    if case == "missing_attestation":
+                        environment["MISSING_ATTESTATION"] = "1"
+                    download = subprocess.run(["bash", "-c", verify_script], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    if download.returncode == 0:
+                        for setting in Path(environment["GITHUB_ENV"]).read_text(encoding="utf-8").splitlines():
+                            key, value = setting.split("=", 1)
+                            environment[key] = value
+                        identity = subprocess.run(["bash", "-c", identity_script], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    else:
+                        identity = None
+                    if download.returncode == 0 and identity is not None and identity.returncode == 0:
+                        publish = subprocess.run(["bash", str(ROOT / ".github/scripts/finalize-release.sh")], cwd=ROOT, env=environment, check=False, capture_output=True, text=True)
+                    else:
+                        publish = None
+                    mutations = mutation_log.read_text(encoding="utf-8").splitlines()
+                    if case == "valid":
+                        self.assertIsNotNone(publish)
+                        self.assertEqual(0, publish.returncode, publish.stderr)
+                        self.assertEqual(["publish"], mutations)
+                        final_state = json.loads(state_path.read_text())
+                        self.assertFalse(final_state["draft"])
+                        self.assertEqual("release notes", final_state["notes"])
+                        self.assertEqual(json.loads(inventory_path.read_text())["assets"], final_state["assets"])
+                    else:
+                        self.assertTrue(
+                            download.returncode != 0 or identity is not None and identity.returncode != 0,
+                            f"{case} unexpectedly passed verification",
+                        )
+                        self.assertEqual([], mutations)
+                        self.assertEqual(
+                            {"draft": True, "notes": "release notes", "assets": json.loads(inventory_path.read_text())["assets"]},
+                            json.loads(state_path.read_text()),
+                        )
 
     def test_package_setup_action_comes_from_admitted_workflow_revision(self) -> None:
         steps = read_workflow("release.yml")["jobs"]["package"]["steps"]

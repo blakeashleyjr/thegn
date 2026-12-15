@@ -23,7 +23,7 @@ use thegn_svc::git::{
     CUSTOM_OUTCOME_CLEANUP, CUSTOM_OUTCOME_EXITED, CUSTOM_OUTCOME_READ, CUSTOM_OUTCOME_SPAWN,
     CUSTOM_OUTCOME_TIMEOUT, CUSTOM_OUTCOME_WAIT, CherryOps, CliGit, CommitOps, CustomOps,
     ForceMode, GitBackend, PatchOps, RebaseOps, RebaseOpts, RebaseOutcome, ResetMode, StageOps,
-    StashOps, UndoOps,
+    StashOps, UndoOps, validate_author_metadata,
 };
 
 /// Which pane a line-staging op targets.
@@ -42,6 +42,9 @@ pub enum StashMode {
     /// Only the index (`git stash push --staged`, git >= 2.35; svc probes
     /// the version and refuses older gits with a clear error).
     Staged,
+    /// Staged and unstaged changes, while staged changes remain applied
+    /// (`git stash push --keep-index`).
+    KeepIndex,
     /// Only the unstaged and untracked changes; the index survives (svc's
     /// temp-commit sequence under the mutation lock).
     Unstaged,
@@ -53,6 +56,7 @@ impl StashMode {
         match self {
             StashMode::All => "stashing",
             StashMode::Staged => "stashing staged",
+            StashMode::KeepIndex => "stashing with index kept",
             StashMode::Unstaged => "stashing unstaged",
         }
     }
@@ -111,6 +115,11 @@ pub enum GitOp {
     Reword {
         sha: String,
         message: String,
+    },
+    AmendAuthorDate {
+        sha: String,
+        identity: Option<String>,
+        date: Option<String>,
     },
     Squash {
         oldest: String,
@@ -288,6 +297,7 @@ impl GitOp {
             GitOp::Commit { .. } => "committing",
             GitOp::AmendHead => "amending",
             GitOp::Reword { .. } => "rewording",
+            GitOp::AmendAuthorDate { .. } => "updating author",
             GitOp::Squash { .. } => "squashing",
             GitOp::Fixup { .. } => "fixing up",
             GitOp::Drop { .. } => "dropping",
@@ -346,6 +356,7 @@ impl GitOp {
         matches!(
             self,
             GitOp::Reword { .. }
+                | GitOp::AmendAuthorDate { .. }
                 | GitOp::Squash { .. }
                 | GitOp::Fixup { .. }
                 | GitOp::Drop { .. }
@@ -565,6 +576,11 @@ fn execute_at_with_db(
     let jj_note = touches_index(&op)
         && matches!(loc, GitLoc::Local(path) if thegn_core::jj::is_colocated(path));
     let opts = RebaseOpts { override_gpg };
+    if let GitOp::AmendAuthorDate { identity, date, .. } = &op
+        && let Err(error) = validate_author_metadata(identity.as_deref(), date.as_deref())
+    {
+        return GitOpResult::Err(first_line(&error));
+    }
     let provenance_failure = op
         .rewrites_history()
         .then(|| record_mark(loc, worktree_key, &open_db))
@@ -695,6 +711,13 @@ fn execute_at_with_db(
         },
         GitOp::AmendHead => done(g.commit_amend(loc, false, override_gpg)),
         GitOp::Reword { sha, message } => done(g.reword(loc, &sha, &message, &opts)),
+        GitOp::AmendAuthorDate { sha, identity, date } => done(g.amend_author_date(
+            loc,
+            &sha,
+            identity.as_deref(),
+            date.as_deref(),
+            &opts,
+        )),
         GitOp::Squash { oldest, targets } => {
             let t: Vec<&str> = targets.iter().map(String::as_str).collect();
             stopped(g.rebase_retag(loc, &oldest, &t, TodoAction::Squash, &opts))
@@ -797,6 +820,7 @@ fn execute_at_with_db(
         GitOp::StashPush { message, mode } => done(match mode {
             StashMode::All => g.stash_push(loc, &message, true),
             StashMode::Staged => g.stash_staged(loc, &message),
+            StashMode::KeepIndex => g.stash_keep_index(loc, &message),
             StashMode::Unstaged => g.stash_unstaged(loc, &message),
         }),
         GitOp::StashApply { sha } => done(g.stash_apply(loc, &sha)),
@@ -1528,6 +1552,7 @@ mod tests {
         };
         assert_eq!(label(StashMode::All), "stashing");
         assert_eq!(label(StashMode::Staged), "stashing staged");
+        assert_eq!(label(StashMode::KeepIndex), "stashing with index kept");
         assert_eq!(label(StashMode::Unstaged), "stashing unstaged");
         assert_eq!(StashMode::default(), StashMode::All);
     }
@@ -1589,6 +1614,37 @@ mod tests {
     }
 
     #[test]
+    fn stash_push_keep_index_mode_captures_both_and_keeps_staged_changes() {
+        let dir = stash_fixture("stash-keep-index");
+        let loc = GitLoc::Local(dir.clone());
+        let op = GitOp::StashPush {
+            message: "wip".into(),
+            mode: StashMode::KeepIndex,
+        };
+        match execute(op, &loc, false) {
+            GitOpResult::Ok(_) => {
+                assert_eq!(git_out(&dir, &["diff", "--cached", "--name-only"]), "a.txt");
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                    "staged\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+                    "one\n",
+                    "the unstaged change is removed from the worktree"
+                );
+                let patch = git_out(&dir, &["stash", "show", "-p", "stash@{0}"]);
+                assert!(patch.contains("a.txt"), "{patch}");
+                assert!(patch.contains("f.txt"), "{patch}");
+                assert!(patch.contains("+staged"), "{patch}");
+                assert!(patch.contains("+unstaged"), "{patch}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
     fn stash_push_all_mode_takes_everything() {
         let dir = stash_fixture("stash-all");
         let loc = GitLoc::Local(dir.clone());
@@ -1628,7 +1684,12 @@ mod tests {
             }
             .touches_remote()
         );
-        for mode in [StashMode::All, StashMode::Staged, StashMode::Unstaged] {
+        for mode in [
+            StashMode::All,
+            StashMode::Staged,
+            StashMode::KeepIndex,
+            StashMode::Unstaged,
+        ] {
             let op = GitOp::StashPush {
                 message: String::new(),
                 mode,

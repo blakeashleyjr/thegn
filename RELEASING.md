@@ -170,7 +170,12 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
    The `release-retirement` environment must have required reviewers configured;
    the workflow refuses drafts and removes only the GitHub Release and its
-   assets, retaining the Git tag. Do not use this path for routine retries or
+   assets, retaining the Git tag. Treat the policy as unqualified until the
+   repository owner verifies the required reviewers in repository Settings →
+   Environments → `release-retirement` and records the confirmation and date
+   in the THE-423 handoff. Keep the workflow run URL with that record; its
+   approval event and step summary are the retirement audit evidence. Do not
+   dispatch the path before the owner check, or use it for routine retries or
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
@@ -282,17 +287,17 @@ CHANGELOG entries rather than copying them.
 
 ## Channel
 
-| Channel statement | Details                                                                                                                                                                                                                                                                             |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| This build        | **stable** channel                                                                                                                                                                                                                                                                  |
+| Channel statement | Details                                                                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This build        | **stable** channel                                                                                                                                                                                                                                                         |
 | Experimental      | Remote worktrees, cloud providers, and placement are compiled in but off unless you opt into the dev channel via `.#dev` or `THEGN_CHANNEL=dev`. Plugin app tabs and voice are stable (voice is opt-in; native dictation ships in the Nix package and macOS release only). |
 
 ## Platforms
 
-| Platform or package                           | Support                                                          |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                        |
-| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command) |
+| Platform or package                           | Support                                                                                  |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Linux x86_64 GNU and musl tarballs; Nix flake | Supported                                                                                |
+| aarch64-apple-darwin tarball; Homebrew tap    | Supported (tarball unsigned; see the macOS first-launch command)                         |
 | Windows                                       | Deferred; no binary is provided. An opt-in CI candidate artifact is not a release asset. |
 
 ## Install

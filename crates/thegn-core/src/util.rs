@@ -1657,11 +1657,106 @@ impl Drop for GitWriteScope {
 /// do not honor it. `flock` is advisory and tied to the open fd, so it
 /// auto-releases on `Drop` and process death. Reads stay lock-free.
 #[must_use = "the lock releases as soon as the guard is dropped"]
-pub struct GitLock(
+pub struct GitLock {
     // Held purely for RAII: the unix Drop unlocks explicitly; on Windows the
     // exclusive share mode releases when the handle closes (field unread).
-    #[cfg_attr(windows, allow(dead_code))] Option<std::fs::File>,
-);
+    #[cfg_attr(windows, allow(dead_code))]
+    file: Option<std::fs::File>,
+    // Retains the local FIFO position until the OS lock has been released.
+    #[allow(dead_code)]
+    queue: Option<GitLockQueueTicket>,
+}
+
+struct GitLockQueue {
+    next: u64,
+    waiting: Vec<u64>,
+}
+
+struct GitLockQueueEntry {
+    state: Mutex<GitLockQueue>,
+    changed: Condvar,
+}
+
+struct GitLockQueueTicket {
+    queue: Arc<GitLockQueueEntry>,
+    id: u64,
+}
+
+static GIT_LOCK_QUEUES: OnceLock<Mutex<HashMap<PathBuf, Arc<GitLockQueueEntry>>>> = OnceLock::new();
+
+fn git_lock_queue(key: &Path) -> Arc<GitLockQueueEntry> {
+    let queues = GIT_LOCK_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut queues = queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(queues.entry(key.to_path_buf()).or_insert_with(|| {
+        Arc::new(GitLockQueueEntry {
+            state: Mutex::new(GitLockQueue {
+                next: 0,
+                waiting: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        })
+    }))
+}
+
+impl GitLockQueueTicket {
+    fn acquire(key: &Path, wait: Duration) -> std::io::Result<(Self, Duration)> {
+        let queue = git_lock_queue(key);
+        let mut state = queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = state.next;
+        state.next = state.next.wrapping_add(1);
+        let position = state.waiting.len().saturating_add(1) as u32;
+        state.waiting.push(id);
+        let budget = wait.saturating_mul(position);
+        let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "git-mutation queue wait is too large",
+            )
+        })?;
+        loop {
+            if state.waiting.first() == Some(&id) {
+                return Ok((
+                    Self {
+                        queue: Arc::clone(&queue),
+                        id,
+                    },
+                    budget,
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                state.waiting.retain(|queued| *queued != id);
+                queue.changed.notify_all();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out waiting in git-mutation queue at position {position}"),
+                ));
+            }
+            let (next, _) = queue
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+        }
+    }
+}
+
+impl Drop for GitLockQueueTicket {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiting.retain(|queued| *queued != self.id);
+        self.queue.changed.notify_all();
+    }
+}
 
 thread_local! {
     static GIT_MUTATION_TXNS: std::cell::RefCell<Vec<(PathBuf, usize, std::rc::Rc<GitLock>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1683,11 +1778,17 @@ fn mutation_txn_is_active(key: &Path) -> bool {
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock(None));
+        return Ok(GitLock {
+            file: None,
+            queue: None,
+        });
     }
     let (_, file) = open_git_mutation_lock_file(&key)?;
     file.lock()?;
-    Ok(GitLock(Some(file)))
+    Ok(GitLock {
+        file: Some(file),
+        queue: None,
+    })
 }
 
 #[cfg(not(windows))]
@@ -1715,7 +1816,10 @@ fn open_git_mutation_lock_file(key: &Path) -> std::io::Result<(PathBuf, std::fs:
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock(None));
+        return Ok(GitLock {
+            file: None,
+            queue: None,
+        });
     }
     let path = key.join("thegn-git.lock");
     // On Windows, opening a file with `share_read=false` and `share_write=false`
@@ -1732,7 +1836,10 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
         .truncate(false)
         .share_mode(0) // 0 = exclusive lock
         .open(&path)?;
-    Ok(GitLock(Some(file)))
+    Ok(GitLock {
+        file: Some(file),
+        queue: None,
+    })
 }
 
 /// Acquire the git-mutation lock, waiting at most `wait` for another thegn
@@ -1743,10 +1850,14 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
 pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock(None));
+        return Ok(GitLock {
+            file: None,
+            queue: None,
+        });
     }
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
     let (path, file) = open_git_mutation_lock_file(&key)?;
-    let deadline = Instant::now().checked_add(wait).ok_or_else(|| {
+    let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("git-mutation lock wait is too large for {}", path.display()),
@@ -1755,7 +1866,12 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
     let mut backoff = Duration::from_millis(5);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(GitLock(Some(file))),
+            Ok(()) => {
+                return Ok(GitLock {
+                    file: Some(file),
+                    queue: Some(queue),
+                });
+            }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
@@ -1764,7 +1880,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
                         std::io::ErrorKind::TimedOut,
                         format!(
                             "timed out waiting {:?} for git-mutation lock {}",
-                            wait,
+                            budget,
                             path.display()
                         ),
                     ));
@@ -1782,10 +1898,14 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
 
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock(None));
+        return Ok(GitLock {
+            file: None,
+            queue: None,
+        });
     }
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
     let path = key.join("thegn-git.lock");
-    let deadline = Instant::now().checked_add(wait).ok_or_else(|| {
+    let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("git-mutation lock wait is too large for {}", path.display()),
@@ -1801,7 +1921,12 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
             .share_mode(0)
             .open(&path);
         match result {
-            Ok(file) => return Ok(GitLock(Some(file))),
+            Ok(file) => {
+                return Ok(GitLock {
+                    file: Some(file),
+                    queue: Some(queue),
+                });
+            }
             Err(error) if error.raw_os_error() == Some(32) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -1809,7 +1934,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
                         std::io::ErrorKind::TimedOut,
                         format!(
                             "timed out waiting {:?} for git-mutation lock {}",
-                            wait,
+                            budget,
                             path.display()
                         ),
                     ));
@@ -1827,7 +1952,7 @@ impl Drop for GitLock {
     #[allow(deprecated)] // explicit unlock preserves the existing raw-lock release behavior
     fn drop(&mut self) {
         note_git_write();
-        if let Some(file) = &self.0
+        if let Some(file) = &self.file
             && let Err(error) = file.unlock()
         {
             tracing::debug!(target: "thegn::git", %error, "failed to explicitly unlock git-mutation file");
@@ -2375,6 +2500,65 @@ mod tests {
         // Directories still have an identity (callers key directories too).
         assert!(file_identity(dir.path()).is_some());
         assert!(file_identity(&dir.path().join("absent")).is_none());
+    }
+
+    #[test]
+    fn mutation_lock_queue_is_fifo_and_scales_wait_to_position() {
+        let queue = Arc::new(GitLockQueueEntry {
+            state: Mutex::new(GitLockQueue {
+                next: 0,
+                waiting: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        });
+        let key = PathBuf::from("queue-test-repository");
+        let map = GIT_LOCK_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+        map.lock().unwrap().insert(key.clone(), Arc::clone(&queue));
+        let (first, first_budget) =
+            GitLockQueueTicket::acquire(&key, Duration::from_secs(1)).unwrap();
+        assert_eq!(first_budget, Duration::from_secs(1));
+
+        let second_key = key.clone();
+        let (second_sender, second_receiver) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let (ticket, budget) =
+                GitLockQueueTicket::acquire(&second_key, Duration::from_secs(1)).unwrap();
+            second_sender.send((ticket, budget)).unwrap();
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while queue.state.lock().unwrap().waiting.len() < 2 && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(queue.state.lock().unwrap().waiting.len() >= 2);
+        let third_key = key.clone();
+        let (third_sender, third_receiver) = std::sync::mpsc::channel();
+        let third = std::thread::spawn(move || {
+            let (ticket, budget) =
+                GitLockQueueTicket::acquire(&third_key, Duration::from_secs(1)).unwrap();
+            third_sender.send((ticket, budget)).unwrap();
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while queue.state.lock().unwrap().waiting.len() < 3 && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(queue.state.lock().unwrap().waiting.len() >= 3);
+
+        drop(first);
+        let (second_ticket, second_budget) = second_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(second_budget, Duration::from_secs(2));
+        assert!(
+            third_receiver.try_recv().is_err(),
+            "the third waiter must remain behind the second"
+        );
+        drop(second_ticket);
+        let (_third_ticket, third_budget) =
+            third_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(third_budget, Duration::from_secs(3));
+        second.join().unwrap();
+        third.join().unwrap();
+        map.lock().unwrap().remove(&key);
     }
 
     #[test]

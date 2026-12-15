@@ -193,6 +193,14 @@ fn char_boundary_at_or_before(value: &str, byte_limit: usize) -> usize {
 }
 
 impl Db {
+    /// Read lane rows for one exact worktree path without loading fleet history.
+    pub fn lanes_for_worktree(&self, worktree: &str) -> Result<Vec<LaneRow>> {
+        let sql = format!("SELECT {LANE_COLUMNS} FROM lanes WHERE worktree=?1 ORDER BY id");
+        let mut statement = self.conn().prepare(&sql)?;
+        let rows = statement.query_map([worktree], read_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Insert a queued lane attempt or return the existing (queue, issue, attempt) row.
     /// The boolean is true only when this call created the row.
     pub fn add_lane(&self, input: NewLane<'_>) -> Result<(LaneRow, bool)> {

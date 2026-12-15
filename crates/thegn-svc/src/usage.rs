@@ -466,7 +466,7 @@ fn shared_client() -> Option<&'static reqwest::blocking::Client> {
         .get_or_init(|| {
             #[cfg(test)]
             CLIENT_BUILDS.fetch_add(1, Ordering::SeqCst);
-            reqwest::blocking::Client::builder()
+            crate::blocking_reqwest_client_builder()
                 .timeout(FETCH_TIMEOUT)
                 .user_agent("thegn-usage")
                 .redirect(reqwest::redirect::Policy::none())
@@ -1389,7 +1389,7 @@ mod tests {
                 }
             }
         });
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
@@ -1594,7 +1594,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
@@ -1741,7 +1741,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();

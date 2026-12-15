@@ -580,7 +580,8 @@ impl WorkspaceStore for Db {
                     .unwrap_or_else(|| "repo".into()),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Swap the persisted sort positions of two workspaces (by repo_path). The
@@ -748,6 +749,35 @@ impl WorkspaceStore for Db {
         retire_worktree_rows(self, wt, OrphanEvents::Drop)
     }
 
+    fn forget_worktree_record_if_unchanged(&self, row: &WorktreeRow) -> Result<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM worktrees WHERE worktree=?1 AND COALESCE(branch,'')=?2 \
+             AND COALESCE(agent,'')=?3 AND COALESCE(created_at,0)=?4 \
+             AND COALESCE(repo_path,'')=?5 AND COALESCE(tab_name,'')=?6 \
+             AND COALESCE(session_name,'')=?7 AND COALESCE(location,'')=?8 \
+             AND COALESCE(position,0)=?9 AND sandbox_backend IS ?10 \
+             AND observed_backend IS ?11 AND folder_id IS ?12 AND env_name IS ?13 \
+             AND sandbox_profile IS ?14",
+            params![
+                row.worktree,
+                row.branch,
+                row.agent,
+                row.created_at,
+                row.repo_root,
+                row.tab_name,
+                row.session_name,
+                row.location,
+                row.position,
+                row.sandbox_backend,
+                row.observed_backend,
+                row.folder_id,
+                row.env_name,
+                row.sandbox_profile,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Forget every registry worktree row owned by a repo (no disk side
     /// effects). Pairs with [`Self::del_workspace`] so a removed workspace's
     /// cross-workspace rows neither re-render nor resurrect on the next launch.
@@ -811,7 +841,8 @@ impl WorkspaceStore for Db {
                 let mut stmt = db
                     .conn()
                     .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1 AND tab_name=?2")?;
-                let rows = stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
+                let rows =
+                    stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for wt in &worktrees {
@@ -2517,6 +2548,34 @@ mod tests {
     }
 
     #[test]
+    fn forget_worktree_record_is_identity_guarded_and_registry_only() {
+        use crate::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("repo/topic", "/repo", "/gone/topic", "topic", None, None)
+            .unwrap();
+        let notice = db
+            .put_notification("process_failed", "test", "still unread", "/gone/topic")
+            .unwrap();
+        let observed = db.worktree_record("/gone/topic").unwrap().unwrap();
+        db.set_worktree_location("/gone/topic", "remote-descriptor")
+            .unwrap();
+
+        assert!(!db.forget_worktree_record_if_unchanged(&observed).unwrap());
+        let updated = db.worktree_record("/gone/topic").unwrap().unwrap();
+        assert_eq!(updated.location, "remote-descriptor");
+
+        assert!(db.forget_worktree_record_if_unchanged(&updated).unwrap());
+        assert!(db.worktree_record("/gone/topic").unwrap().is_none());
+        assert!(
+            db.get_all_notifications(10)
+                .unwrap()
+                .iter()
+                .find(|notification| notification.id == notice)
+                .is_some_and(|notification| !notification.read)
+        );
+    }
+
+    #[test]
     fn del_worktree_cascades_to_semantic_entities_and_path_caches() {
         use crate::semantic::EntityKind;
         use crate::store::SemanticStore;
@@ -2875,10 +2934,8 @@ mod tests {
             .unwrap();
         db.put_worktree("tab", "/repo", "/wt/two", "two", None, None)
             .unwrap();
-        db.put_pr_file_viewed("/wt/one", 17, "src/one.rs")
-            .unwrap();
-        db.put_pr_file_viewed("/wt/two", 17, "src/two.rs")
-            .unwrap();
+        db.put_pr_file_viewed("/wt/one", 17, "src/one.rs").unwrap();
+        db.put_pr_file_viewed("/wt/two", 17, "src/two.rs").unwrap();
 
         db.del_worktree("/wt/one").unwrap();
 
@@ -2898,8 +2955,7 @@ mod tests {
             .unwrap();
         db.put_worktree("tab", "/repo", "/wt/other", "other", None, None)
             .unwrap();
-        db.put_pr_file_viewed("/wt/old", 17, "src/old.rs")
-            .unwrap();
+        db.put_pr_file_viewed("/wt/old", 17, "src/old.rs").unwrap();
         db.put_pr_file_viewed("/wt/other", 17, "src/other.rs")
             .unwrap();
 
@@ -3220,7 +3276,9 @@ mod tests {
         assert_eq!(db.list_merge_queue().unwrap().len(), 1);
         let events: i64 = db
             .conn()
-            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(events, 1);
     }
@@ -3243,7 +3301,9 @@ mod tests {
 
         let events: i64 = db
             .conn()
-            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(events, 0);
     }

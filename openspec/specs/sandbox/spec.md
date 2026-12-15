@@ -9,6 +9,66 @@ gracefully across the available container/sandbox runtimes.
 
 ## Requirements
 
+### Requirement: OCI sandbox names distinguish exact worktree and profile identities
+
+Generated OCI sandbox names SHALL use a bounded readable prefix and a
+versioned digest over the exact worktree path bytes. Profile-specific names
+SHALL include a worktree locator token and digest the length-delimited profile
+and worktree identities together. Default and named-profile container names,
+including their legacy agent and VPN companion suffixes, SHALL fit the strict
+63-character Apple container name limit. The default VPN hostname SHALL also
+fit 63 characters. Names are locators; ownership and reuse checks remain
+responsible for authenticating a runtime object before it is used or removed.
+
+#### Scenario: Worktree paths have slug aliases
+
+- **WHEN** two worktree paths differ only by separators, punctuation, case, or
+  Unicode byte representation
+- **THEN** their generated sandbox names differ
+
+#### Scenario: Profile and worktree delimiters are ambiguous
+
+- **WHEN** two profile/worktree pairs have the same concatenated display text
+- **THEN** their generated sandbox names differ
+
+#### Scenario: Worktree path cannot be displayed as UTF-8
+
+- **WHEN** a caller creates a name from a platform path containing non-UTF-8
+  bytes
+- **THEN** the exact path bytes contribute to the generated identity digest
+
+#### Scenario: Container name input is empty or overlong
+
+- **WHEN** a worktree has an empty or very long path
+- **THEN** the generated OCI name remains non-empty and no longer than 63 characters
+
+#### Scenario: Default and named profile companions fit Apple limits
+
+- **WHEN** thegn generates default-profile or named-profile container names
+- **THEN** the main name and agent/VPN companion names remain no longer than 63 characters
+
+#### Scenario: VPN hostname defaults from a long locator
+
+- **WHEN** a VPN hostname defaults from a locator or an explicit provider hostname exceeds 63 bytes
+- **THEN** the generated hostname is shortened with a collision-resistant digest and remains no longer than 63 bytes
+
+### Requirement: Sandbox GC quarantines ambiguous legacy locators
+
+Sandbox garbage collection SHALL leave non-v2 names unverified for explicit
+migration. A v2 removal candidate SHALL require a valid main-role and
+worktree-identity label that proves the owner is no longer active. Missing,
+legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
+
+#### Scenario: A legacy name has no authenticated worktree identity
+
+- **WHEN** GC finds an orphan-looking container whose name is not a v2 locator
+- **THEN** GC reports it as unverified and does not remove it
+
+#### Scenario: Ownership labels are absent or ambiguous
+
+- **WHEN** a v2 candidate has missing, malformed, unreadable, or non-main ownership labels
+- **THEN** GC reports it as unverified and leaves it in place
+
 ### Requirement: Escape hatches are owner-controlled and visible
 
 Sandbox weakening settings SHALL be controlled by trusted owner configuration
@@ -259,6 +319,39 @@ exit nonzero.
   `off`) and a terminal tab's backend pick cannot be honoured
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
+
+### Requirement: Host pane CPU scope checks are bounded and reused
+
+When a local host pane needs a systemd CPU scope, the systemd user-manager
+usability check SHALL have a finite deadline and SHALL be reused briefly only
+for the user-manager environment that was checked. A failed scoped pane open
+SHALL invalidate the manager key used to compose that launch so a later open
+can probe again. A normal shell exit status SHALL NOT invalidate the result.
+Concurrent probes for one manager SHALL NOT republish a result from before an
+invalidation. Cold and expired control-API probes SHALL run outside async
+request workers, including raw session opens and forks.
+When the scope check is unavailable or fails, the pane SHALL keep the existing
+plain-shell fallback behavior.
+
+#### Scenario: A stopped user manager does not stall a host pane open
+
+- **WHEN** a host pane needs a CPU scope and the user manager is stopped or
+  unresponsive
+- **THEN** the scope check finishes within its deadline and the pane uses the
+  existing fallback
+
+#### Scenario: A recent check is reused only for the same manager
+
+- **WHEN** another host pane opens before the scope-check result expires with
+  the same runtime directory and bus address
+- **THEN** it reuses that result without launching another probe
+- **AND** a changed runtime directory or bus address requires a new probe
+
+#### Scenario: A failed scoped pane open clears its cached check
+
+- **WHEN** a pane launch using a cached systemd scope fails
+- **THEN** the cached result for the current user manager is discarded
+- **AND** the next host pane open probes that manager again
 
 ### Requirement: Provider panes need no remote preinstall
 
@@ -579,6 +672,14 @@ during inspection cannot drift before startup. For local Compose,
 runtime inspection SHALL attest every container ID returned by the project
 listing before the requested isolation class is reported; missing, extra, or
 mismatched inspected IDs SHALL downgrade the report to host-process isolation.
+OCI preflight and Compose startup refusals SHALL retain distinct timeout,
+output-limit, spawn, supervision, wait, and read failure classes; captured output
+exceeding its bound SHALL be reported as an output-limit refusal. A nonzero
+Compose exit SHALL retain its exit status alongside any stderr capture failure.
+Compose config inspection diagnostics SHALL retain the process failure cause; an
+inspection that cannot verify configured blocked environment keys SHALL refuse
+before `up`, while an availability failure without blocked keys MAY launch with
+an unverified report.
 A kept OCI container SHALL be reused for a sealed spec only when it carries
 `thegn.seal_home=1` and binds exactly the required mounts, and a
 non-sealed spec SHALL NOT reuse a sealed container. The devenv `/nix` bind SHALL
@@ -604,6 +705,10 @@ fully composed systemd mount plan, including paths contributed after initial
 candidate resolution. A path systemd cannot encode safely (including `%`
 specifiers, whitespace, quotes, backslashes, or `:`) SHALL refuse the candidate
 before those data effects.
+
+Before provider sync, projection acquisition, or VPN attachment, the exact
+candidate SHALL also pass the shared sandbox entry-policy gates, including OCI
+control-socket exposure and static Compose policy checks.
 
 When `on_error = "fail"`, a VPN plan that the resolved backend or mode cannot
 attach SHALL be refused before provider sync or remote worktree transfer.
@@ -1106,6 +1211,19 @@ headlessly.
   existing or concurrently committed credentials remain intact, and an
   unreadable or invalid config fails before any token is stored
 
+#### Scenario: SSH env creation stores a parsed target and connection options
+
+- **WHEN** `thegn env create builder --provider ssh --ssh-host user@builder:60022
+--jump-host user@mac --transport ssh` runs
+- **THEN** `[env.builder.ssh]` stores `host = "user@builder"`, `port = 60022`,
+  `jump_host = "user@mac"`, and `transport = "ssh"`
+- **AND** `--port` overrides a port embedded in `--ssh-host`
+
+#### Scenario: SSH seeding surfaces a bounded remote-home diagnostic
+
+- **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
+- **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -1343,6 +1461,14 @@ of the same name.
 - **WHEN** the user picks "+ add host…" in the wizard and submits `user@box`
 - **THEN** the host is persisted, the wizard re-opens with the new host
   selectable, and provisioning (with the consent flow) starts on selection
+
+#### Scenario: Host add stores SSH routing options
+
+- **WHEN** `thegn host add user@127.0.0.1 --port 60022 --jump-host user@mac
+--transport ssh` runs
+- **THEN** the saved host stores the separate port, jump host, and SSH pane
+  transport
+- **AND** its SSH command includes `-J user@mac`
 
 #### Scenario: Config shadows a DB-added host
 
@@ -2448,6 +2574,15 @@ leave the worktree unbound so the caller can provision a fresh sandbox.
 - **THEN** the spare is quarantined, the claim is not published, and the caller
   falls back to fresh provisioning
 
+#### Scenario: Sprites exec returns 404 during checkout or parity claim step
+
+- **WHEN** a claimed Sprite's exec WebSocket returns HTTP 404 during branch
+  checkout or local parity staging/replay
+- **THEN** thegn checks whether the Sprite remains in provider inventory,
+  records whether it is missing or its exec route was rejected, and exposes
+  that diagnosis in `thegn doctor`; an unavailable inventory check is recorded
+  as inconclusive; the claim remains unpublished and the spare is quarantined
+
 #### Scenario: Local parity fails during claim
 
 - **WHEN** local parity cannot be applied to a claimed spare
@@ -2582,3 +2717,15 @@ not establish Nix store trust.
 - **THEN** the provider refuses the restore/recycle or clears the Nix store
   before reuse
 - **AND** a successful network-egress recheck alone does not admit the store
+
+### Requirement: The Lead's macOS keychain access is configurable
+
+The macOS Lead Seatbelt profile SHALL allow login-keychain access by default.
+When `[lead] macos_keychain = false`, it SHALL deny Mach lookup of
+`com.apple.SecurityServer` and `com.apple.securityd`, and deny access to
+`~/Library/Keychains`.
+
+#### Scenario: Keychain access is denied for the Lead
+
+- **WHEN** the Lead launches on macOS with `[lead] macos_keychain = false`
+- **THEN** its Seatbelt profile denies both keychain services and the login Keychains directory

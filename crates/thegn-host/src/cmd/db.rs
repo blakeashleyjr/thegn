@@ -526,7 +526,7 @@ fn db_room(db: &Db) -> HostRoom {
 
 /// Execute or preview the selected maintenance action and return its emitted report.
 /// A real run first takes the shared maintenance lock (waiting at most
-/// [`LOCK_WAIT`]) so it never overlaps a UI's automatic pass.
+/// `LOCK_WAIT`) so it never overlaps a UI's automatic pass.
 pub fn vacuum_report(db: &Db, dry_run: bool) -> Result<VacuumReport> {
     vacuum_report_with(
         db,

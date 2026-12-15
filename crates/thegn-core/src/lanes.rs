@@ -3,6 +3,21 @@
 //! This module has no database, process, or host dependencies. The daemon owns
 //! those effects and uses these decisions to select work safely.
 
+/// Structured outcome submitted by a lane reviewer.
+///
+/// This is deliberately separate from the dispatch's free-form handoff text:
+/// callers must receive this value through the typed report path before a lane
+/// can be considered landable.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneVerdict {
+    pub verdict: ReviewVerdict,
+    pub defects: Vec<LaneDefect>,
+    pub tests_added: Vec<String>,
+    pub already_done: bool,
+    pub summary: String,
+}
+
 /// Reviewer decision for one lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +47,60 @@ impl ReviewVerdict {
     }
 }
 
+/// One defect found while reviewing the lane's changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneDefect {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
+/// Validate decoded reviewer text with the same limits and terminal-safe
+/// encoding used by dispatch reports. The aggregate cap prevents many small
+/// fields from bypassing the report bound.
+pub fn validate_lane_verdict(mut verdict: LaneVerdict) -> Result<LaneVerdict, String> {
+    fn clean(field: &str, value: &str) -> Result<String, String> {
+        if value.chars().count() > crate::pipeline_report::REPORT_MAX_CHARS {
+            return Err(format!(
+                "{field} exceeds {} characters",
+                crate::pipeline_report::REPORT_MAX_CHARS
+            ));
+        }
+        crate::pipeline_report::report_text(value)
+            .map_err(|error| format!("{field}: {error}"))
+    }
+
+    verdict.summary = clean("summary", &verdict.summary)?;
+    let mut total = verdict.summary.chars().count();
+    for defect in &mut verdict.defects {
+        defect.path = clean("defects[].path", &defect.path)?;
+        defect.text = clean("defects[].text", &defect.text)?;
+        total = total.saturating_add(defect.path.chars().count());
+        total = total.saturating_add(defect.text.chars().count());
+    }
+    for test in &mut verdict.tests_added {
+        *test = clean("tests_added[]", test)?;
+        total = total.saturating_add(test.chars().count());
+    }
+    if total > crate::pipeline_report::REPORT_MAX_CHARS {
+        return Err(format!(
+            "verdict report exceeds {} characters",
+            crate::pipeline_report::REPORT_MAX_CHARS
+        ));
+    }
+    Ok(verdict)
+}
+
+/// Whether a present reviewer decision permits automatic landing.
+///
+/// A missing verdict and `rejected` both fail closed.
+pub fn verdict_is_autoland_eligible(verdict: Option<&LaneVerdict>) -> bool {
+    matches!(
+        verdict.map(|report| report.verdict),
+        Some(ReviewVerdict::Ok | ReviewVerdict::Fixed)
+    )
+}
 /// Persisted lifecycle state for one lane attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneState {
@@ -125,8 +194,133 @@ pub fn verification_eligible(
 #[cfg(test)]
 mod tests {
     use super::{
-        LaneState, QueuedLane, ReviewVerdict, has_slot, next_queued, verification_eligible,
+        LaneDefect, LaneState, LaneVerdict, QueuedLane, ReviewVerdict, has_slot, next_queued,
+        validate_lane_verdict, verdict_is_autoland_eligible, verification_eligible,
     };
+
+    #[test]
+    fn typed_verdict_uses_lowercase_wire_values_and_rejects_unknown_fields() {
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Fixed,
+            defects: vec![LaneDefect {
+                path: "src/lib.rs".to_owned(),
+                line: 12,
+                text: "missing guard".to_owned(),
+            }],
+            tests_added: vec!["review_rejects_missing_guard".to_owned()],
+            already_done: false,
+            summary: "Fixed the missing guard.".to_owned(),
+        };
+        let encoded = serde_json::to_string(&verdict).unwrap();
+        assert!(encoded.contains(r#""verdict":"fixed""#));
+        assert_eq!(serde_json::from_str::<LaneVerdict>(&encoded).unwrap(), verdict);
+        assert!(serde_json::from_str::<LaneVerdict>(
+            r#"{"verdict":"ok","defects":[],"tests_added":[],"already_done":true,"summary":"done","extra":true}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verdict_validation_rejects_oversized_fields_and_aggregate_reports() {
+        let oversized = "x".repeat(crate::pipeline_report::REPORT_MAX_CHARS + 1);
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Ok,
+            defects: vec![LaneDefect {
+                path: "src/lib.rs".to_owned(),
+                line: 1,
+                text: "existing defect".to_owned(),
+            }],
+            tests_added: Vec::new(),
+            already_done: false,
+            summary: "valid summary".to_owned(),
+        };
+        for (field, verdict) in [
+            (
+                "summary",
+                LaneVerdict {
+                    summary: oversized.clone(),
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "defects[].path",
+                LaneVerdict {
+                    defects: vec![LaneDefect {
+                        path: oversized.clone(),
+                        ..verdict.defects[0].clone()
+                    }],
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "defects[].text",
+                LaneVerdict {
+                    defects: vec![LaneDefect {
+                        text: oversized.clone(),
+                        ..verdict.defects[0].clone()
+                    }],
+                    ..verdict.clone()
+                },
+            ),
+            (
+                "tests_added[]",
+                LaneVerdict {
+                    tests_added: vec![oversized.clone()],
+                    ..verdict.clone()
+                },
+            ),
+        ] {
+            let error = validate_lane_verdict(verdict).unwrap_err();
+            assert!(error.contains(field), "{error}");
+        }
+
+        let verdict = LaneVerdict {
+            verdict: ReviewVerdict::Ok,
+            defects: Vec::new(),
+            tests_added: vec!["x".repeat(9_000), "y".repeat(8_000)],
+            already_done: false,
+            summary: "valid summary".to_owned(),
+        };
+        assert!(validate_lane_verdict(verdict)
+            .unwrap_err()
+            .contains("verdict report"));
+    }
+
+    #[test]
+    fn verdict_validation_encodes_nested_control_and_format_characters() {
+        let encoded = serde_json::json!({
+            "verdict": "fixed",
+            "defects": [{
+                "path": "src/\u{1b}lib.rs",
+                "line": 1,
+                "text": "bad\u{202e} text",
+            }],
+            "tests_added": ["test\u{200b}name"],
+            "already_done": false,
+            "summary": "fixed\u{2028}issue",
+        });
+        let verdict: LaneVerdict = serde_json::from_str(&encoded.to_string()).unwrap();
+        let validated = validate_lane_verdict(verdict).unwrap();
+        assert_eq!(validated.defects[0].path, "src/\u{fffd}lib.rs");
+        assert_eq!(validated.defects[0].text, "bad\u{fffd} text");
+        assert_eq!(validated.tests_added[0], "test\u{fffd}name");
+        assert_eq!(validated.summary, "fixed\u{fffd}issue");
+    }
+
+    #[test]
+    fn only_ok_and_fixed_verdicts_are_autoland_eligible() {
+        let make = |verdict| LaneVerdict {
+            verdict,
+            defects: Vec::new(),
+            tests_added: Vec::new(),
+            already_done: false,
+            summary: String::new(),
+        };
+        assert!(!verdict_is_autoland_eligible(None));
+        assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Ok))));
+        assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Fixed))));
+        assert!(!verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Rejected))));
+    }
 
     #[test]
     fn slot_admission_never_exceeds_resized_capacity() {

@@ -1251,11 +1251,49 @@ pub fn uri_to_path_os(uri: &str) -> Option<PathBuf> {
     }) {
         return None;
     }
+    #[cfg(windows)]
+    if !valid_windows_file_uri_shape(&decoded) {
+        return None;
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(decoded.path))
+    };
+    #[cfg(not(unix))]
     let path = parsed.to_file_path().ok()?;
     let bytes = path.as_os_str().as_encoded_bytes();
     (bytes.len() <= limits::MAX_IDENTITY_BYTES
         && bytes.iter().all(|byte| *byte >= 0x20 && *byte != 0x7f))
     .then_some(path)
+}
+
+#[cfg(windows)]
+fn valid_windows_file_uri_shape(decoded: &DecodedFileUri<'_>) -> bool {
+    let Ok(path) = std::str::from_utf8(&decoded.path) else {
+        return false;
+    };
+    let is_drive_path = |path: &str| {
+        let Some(drive_path) = path.strip_prefix('/') else {
+            return false;
+        };
+        let bytes = drive_path.as_bytes();
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+    };
+    match decoded.authority {
+        None => is_drive_path(path),
+        Some(authority) if authority.eq_ignore_ascii_case("localhost") => is_drive_path(path),
+        Some(authority) => {
+            let share = path
+                .strip_prefix('/')
+                .and_then(|path| path.split('/').next());
+            !authority.is_empty()
+                && authority
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+                && share.is_some_and(|share| !share.is_empty())
+        }
+    }
 }
 
 /// Decode a Windows local or UNC `file:` URI using the Windows URI grammar.
@@ -1295,7 +1333,12 @@ struct DecodedFileUri<'a> {
 }
 
 fn decoded_file_uri(uri: &str) -> Option<DecodedFileUri<'_>> {
-    if uri.len() > limits::MAX_URI_BYTES || uri.contains('?') || uri.contains('#') {
+    if uri.len() > limits::MAX_URI_BYTES
+        || uri.contains('?')
+        || uri.contains('#')
+        || uri.contains('\\')
+        || uri.chars().any(char::is_control)
+    {
         return None;
     }
     let remainder = uri.strip_prefix("file://")?;
@@ -4788,6 +4831,17 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn uri_to_path_os_preserves_unix_colon_suffix_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new("/tmp/note:");
+        let uri = path_to_uri_os(path);
+        let decoded = uri_to_path_os(&uri).unwrap();
+        assert_eq!(decoded.as_os_str().as_bytes(), path.as_os_str().as_bytes());
+    }
+
     #[test]
     fn parsed_locations_and_diagnostics_retain_non_utf8_paths() {
         let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
@@ -4834,6 +4888,45 @@ mod tests {
         }
         let overlong = format!("file:///{}", "a".repeat(limits::MAX_IDENTITY_BYTES));
         assert_eq!(uri_to_path_os(&overlong), None);
+    }
+
+    #[test]
+    fn file_uri_rejects_syntax_that_url_parser_would_repair() {
+        for uri in [
+            "file:///tmp/a\\b.rs",
+            "file://ser\tver/share/a.rs",
+            "file://ser\nver/share/a.rs",
+            "file:///tmp/a\tb.rs",
+        ] {
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_decoder_checks_drive_and_unc_shapes() {
+        for (uri, expected) in [
+            ("file:///C:/work/src.rs", Some(Path::new(r"C:\work\src.rs"))),
+            ("file:///c:/work/src.rs", Some(Path::new(r"c:\work\src.rs"))),
+            (
+                "file://server/share/src.rs",
+                Some(Path::new(r"\\server\share\src.rs")),
+            ),
+            ("file:///C:relative.rs", None),
+            ("file://server/", None),
+            ("file:///C:/bad-%FF.rs", None),
+            ("file:///bad%escape", None),
+        ] {
+            assert_eq!(uri_to_path_os(uri).as_deref(), expected, "{uri}");
+        }
+
+        for path in [
+            Path::new(r"c:\work\src.rs"),
+            Path::new(r"\\server\share\src.rs"),
+        ] {
+            let uri = path_to_uri_os(path);
+            assert_eq!(uri_to_path_os(&uri).as_deref(), Some(path), "{uri}");
+        }
     }
 
     #[test]
@@ -4901,21 +4994,26 @@ mod tests {
 
     #[test]
     fn file_uri_rejects_remote_authorities_components_and_encoded_separators() {
-        for uri in [
+        let mut rejected = vec![
             "https://example.test/a.rs",
-            "file://server/share/a.rs",
             "file:///a.rs?query",
             "file:///a.rs#fragment",
             "file:///a%2Fb.rs",
             "file:///a%00b.rs",
             "file:///bad%escape",
-        ] {
+        ];
+        if !crate::plugin::platform::is_windows() {
+            rejected.push("file://server/share/a.rs");
+        }
+        for uri in rejected {
             assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
         }
-        assert_eq!(
-            uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
-            Some(Path::new("/tmp/a b.rs"))
-        );
+        if !crate::plugin::platform::is_windows() {
+            assert_eq!(
+                uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+                Some(Path::new("/tmp/a b.rs"))
+            );
+        }
     }
 
     #[test]
@@ -5556,6 +5654,49 @@ mod tests {
         assert_eq!(marks.documents[0].path, Path::new("/fixture/a.rs"));
         let health = diag_rx.health();
         assert_eq!((health.invalid, health.dropped), (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn over_limit_non_utf8_publication_marks_exact_document_lost() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/fixture/document-\xff.rs".to_vec(),
+        ));
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/document-%FF.rs","diagnostics":[{}]}}}}"#,
+            (0..=limits::MAX_CONTAINER_ITEMS)
+                .map(|_| r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"message":"m"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+
+        assert!(!diag_rx.has_pending(), "older publication was superseded");
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1);
+        assert_eq!(marks.documents[0].path, path);
+        assert!(marks.streams.is_empty(), "loss was scoped to the document");
     }
 
     #[test]

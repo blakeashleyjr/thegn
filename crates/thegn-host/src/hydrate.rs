@@ -1479,9 +1479,17 @@ pub(crate) fn row_is_git_listed(
     worktree: &str,
     cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
 ) -> bool {
+    git_listing_probe(repo_root, worktree, cache).unwrap_or(true)
+}
+
+pub(crate) fn git_listing_probe(
+    repo_root: &str,
+    worktree: &str,
+    cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
+) -> Option<bool> {
     // Nothing to ask git about / nothing to match — cannot prove deletion.
     if repo_root.is_empty() || worktree.is_empty() {
-        return true;
+        return None;
     }
     let listed = cache.entry(repo_root.to_string()).or_insert_with(|| {
         // `None` is cached too, so a broken repo root is probed at most once
@@ -1489,13 +1497,9 @@ pub(crate) fn row_is_git_listed(
         thegn_core::util::worktree_branches(Path::new(repo_root))
             .map(|worktrees| worktrees.into_iter().map(|(path, _branch)| path).collect())
     });
-    match listed {
-        // git could not be asked (repo root gone, not a repo, git missing).
-        None => true,
-        // Structural comparison, not `starts_with`: component equality absorbs a
-        // trailing slash and a doubled separator without inventing a prefix rule.
-        Some(paths) => paths.iter().any(|p| Path::new(p) == Path::new(worktree)),
-    }
+    listed
+        .as_mut()
+        .map(|paths| paths.iter().any(|p| Path::new(p) == Path::new(worktree)))
 }
 
 /// One stat in the steady state. A linked worktree is alive only while its
@@ -1726,6 +1730,39 @@ pub(crate) fn is_folder_gone(
     git_listed: bool,
 ) -> bool {
     !is_remote && !checkout_present && (path_exists || !git_listed)
+}
+
+/// Confirm absence for the destructive sidebar forget action. `None` means a
+/// filesystem or Git probe was inconclusive and must preserve the registry row.
+pub(crate) fn confirmed_gone_forget(
+    worktree: &str,
+    repo_root: &str,
+    git_listed: Option<bool>,
+) -> bool {
+    if git_listed.is_none() {
+        return false;
+    }
+    let worktree_path = Path::new(worktree);
+    let root_path = Path::new(repo_root);
+    let checkout_probe = if repo_root.is_empty() || worktree_path == root_path {
+        std::fs::metadata(worktree_path).map(|metadata| metadata.is_dir())
+    } else {
+        std::fs::symlink_metadata(worktree_path.join(".git")).map(|_| true)
+    };
+    match checkout_probe {
+        Ok(true) => false,
+        Ok(false) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::metadata(worktree_path) {
+                Ok(metadata) => metadata.is_dir(), // Git-listed directory remnant without `.git`.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    matches!(git_listed, Some(false))
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether a LOCAL registry row is an external worktree (see
@@ -2675,6 +2712,8 @@ pub(crate) struct HydrateHints {
     /// staleness), so the periodic ticker cost stays ~0. (Stash needs no list —
     /// its summary reads the always-fetched `stash_count`.)
     pub warm_git_summaries: bool,
+    /// Marks cache-seeding hydration that does not publish to the active panel.
+    pub background_prefetch: bool,
 }
 
 impl HydrateHints {
@@ -2984,7 +3023,11 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
     {
         let mut known: std::collections::HashSet<String> =
             rows.iter().map(|row| row.sha.clone()).collect();
-        rows.extend(cached.into_iter().filter(|row| known.insert(row.sha.clone())));
+        rows.extend(
+            cached
+                .into_iter()
+                .filter(|row| known.insert(row.sha.clone())),
+        );
     }
     serde_json::to_string(&rows)
         .ok()
@@ -3763,6 +3806,8 @@ fn build_panel_with_loc(
 ) -> crate::panel::PanelData {
     use thegn_core::remote::GitLoc;
 
+    let panel_started = Instant::now();
+
     // A plain terminal has no Git metadata to read. Classify it once on the
     // blocking hydration worker so the many normal Git reads below do not turn
     // a non-repository into a wall of unavailable rows.
@@ -3820,8 +3865,7 @@ fn build_panel_with_loc(
         && repo_root
             .as_deref()
             .is_none_or(|root| !branch_refs_in_backoff(root, Instant::now()));
-    let branch_fetch_generation =
-        need_branch_fetch.then(crate::branch_cache::generation);
+    let branch_fetch_generation = need_branch_fetch.then(crate::branch_cache::generation);
 
     // THE-718: `status`, `diff HEAD` (+ its entity summary) and the stash count
     // are a pure function of the worktree and its git dir. While a live diff
@@ -3840,6 +3884,7 @@ fn build_panel_with_loc(
         .zip(thegn_core::git_memo::global_git_print(cwd));
     let cached_reads = watch_print.and_then(|k| crate::panel_git_cache::get(cwd, k));
     let reads_ok = std::sync::atomic::AtomicBool::new(true);
+    let diff_files_calls = std::sync::atomic::AtomicUsize::new(0);
 
     // Fan the independent, read-only git reads out across scoped threads: each
     // clones the shared read-engine handle, borrows `&loc` (read-only; `git -C` so
@@ -3884,6 +3929,7 @@ fn build_panel_with_loc(
                 return (c.diff_entries.clone(), c.entities.clone(), true);
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
+            diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let diff = crate::git_handle::get().diff_files(loc, "HEAD");
             if diff.is_err() {
                 reads_ok.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3927,15 +3973,18 @@ fn build_panel_with_loc(
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
             let merge = crate::git_handle::get().merge_state(loc);
             let incoming = match &merge {
-                Ok(Some(mi)) => crate::git_handle::get()
-                    .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .map(|entry| entry.path)
-                            .collect::<std::collections::HashSet<String>>()
-                    })
-                    .map_err(|_| ()),
+                Ok(Some(mi)) => {
+                    diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::git_handle::get()
+                        .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .map(|entry| entry.path)
+                                .collect::<std::collections::HashSet<String>>()
+                        })
+                        .map_err(|_| ())
+                }
                 Ok(None) => Ok(std::collections::HashSet::new()),
                 Err(_) => Err(()),
             };
@@ -4032,6 +4081,7 @@ fn build_panel_with_loc(
     tracing::debug!(
         target: "thegn::hydrate",
         panel_git_ms = t_git.elapsed().as_millis() as u64,
+        panel_git_cache_hit = cached_reads.is_some(),
         reused_snapshot = cached_reads.is_some(),
         "panel git fan-out done"
     );
@@ -4084,25 +4134,21 @@ fn build_panel_with_loc(
                 record_branch_refs_failure(root, Instant::now());
             }
             branches_load = branch_refs_load(Some(&error)).unwrap_or(branches_load);
-            cached_branch_refs
-                .map(|(refs, _)| refs)
-                .unwrap_or_default()
+            cached_branch_refs.map(|(refs, _)| refs).unwrap_or_default()
         }
-        _ => cached_branch_refs
-            .map(|(refs, _)| refs)
-            .unwrap_or_else(|| {
-                branches_raw
-                    .iter()
-                    .map(|branch| thegn_svc::git::BranchRef {
-                        kind: thegn_svc::git::BranchRefKind::Local,
-                        full_ref: format!("refs/heads/{}", branch.name),
-                        name: branch.name.clone(),
-                        sha: branch.sha.clone(),
-                        date: branch.date,
-                        subject: branch.subject.clone(),
-                    })
-                    .collect()
-            }),
+        _ => cached_branch_refs.map(|(refs, _)| refs).unwrap_or_else(|| {
+            branches_raw
+                .iter()
+                .map(|branch| thegn_svc::git::BranchRef {
+                    kind: thegn_svc::git::BranchRefKind::Local,
+                    full_ref: format!("refs/heads/{}", branch.name),
+                    name: branch.name.clone(),
+                    sha: branch.sha.clone(),
+                    date: branch.date,
+                    subject: branch.subject.clone(),
+                })
+                .collect()
+        }),
     };
 
     // Per-worktree cache key: the HOST path, never `loc.path()` (which
@@ -4461,9 +4507,9 @@ fn build_panel_with_loc(
             .map(|reference| {
                 let local = (reference.kind == thegn_svc::git::BranchRefKind::Local)
                     .then(|| {
-                        branches_raw.iter().find(|b| {
-                            reference.full_ref == format!("refs/heads/{}", b.name)
-                        })
+                        branches_raw
+                            .iter()
+                            .find(|b| reference.full_ref == format!("refs/heads/{}", b.name))
                     })
                     .flatten();
                 let is_head = reference.kind == thegn_svc::git::BranchRefKind::Local
@@ -4624,6 +4670,19 @@ fn build_panel_with_loc(
         // tail window (errors older than ~256 KB back have long scrolled out).
         panel.log_tail = thegn_core::log_view::error_inclusive_tail(&tail_lines, 400, 200);
     }
+    tracing::debug!(
+        target: "thegn::hydrate",
+        panel_publish_ms = panel_started.elapsed().as_millis() as u64,
+        panel_diff_files_calls = diff_files_calls.load(std::sync::atomic::Ordering::Relaxed),
+        panel_git_cache_hit = cached_reads.is_some(),
+        git_backend = %crate::git_handle::get().probe().id,
+        panel_refresh_kind = if hints.background_prefetch {
+            "background-prefetch"
+        } else {
+            "active"
+        },
+        "panel refresh assembled"
+    );
     panel
 }
 
@@ -4689,7 +4748,8 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
         return;
     };
     for task in tasks {
-        let Some((forge, host, repository, pr_number)) = parse_review_issue_id(&task.issue_id) else {
+        let Some((forge, host, repository, pr_number)) = parse_review_issue_id(&task.issue_id)
+        else {
             continue;
         };
         let Some(queue_row) = panel.pr_queue.iter().find(|row| {
@@ -5121,6 +5181,8 @@ pub(crate) fn spawn_panel_prefetch(
             return;
         };
         let app_cfg = load_hydration_config();
+        let mut hints = hints;
+        hints.background_prefetch = true;
         let panel = build_panel(&cwd, &db, &hints, &app_cfg);
         let (loc, disk) = crate::handlers::switch_cache::cached_measurements(&db, &cwd, &app_cfg);
         if tx

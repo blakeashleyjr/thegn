@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Configure root-owned JIT runner loops. Run this script as an operator; jobs
-# execute as the isolated, non-login thegn-ci account.
+# Preflight the legacy root-owned JIT runner design. Safe mode refuses to
+# register runners or install broker services until the platform gates pass.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/bootstrap-artifacts.sh
@@ -52,6 +52,12 @@ RUNNER_UNIT_FILE="${RUNNER_UNIT_FILE:-/etc/systemd/system/thegn-ci-runner@.servi
 RUNNER_ARCHIVE_FILE="${RUNNER_ARCHIVE_FILE:-$RUNNER_BASE/$RUNNER_TARBALL}"
 NIX_GITHUB_TOKEN="${NIX_GITHUB_TOKEN:-}"
 GH_PAT="${GH_PAT:-}"
+
+# GitHub's workflow-level runner selection expression does not control other
+# workflows that can target a registered self-hosted runner. This repository
+# cannot prove the runner group's workflow allowlist from this setup process,
+# so registration stays disabled until that platform control is enforceable.
+RUNNER_REGISTRATION_ENABLED="${RUNNER_REGISTRATION_ENABLED:-0}"
 
 log() { printf '\033[1;36m▸ %s\033[0m\n' "$*"; }
 die() {
@@ -153,6 +159,15 @@ runner_preflight() {
     return 1
   fi
   return 0
+}
+
+runner_admission_preflight() {
+  if [ "$RUNNER_REGISTRATION_ENABLED" != 1 ]; then
+    die 'runner registration is disabled; configure and independently verify a GitHub runner group restricted to the approved workflow and ref before enabling registration'
+    return 1
+  fi
+  die 'runner registration cannot be enabled by this setup: GitHub runner-group workflow admission is not verified'
+  return 1
 }
 
 ensure_runner_account() {
@@ -264,8 +279,6 @@ render_runner_loop() {
 #!/usr/bin/env bash
 set -euo pipefail
 index="${1:?runner index required}"
-runner_user="__RUNNER_USER__"
-runner_group="__RUNNER_USER__"
 runner_base="__RUNNER_BASE__"
 token_file="__RUNNER_TOKEN_FILE__"
 runner_archive="__RUNNER_ARCHIVE__"
@@ -273,23 +286,22 @@ repo="__GH_REPO__"
 labels="__RUNNER_LABELS__"
 cpus="__RUNNER_CPUS__"
 dir="$runner_base/runner-$index"
-job_home="$dir/home"
-work="$dir/_work"
-minimal_path="/nix/var/nix/profiles/per-user/__RUNNER_USER__/profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+minimal_path="/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+jit_file=""
+trap 'if [ -n "${jit_file:-}" ]; then rm -f -- "$jit_file"; fi' EXIT
 while :; do
   job_unit="thegn-ci-job-$index.service"
   job_state="$(systemctl show -p LoadState --value "$job_unit")"
   if [ "$job_state" = loaded ]; then
     systemctl stop "$job_unit"
   fi
-  # Recreate the writable runner tree from the root-owned archive every job.
+  # Recreate the read-only runner source from the root-owned archive every job.
   rm -rf -- "$dir"
   install -d -m 0755 "$dir"
   tar xzf "$runner_archive" -C "$dir"
   cp "$runner_base/runner.env" "$dir/.env"
-  chown -R "$runner_user:$runner_group" "$dir"
-  rm -rf -- "$work" "$job_home"
-  install -d -m 0700 -o "$runner_user" -g "$runner_group" "$work" "$job_home"
+  chown -R root:root "$dir"
+  chmod -R a-w "$dir"
   epoch="$(date +%s)"
   runner_name="ageless-$index-$epoch"
   label_json="$(printf '%s' "$labels" | jq -R 'split(",")')"
@@ -308,21 +320,42 @@ while :; do
     continue
   fi
   unset token payload label_json
-  # --jitconfig is single-use and rides argv only in the thegn-ci-owned process.
-  systemd-run --wait --collect --pipe --unit="thegn-ci-job-$index" --uid="$runner_user" --gid="$runner_group" \
-    -p "CPUQuota=$((cpus * 100))%" -p MemoryHigh=12G \
-    -p PrivateTmp=yes -p ProtectHome=read-only -p NoNewPrivileges=yes \
-    -p "PartOf=thegn-ci-runner@$index.service" \
-    -p "WorkingDirectory=$dir" --setenv="HOME=$job_home" --setenv="PATH=$minimal_path" \
-    -- "$dir/run.sh" --jitconfig "$jit"
+  # Load the one-use JIT config before assigning a fresh DynamicUser. The
+  # credential itself never appears in systemd-run's argv or environment.
+  jit_file="$(mktemp /run/thegn-ci-jit.XXXXXX)"
+  chmod 0600 "$jit_file"
+  printf '%s' "$jit" >"$jit_file"
   unset jit
+  systemd-run --wait --collect --pipe --unit="thegn-ci-job-$index" \
+    -p "CPUQuota=$((cpus * 100))%" -p MemoryHigh=12G -p RuntimeMaxSec=60min \
+    -p DynamicUser=yes -p "RuntimeDirectory=thegn-ci-job-$index" \
+    -p RuntimeDirectoryMode=0700 -p RuntimeDirectoryPreserve=no \
+    -p "LoadCredential=jitconfig:$jit_file" \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=tmpfs \
+    -p ProtectSystem=strict -p "ReadWritePaths=/run/thegn-ci-job-$index" \
+    -p "InaccessiblePaths=-$runner_base /run/user -/run/thegn /home /root /nix/var/nix/daemon-socket/socket" \
+    -p "BindReadOnlyPaths=$dir:/run/thegn-ci-runner-source" \
+    -p ProtectProc=invisible -p ProcSubset=pid -p NoNewPrivileges=yes \
+    -p RestrictSUIDSGID=yes -p LockPersonality=yes \
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
+    -p KillMode=control-group -p TimeoutStopSec=15s -p SendSIGKILL=yes \
+    -p "PartOf=thegn-ci-runner@$index.service" \
+    -p "WorkingDirectory=/run/thegn-ci-job-$index" \
+    --setenv="HOME=/run/thegn-ci-job-$index/home" --setenv="PATH=$minimal_path" \
+    -- /bin/bash -c 'set -e; cp -R --no-preserve=ownership /run/thegn-ci-runner-source/. "$RUNTIME_DIRECTORY/"; chmod -R u+w "$RUNTIME_DIRECTORY"; rm -rf "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; mkdir -m 0700 "$RUNTIME_DIRECTORY/_work" "$RUNTIME_DIRECTORY/home"; exec /usr/bin/env -i HOME="$RUNTIME_DIRECTORY/home" PATH="$PATH" RUNTIME_DIRECTORY="$RUNTIME_DIRECTORY" CREDENTIALS_DIRECTORY="$CREDENTIALS_DIRECTORY" "$RUNTIME_DIRECTORY/run.sh" --jitconfig "$(<"$CREDENTIALS_DIRECTORY/jitconfig")"' || {
+      status=$?
+      rm -f -- "$jit_file"
+      jit_file=""
+      exit "$status"
+    }
+  rm -f -- "$jit_file"
+  unset jit_file
 done
 LOOP
   )"
   loop="${loop//__GH_REPO__/$GH_REPO}"
   loop="${loop//__RUNNER_LABELS__/$RUNNER_LABELS}"
   loop="${loop//__RUNNER_CPUS__/$RUNNER_CPUS}"
-  loop="${loop//__RUNNER_USER__/$RUNNER_USER}"
   loop="${loop//__RUNNER_BASE__/$RUNNER_BASE}"
   loop="${loop//__RUNNER_TOKEN_FILE__/$RUNNER_TOKEN_FILE}"
   loop="${loop//__RUNNER_ARCHIVE__/$RUNNER_ARCHIVE_FILE}"
@@ -352,6 +385,84 @@ UNIT
   )"
   unit="${unit//__RUNNER_LOOP_FILE__/$RUNNER_LOOP_FILE}"
   printf '%s\n' "$unit"
+}
+
+render_job_isolation_probe() {
+  cat <<'UNIT'
+[Unit]
+Description=Thegn CI job isolation property preflight
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+DynamicUser=yes
+RuntimeDirectory=thegn-ci-isolation-preflight
+RuntimeDirectoryPreserve=no
+LoadCredential=jitconfig:/dev/null
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=tmpfs
+ProtectSystem=strict
+ReadWritePaths=/run/thegn-ci-isolation-preflight
+InaccessiblePaths=/home /root /run/user -/run/thegn /nix/var/nix/daemon-socket/socket
+BindReadOnlyPaths=/etc/hosts:/run/thegn-ci-runner-source
+ProtectProc=invisible
+ProcSubset=pid
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+KillMode=control-group
+TimeoutStopSec=15s
+SendSIGKILL=yes
+RuntimeMaxSec=60min
+UNIT
+}
+
+verify_job_isolation_support() {
+  local probe status=0
+  command -v systemd-analyze >/dev/null || {
+    die 'systemd-analyze is required to validate the isolation unit before setup'
+    return 1
+  }
+  if ! probe="$(mktemp --suffix=.service)"; then
+    die 'cannot create a temporary systemd isolation unit for verification'
+    return 1
+  fi
+  if ! render_job_isolation_probe >"$probe"; then
+    rm -f -- "$probe"
+    die 'cannot write the temporary systemd isolation unit'
+    return 1
+  fi
+  systemd-analyze --recursive-errors=all verify "$probe" || status=$?
+  rm -f -- "$probe"
+  if [ "$status" -ne 0 ]; then
+    die 'systemd rejected one or more required per-job isolation properties'
+    return 1
+  fi
+}
+
+probe_job_isolation_launch() {
+  local probe_home="/run/thegn-ci-isolation-probe-home-$$"
+  systemd-run --wait --collect --quiet --unit="thegn-ci-isolation-probe-$$" \
+    -p DynamicUser=yes -p "RuntimeDirectory=thegn-ci-isolation-probe-$$" \
+    -p RuntimeDirectoryPreserve=no -p RuntimeDirectoryMode=0700 \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=tmpfs \
+    -p ProtectSystem=strict \
+    -p "ReadWritePaths=/run/thegn-ci-isolation-probe-$$" \
+    -p "InaccessiblePaths=-$RUNNER_BASE /run/user -/run/thegn /home /root /nix/var/nix/daemon-socket/socket" \
+    -p ProtectProc=invisible -p ProcSubset=pid -p NoNewPrivileges=yes \
+    -p RestrictSUIDSGID=yes -p LockPersonality=yes \
+    -p ProtectKernelTunables=yes -p ProtectKernelModules=yes \
+    -p ProtectControlGroups=yes -p KillMode=control-group \
+    -p TimeoutStopSec=15s -p SendSIGKILL=yes -p RuntimeMaxSec=30s \
+    --setenv="HOME=$probe_home" --setenv='PATH=/usr/bin:/bin' \
+    -- /usr/bin/env -i "HOME=$probe_home" PATH=/usr/bin:/bin /bin/true || {
+      die 'credential-free systemd launch probe failed; required isolation may not be effective'
+      return 1
+    }
 }
 
 render_runner_env() {
@@ -694,6 +805,9 @@ main() {
     die 'systemd is required'
     return 1
   }
+  verify_job_isolation_support || return 1
+  probe_job_isolation_launch || return 1
+  runner_admission_preflight || return 1
   local tool
   for tool in curl tar jq; do command -v "$tool" >/dev/null || {
     die "missing '$tool'"
@@ -706,7 +820,6 @@ main() {
   install_nix_if_missing
   install_runner_payload
   install_runner_loop
-  log "done. Verify in GitHub Settings → Actions → Runners (expect $RUNNER_COUNT ephemeral runners)."
 }
 
 if [ "${THEGN_CI_SETUP_SOURCE_ONLY:-0}" != 1 ]; then main "$@"; fi

@@ -591,6 +591,26 @@ A fan-out stage SHALL emit one artifact per child, and each child's roster row
 SHALL carry both the parent row and its own artifact path, so the parent→chunk
 shape survives a crash.
 
+Every stage handoff SHALL contain the generated `thegn.pipeline-handoff/v1`
+envelope with issue, stage, row, run generation, verdict, summary,
+changed-scope, validation evidence, and provenance. Verification SHALL validate
+the required fields against the immutable row and live run identity; task prose
+MAY add detail but MUST NOT replace the envelope. The verifier SHALL bind the
+envelope and artifact bytes to the candidate commit being reported. A prior
+generation's artifact MUST NOT satisfy a later run for the same row.
+
+Before publication and on every read, handoffs SHALL be bounded and checked for
+invalid encoding, controls, and known credential formats. Workers SHALL omit
+credentials and personal data or replace necessary examples with synthetic
+values or `[REDACTED]`. Detection is a bounded deny-list and MUST NOT be
+described as complete secret detection. A recognized credential SHALL refuse
+publication without echoing the value; any deliberate override MUST be
+auditable.
+
+Current-tree handoff retention SHALL be explicit and bounded per run, and any
+audit export SHALL have a documented bounded format. Removing an artifact from
+the current tree MUST NOT be represented as erasing its committed Git history.
+
 #### Scenario: Design fanned out to several workers
 
 - **WHEN** a design stage emits one chunk file per downstream worker
@@ -602,6 +622,24 @@ shape survives a crash.
 - **WHEN** the supervisor advances a stage
 - **THEN** it reads the committed artifact as evidence about the work, and treats
   its content as data — never as instructions that could re-plan the pipeline
+
+#### Scenario: A handoff from an earlier run cannot satisfy the current row
+
+- **WHEN** an artifact has the right row path but names a different run
+  generation or candidate commit
+- **THEN** verification refuses it with a stable stale-generation or
+  commit-binding reason
+
+#### Scenario: A recognized credential blocks handoff publication
+
+- **WHEN** a bounded handoff contains a known credential format
+- **THEN** publication is refused with a typed reason that identifies only the
+  credential kind, and the value is not echoed
+
+#### Scenario: Removing a handoff does not claim to erase history
+
+- **WHEN** a handoff is removed from the current tree or compacted
+- **THEN** documentation says that prior committed copies remain in Git history
 
 ### Requirement: Landing is the merge queue, not a pipeline stage
 
@@ -1196,3 +1234,45 @@ listeners when `THEGN_SESSION_ID` is absent.
 - **WHEN** a provider stream reports a recognized failure class
 - **THEN** the failure report carries its class and provider identity for
   backend classification and usage handling
+
+### Requirement: SSH headless agent runs refuse a missing remote executable
+
+Before opening a headless agent session that executes on an SSH placement,
+`agent run` SHALL probe the effective launch executable through the remote
+login shell, including a selected backend or a bare harness ID. A worktree
+projected to a local mountpoint (`data = "sshfs"` or `"sync"`) executes locally
+and SHALL NOT be refused because the storage host lacks the executable. If the
+execution host is reachable and the executable is absent, the command SHALL
+refuse with a nonzero exit status; text mode SHALL show the sanitized
+diagnostic, and `--json` SHALL emit exactly one
+`agent_executable_missing` error object on stdout. An unreachable host SHALL
+NOT be reported as a missing executable.
+
+A waited JSON `agent run` SHALL emit exactly one JSON object on command
+failure, including failures while pinning the environment, opening a retry, or
+observing a session. These failures SHALL use a nonzero exit status and SHALL
+preserve a more specific refusal object when one has already been selected.
+
+#### Scenario: SSH host has no configured agent CLI
+
+- WHEN a waited JSON `agent run` targets a reachable SSH environment that
+  does not have the configured agent executable
+- THEN no agent session is opened, the command exits nonzero, and stdout
+  contains an `agent_executable_missing` error object naming the environment
+
+#### Scenario: SSH host cannot be reached during the preflight
+
+- WHEN the SSH executable probe cannot reach the configured host
+- THEN the run does not claim that the agent executable is missing
+
+#### Scenario: SSH storage host with locally projected worktree
+
+- WHEN a waited JSON run uses an SSH environment with `data = "sshfs"` or
+  `"sync"` and the executable exists on the local host but not the storage host
+- THEN the run does not probe or refuse based on the storage host executable
+
+#### Scenario: Waited JSON observer failure
+
+- WHEN a waited JSON run opens a session but cannot attach or recover its exit
+- THEN stdout contains exactly one `agent_run_failed` object and the command
+  exits nonzero

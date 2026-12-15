@@ -38,7 +38,7 @@ pub(crate) fn provider_http_client() -> reqwest::Client {
 
 /// Same policy with an injectable total deadline; tests use a short one.
 fn provider_http_client_with_deadline(total: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::reqwest_client_builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(total)
         // Reap idle keep-alive sockets so a half-open connection to a sprite that
@@ -775,6 +775,19 @@ pub struct SpritesProvider {
     destroy_budget: Duration,
     destroy_poll: Duration,
     client: reqwest::Client,
+}
+
+/// Whether an error came from the Sprites exec WebSocket handshake with the
+/// requested HTTP status. This inspects the typed transport source so command
+/// output cannot masquerade as a handshake failure.
+pub fn is_sprites_exec_handshake_status(error: &anyhow::Error, status: u16) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status().as_u16() == status
+        )
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -10064,18 +10077,14 @@ mod tests {
         };
         let walk = move |root: std::path::PathBuf| {
             walk_flag.store(
-                !std::thread::current()
-                    .id()
-                    .eq(runtime_thread_walk.as_ref()),
+                !std::thread::current().id().eq(runtime_thread_walk.as_ref()),
                 std::sync::atomic::Ordering::SeqCst,
             );
             collect_files(&root)
         };
         let read = move |path: std::path::PathBuf| {
             read_flag.store(
-                !std::thread::current()
-                    .id()
-                    .eq(runtime_thread_read.as_ref()),
+                !std::thread::current().id().eq(runtime_thread_read.as_ref()),
                 std::sync::atomic::Ordering::SeqCst,
             );
             std::fs::read(path)

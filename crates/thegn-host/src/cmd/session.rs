@@ -681,11 +681,14 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             brief_file,
             vars,
             ..
-        } => Some(crate::cmd::session_brief::resolve_brief(
-            prompt,
-            brief_file.as_deref(),
-            vars,
-        )?),
+        } => {
+            let rendered =
+                crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
+            let worktree = crate::cmd::resolve_worktree(None);
+            Some(crate::cmd::scrub::scrub_outgoing(
+                cfg, &worktree, "brief", &rendered,
+            )?)
+        }
         _ => None,
     };
     match &action {
@@ -3615,8 +3618,8 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
-        let env = super::stage_dispatch_env(&cfg, "claude", "code", 42, None)
-            .expect("dispatch env");
+        let env =
+            super::stage_dispatch_env(&cfg, "claude", "code", 42, None).expect("dispatch env");
         assert_eq!(env.len(), 3);
         assert!(
             env.iter().any(|(key, value)| {

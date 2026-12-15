@@ -35,6 +35,11 @@ channel and build, daemon reachability, log sinks, crash reports, and other
 local diagnostics. `--json` emits the same kind of report as one
 machine-readable object, which is useful when collecting a report in a
 script.
+
+The **Execution placement** row shows the current process's cgroup path,
+delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
+Linux. On macOS it reports the process nice level instead. The JSON field is
+`execution_placement`.
 Doctor reads the state database read-only and never creates or migrates it.
 Its report shows `no database yet`, `not read` with the on-disk and build
 schema versions (older databases migrate on the next start; a newer database
@@ -126,10 +131,10 @@ write-ahead log.
 `thegn doctor` also prints Voice readiness and configuration, including the
 state, language, model, native build, live preview and credential status. Its
 Document preview renderers block reports containment, where `pdftoppm`,
-`pdftotext` and `mmdc` resolve, and whether each would run under `bwrap`. On
-Linux, PDF previews require usable `bwrap`; Mermaid previews are refused as
-uncontained and fall back to source text. Other platforms mark an uncontained
-preview with `(renderer ran uncontained)`. Provider bridge (local artifact)
+`pdftotext` and `mmdc` resolve, and whether each would run under `bwrap`.
+PDF and Mermaid previews require usable `bwrap` on every platform; otherwise
+the renderer is refused and a safe text fallback reports containment as
+unavailable. Provider bridge (local artifact)
 reports whether the bridge is `none`, unreadable or present with its path, size,
 SHA-256 and content-addressed resident path. These checks only read; they do
 not start or install anything.

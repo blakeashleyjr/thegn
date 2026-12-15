@@ -92,8 +92,59 @@ A developer leaves a Claude Code or Codex tab idle, returns to the same tab and 
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code interactive    | Bind the native session ID to this launch. Treat `Stop` as a candidate. Another hook can continue the turn. Confirm hooks have settled, the prompt is idle and no owned work is outstanding.                 | Reattach the original terminal slot and use `claude --resume <id>` against the verified session store and intended cwd. Optionally compare a VM restore.                        |
 | Claude Code one-shot print | The process exits, its result and persisted session ID are captured, and the transcript can reopen. A persistence-disabled run is ineligible.                                                                | The next authorized input starts `claude -p --resume <id>`. The completed process has already released its memory.                                                              |
-| Codex app-server           | Bind the terminal to the exact thread and turn. Inspect the status on `turn/completed`, unresolved server requests and live tools. Interrupted or failed work with an uncertain effect needs reconciliation. | Reinitialize the transport, use `thread/resume` on the exact ID, verify the last turn and then admit new input. Shared app-server shutdown requires every owner to be eligible. |
-| Codex TUI or exec          | Prove a native ID for this launch and qualify the mode separately. Test two sessions in the same cwd. Keep ambiguous unmanaged tabs awake.                                                                   | Use `codex resume <id>` interactively or `codex exec resume <id> <input>` for a headless next turn. Preserve the approved launch profile and terminal slot.                     |
+| Codex app-server           | **Unsupported.** No terminal-to-thread/turn binding, request/tool inventory, admission drain, or shared-owner shutdown protocol is wired. The usage client is disposable and must not be treated as a park transport. | **Unsupported.** Transport reinitialization, exact `thread/resume`, last-turn verification and no-resubmit reconciliation are not implemented.                                   |
+| Codex TUI                  | **Unsupported.** No launch-time native ID assignment or managed exact-thread capture is wired. Ambiguous unmanaged tabs remain awake.                                                                          | **Unsupported.** Exact-ID resume has not been qualified in the original terminal with the approved cwd and permission profile.                                                 |
+| Codex exec                 | **Unsupported.** The generic `codex exec` launch has no bound native thread/turn receipt or lost-acknowledgement recovery.                                                                                    | **Unsupported.** Exact-thread headless continuation and no-automatic-resubmit behavior have not been qualified.                                                                |
+
+Codex park/wake remains unsupported in every mode until each row has its own
+passing pinned qualification. In particular, a session transcript match is not
+proof of ownership: only a launch-bound exact ID or an explicit user selection
+can identify the session. The app-server row also requires independent
+ownership evidence before a shared server can be stopped. The separate Codex
+capabilities already present in the harness (session discovery and generic
+resume) do not imply park/wake support.
+
+**Pinned Codex qualification record (2026-12-11).** This is an environment
+record, not a passing mode qualification. The installed binary reports
+`codex-cli 0.174.0`; the host reports Linux `7.3.8` x86_64. The working
+directory was the issue worktree root (`.`).
+The agent command had no TTY (`test -t 0` was false), no pane/session identifier
+was exposed, and `TERM=xterm-ghostty` was inherited. No Codex permission profile
+was pinned or launched; the surrounding lane environment reports unrestricted
+filesystem access and approval policy `never`, which is not evidence of a
+Codex CLI profile. No test thread or turn IDs were created or observed.
+
+- **Codex TUI — unsupported, unrun.** The installed CLI version and host are
+  recorded above. There was no terminal pane, controlled same-cwd pair of
+  threads, permission profile, or exact thread/turn ID. This prevents checking
+  launch binding, idle state, PID reuse, ambiguous transcript matching,
+  input during drain, approvals, independent work, disk restart, a unique next
+  turn, and continued usability of the other thread.
+- **Codex exec — unsupported, unrun separately from TUI.** The installed CLI
+  version and host are recorded above, but no controlled headless invocation,
+  permission profile, exact thread/turn ID, or result receipt was available.
+  This prevents checking exact-thread continuation, interrupted or failed
+  turns, lost result acknowledgement, and no automatic resubmission after
+  restart.
+- **Codex app-server — unsupported, unrun.** No disposable app-server or
+  controlled threads were running, so no terminal status or outstanding
+  requests were captured. No transport reconnect/initialize, exact-thread
+  resume, or last-turn read was attempted because there was no observed thread
+  ID. Input admission, shared-server ownership, same-cwd thread usability,
+  restart recovery, and no-resubmit behavior remain unverified. The pinned
+  protocol record must capture `threadId`, `turnId`, and terminal `status` from
+  `TurnCompletedNotification`, track outstanding request IDs through
+  `ServerRequestResolvedNotification`, then resume and read by `threadId`
+  before admitting input. See the [v0.174.0 resume schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadResumeParams.json),
+  [thread-read schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadReadParams.json),
+  [turn-completed schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/TurnCompletedNotification.json),
+  and [request-resolved schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ServerRequestResolvedNotification.json).
+
+No mode passed the qualification. In particular, no disk-restart next turn,
+same-cwd second-thread check, shared-server usability check, or local-client
+memory/shared-daemon allocation measurement was available. The source inventory
+below explains implementation gaps; it is not a substitute for these runtime
+results.
 
 Anthropic documents hook continuation and configurable session persistence. OpenAI documents persistent threads, resume and terminal turn notifications. These interfaces establish the native restart baseline. Whole-VM restoration and interactive terminal fidelity require their own tests on pinned versions. [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [Claude CLI reference](https://code.claude.com/docs/en/cli-reference) · [OpenAI Codex app-server](https://learn.chatgpt.com/docs/app-server)
 
@@ -123,10 +174,34 @@ Anthropic documents hook continuation and configurable session persistence. Open
 
 Publish a capability matrix per harness version, OS, launch mode and trust policy. Record supported auth mode, native file edits, shell capture, arbitrary extensions, headless mode, PTY, session lookup, before-turn/after-turn signals, portable resume and encrypted-home requirements. A successful startup only qualifies startup. Record whether a CLI's own updater or user-installed plugin changes the qualified image. Operators should be able to pin and roll back a known-good profile.
 
-- **Stock or selective.** Start the vendor program as shipped. Preserve extensions and interactive behavior inside its admitted sandbox. Shims can offload known tools. Show the coverage mode to the user.
+- **Stock or selective.** Start the vendor program as shipped. Shims can offload known tools. Show the coverage mode to the user. For THE-2344, custom hooks, extensions and local MCP servers stay on the full-feature guest path; they are outside the stock-session comparison and are not candidates for shared-host eligibility.
 - **Managed full capture.** Pin the binary, environment and approved executable extensions. Broker shell and tool access at every qualified boundary. A project hook, local MCP subprocess or in-process Pi extension can introduce executable code outside a shell shim. Treat each of those as a separate capability. Use a full-feature isolated guest when user customizations require it.
 - **Portable agent.** Test Pi core with a deterministic model, a workspace API, an edit proposal and a command effect. Kill the JS isolate after persisting a wait, redeliver a result to another host, and verify one continued turn. An actor-backed Pi Durable deployment can remain the owner of its internal checkpoint. The Thegn-managed path must restore using Thegn metadata, scoped objects and the pinned module. Wasmtime is a candidate for a purpose-built Rust agent. The current stock Codex and Claude Code integrations qualify against their native programs. A language-runtime port must demonstrate its own login, approval, streaming, file/tool and resume behavior.
-- **Shared host experiment.** Start with a fresh single-tenant guest per hosted stock workload. A later experiment may place multiple separately sandboxed stock processes inside a domain VM explicitly authorized for the same owners, credentials and policy. Benchmark 1, 10 and 100 active sessions and test cross-session read, attach and credential denial. Retire the entire guest at the domain boundary. A sandboxed JS host also needs a host-level isolation review before accepting arbitrary modules. [Pi extensions](https://docs.pi.dev/latest/extensions) · [Codex app server](https://learn.chatgpt.com/docs/app-server) · [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [workerd security model](https://github.com/cloudflare/workerd#security)
+- **Shared host experiment.** Decision recorded 11 December 2026: **no-go for changing the fresh-guest floor**. No isolation receipts or matched 1/10/100-session measurements are present in this worktree. The experiment is inconclusive, so the existing floor remains: one fresh guest per stock workload, and separate customers never share a guest kernel. The approved domain for a shared run is **not yet approved or instantiated**; a proposed domain must name its trusted owner set, credential authority, policy generation and retention rules before the run.
+
+  The source path available here describes routing and job admission, not per-session process isolation. `crates/thegn-host/src/placement_flow.rs::place` builds a placement request from a worktree, including its effective trust class, and asks the placement broker for a packed or dedicated host decision. It reserves and records a worktree tenancy. `crates/thegn-host/src/host_flow.rs::ensure_ready` consumes that binding and ensures the host is ready; this path does not create a separately sandboxed stock CLI process or prove session-level workspace, credential or terminal grants. `crates/thegn-job-spec/src/validation.rs::JobSpec::validate` checks structured job shape and semantics. `JobSpec::required_features` defines an environment and feature set, and `missing_features` can compare it with an offered set, but workspace search found no production call site for either helper beyond their relationship within validation; the contract tests exercise the comparison. The selected-job path in `crates/thegn-svc/src/selected_job.rs::run_selected` validates a spec and calls the caller-provided runner through `submit_selected`, but this is a job route, not a stock-CLI session sandbox. Therefore this checkout has no traced substrate path that enforces the proposed per-session scopes. The RFC's hosted substrate proposal is a per-run guest with private networking and scoped object grants; no shared-domain process sandbox or broker/workspace grant enforcement receipts are available here. Those implementation points and profile digests remain outstanding and must be supplied by the substrate owner before qualification.
+
+  **Isolation evidence (both layouts).** There is no pinned profile digest, approved trust-domain identifier, process-sandbox identity or run receipt for either layout in this worktree. The experiment path is specified below; its outcomes are not inferred from placement or job validation.
+
+  | Attempt or control | Fresh guest per session | Sandboxed processes in one domain VM | Broker/workspace decision and receipt |
+  | ----------------- | ----------------------- | ------------------------------------ | ------------------------------------ |
+  | Read or modify another session's files | Not run | Not run | No receipt available |
+  | Read another session's credential files or brokered credentials | Not run | Not run | No receipt available |
+  | Attach to or signal another session's process or terminal handle | Not run | Not run | No receipt available |
+  | Launch an unapproved extension or helper through CLI, shell, hook, PATH or MCP | Not run | Not run | No receipt available |
+  | Authorized same-session file, credential and terminal operation (positive control) | Not run | Not run | No receipt available |
+
+  Before a policy proposal, pin each stock CLI binary, image, launch mode and sandbox profile, recording the image/profile digests and the process sandbox and grant enforcement components. In each layout, run the four cross-session denial cases above and a successful authorized same-session control; retain direct-access observations plus broker and workspace-grant decisions and their receipts. Any cross-session access or unbrokered launch fails isolation. Custom hooks, extensions and local MCP servers remain excluded from this experiment and use the full-feature guest path.
+
+  **Matched resource and fidelity evidence.** No paired measurements or profile-specific capability observations are available. The comparison must use the same stock CLI, image, workspace fixture, command mix, model/auth mode and readiness definition in both layouts. At each active-session count, capture per-session and total RSS/PSS, peak memory, VM and broker overhead, provider cost, and request-to-usable-CLI time (PTY ready and first accepted input), with sample count and spread, warm/cold state, image, hardware, queueing and cost allocation method. Do not extrapolate missing values.
+
+  | Active sessions | Fresh guest: memory / cost / usable-CLI time | Shared domain VM: memory / cost / usable-CLI time | Stock-feature losses and eligibility limits by pinned profile |
+  | --------------: | ------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------ |
+  | 1               | Not run / not run / not run                 | Not run / not run / not run                    | No pinned profile or observation available                  |
+  | 10              | Not run / not run / not run                 | Not run / not run / not run                    | No pinned profile or observation available                  |
+  | 100             | Not run / not run / not run                 | Not run / not run / not run                    | No pinned profile or observation available                  |
+
+  Record native edits, PTY, resume, shell capture and authentication mode for each pinned stock profile, including observed losses and required manual work. Custom hooks, extensions and local MCP servers are ineligible for shared placement in THE-2344 and stay on the full-feature guest path. The security maintainer must approve numeric go/no-go thresholds before a live run. A go requires every isolation case to pass and the matched profile to meet those thresholds; any inconclusive isolation or fidelity result remains no-go. A sandboxed JS host would separately need a host-level isolation review before accepting arbitrary modules. [Pi extensions](https://docs.pi.dev/latest/extensions) · [Codex app server](https://learn.chatgpt.com/docs/app-server) · [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [workerd security model](https://github.com/cloudflare/workerd#security)
 
 ## 3. The public boundary and the records behind it
 

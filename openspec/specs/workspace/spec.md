@@ -677,6 +677,36 @@ report why they were skipped.
 - **WHEN** `--missing --apply` encounters a local database row with no folder
 - **THEN** it removes the stale row while leaving its branch intact
 
+### Requirement: Gone local worktree rows are visible and forgettable
+
+The sidebar and `wt list` SHALL identify a local registry row whose checkout
+is absent and no longer registered by Git as folder gone. The sidebar SHALL
+dim the row and show a `folder gone` badge. A single-key action SHALL forget
+one such row, and a project action SHALL forget all such rows owned by that
+repo. Forgetting SHALL remove only registry data and related cached state; it
+SHALL NOT remove checkout files or branches. Remote and provider rows SHALL
+never be classified as gone by a local filesystem check.
+
+A leftover directory without a `.git` checkout marker SHALL also be marked
+gone even while Git still lists the stale registration. Forgetting SHALL
+require conclusive filesystem and Git probes; an unreadable path or failed Git
+probe SHALL preserve the row. Forgetting SHALL remove only the unchanged
+registry row and SHALL leave notification state, cached state, merge-queue
+entries, and audit events untouched. Running TUI reconciliation SHALL close a
+vanished session group while preserving its registry row. Completion feedback
+SHALL report the actual number of removed rows, and failures SHALL replace the
+pending status with an error.
+
+#### Scenario: A stale local worktree is forgotten
+
+- **WHEN** the user presses `x` on a folder gone row
+- **THEN** its database row is removed without deleting files or its branch
+
+#### Scenario: Gone rows are forgotten for one project
+
+- **WHEN** the user chooses **Forget all gone worktrees** from a project's menu
+- **THEN** only that repo's confirmed gone local rows are removed
+
 ### Requirement: Dirty stale worktrees preserve changes before pruning
 
 `thegn wt prune --stale-days N` SHALL require `--wip`. With both options, a
@@ -693,3 +723,45 @@ cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 - **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
 - **THEN** its uncommitted changes are committed before the folder is removed
+
+### Requirement: Worktree pruning protects active fleet rows and owns metadata dirt
+
+`thegn wt prune --merged` SHALL keep a Git-locked worktree, a worktree referenced
+by a queued or running fleet lane, or a worktree referenced by any merge-queue
+row. It SHALL ignore untracked `.thegn/` files only when
+`--ignore-thegn-metadata` is supplied; tracked metadata changes SHALL remain
+dirty. Before removing such metadata, apply mode SHALL verify its path remains
+inside the worktree and SHALL invoke Git worktree removal without force.
+`--merged-into A,B` SHALL compare exact candidate tips with the resolved base
+tips and treat a branch as merged when its tip is an ancestor of either selected
+base. Apply mode SHALL re-resolve selected bases and recheck checkout identity,
+cleanliness, locks and holds under teardown admission.
+When `--delete-branch` is enabled, prune SHALL request Git's merged-only branch
+deletion and leave a branch intact when Git cannot prove it is merged.
+
+#### Scenario: Active fleet lane holds its worktree
+
+- **WHEN** a queued or running lane refers to a candidate worktree
+- **THEN** prune keeps that worktree with reason `queued-lane`
+
+#### Scenario: Merge-queue row holds its worktree
+
+- **WHEN** any merge-queue row refers to a candidate worktree
+- **THEN** prune keeps that worktree with reason `merge-queue-row`
+
+#### Scenario: Only explicitly ignored thegn metadata is dirty
+
+- **WHEN** `--ignore-thegn-metadata` is supplied and all reported changed paths
+  are under `.thegn/`
+- **THEN** dry run treats those paths as disposable metadata, and apply removes
+  the metadata directory only after checking its canonical containment
+
+#### Scenario: Git has locked the worktree
+
+- **WHEN** prune encounters a Git-locked linked worktree
+- **THEN** it keeps the worktree and its metadata intact
+
+#### Scenario: Branch is merged into either selected base
+
+- **WHEN** a branch tip is an ancestor of one of two `--merged-into` bases
+- **THEN** prune treats the branch as merged and keeps both selected base branches

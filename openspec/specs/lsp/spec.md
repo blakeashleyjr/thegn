@@ -372,6 +372,10 @@ Returned locations SHALL retain their lexical worktree scope classification.
 Decoded locations and diagnostic document identities SHALL retain OS paths
 losslessly in service projections and publications; conversion to display
 text SHALL occur only when projecting into string-based UI models.
+Queue loss marks for malformed diagnostic publications SHALL preserve the
+decoded OS path identity as well. Reference rows for locations outside the
+worktree SHALL be marked as outside; worktree analysis SHALL NOT automatically
+traverse those locations.
 
 #### Scenario: Non-UTF-8 Unix path round trip
 
@@ -392,6 +396,20 @@ text SHALL occur only when projecting into string-based UI models.
   percent-encoded non-UTF-8 filename byte exceeds the JSON bounds
 - **THEN** the loss is marked for that decoded OS path, superseding its pending
   publication, rather than for the whole stream
+
+#### Scenario: Malformed diagnostics retain non-UTF-8 document identity
+
+- **WHEN** an oversized or malformed diagnostic publication names a document
+  with a percent-encoded non-UTF-8 Unix filename byte
+- **THEN** the queue's loss mark targets the same OS path identity without
+  converting it through lossy display text
+
+#### Scenario: Outside-worktree references are marked and not traversed
+
+- **WHEN** a server reports a reference in a dependency or toolchain outside
+  the worktree
+- **THEN** its reference row shows an outside-worktree marker, while worktree
+  analysis does not follow the reference automatically
 
 #### Scenario: Platform file URI handling
 

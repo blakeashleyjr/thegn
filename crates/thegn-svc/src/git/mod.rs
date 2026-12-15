@@ -51,7 +51,10 @@ pub use panel_reads::{
 pub use patch::PatchOps;
 pub use plumbing::{CasOutcome, MergeTreeOutcome, PlumbingOps};
 pub use read_budget::{ReadPriority, current_read_priority, with_read_priority};
-pub use rebase::{PauseReason, RebaseOps, RebaseOpts, RebaseOutcome, RebaseState, RebaseStatus};
+pub use rebase::{
+    PauseReason, RebaseOps, RebaseOpts, RebaseOutcome, RebaseState, RebaseStatus,
+    validate_author_metadata,
+};
 pub use stage::StageOps;
 pub use stash::StashOps;
 pub use undo::UndoOps;
@@ -941,7 +944,11 @@ fn parse_branch_refs(out: &str) -> Result<Vec<BranchRef>> {
                 "malformed ref object id on row {}",
                 index + 1
             );
-            let date = fields.next().ok_or_else(malformed)?.parse::<i64>().unwrap_or(0);
+            let date = fields
+                .next()
+                .ok_or_else(malformed)?
+                .parse::<i64>()
+                .unwrap_or(0);
             let subject = fields.next().ok_or_else(malformed)?.to_string();
             Ok(BranchRef {
                 kind,
@@ -3183,10 +3190,7 @@ impl GitBackend for CliGit {
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
         let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
         let full = full.trim();
-        Ok(full
-            .strip_prefix("refs/heads/")
-            .unwrap_or(full)
-            .to_string())
+        Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
@@ -3261,6 +3265,12 @@ impl GitBackend for CliGit {
 /// engine" stance made concrete.
 pub struct GixGit {
     fallback: CliGit,
+}
+
+/// Worktree diff memo hits, exposed for the reproducible benchmark harness.
+#[doc(hidden)]
+pub fn native_diff_memo_hits() -> u64 {
+    native_diff::worktree_diff_memo_hits()
 }
 
 impl Default for GixGit {
@@ -3878,7 +3888,13 @@ mod tests {
         let loc = GitLoc::for_worktree(dir.path());
 
         assert_eq!(super::CliGit.log_commits(&loc, 2).unwrap().len(), 2);
-        assert_eq!(super::CliGit.log_commits_page(&loc, "HEAD", 0, 2).unwrap().len(), 2);
+        assert_eq!(
+            super::CliGit
+                .log_commits_page(&loc, "HEAD", 0, 2)
+                .unwrap()
+                .len(),
+            2
+        );
         let entries = super::CliGit.reflog(&loc, 10).unwrap();
         let head = super::run(&loc, &["rev-parse", "HEAD"]).unwrap();
         let previous = super::run(&loc, &["rev-parse", "HEAD~1"]).unwrap();
@@ -5210,7 +5226,10 @@ mod tests {
         testutil::git_in(&repo.dir, &["branch", "release"]);
         let release_tip = repo.head();
         repo.commit_file("a.txt", "2", "second");
-        testutil::git_in(&repo.dir, &["tag", "-a", "release", "-m", "annotated", "HEAD"]);
+        testutil::git_in(
+            &repo.dir,
+            &["tag", "-a", "release", "-m", "annotated", "HEAD"],
+        );
         testutil::git_in(
             &repo.dir,
             &["update-ref", "refs/remotes/origin/release", &release_tip],
@@ -5219,7 +5238,11 @@ mod tests {
         testutil::git_in(&repo.dir, &["config", "remote.origin.url", "."]);
         testutil::git_in(
             &repo.dir,
-            &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
         );
         testutil::git_in(&repo.dir, &["config", "branch.release.remote", "origin"]);
         testutil::git_in(
@@ -5245,7 +5268,10 @@ mod tests {
                 && reference.sha != release_tip
         }));
         let branches = CliGit.branches_full(&repo.loc()).unwrap();
-        let current = branches.iter().find(|branch| branch.name == "release").unwrap();
+        let current = branches
+            .iter()
+            .find(|branch| branch.name == "release")
+            .unwrap();
         assert!(current.is_head);
         assert_eq!(current.upstream.as_deref(), Some("origin/release"));
         assert_eq!(
@@ -5256,9 +5282,11 @@ mod tests {
 
     #[test]
     fn branch_ref_parser_rejects_oversized_fields_before_building_rows() {
-        let oversized = format!("refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n", "x".repeat(
-            thegn_core::gitrefs::MAX_GIT_FIELD_BYTES
-        ), "a".repeat(40));
+        let oversized = format!(
+            "refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n",
+            "x".repeat(thegn_core::gitrefs::MAX_GIT_FIELD_BYTES),
+            "a".repeat(40)
+        );
         assert!(parse_branch_refs(&oversized).is_err());
     }
 

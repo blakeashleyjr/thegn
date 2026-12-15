@@ -351,6 +351,7 @@ impl Queue {
             tx.commit()?;
             return Ok(CommitOutcome::Replay(old_receipt));
         }
+        let now = sql_int((self.clock)())?;
         let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);

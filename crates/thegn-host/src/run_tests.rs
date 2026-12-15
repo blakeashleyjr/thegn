@@ -100,6 +100,108 @@ fn selected_local_branch_template_vars_are_scoped_to_local_rows() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture invokes git")]
+fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
+    use thegn_core::store::WorkspaceStore;
+    let repo = tempfile::tempdir().expect("temporary repository");
+    let git = |args: &[&str]| {
+        let output = thegn_core::util::git_cmd(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git fixture command starts");
+        assert!(
+            output.status.success(),
+            "git fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.path().join("tracked"), "content\n").expect("write tracked file");
+    git(&["add", "tracked"]);
+    git(&["commit", "-q", "-m", "initial"]);
+    git(&["branch", "topic"]);
+
+    let remnant = repo.path().join(".worktrees/remnant");
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        "--no-checkout",
+        remnant.to_str().expect("utf8 remnant"),
+        "HEAD",
+    ]);
+    std::fs::remove_file(remnant.join(".git")).expect("remove checkout marker");
+
+    let live = repo.path().join("live");
+    std::fs::create_dir(&live).expect("create live checkout");
+    std::fs::write(live.join(".git"), "gitdir: fixture").expect("write checkout marker");
+    let db = thegn_core::db::Db::open_memory().expect("open memory database");
+    let paths = [
+        remnant.to_string_lossy().into_owned(),
+        repo.path()
+            .join(".worktrees/absent")
+            .to_string_lossy()
+            .into_owned(),
+        live.to_string_lossy().into_owned(),
+        "/bad\0path".to_string(),
+        repo.path()
+            .join(".worktrees/provider")
+            .to_string_lossy()
+            .into_owned(),
+        repo.path()
+            .join(".worktrees/other-repo")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    for path in &paths[..5] {
+        db.put_worktree(
+            "tab",
+            repo.path().to_str().unwrap(),
+            path,
+            "topic",
+            None,
+            None,
+        )
+        .expect("register fixture row");
+    }
+    db.put_worktree("tab", "/other/repo", &paths[5], "topic", None, None)
+        .expect("register cross-repo fixture row");
+    db.set_worktree_location(&paths[4], "provider-location")
+        .expect("mark provider placement");
+
+    let removed = forget_confirmed_gone_worktrees(
+        &db,
+        repo.path().to_str().unwrap(),
+        &paths,
+        &thegn_core::config::Config::default(),
+    )
+    .expect("forget worker succeeds");
+
+    assert_eq!(removed, 2);
+    assert!(db.worktree_record(&paths[0]).unwrap().is_none());
+    assert!(db.worktree_record(&paths[1]).unwrap().is_none());
+    for retained in [&paths[2], &paths[3], &paths[4], &paths[5]] {
+        assert!(
+            db.worktree_record(retained).unwrap().is_some(),
+            "{retained}"
+        );
+    }
+    let branches = thegn_core::util::git_cmd(repo.path())
+        .args(["branch", "--list", "topic"])
+        .output()
+        .expect("git branch query starts");
+    assert!(branches.status.success());
+    assert!(String::from_utf8_lossy(&branches.stdout).contains("topic"));
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

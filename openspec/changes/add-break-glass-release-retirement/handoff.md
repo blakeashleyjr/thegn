@@ -38,3 +38,18 @@ Git tag. Ordinary release automation remains unchanged.
 - The shared AgentMemory/Linear service was unavailable in this session, and
   `just agent-context THE-423` reports this issue outside the reviewed active
   inventory, so no external issue handoff or memory record was written.
+
+## Reviewer follow-up (2026-12-11)
+
+- Expanded the mocked publication rehearsals to run the exact asset verifier,
+  publication-identity checker, and finalizer against shared release state.
+  Fault cases leave the release draft and mutation log untouched; the valid
+  control records one publish transition.
+- Added stateful create/upload broker coverage for published-release redispatch,
+  reordered retry uploads, and conflicting generation assets.
+- Retirement rehearsal now checks the temporary step summary as well as the
+  release DELETE audit call.
+- Required-reviewer configuration remains unverified. A read-only query of
+  `release-retirement` could not be made because `gh auth status` reports no
+  authenticated GitHub host in this worktree. No owner confirmation was
+  received, so the runbook qualification and reviewer-setup task remain open.

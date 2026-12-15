@@ -404,7 +404,7 @@ impl PoolStore for Db {
         let mut stmt = self.conn().prepare(
             "SELECT sandbox_name,repo_path,env_name,state,checkpoint_id,lock_hash,
                     created_at,updated_at,
-                    provider_scope,attempt_id,resource_generation,row_version
+                    provider_scope,attempt_id,resource_generation,row_version,quarantine_reason
              FROM pool_spares WHERE repo_path=?1 AND env_name=?2 ORDER BY created_at DESC",
         )?;
         let rows = stmt
@@ -422,6 +422,7 @@ impl PoolStore for Db {
                     attempt_id: r.get(9)?,
                     resource_generation: r.get(10)?,
                     row_version: r.get(11)?,
+                    quarantine_reason: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -517,11 +518,11 @@ impl PoolStore for Db {
         Ok(())
     }
 
-    fn quarantine_pool_spare(&self, name: &str, expected_state: &str) -> Result<()> {
+    fn quarantine_pool_spare(&self, name: &str, expected_state: &str, reason: &str) -> Result<()> {
         let changed = self.conn().execute(
-            "UPDATE pool_spares SET state='quarantined', updated_at=?3
+            "UPDATE pool_spares SET state='quarantined', quarantine_reason=?3, updated_at=?4
              WHERE sandbox_name=?1 AND state=?2 AND attempt_id IS NULL",
-            params![name, expected_state, util::now()],
+            params![name, expected_state, reason, util::now()],
         )?;
         if changed != 1 {
             return Err(anyhow::anyhow!(
@@ -534,7 +535,7 @@ impl PoolStore for Db {
     fn pool_spare_by_name(&self, name: &str) -> Result<Option<PoolSpare>> {
         let res = self.conn().query_row(
             "SELECT sandbox_name,repo_path,env_name,state,checkpoint_id,lock_hash,
-                    created_at,updated_at,provider_scope,attempt_id,resource_generation,row_version
+                    created_at,updated_at,provider_scope,attempt_id,resource_generation,row_version,quarantine_reason
                  FROM pool_spares WHERE sandbox_name=?1",
             params![name],
             |r| {
@@ -551,6 +552,7 @@ impl PoolStore for Db {
                     attempt_id: r.get(9)?,
                     resource_generation: r.get(10)?,
                     row_version: r.get(11)?,
+                    quarantine_reason: r.get(12)?,
                 })
             },
         );
@@ -584,7 +586,7 @@ impl PoolStore for Db {
         let mut stmt = self.conn().prepare(
             "SELECT s.sandbox_name,s.repo_path,s.env_name,s.state,s.checkpoint_id,s.lock_hash,
                     s.created_at,s.updated_at,s.provider_scope,s.attempt_id,
-                    s.resource_generation,s.row_version
+                    s.resource_generation,s.row_version,s.quarantine_reason
              FROM pool_spares s
              WHERE s.state='quarantined' OR (s.state='claimed' AND NOT EXISTS (
                  SELECT 1 FROM worktrees w WHERE w.provider_sandbox_id=s.sandbox_name
@@ -606,6 +608,7 @@ impl PoolStore for Db {
                     attempt_id: r.get(9)?,
                     resource_generation: r.get(10)?,
                     row_version: r.get(11)?,
+                    quarantine_reason: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -784,7 +787,8 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        db.quarantine_pool_spare("q1", "claiming").unwrap();
+        db.quarantine_pool_spare("q1", "claiming", "test reason")
+            .unwrap();
 
         let rows = db.unattended_pool_spares().unwrap();
         assert_eq!(
@@ -793,6 +797,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("q1", "quarantined")]
         );
+        assert_eq!(rows[0].quarantine_reason.as_deref(), Some("test reason"));
     }
 
     #[test]
@@ -827,7 +832,8 @@ mod tests {
         let db = Db::open_memory().unwrap();
         for name in ["a", "b"] {
             db.insert_pool_spare(name, "/repo", "sprites").unwrap();
-            db.quarantine_pool_spare(name, "provisioning").unwrap();
+            db.quarantine_pool_spare(name, "provisioning", "test reason")
+                .unwrap();
         }
         db.conn()
             .execute(
@@ -856,7 +862,8 @@ mod tests {
     fn unattended_spares_undecodable_row_is_an_error() {
         let db = Db::open_memory().unwrap();
         db.insert_pool_spare("bad", "/repo", "sprites").unwrap();
-        db.quarantine_pool_spare("bad", "provisioning").unwrap();
+        db.quarantine_pool_spare("bad", "provisioning", "test reason")
+            .unwrap();
         db.conn()
             .execute(
                 "UPDATE pool_spares SET created_at='not-a-number' WHERE sandbox_name='bad'",
@@ -1232,12 +1239,16 @@ mod tests {
             .unwrap();
         db.begin_pool_spare_claim("/repo", "sprites").unwrap();
 
-        assert!(db.quarantine_pool_spare("claiming", "ready").is_err());
+        assert!(
+            db.quarantine_pool_spare("claiming", "ready", "test reason")
+                .is_err()
+        );
         assert_eq!(
             db.pool_spare_by_name("claiming").unwrap().unwrap().state,
             "claiming"
         );
-        db.quarantine_pool_spare("claiming", "claiming").unwrap();
+        db.quarantine_pool_spare("claiming", "claiming", "claim reason")
+            .unwrap();
         assert_eq!(
             db.pool_spare_by_name("claiming").unwrap().unwrap().state,
             "quarantined"

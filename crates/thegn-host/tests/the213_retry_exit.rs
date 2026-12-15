@@ -128,6 +128,14 @@ impl Fixture {
         run_bounded(self.command(args))
     }
 
+    /// Pipeline leases are named by issue id and scoped to the repository
+    /// the command runs in, so lease commands run inside a worktree.
+    fn run_in(&self, dir: &str, args: &[&str]) -> Output {
+        let mut command = self.command(args);
+        command.current_dir(dir);
+        run_bounded(command)
+    }
+
     fn put(&self, issue: &str, worktree: &str, status: AgentDispatchStatus) -> i64 {
         let db = Db::open_at(&self.db).unwrap();
         let id = db
@@ -327,23 +335,33 @@ fn claim_duplicate_capacity_and_lease_contention_are_retryable_json() {
     assert_code(&capacity, 2);
     assert_eq!(json_lines(&capacity, 1)[0]["granted"], false);
 
-    let lease_owner = fixture.run(&[
-        "dispatch",
-        "lease",
-        "acquire",
-        "--owner",
-        "monitor-a",
-        "--json",
-    ]);
+    let lease_owner = fixture.run_in(
+        &worktree_a,
+        &[
+            "dispatch",
+            "lease",
+            "acquire",
+            "--owner",
+            "monitor-a",
+            "--name",
+            "linear:THE-213-L",
+            "--json",
+        ],
+    );
     assert_code(&lease_owner, 0);
-    let lease_contender = fixture.run(&[
-        "dispatch",
-        "lease",
-        "acquire",
-        "--owner",
-        "monitor-b",
-        "--json",
-    ]);
+    let lease_contender = fixture.run_in(
+        &worktree_a,
+        &[
+            "dispatch",
+            "lease",
+            "acquire",
+            "--owner",
+            "monitor-b",
+            "--name",
+            "linear:THE-213-L",
+            "--json",
+        ],
+    );
     assert_code(&lease_contender, 2);
     assert_eq!(json_lines(&lease_contender, 1)[0]["acquired"], false);
 }

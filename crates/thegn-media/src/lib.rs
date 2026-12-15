@@ -97,6 +97,14 @@ pub enum MediaError {
     Unsupported(String),
     /// The player rejected the request or returned something unparseable.
     Backend(String),
+    /// The bounded backend request queue is full.
+    Busy(String),
+    /// The backend operation exceeded its deadline.
+    Timeout(String),
+    /// The caller canceled the backend operation before a reply arrived.
+    Cancelled(String),
+    /// The backend worker is shutting down or no longer accepts work.
+    Shutdown(String),
     /// The selected player changed between the read and the mutation; nothing was written.
     Stale(String),
 }
@@ -108,6 +116,10 @@ impl std::fmt::Display for MediaError {
             MediaError::Unavailable(m) => write!(f, "media backend unavailable: {m}"),
             MediaError::Unsupported(m) => write!(f, "media operation unsupported: {m}"),
             MediaError::Backend(m) => write!(f, "media backend error: {m}"),
+            MediaError::Busy(m) => write!(f, "media backend busy: {m}"),
+            MediaError::Timeout(m) => write!(f, "media backend timed out: {m}"),
+            MediaError::Cancelled(m) => write!(f, "media operation canceled: {m}"),
+            MediaError::Shutdown(m) => write!(f, "media backend shut down: {m}"),
             MediaError::Stale(m) => write!(f, "media player changed: {m}"),
         }
     }

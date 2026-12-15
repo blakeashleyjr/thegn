@@ -25,6 +25,14 @@ use thegn_core::{bundle, devenv, repo, sandbox};
 use thegn_svc::projection::ProjectionBackend;
 use thegn_svc::vpn::VpnProvider;
 
+fn is_mount_drift_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<thegn_core::sandbox::Refusal>()
+            .is_some_and(|refusal| refusal.class == thegn_core::sandbox::RefusalClass::MountDrift)
+    })
+}
+
 /// The literal shell sentinel — distinct from any configured agent/tool name.
 const SHELL: &str = "shell";
 
@@ -859,7 +867,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         warnings.push(format!("{env_name} not configured; running on the host"));
         degraded_from_provider = true;
     }
-    let base_cname = sandbox::container_name_for_config_profile(worktree, &cfg.profile);
+    let base_cname = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some(cfg.profile.trim()),
+    );
     let hardening = sb.profile;
     let cname = base_cname;
     if let Some(refusal) = static_tunnel_refusal(
@@ -1158,11 +1169,6 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
                 return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
             }
-            // Validate the fully composed spec after Ready-host/remote fixups,
-            // before VPN attachment or any ensure/secret-file/container effect.
-            // A malformed named-volume source is terminal for this launch, not
-            // an ordinary backend miss that may fall through to host execution.
-            admit_final_sandbox_spec(&spec)?;
             // Compose cannot enforce several requested sandbox restrictions.
             // Refuse that launch before candidate admission can turn it into a
             // generic miss and before any host or container entry path.
@@ -1182,6 +1188,25 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 compose_miss = Some(m);
                 continue;
             }
+            // Validate the fully composed spec after Ready-host/remote fixups,
+            // before VPN attachment or any ensure/secret-file/container effect.
+            // A malformed named-volume source is terminal for this launch, not
+            // an ordinary backend miss that may fall through to host execution.
+            // It runs after the Compose refusal so that refusal keeps its
+            // SandboxHalt shape, and an unrepresentable hidden path is reported
+            // as the same pane halt the later gate gives it.
+            if let Err(refusal) = thegn_core::sandbox::validate_hidden_paths(&spec) {
+                return Err(SandboxHalt {
+                    env_name: env_name.clone(),
+                    placement: placement_label.clone(),
+                    reason: thegn_core::sandbox::refusal_context(&anyhow::Error::new(refusal)),
+                    ask,
+                    dormant: None,
+                    sealed_home: false,
+                }
+                .into());
+            }
+            admit_final_sandbox_spec(&spec)?;
             // Isolation floor: compare the HONEST class of what this launch would
             // enter (after the runtime degrade `finalize_*` just applied) against
             // the demanded floor. A fail-closed miss must abort BEFORE anything
@@ -1402,6 +1427,13 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     });
                 }
                 Err(e) => {
+                    // A post-create mount drift refusal means an unapproved
+                    // container may still be running. Do not treat it as an
+                    // ordinary candidate failure and launch through another
+                    // backend.
+                    if is_mount_drift_refusal(&e) {
+                        anyhow::bail!("{e:#} for {worktree}");
+                    }
                     if let Some(refusal) =
                         e.downcast_ref::<thegn_core::sandbox_compose::ComposeBindRefusal>()
                     {
@@ -1739,6 +1771,9 @@ fn admit_configured_volume_sources(sb: &thegn_core::config::SandboxConfig) -> an
 /// seam: an invalid spec returns before a caller can perform VPN, ensure,
 /// secret-file, or OCI argv work.
 fn admit_final_sandbox_spec(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::Result<()> {
+    thegn_core::sandbox::admit_launch_plan(spec)
+        .map_err(anyhow::Error::new)
+        .context("sandbox launch policy admission failed")?;
     thegn_core::sandbox::admit_volumes(spec)
         .map_err(anyhow::Error::new)
         .context("sandbox volume admission failed")?;
@@ -1983,10 +2018,12 @@ pub(crate) fn deregister_vpn(path: &str) {
     if !sb.vpn.is_enabled() {
         return;
     }
-    // Profile-aware: the sidecar was created from the container's REAL name
-    // (`thegn-{profile}-{slug}` under a profile), so a plain-name teardown
-    // missed it entirely.
-    let name = sandbox::container_name_with_profile(path, Some(&thegn_core::profile::name()));
+    // Profile-aware: the sidecar was created from the same profile-scoped
+    // locator as the container, so teardown must resolve that locator too.
+    let name = sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(path),
+        Some(&thegn_core::profile::name()),
+    );
     let Some(vpn) = sandbox::build_vpn_spec(&sb.vpn, &name, sb.profile) else {
         return;
     };
@@ -3595,6 +3632,16 @@ pub(crate) fn provision_worktree_mode(
     cfg: &Config,
     worktree: &str,
     mode: ProvisionMode,
+    progress: impl FnMut(&[ProvisionStepView]),
+) -> anyhow::Result<ProvisionOutcome> {
+    provision_worktree_mode_with_db(cfg, worktree, mode, None, progress)
+}
+
+pub(crate) fn provision_worktree_mode_with_db(
+    cfg: &Config,
+    worktree: &str,
+    mode: ProvisionMode,
+    supplied_db: Option<&Db>,
     mut progress: impl FnMut(&[ProvisionStepView]),
 ) -> anyhow::Result<ProvisionOutcome> {
     // Tag every log line this (blocking) provisioning run emits with the
@@ -3602,7 +3649,17 @@ pub(crate) fn provision_worktree_mode(
     // keeps it out of *other* worktrees' views.
     let _wt_log =
         thegn_core::log_trace::enter_wt(thegn_core::log_trace::wt_slug(Path::new(worktree)));
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "provisioning") {
+    let owned_db = if supplied_db.is_none() {
+        Db::open().ok()
+    } else {
+        None
+    };
+    let db = supplied_db.or(owned_db.as_ref());
+    let location = match db {
+        Some(db) => GitLoc::for_worktree_op_in(db, Path::new(worktree), "provisioning"),
+        None => GitLoc::for_worktree_op(Path::new(worktree), "provisioning"),
+    };
+    let loc = match location {
         Ok(loc) => loc,
         Err(_)
             if !cfg
@@ -3614,21 +3671,25 @@ pub(crate) fn provision_worktree_mode(
         }
         Err(error) => return Err(anyhow::anyhow!(error)),
     };
-    let repo_root: PathBuf = Db::open()
-        .ok()
+    let repo_root: PathBuf = db
         .and_then(|db| db.repo_root_for(worktree).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
+    let read = match db {
+        Some(db) => db.effective_env_checked(worktree, &repo_root.to_string_lossy()),
+        None => Db::open()
+            .and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy())),
+    };
     let selected_env = match provision_selection(cfg, read)? {
         ProvisionSelection::Resolve(selected_env) => selected_env,
         ProvisionSelection::Skip => return Ok(ProvisionOutcome::not_provisioned()),
     };
-    let mut selection =
-        Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+    let mut selection = match db {
+        Some(db) => db.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+        None => Db::open()?.effective_env_selection(worktree, &repo_root.to_string_lossy())?,
+    };
     if selected_env.is_some() {
         selection.name = selected_env;
     }
@@ -8150,6 +8211,50 @@ pub fn launch_spec_full(
     daemon_persistent: bool,
     extras: LaunchExtras<'_>,
 ) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        None,
+    )
+}
+
+/// Resolve a pane launch using a caller-owned state database handle.
+///
+/// Daemon agent opens use this form so the location, environment, trust and
+/// account reads share the same handle as prompt and launch resolution.
+pub(crate) fn launch_spec_full_with_db(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    db: &Db,
+) -> anyhow::Result<LaunchSpec> {
+    launch_spec_full_with_db_impl(
+        cfg,
+        worktree,
+        branch,
+        choice,
+        daemon_persistent,
+        extras,
+        Some(db),
+    )
+}
+
+fn launch_spec_full_with_db_impl(
+    cfg: &Config,
+    worktree: &str,
+    branch: Option<&str>,
+    choice: &str,
+    daemon_persistent: bool,
+    extras: LaunchExtras<'_>,
+    supplied_db: Option<&Db>,
+) -> anyhow::Result<LaunchSpec> {
     let _phase = crate::perf_timing::LaunchPhase::start(
         "pane.worktree_environment_and_toolchain_resolution",
     );
@@ -8157,12 +8262,26 @@ pub fn launch_spec_full(
     // pragmas). The location read hands back the handle it opened, so the
     // state reads below reuse it instead of opening SQLite a second time —
     // this runs on the event loop for a drawer/menu launch.
-    let (mut loc, db) = match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
-        Ok((loc, db)) => (loc, db),
-        Err(_) if !remote_placement_configured(cfg) => {
-            (GitLoc::Local(PathBuf::from(worktree)), None)
+    let mut opened_db = None;
+    let (mut loc, caller_db) = if let Some(db) = supplied_db {
+        match GitLoc::for_worktree_op_in(db, Path::new(worktree), "pane launch") {
+            Ok(loc) => (loc, Some(db)),
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), Some(db))
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
         }
-        Err(error) => return Err(anyhow::anyhow!(error)),
+    } else {
+        match GitLoc::for_worktree_op_shared(Path::new(worktree), "pane launch") {
+            Ok((loc, db)) => {
+                opened_db = db;
+                (loc, None)
+            }
+            Err(_) if !remote_placement_configured(cfg) => {
+                (GitLoc::Local(PathBuf::from(worktree)), None)
+            }
+            Err(error) => return Err(anyhow::anyhow!(error)),
+        }
     };
 
     // Resolved once: the host env fold near the end needs the entry's env KEYS
@@ -8183,10 +8302,9 @@ pub fn launch_spec_full(
     // No handle ⇒ the state DB did not exist yet (nothing recorded, so the
     // worktree is local) or the tolerated location refusal above: open it, as
     // the state reads below always did, creating it when absent.
-    let db = match db {
-        Some(db) => Some(db),
-        None => match Db::open() {
-            Ok(db) => Some(db),
+    if caller_db.is_none() && opened_db.is_none() {
+        match Db::open() {
+            Ok(db) => opened_db = Some(db),
             Err(error) => {
                 launch_state_gate(
                     cfg,
@@ -8195,10 +8313,10 @@ pub fn launch_spec_full(
                     "the state database could not be opened, so this worktree's saved sandbox override, selected environment and credential-overlay gate cannot be checked",
                     &worktree_isolation_read_failure(worktree, &error),
                 )?;
-                None
             }
-        },
-    }; // best-effort for shells: choice recording and repo-root lookups fall back to local git below
+        }
+    }
+    let db = caller_db.or(opened_db.as_ref()); // best-effort for shells: choice recording and repo-root lookups fall back to local git below
 
     // Record the choice for the dashboard / `--resume` (keyed by worktree path).
     // Two launches are deliberately NOT recorded as the worktree's remembered
@@ -8206,7 +8324,7 @@ pub fn launch_spec_full(
     // their dotfiles), and tool drawers (yazi/lazygit/editor/diff) — those are
     // overlays, not the worktree's agent, and are auto-prewarmed on every switch,
     // so recording them would clobber the real choice on every worktree.
-    let saved_backend = match db.as_ref() {
+    let saved_backend = match db {
         Some(db) => {
             if !extras.suppress_agent_record
                 && choice != "clean-shell"
@@ -8233,23 +8351,21 @@ pub fn launch_spec_full(
 
     // The local repo root drives the per-repo sandbox overlay + slug. Prefer the
     // DB (carries remote worktrees with no local cwd), else climb from the path.
-    let recorded_root = match db
-        .as_ref()
-        .map(|db| thegn_core::db::retry_transient(|| db.repo_root_for(worktree)))
-    {
-        Some(Ok(root)) => root,
-        Some(Err(error)) => {
-            launch_state_gate(
-                cfg,
-                worktree,
-                choice,
-                "this worktree's repository root could not be read",
-                &error,
-            )?;
-            None
-        }
-        None => None,
-    };
+    let recorded_root =
+        match db.map(|db| thegn_core::db::retry_transient(|| db.repo_root_for(worktree))) {
+            Some(Ok(root)) => root,
+            Some(Err(error)) => {
+                launch_state_gate(
+                    cfg,
+                    worktree,
+                    choice,
+                    "this worktree's repository root could not be read",
+                    &error,
+                )?;
+                None
+            }
+            None => None,
+        };
     let repo_root: PathBuf = recorded_root
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -8258,7 +8374,7 @@ pub fn launch_spec_full(
 
     // The selected execution environment: the worktree's own `env_name`, else
     // its workspace's. `resolve_env` falls through to the repo/global default.
-    let selected_env = match db.as_ref() {
+    let selected_env = match db {
         Some(db) => match thegn_core::db::retry_transient(|| {
             db.effective_env_checked(worktree, &repo_root.to_string_lossy())
         }) {
@@ -8280,7 +8396,7 @@ pub fn launch_spec_full(
     // THE-2054: a provider row stored under an older transport (e.g. the
     // vendor `sprite exec` CLI before `exec = auto` ignored it) is healed to the
     // env's current control prefix before anything launches through it.
-    if let Some(db) = db.as_ref()
+    if let Some(db) = db
         && let Some(fresh) = crate::provision_gate::heal_provider_prefix(
             db,
             cfg,
@@ -8313,7 +8429,7 @@ pub fn launch_spec_full(
             name: selected_env.clone(),
             profile: None,
         },
-        db.as_ref(),
+        db,
         &agent_env,
     )?;
     if let Some(target) = outcome.route_ssh_target.as_ref() {
@@ -8331,7 +8447,7 @@ pub fn launch_spec_full(
     // heal immediately) — the stale row `loc` may point at a dead provider the
     // env no longer resolves to.
     if let Some(blob) = outcome.location.as_deref() {
-        let fresh = crate::provision_gate::rebind_resolved_location(db.as_ref(), worktree, blob);
+        let fresh = crate::provision_gate::rebind_resolved_location(db, worktree, blob);
         if fresh.is_remote() {
             // A sandbox whose repository cannot be provisioned ends the open
             // here (THE-2014) instead of falling into the unprovisioned halt.
@@ -8348,7 +8464,7 @@ pub fn launch_spec_full(
                 .name;
             provision_provider_repo(cfg, &repo_root, worktree, &env_name, &fresh, branch)?;
         }
-    } else if let Some(db) = db.as_ref()
+    } else if let Some(db) = db
         && should_heal_degraded_location(
             outcome.degraded_from_provider,
             db.location_for(worktree).ok().flatten().as_deref(),
@@ -8388,7 +8504,7 @@ pub fn launch_spec_full(
     // simply not applied, so a registry problem can never lock the user out
     // of a terminal.
     if !loc.is_remote()
-        && let Some(db) = db.as_ref()
+        && let Some(db) = db
     {
         match thegn_core::db::retry_transient(|| repo_slug_checked(db, &repo_root)) {
             Ok(Some(slug)) => credential_overlay_gate(cfg, db, &slug, choice)?,
@@ -8403,7 +8519,7 @@ pub fn launch_spec_full(
         }
     }
     let mut resolved = (!loc.is_remote())
-        .then_some(db.as_ref())
+        .then_some(db)
         .flatten()
         .map(|db| {
             let slug = repo_slug(db, &repo_root);
@@ -8488,7 +8604,17 @@ pub fn launch_spec_full(
     bundle_read_gate(cfg, worktree, choice, &resolved.unreadable)?;
     // Credential/HOME dirs the child writes into must exist before launch.
     for dir in &resolved.ensure_dirs {
-        if let Err(error) = std::fs::create_dir_all(dir) {
+        let prepared = if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+            bundle::prepare_managed_home(std::path::Path::new(dir))
+        } else {
+            std::fs::create_dir_all(dir)
+        };
+        if let Err(error) = prepared {
+            if bundle::is_managed_home_path(std::path::Path::new(dir)) {
+                anyhow::bail!(
+                    "refusing launch: managed bundle HOME {dir} could not be prepared: {error}"
+                );
+            }
             dotfiles_launch_gate(
                 cfg,
                 worktree,
@@ -8504,8 +8630,7 @@ pub fn launch_spec_full(
             if let Err(error) = bundle::materialize_dotfiles(&spec, &home, &|pid| {
                 crate::platform::pid_alive(i64::from(pid))
             }) {
-                dotfiles_launch_gate(
-                    cfg,
+                managed_home_launch_gate(
                     worktree,
                     choice,
                     anyhow::Error::new(error)
@@ -8579,14 +8704,13 @@ pub fn launch_spec_full(
                 return false;
             }
             let approvals = db
-                .as_ref()
                 .map(|db| {
                     crate::handlers::repo_trust::approvals_for(db, &repo_root.to_string_lossy())
                 })
                 .unwrap_or_else(thegn_core::config_resolve::Approvals::deny_all);
             match crate::handlers::repo_trust::effective_environment_for_worktree(
                 cfg,
-                db.as_ref(),
+                db,
                 &repo_root,
                 Path::new(worktree),
                 None,
@@ -8623,7 +8747,7 @@ pub fn launch_spec_full(
         &loc,
         &resolved,
         devshell.as_ref(),
-        db.as_ref(),
+        db,
     );
 
     // Mark the resolved sandbox as pane-daemon-owned when this pane is
@@ -8747,7 +8871,7 @@ pub fn launch_spec_full(
     // different column from `sandbox_backend`, which stays the user's pick and
     // drives the next resolution. Best-effort: the DB is a cache, and failing to
     // record a label must never take down a launch.
-    if let Some(db) = db.as_ref() {
+    if let Some(db) = db {
         let _ = db.set_worktree_observed(worktree, &spec.backend); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
     Ok(spec)
@@ -8953,6 +9077,19 @@ pub(crate) fn dotfiles_launch_gate(
     dotfiles_launch_gate_with_notice(cfg, worktree, choice, failure, crate::launch_notice::post)
 }
 
+fn managed_home_launch_gate(
+    worktree: &str,
+    choice: &str,
+    failure: anyhow::Error,
+) -> anyhow::Result<()> {
+    let text = format!(
+        "refusing to launch `{choice}`: its managed bundle HOME could not be prepared: {failure:#}"
+    );
+    thegn_core::msg::warn(&text);
+    crate::launch_notice::post(worktree, &text);
+    Err(failure.context(text))
+}
+
 pub(crate) fn dotfiles_launch_gate_with_notice(
     _cfg: &Config,
     worktree: &str,
@@ -9002,6 +9139,12 @@ fn bundle_read_gate_with(
 ) -> anyhow::Result<()> {
     if unreadable.is_empty() {
         return Ok(());
+    }
+    if unreadable
+        .iter()
+        .any(|failure| failure.starts_with("bundle admission failed:"))
+    {
+        anyhow::bail!("refusing launch: {}", unreadable.join("; "));
     }
     launch_state_gate_with_notice(
         cfg,

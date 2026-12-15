@@ -680,7 +680,11 @@ where
         }) {
             ClaimingAction::Keep => {}
             ClaimingAction::Quarantine => {
-                if let Err(error) = db.quarantine_pool_spare(&s.sandbox_name, "claiming") {
+                if let Err(error) = db.quarantine_pool_spare(
+                    &s.sandbox_name,
+                    "claiming",
+                    "claim was interrupted (claimer exited)",
+                ) {
                     tracing::warn!(target: "thegn::lifecycle", spare = %s.sandbox_name, %error, "failed to quarantine interrupted warm-pool claim");
                 } else {
                     thegn_core::msg::warn(&format!(
@@ -1347,6 +1351,7 @@ mod tests {
             repo_path: "/repo".into(),
             env_name: "sprites".into(),
             state: "ready".into(),
+            quarantine_reason: None,
             checkpoint_id: Some("cp-1".into()),
             lock_hash: Some("lock".into()),
             created_at: 0,
@@ -1421,6 +1426,7 @@ mod tests {
             repo_path: "/repo".into(),
             env_name: "hetzner".into(),
             state: "ready".into(),
+            quarantine_reason: None,
             checkpoint_id: None,
             lock_hash: Some("lock".into()),
             created_at: 0,

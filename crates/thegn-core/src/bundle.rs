@@ -234,6 +234,103 @@ fn collect_chain(cfg: &Config, name: &str, seen: &mut HashSet<String>, out: &mut
     }
 }
 
+/// Return a stable alias key for names that differ only by Unicode composition,
+/// case, or punctuation/separator spelling.
+fn normalized_bundle_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut normalized = String::new();
+    let mut separator = false;
+    for ch in name.nfc().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if separator && !normalized.is_empty() {
+                normalized.push('-');
+            }
+            separator = false;
+            normalized.push(ch);
+        } else {
+            separator = true;
+        }
+    }
+    normalized
+}
+
+/// Validate the complete bundle table and active inheritance graph before any
+/// bundle resolver or filesystem effect is allowed to run.
+fn validate_bundle_graph(cfg: &Config, active: &[String]) -> Result<(), String> {
+    let mut aliases = std::collections::BTreeMap::<String, String>::new();
+    for name in cfg.bundle.keys() {
+        let alias = normalized_bundle_name(name);
+        if name.trim().is_empty() || alias.is_empty() || name.len() > 255 {
+            return Err(format!("invalid bundle name {name:?}"));
+        }
+        if name.starts_with(".thegn-") || name == "managed" {
+            return Err(format!("reserved bundle name {name:?}"));
+        }
+        if let Some(previous) = aliases.insert(alias, name.clone()) {
+            return Err(format!(
+                "bundle names {previous:?} and {name:?} are aliases"
+            ));
+        }
+        let bundle = &cfg.bundle[name];
+        if !bundle.identity.is_empty() && !cfg.identities.contains_key(&bundle.identity) {
+            return Err(format!(
+                "bundle {name:?} references unknown identity {:?}",
+                bundle.identity
+            ));
+        }
+        for parent in &bundle.extends {
+            if !cfg.bundle.contains_key(parent) {
+                return Err(format!("bundle {name:?} extends unknown bundle {parent:?}"));
+            }
+        }
+    }
+
+    fn visit(
+        cfg: &Config,
+        name: &str,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_string()) {
+            return Err(format!("bundle inheritance cycle includes {name:?}"));
+        }
+        let bundle = cfg
+            .bundle
+            .get(name)
+            .ok_or_else(|| format!("unknown bundle {name:?}"))?;
+        for parent in &bundle.extends {
+            let parent_bundle = cfg
+                .bundle
+                .get(parent)
+                .ok_or_else(|| format!("bundle {name:?} extends unknown bundle {parent:?}"))?;
+            if !parent_bundle.zone.is_empty() && parent_bundle.zone != bundle.zone {
+                return Err(format!(
+                    "bundle {name:?} extends bundle {parent:?} across credential zones"
+                ));
+            }
+            visit(cfg, parent, visiting, visited)?;
+        }
+        visiting.remove(name);
+        visited.insert(name.to_string());
+        Ok(())
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for name in cfg.bundle.keys() {
+        visit(cfg, name, &mut visiting, &mut visited)?;
+    }
+    for name in active {
+        if !cfg.bundle.contains_key(name) {
+            return Err(format!("active binding references unknown bundle {name:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve one raw bundle value.
 ///
 /// - `env:VAR` / `file:PATH` → `expand_env_ref`.
@@ -350,19 +447,10 @@ fn fold_cred_dir(
     overrides.insert(home_env.to_string(), dir.to_string());
 }
 
-/// The managed HOME dir for a bundle's Tier-2/3 dotfiles
-/// (`$XDG_STATE_HOME/thegn/bundles/<slug>/home`).
-pub fn managed_home(bundle_name: &str) -> std::path::PathBuf {
-    util::xdg_state_home()
-        .join("thegn")
-        .join("bundles")
-        .join(util::slugify(bundle_name))
-        .join("home")
-}
-
-/// Resolve a managed home only when the configured bundle name has an
-/// unambiguous non-empty legacy slug. The readable legacy layout remains in use
-/// for names that have exactly one claimant.
+/// Resolve a managed HOME under a versioned identity derived from the exact
+/// bundle name, owning zone, and serialized bundle generation. The display
+/// prefix is readable; the digest is the path identity. Legacy slug homes are
+/// deliberately left untouched because their owner cannot be proven.
 pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path::PathBuf> {
     let slug = util::slugify(bundle_name);
     if slug.is_empty()
@@ -374,7 +462,46 @@ pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path
     {
         return None;
     }
-    Some(managed_home(bundle_name))
+    let bundle = cfg.bundle.get(bundle_name)?;
+    let mut effective_generation = Vec::new();
+    let mut chain = Vec::new();
+    collect_chain(cfg, bundle_name, &mut HashSet::new(), &mut chain);
+    for member in chain {
+        effective_generation.extend_from_slice(member.as_bytes());
+        effective_generation.push(0);
+        let inherited = &cfg.bundle[&member];
+        effective_generation.extend_from_slice(&serde_json::to_vec(inherited).ok()?);
+        if !inherited.identity.is_empty() {
+            effective_generation.extend_from_slice(
+                &serde_json::to_vec(cfg.identities.get(&inherited.identity)?).ok()?,
+            );
+        }
+        effective_generation.push(0);
+    }
+    use sha2::{Digest, Sha256};
+    let mut identity = Sha256::new();
+    identity.update(b"thegn-managed-bundle-home-v1\0");
+    identity.update(bundle_name.as_bytes());
+    identity.update([0]);
+    identity.update(bundle.zone.as_bytes());
+    identity.update([0]);
+    identity.update(effective_generation);
+    let digest = util::hex_lower(identity.finalize());
+    let prefix = &slug[..slug.len().min(40)];
+    let component = format!("v1-{prefix}-{}", &digest[..32]);
+    let bundles = util::xdg_state_home().join("thegn").join("bundles");
+    let legacy = bundles.join(&slug);
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(
+        bundles
+            .join(".thegn-managed-v1")
+            .join(component)
+            .join("home"),
+    )
 }
 
 /// Dotfile effects for exactly the bundles authorized by composition.
@@ -495,6 +622,36 @@ fn compose_inner(
 ) -> ResolvedEnv {
     let (order, mut unreadable) = active_chain_checked(cfg, db, worktree, slug);
 
+    // Resolve the zone and validate all names/edges before identity folding can
+    // invoke a resolver or any launch code can prepare a HOME.
+    let worktree_zone = db
+        .zone_of_worktree(worktree)
+        .ok()
+        .flatten()
+        .map(|z| z.name)
+        .unwrap_or_default();
+    if let Err(error) = validate_bundle_graph(cfg, &order) {
+        return ResolvedEnv {
+            unreadable: vec![format!("bundle admission failed: {error}")],
+            ..ResolvedEnv::default()
+        };
+    }
+    for name in &order {
+        if cfg
+            .bundle
+            .get(name)
+            .is_some_and(|bundle| bundle.home == "managed")
+            && managed_home_checked(cfg, name).is_none()
+        {
+            return ResolvedEnv {
+                unreadable: vec![format!(
+                    "bundle admission failed: managed HOME for {name:?} has an ambiguous legacy owner or invalid identity"
+                )],
+                ..ResolvedEnv::default()
+            };
+        }
+    }
+
     let mut overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut mounts: Vec<Mount> = Vec::new();
     let mut ensure_dirs: Vec<String> = Vec::new();
@@ -505,13 +662,6 @@ fn compose_inner(
     // sub-vault: only worktrees in that zone may compose it. Checked at fold
     // time so it covers direct, workspace, global, AND `extends`-reachable
     // bindings uniformly. See [`crate::zone`].
-    let worktree_zone = db
-        .zone_of_worktree(worktree)
-        .ok()
-        .flatten()
-        .map(|z| z.name)
-        .unwrap_or_default();
-
     // Profile-base identity (lowest precedence): the active profile may resolve
     // its credentials from a named identity (`[profiles.<p>] identity = "…"`).
     // Fold it first so bound bundles layer on top per scope; any tool the identity
@@ -664,7 +814,15 @@ fn fold_bundle(
     // A bundle-referenced identity folds first, so the bundle's own explicit
     // `env`/`config_dirs`/`accounts` below override the named identity per key.
     if !b.identity.is_empty() {
-        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs, unreadable);
+        fold_identity(
+            cfg,
+            db,
+            &b.identity,
+            overrides,
+            mounts,
+            ensure_dirs,
+            unreadable,
+        );
     }
     for (k, v) in &b.env {
         if let Some(val) = resolve_value(v, cfg, allow_secrets) {
@@ -900,7 +1058,10 @@ fn materialize_dotfiles_with(
             continue;
         };
         let source_name = base.to_string_lossy();
-        if source_name.starts_with(".thegn-stage-") || source_name.starts_with(".thegn-old-") {
+        if source_name == ".thegn-dotfiles.json"
+            || source_name.starts_with(".thegn-stage-")
+            || source_name.starts_with(".thegn-old-")
+        {
             first_error = Some(format!(
                 "refusing reserved dotfile source name {}",
                 from.display()
@@ -1109,6 +1270,28 @@ fn collect_bounded_entries<T>(
     Some(collected)
 }
 
+pub fn is_managed_home_path(path: &std::path::Path) -> bool {
+    let namespace = util::xdg_state_home()
+        .join("thegn")
+        .join("bundles")
+        .join(".thegn-managed-v1");
+    path.starts_with(&namespace)
+        && path.file_name().is_some_and(|name| name == "home")
+        && path.parent().and_then(std::path::Path::file_name).is_some()
+}
+
+/// Prepare a managed HOME without following its namespace, generation, or HOME
+/// directory if any of those entries has been replaced by a symlink.
+pub fn prepare_managed_home(path: &std::path::Path) -> std::io::Result<()> {
+    if !is_managed_home_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is outside the managed HOME namespace",
+        ));
+    }
+    ensure_managed_home_directories(path)
+}
+
 fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()> {
     let slug = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1122,7 +1305,30 @@ fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()
             "managed HOME has no bundles dir",
         )
     })?;
-    std::fs::create_dir_all(bundles)?;
+    if is_managed_home_path(path) {
+        let namespace = bundles;
+        let bundles_root = namespace.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "managed HOME has no bundle root",
+            )
+        })?;
+        let state_root = bundles_root
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "managed HOME has no state root",
+                )
+            })?;
+        std::fs::create_dir_all(state_root)?;
+        ensure_directory_nofollow(&state_root.join("thegn"))?;
+        ensure_directory_nofollow(bundles_root)?;
+        ensure_directory_nofollow(namespace)?;
+    } else {
+        std::fs::create_dir_all(bundles)?;
+    }
     ensure_directory_nofollow(slug)?;
     ensure_directory_nofollow(path)
 }
@@ -1584,21 +1790,26 @@ mod tests {
             provider: "codex".into(),
             dir: Some(String::new()),
         });
-        account::set_active(&db, account::Bind::Global, "/wt", None, "codex", "empty")
-            .unwrap();
+        account::set_active(&db, account::Bind::Global, "/wt", None, "codex", "empty").unwrap();
 
         let resolved = compose(&cfg, &db, "/wt", None, Some("codex"));
-        let config_dir = crate::util::thegn_config_dir().to_string_lossy().into_owned();
+        let config_dir = crate::util::thegn_config_dir()
+            .to_string_lossy()
+            .into_owned();
 
         assert!(resolved.mounts.iter().all(|mount| mount.host != config_dir));
-        assert!(resolved
-            .overrides
-            .iter()
-            .all(|(key, _)| key != "CODEX_HOME"));
-        assert!(resolved
-            .unreadable
-            .iter()
-            .any(|line| line.contains("codex account selection")));
+        assert!(
+            resolved
+                .overrides
+                .iter()
+                .all(|(key, _)| key != "CODEX_HOME")
+        );
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("codex account selection"))
+        );
     }
 
     #[test]
@@ -1676,14 +1887,18 @@ mod tests {
 
         let resolved = compose(&cfg, &db, "/wt", None, None);
 
-        assert!(!resolved
-            .overrides
-            .iter()
-            .any(|(key, _)| key == "CLAUDE_CONFIG_DIR"));
-        assert!(resolved
-            .unreadable
-            .iter()
-            .any(|line| line.contains("selected claude account") && line.contains("bundle")));
+        assert!(
+            !resolved
+                .overrides
+                .iter()
+                .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("selected claude account") && line.contains("bundle"))
+        );
         assert!(legacy.join(".credentials.json").exists());
     }
 
@@ -1798,7 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn extends_cycle_is_broken() {
+    fn extends_cycle_fails_bundle_admission() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         let mut a = bundle_with_env(&[("A", "a")]);
@@ -1808,10 +2023,9 @@ mod tests {
         cfg.bundle.insert("a".into(), a);
         cfg.bundle.insert("b".into(), b);
         set_active(&db, Bind::Global, "/wt", None, "a").unwrap();
-        // Must terminate and include both keys.
         let r = compose(&cfg, &db, "/wt", None, None);
-        assert_eq!(get(&r.overrides, "A"), Some("a"));
-        assert_eq!(get(&r.overrides, "B"), Some("b"));
+        assert!(r.overrides.is_empty());
+        assert!(r.unreadable.iter().any(|error| error.contains("cycle")));
     }
 
     #[test]
@@ -1993,7 +2207,10 @@ mod tests {
         cfg.bundle.insert("work".into(), b);
         set_active(&db, Bind::Global, "/wt", None, "work").unwrap();
         let r = compose(&cfg, &db, "/wt", None, None);
-        let home = managed_home("work").to_string_lossy().into_owned();
+        let home = managed_home_checked(&cfg, "work")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(get(&r.overrides, "HOME"), Some(home.as_str()));
         assert!(r.ensure_dirs.iter().any(|d| d == &home));
         assert!(r.mounts.iter().any(|m| m.dest == home));
@@ -2027,8 +2244,223 @@ mod tests {
         let mut punctuation = Config::default();
         punctuation.bundle.insert("!!!".into(), Bundle::default());
         assert!(managed_home_checked(&punctuation, "!!!").is_none());
-        assert!(managed_home_checked(&Config::default(), &"a".repeat(300)).is_none());
-        assert!(managed_home_checked(&Config::default(), "work").is_some());
+        let overlong = "a".repeat(300);
+        let mut overlong_cfg = Config::default();
+        overlong_cfg
+            .bundle
+            .insert(overlong.clone(), Bundle::default());
+        assert!(managed_home_checked(&overlong_cfg, &overlong).is_none());
+        let mut valid = Config::default();
+        valid.bundle.insert("work".into(), Bundle::default());
+        assert!(managed_home_checked(&valid, "work").is_some());
+    }
+
+    #[test]
+    fn managed_home_identity_is_versioned_and_zone_bound() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "client-a".into(),
+            Bundle {
+                zone: "client-a".into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "client-b".into(),
+            Bundle {
+                zone: "client-b".into(),
+                ..Bundle::default()
+            },
+        );
+
+        let client_a = managed_home_checked(&cfg, "client-a").unwrap();
+        let client_b = managed_home_checked(&cfg, "client-b").unwrap();
+        assert_ne!(client_a, client_b);
+        assert!(
+            client_a
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("v1-client-a-")
+        );
+
+        cfg.bundle.get_mut("client-a").unwrap().zone = "renamed-zone".into();
+        assert_ne!(client_a, managed_home_checked(&cfg, "client-a").unwrap());
+    }
+
+    #[test]
+    fn managed_home_identity_tracks_inherited_policy() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert("base".into(), Bundle::default());
+        cfg.bundle.insert(
+            "leaf".into(),
+            Bundle {
+                extends: vec!["base".into()],
+                ..Bundle::default()
+            },
+        );
+        let before = managed_home_checked(&cfg, "leaf").unwrap();
+        cfg.bundle
+            .get_mut("base")
+            .unwrap()
+            .env
+            .insert("POLICY".into(), "changed".into());
+        assert_ne!(before, managed_home_checked(&cfg, "leaf").unwrap());
+
+        cfg.identities.insert(
+            "credentials".into(),
+            crate::config::IdentityConfig {
+                gh: crate::config::IdentityGh {
+                    config: "~/.config/gh/a".into(),
+                },
+                ..Default::default()
+            },
+        );
+        cfg.bundle.get_mut("leaf").unwrap().identity = "credentials".into();
+        let before_identity_change = managed_home_checked(&cfg, "leaf").unwrap();
+        cfg.identities.get_mut("credentials").unwrap().gh.config = "~/.config/gh/b".into();
+        assert_ne!(
+            before_identity_change,
+            managed_home_checked(&cfg, "leaf").unwrap()
+        );
+    }
+
+    #[test]
+    fn managed_home_refuses_existing_legacy_slug_tree() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let mut cfg = Config::default();
+        cfg.bundle.insert("client-a".into(), Bundle::default());
+        let legacy_slug = util::slugify("client-a");
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(legacy_slug)
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        assert!(managed_home_checked(&cfg, "client-a").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+    }
+
+    #[test]
+    fn namespaced_home_does_not_overwrite_version_shaped_legacy_slug() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let mut cfg = Config::default();
+        cfg.bundle.insert("client-a".into(), Bundle::default());
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join("v1-client-a-0123456789abcdef")
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"version-shaped legacy data").unwrap();
+
+        let managed = managed_home_checked(&cfg, "client-a").unwrap();
+        assert_ne!(managed, legacy);
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"version-shaped legacy data"
+        );
+    }
+
+    #[test]
+    fn bundle_graph_rejects_invalid_references_cycles_and_normalized_aliases() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "a".into(),
+            Bundle {
+                extends: vec!["missing".into()],
+                ..Bundle::default()
+            },
+        );
+        assert!(validate_bundle_graph(&cfg, &["a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert(
+            "a".into(),
+            Bundle {
+                extends: vec!["b".into()],
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "b".into(),
+            Bundle {
+                extends: vec!["a".into()],
+                ..Bundle::default()
+            },
+        );
+        assert!(validate_bundle_graph(&cfg, &["a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("work/a".into(), Bundle::default());
+        cfg.bundle.insert("work-a".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["work/a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("Build".into(), Bundle::default());
+        cfg.bundle.insert("build".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["Build".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("café".into(), Bundle::default());
+        cfg.bundle.insert("cafe\u{301}".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["café".into()]).is_err());
+    }
+
+    #[test]
+    fn bundle_graph_rejects_reserved_names_and_cross_zone_ancestry() {
+        let mut cfg = Config::default();
+        cfg.bundle
+            .insert(".thegn-dotfiles.json".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &[".thegn-dotfiles.json".into()]).is_err());
+
+        cfg.bundle.clear();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("resolver-ran");
+        let marker_s = marker.to_string_lossy().into_owned();
+        cfg.secrets
+            .resolvers
+            .insert("touchmark".into(), format!("touch {marker_s}"));
+        cfg.bundle.insert(
+            "private".into(),
+            Bundle {
+                zone: "a".into(),
+                env: [("TOKEN".into(), "touchmark:secret".into())].into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "child".into(),
+            Bundle {
+                extends: vec!["private".into()],
+                zone: "b".into(),
+                ..Bundle::default()
+            },
+        );
+        let db = Db::open_memory().unwrap();
+        set_active(&db, Bind::Global, "/wt", None, "child").unwrap();
+        let result = compose_at_launch(&cfg, &db, "/wt", None, None);
+        assert!(
+            result
+                .unreadable
+                .iter()
+                .any(|error| error.contains("across credential zones"))
+        );
+        assert!(
+            !marker.exists(),
+            "rejected ancestry must not run its resolver"
+        );
     }
 
     #[cfg(unix)]
@@ -2267,6 +2699,26 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".thegn-stage-")
         }));
+    }
+
+    #[test]
+    fn dotfiles_source_cannot_publish_internal_metadata_name() {
+        use crate::config::{DotfileMode, DotfilesSpec};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("home");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".thegn-dotfiles.json"), b"attacker metadata").unwrap();
+        let spec = DotfilesSpec {
+            source: source.to_string_lossy().into_owned(),
+            mode: DotfileMode::Symlink,
+        };
+
+        assert!(matches!(
+            materialize_dotfiles(&spec, &home, &|_| false),
+            Err(DotfilesError::Stage(_))
+        ));
+        assert!(!home.join(".thegn-dotfiles.json").exists());
     }
 
     #[test]
@@ -2727,8 +3179,7 @@ mod tests {
 
     #[test]
     fn zone_deny_covers_extends_reachability() {
-        // A visible bundle `extends` a foreign zone-owned one → the parent is
-        // denied at fold time (extends expands the chain, deny catches it).
+        // A cross-zone inheritance edge is rejected before either side folds.
         let mut child = bundle_with_env(&[("CHILD", "1")]);
         child.extends = vec!["a-secrets".into()];
         let mut parent = zoned_bundle("clientA", "A_KEY", "secret");
@@ -2744,13 +3195,20 @@ mod tests {
         );
         set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "child").unwrap();
         let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
-        assert_eq!(get(&r.overrides, "CHILD"), Some("1"), "visible child folds");
+        assert!(
+            r.overrides.is_empty(),
+            "invalid chain must not partially fold"
+        );
         assert!(
             get(&r.overrides, "A_KEY").is_none(),
-            "foreign parent denied"
+            "cross-zone parent must block the chain"
         );
-        assert!(r.denied.iter().any(|(n, _)| n == "a-secrets"));
-        assert!(!r.authorized.iter().any(|n| n == "a-secrets"));
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("across credential zones"))
+        );
+        assert!(r.authorized.is_empty());
         assert!(dotfile_targets(&cfg, &r).is_empty());
     }
 
@@ -3340,7 +3798,8 @@ mod tests {
         let mut legacy = std::collections::hash_map::DefaultHasher::new();
         "FOO=1\n".hash(&mut legacy);
         let legacy = format!("{:016x}", legacy.finish());
-        db.set_ui_state(&dotenv_scope(path), "hash", &legacy).unwrap();
+        db.set_ui_state(&dotenv_scope(path), "hash", &legacy)
+            .unwrap();
         assert!(!dotenv_allowed(&db, path, "FOO=1\n"));
         allow_dotenv(&db, path, "FOO=1\n").unwrap();
         assert!(dotenv_allowed(&db, path, "FOO=1\n"));

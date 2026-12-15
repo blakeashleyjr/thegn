@@ -216,7 +216,7 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
         r#"CREATE INDEX IF NOT EXISTS idx_notifications_kind_issue_id
            ON notifications (kind, issue_id)"#,
     )?;
-    // v133: local cache of PR file review progress. GitHub remains the shared
+    // v134: local cache of PR file review progress. GitHub remains the shared
     // authority when available; an empty table preserves the pre-feature view.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS pr_file_views (
@@ -3364,10 +3364,14 @@ pub(crate) fn verify_v129_schema(conn: &Connection) -> Result<()> {
     .map_err(|error| anyhow::anyhow!("schema v129 lane_verifications is unusable ({error})"))?;
     for (name, columns) in [
         ("idx_lane_verifications_reviewed", vec!["state", "lane_id"]),
-        ("idx_lane_verifications_lease", vec!["state", "lease_until_ms"]),
+        (
+            "idx_lane_verifications_lease",
+            vec!["state", "lease_until_ms"],
+        ),
     ] {
         let actual = {
-            let mut statement = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
             let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -3540,7 +3544,7 @@ pub(crate) fn verify_v130_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_v133_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn verify_v134_schema(conn: &Connection) -> Result<()> {
     let columns = {
         let mut statement = conn.prepare("PRAGMA table_info(pr_file_views)")?;
         let rows = statement.query_map([], |row| {
@@ -3567,9 +3571,26 @@ pub(crate) fn verify_v133_schema(conn: &Connection) -> Result<()> {
                 || actual.3 != expected.3
         })
     {
-        anyhow::bail!(
-            "schema v133 pr_file_views table has an incompatible shape or primary key"
-        );
+        anyhow::bail!("schema v134 pr_file_views table has an incompatible shape or primary key");
+    }
+    Ok(())
+}
+
+/// v132: retain why a warm-pool spare was quarantined so `thegn doctor` can
+/// distinguish a missing provider resource from a provider/API failure.
+pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        conn.execute(
+            "ALTER TABLE pool_spares ADD COLUMN quarantine_reason TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        bail!("pool_spares.quarantine_reason is missing");
     }
     Ok(())
 }
@@ -7007,7 +7028,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexes, 1);
-        assert_eq!(migrated.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
+        assert_eq!(
+            migrated.schema_version().unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -8529,5 +8553,20 @@ mod tests {
             1,
             "the exact-match delete authorization removes the owned row"
         );
+    }
+
+    #[test]
+    fn v132_adds_pool_quarantine_reason_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE pool_spares (sandbox_name TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+
+        assert!(super::verify_v132_schema(&conn).is_err());
+        super::migrate_v132(&conn).unwrap();
+        super::migrate_v132(&conn).unwrap();
+        super::verify_v132_schema(&conn).unwrap();
     }
 }

@@ -65,6 +65,7 @@ fn seatbelt_profile_masks_then_reexposes_paths_and_limits_network() {
         },
         None,
         &[],
+        false,
     )
     .unwrap();
     lint(&profile).unwrap();
@@ -113,6 +114,7 @@ fn seatbelt_profile_skips_empty_path_rules() {
         &LeadSeatbeltAliases::default(),
         None,
         &[],
+        false,
     )
     .unwrap();
     assert!(!profile.contains("(allow file-read*\n)"));
@@ -162,7 +164,7 @@ fn seatbelt_temp_grant_obeys_writable_path_overlaps() {
             temp_dir: runtime_dir.join("tmp"),
             runtime_dir,
         };
-        seatbelt_profile(&plan, &net, &LeadSeatbeltAliases::default(), home, roots)
+        seatbelt_profile(&plan, &net, &LeadSeatbeltAliases::default(), home, roots, false)
     };
 
     let unrelated_state_descendant =
@@ -202,4 +204,55 @@ fn seatbelt_temp_grant_obeys_writable_path_overlaps() {
 
     let trusted_runtime = "/home/u/.local/state/thegn/lead-net/123-456-0";
     assert!(render(trusted_runtime, Some(Path::new("/home/u")), &[]).is_ok());
+}
+
+#[test]
+fn seatbelt_profile_denies_login_keychain_after_writable_grants() {
+    let plan = LeadMountPlan {
+        masked: vec![p("/var/run"), p("/home/u/Library/Keychains")],
+        writable: vec![
+            p("/home/u/.local/state/thegn/lead"),
+            p("/fixture/canonical-keychains/subdir"),
+        ],
+        chdir: p("/home/u/.local/state/thegn/lead"),
+        ..LeadMountPlan::default()
+    };
+    let aliases = LeadSeatbeltAliases {
+        paths: vec![(
+            p("/home/u/Library/Keychains"),
+            p("/fixture/canonical-keychains"),
+        )],
+    };
+    let render = |deny: bool| {
+        seatbelt_profile(
+            &plan,
+            &LeadSeatbeltNet {
+                proxy_port: 4567,
+                control_port: 4568,
+                temp_dir: p("/tmp/lead-keychain-parent/tmp"),
+                runtime_dir: p("/tmp/lead-keychain-parent"),
+            },
+            &aliases,
+            None,
+            &[],
+            deny,
+        )
+        .unwrap()
+    };
+    let profile = render(true);
+    lint(&profile).unwrap();
+    let writable = profile
+        .find("(allow file-read* file-write*\n    (subpath \"/home/u/.local/state/thegn/lead\")")
+        .unwrap();
+    let keychain_deny = profile
+        .find("(deny file-read* file-write*\n    (subpath \"/home/u/Library/Keychains\")")
+        .unwrap();
+    assert!(writable < keychain_deny, "{profile}");
+    assert!(profile.contains("(subpath \"/fixture/canonical-keychains\")"));
+    assert!(profile.contains("(global-name \"com.apple.SecurityServer\")"));
+    assert!(profile.contains("(global-name \"com.apple.securityd\")"));
+
+    let allowed = render(false);
+    assert!(!allowed.contains("com.apple.SecurityServer"));
+    assert!(!allowed.contains("com.apple.securityd"));
 }

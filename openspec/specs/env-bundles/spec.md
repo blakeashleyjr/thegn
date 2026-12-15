@@ -73,8 +73,9 @@ everywhere.
 
 #### Scenario: extends reachability is covered
 
-- **WHEN** a visible bundle `extends` a foreign zone-owned bundle
-- **THEN** the visible bundle folds but the foreign parent is denied
+- **WHEN** a bundle `extends` a bundle owned by a different credential zone
+- **THEN** admission rejects the active bundle graph before resolving secrets
+  or preparing homes
 
 #### Scenario: A global bundle stays usable inside a zone
 
@@ -106,3 +107,33 @@ signature could not be recorded.
   same second as the last materialization
 - **THEN** the next materialization re-copies the template; an unchanged tree
   is still a no-op
+
+### Requirement: Managed bundle homes use versioned identities
+
+A managed bundle HOME path SHALL include a readable display prefix and a
+collision-resistant identity derived from the exact bundle name, owning zone,
+effective inherited bundle and referenced identity generation. A change to
+the bundle's zone or effective policy generation SHALL select a different HOME
+path. Versioned homes SHALL
+live beneath a reserved namespace that cannot be a legacy slug HOME. A legacy
+slug tree found at the candidate legacy identity SHALL be preserved and SHALL
+require explicit ownership resolution before a managed HOME can be prepared.
+Bundle names and their normalized aliases, references, and inheritance cycles
+SHALL be validated before any resolver or filesystem effect.
+
+#### Scenario: Bundle HOME changes with its zone
+
+- **WHEN** a bundle's owning zone changes
+- **THEN** its managed HOME resolves to a different versioned identity path
+
+#### Scenario: A version-shaped legacy tree is preserved
+
+- **WHEN** an existing legacy HOME occupies the candidate bundle's old slug
+- **THEN** thegn refuses to claim it and leaves all contents untouched
+
+#### Scenario: Invalid bundle graph has no launch effects
+
+- **WHEN** the active bundle graph contains an unknown parent, normalized alias,
+  cycle, reserved name, or cross-zone inheritance edge
+- **THEN** composition fails before running a secret resolver or preparing a
+  managed HOME

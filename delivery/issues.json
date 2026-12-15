@@ -370,6 +370,26 @@
       "no_spec_rationale": "The delivered subtask (bounded public-share output and redacted diagnostics) archived as bound-public-share-output. The remaining credential-isolation work — keeping secrets out of public-share client argv — is still In Progress and has no proposal yet."
     },
     {
+      "issue": "THE-341",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [],
+      "no_spec_rationale": "This issue refines the existing public-share lifecycle contract; the behavior is recorded in openspec/specs/public-share/spec.md and has no dedicated active change directory."
+    },
+    {
+      "issue": "THE-361",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "contain-managed-tool-installers"
+      ]
+    },
+    {
+      "issue": "THE-373",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "fail-closed-interactive-rebase"
+      ]
+    },
+    {
       "issue": "THE-375",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
@@ -428,6 +448,13 @@
       ]
     },
     {
+      "issue": "THE-430",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "harden-local-act-boundary"
+      ]
+    },
+    {
       "issue": "THE-438",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
@@ -446,6 +473,13 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "mpris-truthful-capabilities"
+      ]
+    },
+    {
+      "issue": "THE-496",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "bound-smtc-operations"
       ]
     },
     {
@@ -484,16 +518,37 @@
       ]
     },
     {
+      "issue": "THE-512",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "make-subprofile-switches-durable"
+      ]
+    },
+    {
       "issue": "THE-516",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [],
       "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
     },
     {
+      "issue": "THE-518",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "bind-diagnostic-evidence-to-worktree-runs"
+      ]
+    },
+    {
       "issue": "THE-521",
       "project": "Sandbox & Remote 01: Truth and fixes",
       "changes": [
         "make-synth-toolchain-transactional"
+      ]
+    },
+    {
+      "issue": "THE-526",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "resumable-vps-image-bake"
       ]
     },
     {
@@ -918,10 +973,24 @@
       ]
     },
     {
+      "issue": "THE-2293",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "gate-proxy-fidelity-policy"
+      ]
+    },
+    {
       "issue": "THE-2297",
       "project": "Workspace Product & Observability",
       "changes": [
         "qualify-analytics-jsonl"
+      ]
+    },
+    {
+      "issue": "THE-2298",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "usage-export-issuer-interoperability"
       ]
     },
     {
@@ -1309,17 +1378,17 @@
       ]
     },
     {
-      "issue": "THE-2759",
-      "project": "Workspace Product & Observability",
-      "changes": [
-        "add-builder-status-snapshot"
-      ]
-    },
-    {
       "issue": "THE-2758",
       "project": "Workspace Product & Observability",
       "changes": [
         "add-builder-status-panels"
+      ]
+    },
+    {
+      "issue": "THE-2759",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "add-builder-status-snapshot"
       ]
     },
     {
@@ -1516,7 +1585,21 @@
       ]
     },
     {
+      "issue": "THE-2868",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
+    },
+    {
       "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
+    },
+    {
+      "issue": "THE-2875",
       "project": "Thegn hosted execution — pools and recovery",
       "changes": [
         "add-cloud-workers"
@@ -1572,6 +1655,20 @@
       ]
     },
     {
+      "issue": "THE-2964",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lane-feeder"
+      ]
+    },
+    {
+      "issue": "THE-2965",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "typed-lane-review-verdicts"
+      ]
+    },
+    {
       "issue": "THE-2966",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -1590,6 +1687,41 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "add-merge-conflict-strategies"
+      ]
+    },
+    {
+      "issue": "THE-2972",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-2972-host-hygiene"
+      ]
+    },
+    {
+      "issue": "THE-2973",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "fleet-lane-status"
+      ]
+    },
+    {
+      "issue": "THE-2974",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2974-tracker-issue-creation"
+      ]
+    },
+    {
+      "issue": "THE-2975",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "stop-owned-work"
+      ]
+    },
+    {
+      "issue": "THE-2976",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2976-privacy-scrub"
       ]
     },
     {
@@ -1662,6 +1794,13 @@
       ]
     },
     {
+      "issue": "THE-3017",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "gate-release-flood-echo"
+      ]
+    },
+    {
       "issue": "THE-3025",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
@@ -1683,10 +1822,24 @@
       ]
     },
     {
+      "issue": "THE-3035",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "group-harness-worktrees"
+      ]
+    },
+    {
       "issue": "THE-3038",
       "project": "Agent & Workflow Platform",
       "changes": [
         "account-qualified-tracker-commands"
+      ]
+    },
+    {
+      "issue": "THE-3039",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "configure-ssh-build-hosts"
       ]
     },
     {
@@ -1757,6 +1910,27 @@
       "project": "Host Lifecycle & Reliability",
       "changes": [
         "the-3074-idle-worktree-auto-suspend"
+      ]
+    },
+    {
+      "issue": "THE-3076",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "the-3076-confirmed-gone-forget"
+      ]
+    },
+    {
+      "issue": "THE-3090",
+      "project": "Sandbox & Remote 05: macOS",
+      "changes": [
+        "lead-macos-keychain-control"
+      ]
+    },
+    {
+      "issue": "THE-3092",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "the-3092-gate-refusal-details"
       ]
     },
     {
@@ -2296,20 +2470,6 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "add-crash-reporting-and-traceability"
-      ]
-    },
-    {
-      "issue": "THE-2868",
-      "project": "Thegn hosted execution — pools and recovery",
-      "changes": [
-        "add-cloud-workers"
-      ]
-    },
-    {
-      "issue": "THE-2875",
-      "project": "Thegn hosted execution — pools and recovery",
-      "changes": [
-        "add-cloud-workers"
       ]
     }
   ]

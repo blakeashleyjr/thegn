@@ -905,6 +905,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+impl std::error::Error for Refusal {}
+
 /// Why [`enter_argv`] refused to build a launch command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnterError {
@@ -1195,6 +1197,12 @@ fn launchable(spec: &SandboxSpec) -> Result<std::borrow::Cow<'_, SandboxSpec>, E
         &crate::sandbox_control_guard::control_dirs(),
         &crate::sandbox_control_guard::protected_dirs(),
     )
+}
+
+/// Validate the policy and mount plan that sandbox entry will enforce, without
+/// starting a runtime or creating a container.
+pub fn admit_launch_plan(spec: &SandboxSpec) -> Result<(), EnterError> {
+    launchable(spec).map(|_| ())
 }
 
 fn launchable_guarded<'a>(
@@ -1757,6 +1765,7 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         VpnParams::Netbird(n) if !n.hostname.trim().is_empty() => n.hostname.clone(),
         _ => name.to_string(),
     };
+    let hostname = bounded_vpn_hostname(&hostname);
     Some(VpnSpec {
         provider: cfg.provider,
         mode: cfg.mode,
@@ -1778,6 +1787,15 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         tunnel_only: profile == SandboxProfile::SealedTunnel,
         params,
     })
+}
+
+fn bounded_vpn_hostname(hostname: &str) -> String {
+    if hostname.len() <= 63 {
+        return hostname.to_string();
+    }
+    let prefix = sandbox_name_prefix(hostname, 20);
+    let digest = compact_name_digest(b"thegn.vpn-hostname.v1\0", hostname.as_bytes());
+    format!("{prefix}-{digest}")
 }
 
 /// Refusal message for a tunnel-only VPN request that cannot be enforced.
@@ -3296,26 +3314,103 @@ pub fn add_nix_daemon_access(spec: &mut SandboxSpec) -> bool {
 /// Name prefix for every container thegn creates (per-worktree sandboxes).
 pub const CONTAINER_PREFIX: &str = "thegn-";
 
-/// The deterministic per-worktree container name, derived from the worktree path
-/// so the create site (pick_agent) and `teardown` (close_worktree) always agree —
-/// local or remote, no DB slug lookup needed.
-pub fn container_name(worktree: &str) -> String {
-    format!("{CONTAINER_PREFIX}{}", util::slugify(worktree))
+/// Return a versioned SHA-256 token for a worktree's exact platform path bytes.
+/// The token is stable across process restarts and does not normalize case,
+/// separators, punctuation, or Unicode.
+fn worktree_name_digest(worktree: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn.sandbox-worktree-name.v2\0");
+    hasher.update((worktree.len() as u64).to_be_bytes());
+    hasher.update(worktree);
+    crate::util::hex_lower(hasher.finalize())
 }
 
-/// Per-profile variant: `thegn-{profile}-{slug}` when a profile is active.
-/// Falls back to [`container_name`] when `profile` is `None` or `"default"`.
-pub fn container_name_with_profile(worktree: &str, profile: Option<&str>) -> String {
-    match profile {
-        Some(p) if !p.is_empty() && p != "default" => {
-            format!(
-                "{CONTAINER_PREFIX}{}-{}",
-                util::slugify(p),
-                util::slugify(worktree)
+fn compact_name_digest(domain: &[u8], identity: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update((identity.len() as u64).to_be_bytes());
+    hasher.update(identity);
+    let digest = crate::util::hex_lower(hasher.finalize());
+    digest[..32].to_string()
+}
+
+fn sandbox_name_prefix(value: &str, max_chars: usize) -> String {
+    let slug = util::slugify(value);
+    let prefix: String = slug.chars().take(max_chars).collect();
+    if prefix.is_empty() {
+        "sandbox".to_string()
+    } else {
+        prefix
+    }
+}
+
+/// The deterministic, bounded per-worktree container name. The readable prefix
+/// is only a hint; the versioned digest binds the name to the exact path bytes.
+pub fn container_name(worktree: &str) -> String {
+    container_name_for_identity(worktree.as_bytes(), worktree, None)
+}
+
+fn container_name_for_identity(worktree: &[u8], display: &str, profile: Option<&str>) -> String {
+    let (prefix, digest) = match profile {
+        Some(profile) if !profile.is_empty() && profile != "default" => {
+            let mut identity = Vec::with_capacity(16 + profile.len() + worktree.len());
+            identity.extend_from_slice(&(profile.len() as u64).to_be_bytes());
+            identity.extend_from_slice(profile.as_bytes());
+            identity.extend_from_slice(&(worktree.len() as u64).to_be_bytes());
+            identity.extend_from_slice(worktree);
+            (
+                format!(
+                    "{}-{}",
+                    sandbox_name_prefix(profile, 2)
+                        .chars()
+                        .take(2)
+                        .collect::<String>(),
+                    &worktree_name_digest(worktree)[..13]
+                ),
+                compact_name_digest(b"thegn.sandbox-profile-name.v2\0", &identity)[..28]
+                    .to_string(),
             )
         }
-        _ => container_name(worktree),
-    }
+        _ => (
+            sandbox_name_prefix(display, 8),
+            compact_name_digest(b"thegn.sandbox-worktree-name.v2\0", worktree),
+        ),
+    };
+    format!("{CONTAINER_PREFIX}v2-{prefix}-{digest}")
+}
+
+/// Per-profile variant when a profile is active. It binds the profile and
+/// worktree together in a length-delimited digest. Falls back to `container_name`
+/// when `profile` is `None` or `"default"`.
+pub fn container_name_with_profile(worktree: &str, profile: Option<&str>) -> String {
+    container_name_for_identity(worktree.as_bytes(), worktree, profile)
+}
+
+/// Construct a name from a platform path without requiring it to be UTF-8.
+/// This is the lossless entry point for callers that already hold a `Path`.
+pub fn container_name_for_path(worktree: &std::path::Path) -> String {
+    let bytes = worktree.as_os_str().as_encoded_bytes();
+    let display = worktree.to_string_lossy();
+    container_name_for_identity(bytes, &display, None)
+}
+
+/// Construct a bounded name from the exact platform path bytes and profile.
+pub fn container_name_for_path_with_profile(
+    worktree: &std::path::Path,
+    profile: Option<&str>,
+) -> String {
+    let bytes = worktree.as_os_str().as_encoded_bytes();
+    let display = worktree.to_string_lossy();
+    container_name_for_identity(bytes, &display, profile)
+}
+
+pub(crate) fn worktree_name_token_for_path(worktree: &std::path::Path) -> String {
+    let digest = worktree_name_digest(worktree.as_os_str().as_encoded_bytes());
+    digest[..13].to_string()
 }
 
 /// Container name derived from the config profile used by the create site.
@@ -3979,12 +4074,130 @@ fn parse_apple_inspect_sealed(
 /// Fires even for a `daemon_persistent` spec. A container whose bind is wrong
 /// can never become right — its mount namespace was fixed at create — so
 /// persisting it is strictly worse than paying for a recreate.
-pub(crate) fn remove_container(spec: &SandboxSpec) {
+pub(crate) fn remove_container(spec: &SandboxSpec) -> Option<bool> {
     let mut rm = oci_prefix(spec);
     rm.extend(["rm".into(), "-f".into(), spec.name.clone()]);
-    // best-effort: a missing container is a harmless no-op, and the caller is
-    // about to recreate or fail anyway.
-    let _ = run_control_owned(spec, &rm, PROBE_TIMEOUT);
+    run_control_owned(spec, &rm, PROBE_TIMEOUT)
+}
+
+/// Best-effort removal for cleanup callers that do not need to report status.
+/// The post-create drift path uses `remove_and_confirm_container` instead.
+pub(crate) fn remove_container_best_effort(spec: &SandboxSpec) {
+    if remove_container(spec).is_none() {
+        tracing::debug!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            "best-effort container removal timed out or could not start"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalConfirmation {
+    Removed,
+    RemoveFailed,
+    StillPresent,
+    Unconfirmed,
+}
+
+/// Apply and verify bounded cleanup after a newly-created container fails its
+/// mount identity check. `inspect` returns `Some(true)` when the container is
+/// still present, `Some(false)` when it is absent, and `None` when its state is
+/// unknown.
+pub(crate) fn remove_and_confirm_with(
+    remove: impl FnOnce() -> Option<bool>,
+    inspect: impl FnOnce() -> Option<bool>,
+) -> RemovalConfirmation {
+    match remove() {
+        Some(true) => match inspect() {
+            Some(true) => RemovalConfirmation::StillPresent,
+            Some(false) => RemovalConfirmation::Removed,
+            None => RemovalConfirmation::Unconfirmed,
+        },
+        Some(false) => RemovalConfirmation::RemoveFailed,
+        None => RemovalConfirmation::Unconfirmed,
+    }
+}
+
+fn remove_and_confirm_container(spec: &SandboxSpec) -> RemovalConfirmation {
+    let result = remove_and_confirm_with(
+        || remove_container(spec),
+        || container_inspect_presence(spec),
+    );
+    if result != RemovalConfirmation::Removed {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            ?result,
+            "mount-drift cleanup could not confirm container removal"
+        );
+    }
+    result
+}
+
+fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
+    let mut inspect = oci_prefix(spec);
+    if spec.backend == Backend::Apple {
+        inspect.extend(["inspect".into(), spec.name.clone()]);
+    } else {
+        inspect.extend(["container".into(), "inspect".into(), spec.name.clone()]);
+    }
+    let full = spec.placement.control_argv(&inspect);
+    match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
+        Some((true, _, _)) => Some(true),
+        Some((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
+            Some(false)
+        }
+        Some((false, _, _)) | None => None,
+    }
+}
+
+fn inspect_reports_missing_container(backend: Backend, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if [
+        "connection refused",
+        "connection timed out",
+        "could not resolve hostname",
+        "unable to connect",
+        "unable to upgrade connection",
+        "error dialing backend",
+        "ssh: connect to host",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    match backend {
+        Backend::Docker => lower.contains("no such object:"),
+        Backend::Podman | Backend::PodmanRootful => {
+            lower.contains("no such container") || lower.contains("no container with name or id")
+        }
+        Backend::Apple => lower.contains("no container with name or id"),
+        _ => false,
+    }
+}
+
+pub(crate) fn mount_drift_cleanup_error(
+    container: &str,
+    why: &str,
+    cleanup: RemovalConfirmation,
+) -> String {
+    let detail = match cleanup {
+        RemovalConfirmation::Removed => format!("container '{container}' was removed"),
+        RemovalConfirmation::RemoveFailed => format!(
+            "removal of container '{container}' failed; manual cleanup may be required"
+        ),
+        RemovalConfirmation::StillPresent => format!(
+            "container '{container}' is still present after a successful remove command; manual cleanup may be required"
+        ),
+        RemovalConfirmation::Unconfirmed => format!(
+            "removal of container '{container}' could not be confirmed; manual cleanup may be required"
+        ),
+    };
+    format!("sandbox mount drift after create: {why}; {detail}; the launch was refused")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4283,10 +4496,8 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             }
             crate::sandbox_mountcheck::PostCreate::NotRunning => Ok(false),
             crate::sandbox_mountcheck::PostCreate::Drift { why, path } => {
-                remove_container(spec);
-                let err = format!(
-                    "sandbox mount drift after create: {why}; the container was removed and the launch refused"
-                );
+                let cleanup = remove_and_confirm_container(spec);
+                let err = mount_drift_cleanup_error(&spec.name, &why, cleanup);
                 emit(SandboxPhase::PhaseFailed { err: err.clone() });
                 Err(anyhow::Error::new(refusal(
                     spec,
@@ -4328,7 +4539,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
             spec.name
         ));
-        remove_container(spec);
+        remove_container_best_effort(spec);
     }
     // Build the image now (synchronous, correct ordering) when a Dockerfile
     // build was requested — the tag is `spec.image`, so the run below finds it.
@@ -4404,7 +4615,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // containers work. Retry without keep-id so an explicit rootless Podman
     // selection still produces a real container instead of forcing host use.
     if spec.backend == Backend::Podman {
-        remove_container(spec);
+        remove_container_best_effort(spec);
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,
@@ -7264,12 +7475,9 @@ fn parse_sandbox_stats(output: &str) -> Option<SandboxStats> {
 }
 
 pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> Vec<String> {
-    // A live worktree owns its plain `thegn-{slug}` container, the profile
-    // variant `thegn-{profile}-{slug}`, the `-tgagent` / `-tgvpn` companions,
-    // and Compose service replicas ending in `-{service}-{n}` or `_{service}_{n}`.
-    // Reconcile by reverse-mapping each candidate back to a worktree slug rather
-    // than allow-listing exact names: profile, sidecar, and service containers
-    // must not be misread as orphans and force-removed while their worktree lives.
+    // Reconcile v2 worktree and profile locators, legacy slug forms, companions,
+    // and Compose service replicas. Names remain locators; verified ownership
+    // labels refine destructive GC candidates below.
     // Try the unstripped name first because a real worktree slug may end in a
     // companion suffix. This check can only add keeps; names without a companion
     // suffix keep the existing behavior. If that aliases one worktree's main
@@ -7282,7 +7490,11 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         .map(|worktree| {
             let slug = util::slugify(worktree);
             let hashed = format!("{slug}-{}", util::short_hash(worktree, 6));
-            vec![slug, hashed]
+            let digest = worktree_name_digest(worktree.as_bytes());
+            let compact =
+                compact_name_digest(b"thegn.sandbox-worktree-name.v2\0", worktree.as_bytes());
+            let short = digest[..13].to_string();
+            vec![slug, hashed, digest, compact, short]
         })
         .collect();
 
@@ -7290,6 +7502,15 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         active_bases.iter().any(|bases| {
             bases.iter().any(|base| {
                 if rest == base || rest.ends_with(&format!("-{base}")) {
+                    return true;
+                }
+                // V2 profile names carry the exact worktree digest before the
+                // profile/worktree-pair digest. Keep them without interpreting
+                // any user-controlled suffix as a companion role.
+                if base.len() == 13 && rest.contains(&format!("-{base}-")) {
+                    return true;
+                }
+                if base.len() == 32 && rest.contains(&format!("-{base}")) {
                     return true;
                 }
                 let suffix = rest.strip_prefix(base).or_else(|| {

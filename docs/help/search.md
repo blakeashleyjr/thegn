@@ -115,13 +115,13 @@ The [[command-palette]] handles files. `/` greps **contents** in the
 focused worktree; `>` fuzzy-matches **paths**. Both open what you pick in
 the drawer or an editor pane.
 
-The IDE presets map their file keys onto those modes. With `keymap_preset =
-"vscode"`, `Ctrl-P` opens `>` mode (go to file), `Ctrl-Shift-P` opens the
-universal palette, and `Ctrl-Shift-F` opens `/` mode (find in files). With
-`"jetbrains"`, `Ctrl-Shift-A` opens the universal palette, `Ctrl-Shift-F`
-opens `/` mode (find in path), and `Ctrl-E` opens All mode. Recent files
-appear in its Files section, after Actions and Worktrees when those sections
-have hits. The file picker only lists paths once you type a query.
+The IDE presets map familiar chords onto the palette and search actions. With
+`keymap_preset = "vscode"`, `Ctrl-P` opens `>` mode (go to file),
+`Ctrl-Shift-P` opens the universal palette, and `Ctrl-Shift-F` opens `/` mode
+(find in files). With `"jetbrains"`, `Ctrl-Shift-A` and `Ctrl-E` open the
+universal palette, while `Ctrl-Shift-F` opens Search & Replace. Recent files
+appear in the palette's Files section, after Actions and Worktrees when those
+sections have hits. The file picker only lists paths once you type a query.
 
 Content search matches the query as literal text, ignoring case unless the
 query contains an uppercase letter. It honours `.gitignore`, skips dotfiles

@@ -265,6 +265,38 @@ fn seed_ok(out: &str) -> bool {
         .any(|line| line.starts_with("TG-SEED-OK"))
 }
 
+#[derive(Debug)]
+pub(crate) struct SshHomeDiagnostic(String);
+
+impl std::fmt::Display for SshHomeDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SshHomeDiagnostic {}
+
+fn home_read_error(host: &str, detail: &str) -> anyhow::Error {
+    let sanitize = |text: &str, limit: usize| -> String {
+        text.chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(limit)
+            .collect()
+    };
+    anyhow::Error::new(SshHomeDiagnostic(format!(
+        "cannot read $HOME on {}: {}",
+        sanitize(host, 256),
+        sanitize(detail, 4096)
+    )))
+}
+
+pub(crate) fn remote_home_for_seed(
+    target: &thegn_core::remote::SshTarget,
+) -> anyhow::Result<String> {
+    thegn_core::remote::remote_home_diagnostic(target)
+        .map_err(|detail| home_read_error(&target.host, &detail))
+}
+
 /// Whether a worktree needs seeding onto its ssh host: an ssh placement whose
 /// data lives in the env, and a worktree row that is still local (absent,
 /// empty or `local`). A row that already records a remote (or provider)
@@ -425,8 +457,7 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
         return Ok(false);
     };
     let target = ssh_target(ssh);
-    let home = thegn_core::remote::remote_home(&target)
-        .with_context(|| format!("cannot read $HOME on {}", target.host))?;
+    let home = remote_home_for_seed(&target)?;
     let workdir = remote_workdir(&home, &repo_root, Path::new(worktree))?;
     let branch = thegn_core::util::git_out_result(
         Path::new(worktree),

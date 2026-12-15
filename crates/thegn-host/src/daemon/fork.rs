@@ -341,19 +341,33 @@ fn run_with_writer<'a>(
                 env,
                 worktree,
                 ..
-            } => (
-                thegn_core::sandbox_cpucap::wrap_control_argv(argv.clone(), false),
-                cwd.clone(),
-                env.clone(),
-                worktree.clone(),
-                crate::pane::program_name(argv),
-                DaemonRecipe::Raw(thegn_core::session_fork::RawLaunchRecipe {
-                    argv: argv.clone(),
-                    cwd: cwd.clone(),
-                    env: env.clone(),
-                    worktree: worktree.clone(),
-                }),
-            ),
+            } => {
+                let raw_argv = argv.clone();
+                let recipe_argv = argv.clone();
+                let launch_env = env.clone();
+                let (argv, _, _) = tokio::task::spawn_blocking(move || {
+                    thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
+                        raw_argv,
+                        false,
+                        &launch_env,
+                    )
+                })
+                .await
+                .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))?;
+                (
+                    argv,
+                    cwd.clone(),
+                    env.clone(),
+                    worktree.clone(),
+                    crate::pane::program_name(&recipe_argv),
+                    DaemonRecipe::Raw(thegn_core::session_fork::RawLaunchRecipe {
+                        argv: recipe_argv,
+                        cwd: cwd.clone(),
+                        env: env.clone(),
+                        worktree: worktree.clone(),
+                    }),
+                )
+            }
             thegn_core::session_fork::ForkPlan::Harness {
                 harness,
                 native_session_id,

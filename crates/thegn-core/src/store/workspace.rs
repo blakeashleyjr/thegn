@@ -165,6 +165,12 @@ pub trait WorkspaceStore {
 
     fn del_worktree(&self, wt: &str) -> Result<()>;
 
+    /// Remove only the registry row when it still exactly matches the
+    /// observation used by a confirmed-gone check. Does not touch notifications,
+    /// worktree caches, merge-queue rows, or audit events.
+    fn forget_worktree_record_if_unchanged(&self, row: &crate::models::WorktreeRow)
+    -> Result<bool>;
+
     /// Forget every registry worktree row owned by a repo (no disk side
     /// effects). Pairs with [`Self::del_workspace`] so a removed workspace's
     /// cross-workspace rows neither re-render nor resurrect on the next launch.

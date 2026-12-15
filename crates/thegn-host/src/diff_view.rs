@@ -282,23 +282,9 @@ impl DiffView {
     /// `include_current` a match at `sel` counts. No matches: leave `sel`.
     fn step_match(&mut self, forward: bool, include_current: bool) {
         let m = self.search_matches();
-        if m.is_empty() {
-            return;
+        if let Some(next) = search_target(&m, self.sel, forward, include_current) {
+            self.sel = next;
         }
-        let sel = self.sel;
-        let next = if forward {
-            m.iter()
-                .copied()
-                .find(|&i| if include_current { i >= sel } else { i > sel })
-                .unwrap_or(m[0])
-        } else {
-            m.iter()
-                .rev()
-                .copied()
-                .find(|&i| i < sel)
-                .unwrap_or(m[m.len() - 1])
-        };
-        self.sel = next;
     }
 
     fn move_sel(&mut self, delta: isize) {
@@ -858,9 +844,41 @@ impl DiffView {
     }
 }
 
+/// Select a wrapped search result from an ordered set of row indices.
+pub(crate) fn search_target(
+    matches: &[usize],
+    selected: usize,
+    forward: bool,
+    include_current: bool,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    Some(if forward {
+        matches
+            .iter()
+            .copied()
+            .find(|&index| {
+                if include_current {
+                    index >= selected
+                } else {
+                    index > selected
+                }
+            })
+            .unwrap_or(matches[0])
+    } else {
+        matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&index| index < selected)
+            .unwrap_or(matches[matches.len() - 1])
+    })
+}
+
 /// Bold the case-insensitive occurrences of `query` inside a line's segs
 /// (left cluster of a split row). Lines it cannot split safely pass through.
-fn emphasise_line(line: Line, query: &str) -> Line {
+pub(crate) fn emphasise_line(line: Line, query: &str) -> Line {
     match line {
         Line::Segs(segs) => Line::Segs(emphasise_segs(segs, query)),
         Line::Split { l, r } => Line::Split {
@@ -879,18 +897,32 @@ fn emphasise_segs(segs: Vec<crate::seg::Seg>, query: &str) -> Vec<crate::seg::Se
     let mut out = Vec::with_capacity(segs.len());
     for s in segs {
         let lower = s.text.to_lowercase();
-        let found = (lower.len() == s.text.len())
-            .then(|| lower.find(&q))
-            .flatten()
-            .filter(|&a| {
-                let b = a + q.len();
-                s.text.is_char_boundary(a) && s.text.is_char_boundary(b)
-            });
-        let Some(a) = found else {
+        let Some(lower_start) = lower.find(&q) else {
             out.push(s);
             continue;
         };
-        let b = a + q.len();
+        let lower_end = lower_start + q.len();
+        let mut lower_offset = 0;
+        let mut source_start = None;
+        let mut source_end = None;
+        for (source_offset, character) in s.text.char_indices() {
+            let lowered: String = character.to_lowercase().collect();
+            let next_lower_offset = lower_offset + lowered.len();
+            if source_start.is_none()
+                && lower_offset <= lower_start
+                && lower_start < next_lower_offset
+            {
+                source_start = Some(source_offset);
+            }
+            if lower_offset < lower_end && lower_end <= next_lower_offset {
+                source_end = Some(source_offset + character.len_utf8());
+            }
+            lower_offset = next_lower_offset;
+        }
+        let (Some(a), Some(b)) = (source_start, source_end) else {
+            out.push(s);
+            continue;
+        };
         if a > 0 {
             let mut before = s.clone();
             before.text = s.text[..a].to_string();
