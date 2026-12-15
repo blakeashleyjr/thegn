@@ -26,6 +26,7 @@ pub mod route_select;
 pub mod stats;
 pub mod transform;
 pub mod translate;
+pub mod usage_export;
 pub mod usage_order;
 
 pub use classify::{FailKind, classify_response, is_auth_exhaustion_reason};

@@ -4082,6 +4082,18 @@
       "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
     },
     {
+      "change": "usage-export-issuer-interoperability",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2298",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Versioned metadata-only usage events and explicit issuer trust are specified with local-first consent and offline vectors; durable transport and hosted provider qualification remain open."
+    },
+    {
       "change": "usage-overlay-actions",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
