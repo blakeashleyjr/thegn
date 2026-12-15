@@ -69,6 +69,10 @@ const KERNEL_VARIANTS: [Variant; 1] = [Variant {
     pref: (72, 18),
 }];
 const HISTORY_CAPACITY: usize = 120;
+/// Body row where the paging panel's scan history section starts.
+const PAGING_SCAN_ROW: usize = 11;
+/// Body row where the paging panel's refault history section starts.
+const PAGING_REFAULT_ROW: usize = 14;
 const SPECS: [PanelSpec; 7] = [
     PanelSpec {
         id: COMPOSITION,
@@ -1777,10 +1781,18 @@ impl MemoryView<'_> {
         }
         let table = crate::monitor::graphs::table();
         for (offset, label, history) in [
-            (11, "scan / sec (window peak)", &self.0.scan_history),
-            (14, "refaults / sec (window peak)", &self.0.refault_history),
+            (
+                PAGING_SCAN_ROW,
+                "scan / sec (window peak)",
+                &self.0.scan_history,
+            ),
+            (
+                PAGING_REFAULT_ROW,
+                "refaults / sec (window peak)",
+                &self.0.refault_history,
+            ),
         ] {
-            if history.len < 2 || body.rows < offset + 3 {
+            if !paging_history_visible(history, body, offset) {
                 continue;
             }
             let mut values = [0.0_f32; HISTORY_CAPACITY];
@@ -1808,11 +1820,17 @@ impl MemoryView<'_> {
             if peak <= 0.0 {
                 continue;
             }
+            // The last section (refaults) takes the rest of a tall panel.
+            let rows = if offset == PAGING_REFAULT_ROW {
+                body.rows.saturating_sub(offset + 1).max(2)
+            } else {
+                2
+            };
             let chart = Rect {
                 x: body.x,
                 y: body.y + offset + 1,
                 cols: body.cols,
-                rows: 2,
+                rows,
             };
             let visible_samples =
                 len.min(chart.cols.saturating_mul(if table.braille { 2 } else { 1 }));
@@ -1832,7 +1850,7 @@ impl MemoryView<'_> {
     }
 
     fn paint_reclaim_history(&self, grid: &mut CellGrid, body: Rect) {
-        if self.0.reclaim_history.len == 0 || body.rows < 10 || body.cols == 0 {
+        if self.0.reclaim_history.len == 0 || body.rows < 11 || body.cols == 0 {
             return;
         }
         let label_y = body.y.saturating_add(8);
@@ -1844,11 +1862,31 @@ impl MemoryView<'_> {
         if len == 0 || peak <= 0.0 {
             return;
         }
+        // Stop at the first paging history section that will actually render.
+        let next_section = if paging_history_visible(
+            &self.0.scan_history,
+            body,
+            PAGING_SCAN_ROW,
+        ) {
+            Some(PAGING_SCAN_ROW)
+        } else if paging_history_visible(
+            &self.0.refault_history,
+            body,
+            PAGING_REFAULT_ROW,
+        ) {
+            Some(PAGING_REFAULT_ROW)
+        } else {
+            None
+        };
+        let chart_end = next_section.map_or_else(
+            || body.y.saturating_add(body.rows),
+            |offset| body.y.saturating_add(offset),
+        );
         let chart = Rect {
             x: body.x,
             y: label_y + 1,
             cols: body.cols,
-            rows: body.y.saturating_add(body.rows).saturating_sub(label_y + 1),
+            rows: chart_end.saturating_sub(label_y + 1),
         };
         let table = crate::monitor::graphs::table();
         let visible_samples = len.min(chart.cols.saturating_mul(if table.braille { 2 } else { 1 }));
@@ -1887,6 +1925,10 @@ impl MemoryView<'_> {
             viz_raster::area,
         );
     }
+}
+
+fn paging_history_visible(history: &MemoryHistory, body: Rect, offset: usize) -> bool {
+    history.len >= 2 && body.rows >= offset + 3
 }
 
 fn numeric_limit(limit: Option<thegn_metrics::collect::model::cgroup::Limit>) -> Option<u64> {

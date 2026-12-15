@@ -139,6 +139,25 @@ clear those values so stale data is not presented as a fresh sample.
 Threshold alerts on an absent metric MUST never fire and MUST never report
 recovery.
 
+### Requirement: Paging histories use only space occupied by visible sections
+
+The Memory paging panel SHALL clip its direct-reclaim chart at the first scan
+or refault history section that has enough history and panel height to render.
+When neither section is visible, the reclaim chart SHALL use the remaining
+panel height while retaining at least two chart rows.
+
+#### Scenario: Short panel cannot render scan or refault histories
+
+- **WHEN** the paging panel is too short for its scan and refault sections
+- **THEN** those sections do not reduce the direct-reclaim chart's available
+  rows
+
+#### Scenario: Mixed paging histories render without overlap
+
+- **WHEN** scan and refault histories both have enough samples and panel height
+- **THEN** both labels and charts render after the reclaim chart without
+  overlapping it
+
 #### Scenario: No load average on Windows
 
 - **WHEN** thegn runs on a platform without a load average

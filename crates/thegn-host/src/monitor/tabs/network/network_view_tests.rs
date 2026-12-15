@@ -48,6 +48,9 @@ fn frame(tick: u16, order: &[u16]) -> MonitorFrame {
     let mut frame = MonitorFrame::default();
     frame.health[CollectorId::Netdev.index()] = Health::Ok;
     frame.health[CollectorId::NetWifi.index()] = Health::Ok;
+    frame.sampled.insert(CollectorId::Netdev);
+    frame.sampled.insert(CollectorId::NetWifi);
+    frame.parts.net_wifi.revision = u64::from(tick);
     let mut ssid = InlineBytes::default();
     ssid.set(format!("test-net-{tick}").as_bytes());
     frame.parts.net_wifi.ifaces.push(WifiRow {
@@ -955,4 +958,120 @@ fn placed_contains_wifi(view: &NetworkView<'_>, area: Rect) -> bool {
         .placed(view, area)
         .iter()
         .any(|panel| panel.id == WIFI)
+}
+
+#[test]
+fn new_owner_takes_a_free_slot_before_evicting_a_resident_idle_owner() {
+    fn owner(cgroup_id: u64, name: &[u8]) -> OwnerRates {
+        OwnerRates {
+            cgroup_id,
+            path: Arc::from(&b"/user.slice/app.slice"[..]),
+            kind: OwnerKind::App,
+            name: Arc::from(name),
+            rx_bytes: 1_000,
+            tx_bytes: 500,
+        }
+    }
+    let mut model = NetworkModel::default();
+    let mut frame = MonitorFrame::default();
+    frame.health[CollectorId::NetSockets.index()] = Health::Ok;
+    frame.sampled.insert(CollectorId::NetSockets);
+    frame.parts.net_sockets.attribution_interval_ms = Some(5_000);
+    frame
+        .parts
+        .net_sockets
+        .attribution
+        .owners
+        .push(owner(9, b"idle-later"));
+    model.absorb_frame(&frame);
+    model.absorb_frame(&frame);
+    // Owner 9 goes quiet (resident, zero-rate) while a new owner appears and
+    // the table is far from its cap.
+    frame.parts.net_sockets.attribution.owners.clear();
+    frame
+        .parts
+        .net_sockets
+        .attribution
+        .owners
+        .push(owner(11, b"newcomer"));
+    model.absorb_frame(&frame);
+
+    let idle = model
+        .owners
+        .iter()
+        .find(|slot| slot.cgroup_id == 9)
+        .expect("idle owner keeps its slot while free slots remain");
+    assert!(!idle.live);
+    assert_eq!(idle.history.len, 3, "two samples plus the zero-rate sample");
+    assert!(
+        model
+            .owners
+            .iter()
+            .any(|slot| slot.cgroup_id == 11 && slot.live)
+    );
+    assert_eq!(
+        model.owners.len(),
+        2,
+        "no blank placeholder slot is left behind"
+    );
+}
+
+#[test]
+fn wifi_signal_history_advances_only_on_a_net_wifi_sample() {
+    // NetWifi reads every fifth tick; the frames between carry the retained
+    // part and must not repeat its signal into the history.
+    let mut model = NetworkModel::default();
+    let sampled = frame(1, &[1]);
+    model.absorb_frame(&sampled);
+    let mut retained = sampled.clone();
+    retained.sampled = CollectorSet::empty();
+    retained.sampled.insert(CollectorId::Netdev);
+    for _ in 0..4 {
+        model.absorb_frame(&retained);
+    }
+    assert!(
+        model.wifi[0].live,
+        "a retained part keeps the interface listed"
+    );
+    assert_eq!(model.wifi[0].signal.len, 1);
+    let mut next_read = sampled.clone();
+    next_read.parts.net_wifi.revision += 1;
+    model.absorb_frame(&next_read);
+    assert_eq!(model.wifi[0].signal.len, 2);
+}
+
+#[test]
+fn wifi_failed_attempt_retaining_old_part_does_not_duplicate_signal() {
+    let mut model = NetworkModel::default();
+    let sampled = frame(1, &[1]);
+    model.absorb_frame(&sampled);
+
+    // Registry returns the due set even on failure, but restores the successful
+    // part, including its revision, so this is not a new Wi-Fi read.
+    let mut failed = sampled.clone();
+    failed.sampled.insert(CollectorId::NetWifi);
+    model.absorb_frame(&failed);
+
+    assert_eq!(model.wifi[0].sample.signal_dbm, Some(-53));
+    assert_eq!(model.wifi[0].signal.len, 1);
+}
+
+#[test]
+fn wifi_success_first_seen_in_a_later_frame_advances_signal_once() {
+    let mut model = NetworkModel::default();
+    let initial = frame(1, &[1]);
+    model.absorb_frame(&initial);
+
+    // A successful revision can be published, replaced by a Netdev-only frame,
+    // then first observed by the UI without NetWifi in that frame's sampled set.
+    let mut later = initial.clone();
+    later.parts.net_wifi.revision += 1;
+    later.parts.net_wifi.ifaces[0].signal_dbm = Some(-47);
+    later.sampled = CollectorSet::empty();
+    later.sampled.insert(CollectorId::Netdev);
+    model.absorb_frame(&later);
+    model.absorb_frame(&later);
+
+    assert_eq!(model.wifi[0].sample.signal_dbm, Some(-47));
+    assert_eq!(model.wifi[0].signal.len, 2);
 }

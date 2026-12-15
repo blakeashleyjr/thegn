@@ -147,6 +147,7 @@ pub(super) struct WifiHistory {
     pub(super) ifindex: u32,
     pub(super) sample: WifiRow,
     pub(super) signal: Ring,
+    pub(super) revision: Option<u64>,
     pub(super) live: bool,
 }
 
@@ -181,6 +182,7 @@ impl Default for WifiHistory {
             ifindex: 0,
             sample: WifiRow::default(),
             signal: Ring::new(WIFI_HISTORY),
+            revision: None,
             live: false,
         }
     }
@@ -321,6 +323,9 @@ impl NetworkModel {
             self.absorb_owners(frame);
         }
         let wifi = &frame.parts.net_wifi;
+        // The part retains its successful-read revision across failed attempts
+        // and frames replaced before the UI drains them.
+        let wifi_revision = wifi.revision;
         for entry in &mut self.wifi {
             entry.live = false;
         }
@@ -331,7 +336,7 @@ impl NetworkModel {
                 .iter()
                 .position(|entry| entry.ifindex == sample.ifindex)
             {
-                store_wifi_sample(&mut self.wifi[slot], sample);
+                store_wifi_sample(&mut self.wifi[slot], sample, wifi_revision);
             }
         }
         for sample in wifi.ifaces.iter().take(WIFI_CAP) {
@@ -353,7 +358,7 @@ impl NetworkModel {
             if slot == self.wifi.len() {
                 self.wifi.push(WifiHistory::default());
             }
-            store_wifi_sample(&mut self.wifi[slot], sample);
+            store_wifi_sample(&mut self.wifi[slot], sample, wifi_revision);
         }
         self.total = source.physical_or_all();
         self.overflow = 0;
@@ -469,10 +474,15 @@ impl NetworkModel {
             {
                 continue;
             }
-            if self.owners.len() < OWNER_CAP {
+            // A free slot comes first: a resident owner with no sockets this
+            // sample keeps its slot and history until the table is full.
+            let slot = if self.owners.len() < OWNER_CAP {
                 self.owners.push(OwnerSlot::default());
-            }
-            let Some(slot) = self.owners.iter_mut().find(|slot| !slot.live) else {
+                self.owners.last_mut()
+            } else {
+                self.owners.iter_mut().find(|slot| !slot.live)
+            };
+            let Some(slot) = slot else {
                 continue;
             };
             store_owner(
@@ -534,13 +544,18 @@ fn rate_bytes(bytes: u64, interval_ms: Option<u32>) -> Option<f64> {
         .map(|interval| bytes as f64 * 1_000.0 / f64::from(interval))
 }
 
-fn store_wifi_sample(entry: &mut WifiHistory, sample: &WifiRow) {
+fn store_wifi_sample(entry: &mut WifiHistory, sample: &WifiRow, revision: u64) {
     if entry.ifindex != sample.ifindex {
         entry.signal.reset();
+        entry.revision = None;
     }
     entry.ifindex = sample.ifindex;
     entry.sample.clone_from(sample);
     entry.live = true;
+    if entry.revision == Some(revision) {
+        return;
+    }
+    entry.revision = Some(revision);
     entry.signal.push(sample.signal_dbm.map_or(f32::NAN, |dbm| {
         if (-120..=0).contains(&dbm) {
             f32::from(dbm)
