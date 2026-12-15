@@ -4957,11 +4957,17 @@ fn handle_git_msg(
                     .get(panel_ui.git.blame_cursor)
                     .cloned();
                 if let Some(r) = row {
-                    if !matches!(&panel_ui.git.flow, GitFlow::Patch(p) if p.commit == r.sha) {
-                        panel_ui.git.patch_docs.clear();
-                        panel_ui.git.patch_failed.clear();
-                        panel_ui.git.patch_selected_path = None;
-                        panel_ui.git.patch_doc = None;
+                    if let Err(marked) = panel_ui.git.prepare_blame_commit(&r.sha) {
+                        let commit = match &panel_ui.git.flow {
+                            GitFlow::Patch(patch) => {
+                                patch.commit.chars().take(7).collect::<String>()
+                            }
+                            _ => String::new(),
+                        };
+                        model.status = format!(
+                            "custom patch on {commit} has {marked} marked line(s): C-p to apply or discard it first"
+                        );
+                        return GitAfter::None;
                     }
                     panel_ui.git.drilled_commit = Some(r.sha.clone());
                     panel_ui.git.commit_files.clear();

@@ -694,7 +694,12 @@ impl GitUi {
         self.drilled_commit = None;
         self.commit_files.clear();
         self.commit_files_load = DocLoad::Pending;
-        self.patch_docs.clear();
+        // A custom patch with marks outlives the drill (callers keep the
+        // flow), and rendering it needs the diff of EVERY marked file: drop
+        // the docs only when no marked patch still depends on them.
+        if !matches!(&self.flow, GitFlow::Patch(p) if p.marked() > 0) {
+            self.patch_docs.clear();
+        }
         self.patch_failed.clear();
         self.patch_selected_path = None;
         self.patch_doc = None;
@@ -867,6 +872,10 @@ impl GitUi {
         if self.drilled_commit.as_deref() != Some(sha) {
             return false;
         }
+        // A result for a file the user has since moved off (fetches for
+        // different files of one commit race) is cached per path, but must not
+        // touch the on-screen document or its load state.
+        let on_screen = self.staging.as_ref().is_some_and(|s| s.path == path);
         let state = match result {
             Ok(state) => {
                 if state.path != path {
@@ -874,22 +883,53 @@ impl GitUi {
                 }
                 self.patch_failed
                     .remove(&(sha.to_string(), path.to_string()));
-                self.patch_load = DocLoad::Ready;
+                if on_screen {
+                    self.patch_load = DocLoad::Ready;
+                }
                 state
             }
             Err(error) => {
+                if on_screen && let Some(cached) = self.patch_docs.get(path).cloned() {
+                    self.patch_failed
+                        .remove(&(sha.to_string(), path.to_string()));
+                    self.patch_doc = Some(cached);
+                    self.patch_load = DocLoad::Ready;
+                    return true;
+                }
                 self.patch_failed
                     .insert((sha.to_string(), path.to_string()), error.clone());
-                self.patch_doc = None;
-                self.patch_load = DocLoad::Failed(error);
+                if on_screen {
+                    self.patch_doc = None;
+                    self.patch_load = DocLoad::Failed(error);
+                }
                 return true;
             }
         };
         self.patch_docs.insert(state.path.clone(), state.clone());
-        if self.staging.as_ref().is_some_and(|s| s.path == state.path) {
+        if on_screen {
             self.patch_doc = Some(state);
         }
         true
+    }
+
+    /// Prepare to open a blame row's commit while preserving any marked patch.
+    pub fn prepare_blame_commit(&mut self, sha: &str) -> Result<(), usize> {
+        if let Some(marked) = self.patch_conflicts_with(sha) {
+            if marked > 0 {
+                return Err(marked);
+            }
+            self.flow = GitFlow::None;
+            self.patch_docs.clear();
+            self.patch_failed.clear();
+            self.patch_selected_path = None;
+            self.patch_doc = None;
+        } else if !matches!(&self.flow, GitFlow::Patch(patch) if patch.commit == sha) {
+            self.patch_docs.clear();
+            self.patch_failed.clear();
+            self.patch_selected_path = None;
+            self.patch_doc = None;
+        }
+        Ok(())
     }
 
     pub fn accept_blame(
@@ -2105,24 +2145,40 @@ pub fn git_key_chg(
     ui: &crate::panel::PanelUi,
     model: &crate::chrome::FrameModel,
 ) -> Option<GitMsg> {
-    if matches!(key, KeyCode::Enter)
-        && ui.open == crate::panel::Section::Changes
-        && model
-            .panel
-            .changes
-            .get(ui.cursor)
-            .is_some_and(|row| row.submodule.is_some())
-        && ui.cursor
-            < crate::panel::visible_change_files(&model.panel, ui.width != PanelWidth::Normal)
-    {
-        return None;
+    if matches!(key, KeyCode::Enter) && ui.open == crate::panel::Section::Changes {
+        let filtering = ui
+            .git
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.view == GitView::Files && !filter.query.is_empty());
+        let (source, file_count) = if filtering {
+            let map = display_map(&ui.git, GitView::Files, &model.panel);
+            (map.get(ui.cursor).copied(), map.len())
+        } else {
+            (
+                Some(ui.cursor),
+                crate::panel::visible_change_files(&model.panel, ui.width != PanelWidth::Normal),
+            )
+        };
+        if ui.cursor < file_count
+            && source
+                .and_then(|src| model.panel.changes.get(src))
+                .is_some_and(|row| row.submodule.is_some())
+        {
+            return None;
+        }
     }
     // Suppress ONLY when footer/entity rows can actually exist (the renderer
     // emits them solely when `entities` is populated). The bare row-count
     // check also fired on a CLEAN tree (`0 >= 0`) and on a stale cursor,
     // silently killing every git key in Changes — `?`, `c` commit, `s` stash,
     // `z` undo all dead with no message.
-    if ui.open == crate::panel::Section::Changes && model.panel.entities.is_some() {
+    let filtering = ui
+        .git
+        .filter
+        .as_ref()
+        .is_some_and(|filter| filter.view == GitView::Files && !filter.query.is_empty());
+    if ui.open == crate::panel::Section::Changes && !filtering && model.panel.entities.is_some() {
         let deep = ui.width != PanelWidth::Normal;
         if ui.cursor >= crate::panel::visible_change_files(&model.panel, deep) {
             return None;
@@ -2235,6 +2291,123 @@ mod tests {
         assert_eq!(
             git_key_chg(&KeyCode::Char(' '), Modifiers::NONE, &ui, &model),
             Some(GitMsg::StageToggleFile)
+        );
+    }
+
+    #[test]
+    fn filtered_changes_enter_tests_the_highlighted_row_for_submodules() {
+        // Source 0 is a submodule, source 1 a plain file. Filtering to the
+        // plain file puts it at display 0: Enter must drill it, not release
+        // to the accordion because SOURCE row 0 is a submodule.
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.changes.push(crate::panel::ChangeRow {
+            path: "vendor/sub".into(),
+            submodule: Some(crate::panel::SubmoduleChange {
+                diff: thegn_core::submodule::SubmoduleDiff {
+                    path: "vendor/sub".into(),
+                    old_sha: "old".into(),
+                    new_sha: "new".into(),
+                    kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+                },
+                state: None,
+                summary: None,
+            }),
+            ..Default::default()
+        });
+        model
+            .panel
+            .changes
+            .push(change("src/main.rs", crate::panel::Stage::Unstaged));
+        let mut ui = ui_at(GitView::Files, PanelWidth::Half);
+        ui.open = crate::panel::Section::Changes;
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "main.rs".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(
+            display_map(&ui.git, GitView::Files, &model.panel),
+            vec![1],
+            "fixture: the filter shows only the plain file"
+        );
+        ui.cursor = 0;
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            Some(GitMsg::Drill)
+        );
+        // The reverse: a plain file at source 0, the submodule at source 1,
+        // filtered to the submodule — Enter must release to the accordion.
+        model.panel.changes.swap(0, 1);
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "vendor/sub".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(display_map(&ui.git, GitView::Files, &model.panel), vec![1]);
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            None
+        );
+    }
+
+    #[test]
+    fn normal_width_filtered_incoming_rows_keep_their_file_semantics() {
+        let mut model = crate::chrome::FrameModel::default();
+        let mut incoming_submodule = crate::panel::ChangeRow {
+            path: "vendor/sub".into(),
+            incoming: true,
+            ..Default::default()
+        };
+        incoming_submodule.submodule = Some(crate::panel::SubmoduleChange {
+            diff: thegn_core::submodule::SubmoduleDiff {
+                path: "vendor/sub".into(),
+                old_sha: "old".into(),
+                new_sha: "new".into(),
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            },
+            state: None,
+            summary: None,
+        });
+        model.panel.changes.push(incoming_submodule);
+        let mut ui = ui_at(GitView::Files, PanelWidth::Normal);
+        ui.open = crate::panel::Section::Changes;
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "vendor/sub".into(),
+            editing: false,
+            map: vec![0],
+        });
+        assert_eq!(crate::panel::visible_change_files(&model.panel, false), 0);
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            None,
+            "filtered incoming submodule releases Enter to its summary"
+        );
+        ui.git.filter = None;
+        assert!(matches!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            Some(GitMsg::Drill | GitMsg::WidthBlocked(_, _))
+        ));
+
+        let mut local = change("src/local.rs", crate::panel::Stage::Unstaged);
+        local.incoming = false;
+        let mut incoming = change("src/incoming.rs", crate::panel::Stage::Unstaged);
+        incoming.incoming = true;
+        model.panel.changes = vec![local, incoming];
+        model.panel.entities = Some(Default::default());
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "incoming.rs".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(display_map(&ui.git, GitView::Files, &model.panel), vec![1]);
+        assert_eq!(
+            git_key_chg(&KeyCode::Char(' '), Modifiers::NONE, &ui, &model),
+            Some(GitMsg::StageToggleFile),
+            "a filtered incoming file remains actionable with semantic data present"
         );
     }
 
@@ -3566,6 +3739,93 @@ mod tests {
     }
 
     #[test]
+    fn late_patch_failure_for_another_file_keeps_the_on_screen_doc() {
+        // Patch-building b.rs with its doc loaded; a late failure for a.rs
+        // (fetched before the cursor moved) must not blank b.rs's doc — the
+        // refetch gate sees b.rs cached in `patch_docs` and never reloads it.
+        let b = StageDocState {
+            path: "b.rs".into(),
+            diff: "diff b".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("A".into()),
+            staging: Some(StagingUi::new("b.rs")),
+            patch_doc: Some(b.clone()),
+            patch_load: DocLoad::Ready,
+            ..Default::default()
+        };
+        git.patch_docs.insert("b.rs".into(), b);
+        assert!(git.accept_patch_doc("A", "a.rs", Err("boom".into())));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|d| d.path.as_str()),
+            Some("b.rs")
+        );
+        assert_eq!(git.patch_load, DocLoad::Ready);
+        assert!(git.patch_failed.contains_key(&("A".into(), "a.rs".into())));
+        // A late success for a.rs is cached but leaves b.rs on screen.
+        let a = StageDocState {
+            path: "a.rs".into(),
+            ..Default::default()
+        };
+        assert!(git.accept_patch_doc("A", "a.rs", Ok(a)));
+        assert!(git.patch_docs.contains_key("a.rs"));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|d| d.path.as_str()),
+            Some("b.rs")
+        );
+    }
+
+    #[test]
+    fn late_duplicate_patch_failure_preserves_cached_success() {
+        let success = StageDocState {
+            path: "a.rs".into(),
+            diff: "diff for A".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("A".into()),
+            staging: Some(StagingUi::new("a.rs")),
+            ..Default::default()
+        };
+        assert!(git.accept_patch_doc("A", "a.rs", Ok(success.clone())));
+        assert!(git.accept_patch_doc("A", "a.rs", Err("late duplicate failure".into())));
+        assert_eq!(git.patch_doc.as_ref().map(|doc| doc.diff.as_str()), Some("diff for A"));
+        assert_eq!(git.patch_load, DocLoad::Ready);
+        assert!(!git.patch_failed.contains_key(&("A".into(), "a.rs".into())));
+    }
+
+    #[test]
+    fn blame_commit_conflict_keeps_marked_patch_documents_owned_by_original_commit() {
+        let state = StageDocState {
+            path: "src/lib.rs".into(),
+            diff: "diff from commit A".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            drilled_commit: Some("A".into()),
+            flow: GitFlow::Patch(PatchUi {
+                commit: "A".into(),
+                path: "src/lib.rs".into(),
+                marks: std::collections::HashMap::from([(
+                    "src/lib.rs".into(),
+                    std::collections::BTreeSet::from([1]),
+                )]),
+            }),
+            patch_docs: std::collections::HashMap::from([("src/lib.rs".into(), state)]),
+            ..Default::default()
+        };
+        assert_eq!(git.prepare_blame_commit("B"), Err(1));
+        assert_eq!(git.patch_conflicts_with("B"), Some(1));
+        assert_eq!(git.patch_docs["src/lib.rs"].diff, "diff from commit A");
+        git.open_commit_file("A", "src/lib.rs").unwrap();
+        assert_eq!(git.patch_doc.as_ref().map(|doc| doc.diff.as_str()), Some("diff from commit A"));
+        assert_eq!(git.patch_conflicts_with("B"), Some(1));
+    }
+
+    #[test]
     fn stale_blame_is_dropped() {
         let mut git = GitUi {
             blame_path: Some("current.rs".into()),
@@ -3716,6 +3976,50 @@ mod tests {
         };
         assert!(git.back(GitView::Commits));
         assert!(matches!(git.flow, GitFlow::Patch(_)));
+    }
+
+    #[test]
+    fn retarget_keeps_the_docs_a_marked_patch_still_needs() {
+        // Marks in a.rs survive a retarget (width cycle to Normal, section
+        // switch); the a.rs doc must survive too, or applying the patch later
+        // silently drops a.rs's marked lines.
+        let a = StageDocState {
+            path: "a.rs".into(),
+            diff: "diff a".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("abc".into()),
+            staging: Some(StagingUi::new("a.rs")),
+            patch_doc: Some(a.clone()),
+            flow: GitFlow::Patch(PatchUi {
+                commit: "abc".into(),
+                path: "a.rs".into(),
+                marks: std::collections::HashMap::from([(
+                    "a.rs".into(),
+                    std::collections::BTreeSet::from([3]),
+                )]),
+            }),
+            ..GitUi::default()
+        };
+        git.patch_docs.insert("a.rs".into(), a);
+        assert!(git.normalize(Some(GitView::Commits), PanelWidth::Normal));
+        assert!(matches!(&git.flow, GitFlow::Patch(p) if p.marked() == 1));
+        assert!(git.patch_docs.contains_key("a.rs"));
+        assert!(git.patch_doc.is_none());
+
+        // With no marks, the docs go with the flow.
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            flow: GitFlow::Patch(PatchUi::default()),
+            ..GitUi::default()
+        };
+        git.patch_docs
+            .insert("a.rs".into(), StageDocState::default());
+        git.retarget(GitView::Commits);
+        assert_eq!(git.flow, GitFlow::None);
+        assert!(git.patch_docs.is_empty());
     }
 
     #[test]
