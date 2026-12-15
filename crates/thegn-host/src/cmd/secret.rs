@@ -526,6 +526,8 @@ fn ssh_rotate(cfg: &Config, account: Option<&str>, dry_run: bool) -> Result<()> 
             "dry run: {} key scope(s), {} live authorization(s)",
             summary.scopes, summary.instances
         ));
+    } else if summary.recovered > 0 {
+        msg::info(&ssh_rotation_summary(&summary, account));
     } else {
         msg::info(&format!(
             "rotated {} key scope(s) across {} live authorization(s)",
@@ -535,11 +537,97 @@ fn ssh_rotate(cfg: &Config, account: Option<&str>, dry_run: bool) -> Result<()> 
     Ok(())
 }
 
+fn ssh_rotation_summary(
+    summary: &crate::managed_ssh_rotation::RotationSummary,
+    account: Option<&str>,
+) -> String {
+    let rotated = summary.scopes - summary.recovered;
+    let retry = match account {
+        Some(account) => format!(
+            "`thegn secret ssh rotate --account {}`",
+            thegn_core::util::sh_quote(account)
+        ),
+        None => "`thegn secret ssh rotate`".to_string(),
+    };
+    let retry_scope_note = if rotated > 0 {
+        format!(
+            "retry processes all {} selected key scope(s) again, including the {} already rotated",
+            summary.scopes, rotated
+        )
+    } else {
+        format!(
+            "retry processes the {} selected key scope(s) again to rotate the recovered scope(s)",
+            summary.scopes
+        )
+    };
+    format!(
+        "settled {} interrupted rotation(s) without generating a new key; rotated {} of {} selected key scope(s); run {retry}; {retry_scope_note}",
+        summary.recovered, rotated, summary.scopes
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{migrate_calendar_tokens, migrate_issue_tokens, ref_rows_json, ref_rows_text};
+    use super::{
+        migrate_calendar_tokens, migrate_issue_tokens, ref_rows_json, ref_rows_text,
+        ssh_rotation_summary,
+    };
+    use crate::managed_ssh_rotation::RotationSummary;
     use thegn_core::config::Config;
     use thegn_core::secret_scan;
+
+    #[test]
+    fn recovery_summary_retries_the_selected_account_and_names_its_scope() {
+        let summary = RotationSummary {
+            scopes: 2,
+            instances: 3,
+            recovered: 2,
+            dry_run: false,
+        };
+
+        let message = ssh_rotation_summary(&summary, Some("account-a"));
+
+        assert!(
+            message.contains("settled 2 interrupted rotation(s)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("rotated 0 of 2 selected key scope(s)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`thegn secret ssh rotate --account account-a`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("to rotate the recovered scope(s)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn mixed_recovery_summary_warns_retry_repeats_already_rotated_scopes() {
+        let summary = RotationSummary {
+            scopes: 3,
+            instances: 5,
+            recovered: 1,
+            dry_run: false,
+        };
+
+        let message = ssh_rotation_summary(&summary, None);
+
+        assert!(
+            message.contains("rotated 2 of 3 selected key scope(s)"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "`thegn secret ssh rotate`; retry processes all 3 selected key scope(s) again"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("including the 2 already rotated"), "{message}");
+    }
 
     fn calendar_config_with_literal_and_env_tokens() -> Config {
         toml::from_str(

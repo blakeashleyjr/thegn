@@ -29,7 +29,19 @@ static ROTATION_NONCE: AtomicU64 = AtomicU64::new(0);
 pub struct RotationSummary {
     pub scopes: usize,
     pub instances: usize,
+    /// Scopes whose pass only settled an interrupted earlier rotation (rolled
+    /// back or completed forward) and generated no new key; re-run to rotate.
+    pub recovered: usize,
     pub dry_run: bool,
+}
+
+/// What one scope's pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeOutcome {
+    /// A replacement key was generated, verified and promoted.
+    Rotated,
+    /// Only an interrupted earlier rotation was settled.
+    Recovered,
 }
 
 struct ScopeLease {
@@ -170,10 +182,12 @@ pub fn rotate(cfg: &Config, account: Option<&str>, dry_run: bool) -> Result<Rota
         return Ok(RotationSummary {
             scopes: scopes.len(),
             instances,
+            recovered: 0,
             dry_run: true,
         });
     }
 
+    let mut recovered = 0usize;
     for (key_path, records) in &scopes {
         let _lease = acquire_scope_lease(key_path)?;
         let mut current = thegn_core::managed_ssh::list()
@@ -195,11 +209,16 @@ pub fn rotate(cfg: &Config, account: Option<&str>, dry_run: bool) -> Result<Rota
                 .and_then(|name| name.to_str())
                 .unwrap_or("managed key")
         );
-        rotate_scope(&ProviderRemote { cfg, key_path }, key_path, records)?;
+        if rotate_scope(&ProviderRemote { cfg, key_path }, key_path, records)?
+            == ScopeOutcome::Recovered
+        {
+            recovered += 1;
+        }
     }
     Ok(RotationSummary {
         scopes: scopes.len(),
         instances,
+        recovered,
         dry_run: false,
     })
 }
@@ -308,7 +327,7 @@ fn rotate_scope<R: RotationRemote>(
     remote: &R,
     key_path: &Path,
     records: &[AuthorizedKeyRecord],
-) -> Result<()> {
+) -> Result<ScopeOutcome> {
     let mut tracked = records.to_vec();
     let resumed_recovery = tracked
         .iter()
@@ -330,7 +349,7 @@ fn rotate_scope<R: RotationRemote>(
             outcome = "recovered",
             "interrupted managed SSH key rotation recovered",
         );
-        return Ok(());
+        return Ok(ScopeOutcome::Recovered);
     }
     if let Some(record) = tracked
         .iter()
@@ -600,7 +619,7 @@ fn rotate_scope<R: RotationRemote>(
         outcome = "rotated",
         "managed SSH key rotation completed",
     );
-    Ok(())
+    Ok(ScopeOutcome::Rotated)
 }
 
 fn rotation_sibling(key_path: &Path, label: &str) -> PathBuf {
@@ -1210,7 +1229,7 @@ fn provider_config<'a>(
         // A historic shared custody row derived its account label from the
         // basename (`shared`). Selecting by provider alone is safe only when
         // there is exactly one configured account; ambiguity must fail closed.
-        .or_else(|| (provider_configs.len() == 1).then_some(provider_configs[0]))
+        .or_else(|| (provider_configs.len() == 1).then(|| provider_configs[0]))
         .ok_or_else(|| {
             anyhow!(
                 "no unambiguous configured {} provider account owns managed key {} for instance {}",
@@ -1330,8 +1349,11 @@ pub(crate) fn key_id(public_key: &str) -> Result<(String, String)> {
 fn awk_key_match(key_id: &(String, String), program: &str) -> String {
     let key_type = thegn_core::util::sh_quote(&key_id.0);
     let body = thegn_core::util::sh_quote(&key_id.1);
+    // Find the end of the leading options field using OpenSSH's quote rule:
+    // a backslash escapes only a following double quote. Then compare only
+    // the key pair immediately after that boundary.
     format!(
-        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( i) {{ if ($0 ~ /^[ \\t]*#/) return 0; for (i = 1; i < NF; i++) if ($i ~ /^[a-z0-9@.-]+$/ && $(i + 1) ~ /^[A-Za-z0-9+\\/=]+$/) return ($i == key_type && $(i + 1) == key_body); return 0 }} {program}'"
+        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( n, line, pos, start, quoted, c, first, rest, f) {{ if ($0 ~ /^[ \\t]*#/) return 0; line = $0; start = 1; while (substr(line, start, 1) == \" \" || substr(line, start, 1) == \"\\t\") start++; pos = start; quoted = 0; while (pos <= length(line)) {{ c = substr(line, pos, 1); if (c == \"\\\\\" && substr(line, pos + 1, 1) == \"\\\"\") {{ pos += 2; continue }} if (c == \"\\\"\") quoted = !quoted; if (!quoted && (c == \" \" || c == \"\\t\")) break; pos++ }} first = substr(line, start, pos - start); rest = substr(line, pos); sub(/^[ \\t]+/, \"\", rest); n = split(rest, f, /[ \\t]+/); if (first == key_type) return (f[1] == key_body); return (f[1] == key_type && f[2] == key_body) }} {program}'"
     )
 }
 
@@ -1421,7 +1443,11 @@ fn deauthorize_script(key_id: &(String, String)) -> Result<String> {
 }
 
 fn public_path(private: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.pub", private.display()))
+    // Append on the raw OS string: `Path::display` replaces non-UTF-8 bytes
+    // with U+FFFD and would name a different file.
+    let mut public = private.as_os_str().to_os_string();
+    public.push(".pub");
+    PathBuf::from(public)
 }
 
 /// Run a rollback attempt for every instance even after one fails. Returning
@@ -1578,6 +1604,14 @@ mod fault_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_removed_from_config_returns_an_error_without_panicking() {
+        let cfg = Config::default();
+        let record = custody_record("instance-a", None);
+
+        assert!(provider_config(&cfg, &record, Path::new("/keys/managed")).is_err());
+    }
 
     fn custody_record(instance: &str, recovery: Option<RotationRecovery>) -> AuthorizedKeyRecord {
         AuthorizedKeyRecord {
@@ -2164,6 +2198,109 @@ mod tests {
         assert_eq!(
             entries[0].as_os_str(),
             std::ffi::OsStr::new("authorized_keys")
+        );
+    }
+
+    #[test]
+    fn deauthorize_removes_the_key_behind_a_quoted_option_with_words() {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = temp.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let path = ssh.join("authorized_keys");
+        // `--flag value` inside the quoted command looks like a key type and
+        // body; the real target pair follows the options.
+        std::fs::write(
+            &path,
+            "ssh-ed25519 AAAAOTHER unrelated\ncommand=\"/usr/bin/run --flag value arg\",no-pty ssh-ed25519 AAAATARGET old\n",
+        )
+        .unwrap();
+        let id = key_id("ssh-ed25519 AAAATARGET rotation@test").unwrap();
+        let Some(probe) = run_local_sh(temp.path(), &authorized_probe_script(&id)) else {
+            return;
+        };
+        assert!(
+            probe.status.success(),
+            "the option-prefixed target is authorized: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let output = run_local_sh(temp.path(), &deauthorize_script(&id).unwrap()).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAAOTHER unrelated\n",
+            "the retired key must not survive behind its options"
+        );
+    }
+
+    #[test]
+    fn deauthorize_handles_openssh_escaped_quote_after_two_backslashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = temp.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let path = ssh.join("authorized_keys");
+        std::fs::write(
+            &path,
+            concat!(
+                "ssh-ed25519 AAAAOTHER unrelated\n",
+                r#"command="echo \\" still quoted" ssh-ed25519 AAAATARGET trailing "comment""#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let id = key_id("ssh-ed25519 AAAATARGET rotation@test").unwrap();
+        let Some(probe) = run_local_sh(temp.path(), &authorized_probe_script(&id)) else {
+            return;
+        };
+        assert!(
+            probe.status.success(),
+            "the authorization probe recognizes the key after the escaped quote: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let output = run_local_sh(temp.path(), &deauthorize_script(&id).unwrap()).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ssh-ed25519 AAAAOTHER unrelated\n",
+            "de-authorization removes only the target row and keeps unrelated rows"
+        );
+    }
+
+    #[test]
+    fn authorize_does_not_mistake_quoted_option_words_for_the_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = temp.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let path = ssh.join("authorized_keys");
+        // The option text names the target pair, but the line's key is another.
+        std::fs::write(
+            &path,
+            "command=\"echo ssh-ed25519 AAAATARGET now\" ssh-ed25519 AAAAOTHER other\n",
+        )
+        .unwrap();
+        let public = "ssh-ed25519 AAAATARGET rotation@test";
+        let id = key_id(public).unwrap();
+        let Some(probe) = run_local_sh(temp.path(), &authorized_probe_script(&id)) else {
+            return;
+        };
+        assert_eq!(probe.status.code(), Some(1), "only option text names it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_path_preserves_non_utf8_key_paths() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let private = Path::new(OsStr::from_bytes(b"/keys/managed-\xff\xfe_ed25519"));
+        assert_eq!(
+            public_path(private).into_os_string().into_vec(),
+            b"/keys/managed-\xff\xfe_ed25519.pub".to_vec()
         );
     }
 
