@@ -184,7 +184,15 @@ fn reset_lead_group(
         .position(|w| w.name == LEAD_GROUP_NAME && w.kind == crate::session::GroupKind::Terminal);
     if let Some(i) = existing {
         group_indexed_state.on_group_replaced(i);
-        session.worktrees.remove(i);
+        let old = session.worktrees.remove(i);
+        // Reap the dead tabs' panes: dropping the group alone would leave
+        // their table entries (fds, relay handles) and metadata behind.
+        for tab in &old.tabs {
+            for id in tab.center.pane_ids() {
+                panes.table.remove(&id);
+                panes.forget_pane_metadata(id);
+            }
+        }
         crate::handlers::terminal::push_terminal_group(session, panes, choice);
         let fresh = session
             .worktrees
@@ -293,6 +301,30 @@ mod tests {
         assert_eq!(session.worktrees[1].name, LEAD_GROUP_NAME);
         assert_eq!(session.worktrees[1].tabs.len(), 1);
         assert_ne!(session.worktrees[1].tabs[0].focused_pane, old_id);
+    }
+
+    #[test]
+    fn restart_reaps_the_old_lead_panes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let old_id = panes.reserve_ids(1);
+        panes.insert_test_pane(old_id);
+        let mut old = crate::session::WorktreeGroup::terminal(LEAD_GROUP_NAME);
+        old.tabs[0].center = crate::center::CenterTree::Leaf(old_id);
+        old.tabs[0].focus_pane(old_id);
+        let mut session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![old],
+            active: 0,
+        };
+
+        reset_lead_group(&mut session, &mut panes, &lead_choice());
+
+        assert!(
+            !panes.table.contains_key(&old_id),
+            "the dead Lead pane must leave the pane table"
+        );
+        assert_ne!(session.worktrees[0].tabs[0].focused_pane, old_id);
     }
 
     #[test]
