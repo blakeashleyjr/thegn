@@ -122,11 +122,18 @@ fn read_package_after_metadata(
     };
     // Read one byte past the core parser's cap so oversized manifests are
     // rejected without ever allocating an unbounded file in the host.
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take((MAX_PACKAGE_JSON_BYTES + 1) as u64)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(Some(text))
+    if bytes.len() > MAX_PACKAGE_JSON_BYTES {
+        // The cut may split a multi-byte character; keep it oversized so the
+        // parser reports the size limit rather than a spurious UTF-8 error.
+        return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Read `package.json` once off the render loop and publish the parsed result
@@ -185,6 +192,20 @@ mod tests {
             MAX_PACKAGE_JSON_BYTES + 1
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_package_split_mid_character_reports_the_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("package.json");
+        // A 2-byte `é` straddles the read cap at MAX_PACKAGE_JSON_BYTES + 1.
+        let mut text = "x".repeat(MAX_PACKAGE_JSON_BYTES);
+        text.push_str("é more");
+        std::fs::write(&path, text).unwrap();
+
+        let read = read_package(&path).expect("oversized manifest is still read");
+        let error = parse_package_scripts(&read.unwrap()).unwrap_err();
+        assert!(error.contains("byte preview limit"), "{error}");
     }
 
     #[test]
