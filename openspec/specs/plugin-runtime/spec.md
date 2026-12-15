@@ -46,6 +46,11 @@ Directory-plugin relative `cwd` values SHALL
 resolve beneath the canonical plugin directory; drive-relative, root-relative,
 and canonical targets outside that directory SHALL be refused.
 
+If any enabled plugin fails set validation during startup or config reload, no
+plugin in that set SHALL start. The status line SHALL show a bounded,
+source-free summary naming the first failed plugin manifest and direct the
+user to `thegn plugin check` for details.
+
 #### Scenario: A directory plugin is discovered
 
 - **WHEN** `<config_dir>/plugins/hello/plugin.toml` declares a valid v0.3 spec and the config declares none
@@ -80,6 +85,13 @@ entries override ambient values.
   or values are not UTF-8
 - **THEN** those variables reach the child process and configured entries
   override matching ambient names
+
+#### Scenario: A malformed manifest is refused without showing its source
+
+- **WHEN** an enabled plugin directory contains a malformed `plugin.toml`
+- **THEN** startup and config reload keep the set from starting and show a
+  bounded status summary naming that manifest and directing the user to
+  `thegn plugin check`, without displaying manifest source text
 
 ### Requirement: Both plugin modes run without touching the idle loop
 
@@ -180,6 +192,13 @@ governed by their platform tracks.
   exits successfully before shutdown cleanup
 - **THEN** cleanup kills the descendant without signaling an unrelated or
   PID-reused process
+
+#### Scenario: A no-interval initial run retries after worker start failure
+
+- **WHEN** a one-shot plugin has no interval contribution and its initial-run
+  worker cannot start
+- **THEN** the initial run remains pending and the scheduler retries starting
+  it until the worker starts, the plugin is disabled, or the host shuts down
 
 ### Requirement: Verbs apply to the negotiated model
 

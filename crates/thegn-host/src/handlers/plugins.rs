@@ -1137,14 +1137,26 @@ fn drain_with_responder(
             }
             PluginMsg::Refused(problems) => {
                 if let Some(first) = problems.first() {
+                    let plugin = first
+                        .plugin
+                        .chars()
+                        .filter(|character| !character.is_control() && *character != '`')
+                        .take(32)
+                        .collect::<String>();
+                    let plugin = if plugin.is_empty() {
+                        "plugin"
+                    } else {
+                        plugin.as_str()
+                    };
                     model.status = if problems.len() > 1 {
                         format!(
-                            "{} (+{} more; see thegn plugin check)",
-                            first,
+                            "Plugin manifest `{plugin}` failed validation (+{} more); run `thegn plugin check`",
                             problems.len() - 1
                         )
                     } else {
-                        first.to_string()
+                        format!(
+                            "Plugin manifest `{plugin}` failed validation; run `thegn plugin check`"
+                        )
                     };
                 }
                 damage.merge(PluginDamage::Structural);
@@ -6392,9 +6404,39 @@ mod tests {
             ]),
         );
         assert!(model.status.contains("untrusted-plugin"));
-        assert!(model.status.contains("trusted_native = true"));
-        assert!(model.status.contains("(+1 more; see thegn plugin check)"));
+        assert!(model.status.contains("failed validation"));
+        assert!(model.status.contains("(+1 more)"));
+        assert!(model.status.contains("`thegn plugin check`"));
         assert_ne!(damage, PluginDamage::None);
+    }
+
+    #[test]
+    fn malformed_manifest_refusal_does_not_expose_source_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_dir = tmp.path().join("plugins").join("bad-manifest");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        let marker = "LITERAL_SECRET_marker_42";
+        std::fs::write(
+            manifest_dir.join("plugin.toml"),
+            format!("this is not valid TOML {marker}"),
+        )
+        .unwrap();
+
+        let admitted = thegn_svc::plugin::loader::admit(
+            &thegn_core::config::Config::default(),
+            tmp.path(),
+        );
+        let problems = admitted.startable().unwrap_err();
+        assert!(problems[0].problem.contains(marker));
+
+        let mut state = PluginsState::new(thegn_core::config::Config::default());
+        let mut model = FrameModel::default();
+        drain_one(&mut state, &mut model, PluginMsg::Refused(problems));
+
+        assert!(model.status.contains("bad-manifest"));
+        assert!(model.status.contains("`thegn plugin check`"));
+        assert!(!model.status.contains(marker));
+        assert!(model.status.len() <= 192);
     }
 }
 
