@@ -72,8 +72,9 @@ pub(crate) fn scan(path: &Path) -> ScanOutcome {
         .then(|| {
             std::fs::read_to_string(path.join(".gitmodules"))
                 .ok()
-                .and_then(|text| thegn_core::submodule::parse_gitmodules(&text).ok())
-                .map(|specs| specs.into_iter().map(|s| s.path).collect::<Vec<_>>())
+                .and_then(|text| {
+                    thegn_core::submodule::parse_gitmodules_loc_boundaries(&text).ok()
+                })
         })
         .flatten()
         .unwrap_or_default();
