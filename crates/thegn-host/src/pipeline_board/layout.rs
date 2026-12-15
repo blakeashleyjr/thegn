@@ -215,6 +215,9 @@ pub(crate) fn board(
         let (Some(parent), Some(&mine)) = (r.parent_id, col_of_id.get(&r.id)) else {
             continue;
         };
+        // A row hide-finished will drop is never drawn, so it cannot be the
+        // tree corner: the last *visible* child must close the branch.
+        let drawn = !(hide_finished && r.status.is_terminal());
         let parent_row = row_of_id.get(&parent);
         if parent_row.is_some_and(|p| {
             p.stage != r.stage
@@ -228,7 +231,7 @@ pub(crate) fn board(
         }
         match col_of_id.get(&parent) {
             // Same column AND the fold indented it: a genuine in-stage child.
-            Some(&pc) if pc == mine && r.depth > 0 => {
+            Some(&pc) if pc == mine && r.depth > 0 && drawn => {
                 last_child.insert(parent, r.id);
             }
             _ => {}
@@ -548,6 +551,33 @@ mod tests {
             ]
         );
         assert!(!b.columns[0].rows[0].outbound, "same column is not a flow");
+    }
+
+    #[test]
+    fn hidden_finished_last_child_moves_the_tree_corner_to_the_last_visible_one() {
+        let stages = [stage("code", None)];
+        let mut done = d(3, Some("code"), Some(1), 30);
+        done.status = AgentDispatchStatus::Done;
+        let rows = fold(
+            &[
+                d(1, Some("code"), None, 10),
+                d(2, Some("code"), Some(1), 20),
+                done,
+            ],
+            &stages,
+            0,
+        );
+        let b = board(&rows, &config(&stages), 200, 0, true);
+        let edges: Vec<(i64, Edge)> = b.columns[0]
+            .rows
+            .iter()
+            .map(|r| (r.row.id, r.edge))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![(1, Edge::None), (2, Edge::Child { last: true })],
+            "a tee with nothing under it is a dangling branch"
+        );
     }
 
     #[test]
