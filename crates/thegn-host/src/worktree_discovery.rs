@@ -286,11 +286,11 @@ fn add_missing(
         .iter()
         .filter_map(|path| std::fs::canonicalize(path).ok())
         .collect();
-    db.transaction(|db| {
-        let mut added = 0;
-        for entry in entries {
+    let candidates: Vec<WorktreeEntry> = entries
+        .into_iter()
+        .filter(|entry| {
             let path = Path::new(&entry.path);
-            if excluded(root, &entry)
+            !(excluded(root, entry)
                 || known.contains(&entry.path)
                 || std::fs::canonicalize(&entry.path)
                     .is_ok_and(|canonical| known_canonical.contains(&canonical))
@@ -301,14 +301,25 @@ fn add_missing(
                 // rollback (THE-2684).
                 || claimed.contains(path)
                 || std::fs::canonicalize(path)
-                    .is_ok_and(|canonical| claimed_canonical.contains(&canonical))
-            {
-                continue;
-            }
+                    .is_ok_and(|canonical| claimed_canonical.contains(&canonical)))
+        })
+        .collect();
+    // Suppression keys need each candidate's git admin identity: resolve them
+    // per repository in one batch, before the transaction, rather than one
+    // `git worktree list` pair per candidate inside it.
+    let candidate_paths: Vec<&Path> = candidates
+        .iter()
+        .map(|entry| Path::new(&entry.path))
+        .collect();
+    let candidate_keys = thegn_core::worktree_suppress::keys_for_many(&candidate_paths);
+    db.transaction(|db| {
+        let mut added = 0;
+        for (entry, keys) in candidates.iter().zip(candidate_keys) {
+            let path = Path::new(&entry.path);
             if db.worktree_record(&entry.path)?.is_some() {
                 continue;
             }
-            let keys = match thegn_core::worktree_suppress::keys_for(path) {
+            let keys = match keys {
                 Ok(keys) => keys,
                 Err(error) => {
                     tracing::debug!(
