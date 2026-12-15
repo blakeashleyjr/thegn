@@ -145,15 +145,31 @@ pub fn blit(surface: &mut Surface, buf: &Buffer, rect: Rect) {
         });
         // Re-assert the row's first style after the cursor jump.
         let mut row_started = false;
+        // Columns still covered by the previous wide glyph. ratatui resets a
+        // wide glyph's trailing cells to a blank `" "` (not `""`), so emitting
+        // them would pad every wide glyph and shift the rest of the row right.
+        let mut covered = 0usize;
         for col in 0..cols {
             let Some(cell) = buf.cell((ox + col as u16, oy + row as u16)) else {
+                covered = 0;
                 continue;
             };
-            let sym = cell.symbol();
-            // A wide glyph's trailing cell carries an empty symbol; the glyph
-            // itself already consumed that column, so skip it (don't pad).
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            let mut sym = cell.symbol();
             if sym.is_empty() {
                 continue;
+            }
+            let source_width = unicode_width::UnicodeWidthStr::width(sym).max(1);
+            let paint_width = termwiz::cell::grapheme_column_width(sym, None).max(1);
+            if col + source_width > cols || col + paint_width > cols {
+                // A wide glyph clipped by the rect edge would spill into the
+                // chrome beside it; paint a blank in its visible column instead.
+                sym = " ";
+            } else {
+                covered = source_width - 1;
             }
             let style = CellStyle::of(cell);
             if current != Some(style) || !row_started {
@@ -163,6 +179,9 @@ pub fn blit(surface: &mut Surface, buf: &Buffer, rect: Rect) {
                 row_started = true;
             }
             run.push_str(sym);
+            if sym != " " && source_width > paint_width {
+                run.push_str(&" ".repeat(source_width - paint_width));
+            }
         }
     }
     flush_run(surface, &mut run);
@@ -223,6 +242,81 @@ mod tests {
             .collect();
         assert_eq!(lines[0], "");
         assert_eq!(lines[1], "   XX");
+    }
+
+    fn row_symbols(surface: &mut Surface, row: usize) -> Vec<String> {
+        surface.screen_cells()[row]
+            .iter()
+            .map(|cell| cell.str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn blit_wide_glyph_does_not_pad_or_shift_the_row() {
+        // ratatui leaves a blank " " in a wide glyph's trailing cell; emitting
+        // it pushed every following glyph one column right.
+        let mut buf = Buffer::empty(RRect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "コxy", Style::default());
+        let mut surface = Surface::new(6, 1);
+        blit(
+            &mut surface,
+            &buf,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 4,
+                rows: 1,
+            },
+        );
+        let row = row_symbols(&mut surface, 0);
+        assert_eq!(row[0], "コ");
+        assert_eq!(row[2], "x", "row: {row:?}");
+        assert_eq!(row[3], "y", "row: {row:?}");
+        // Nothing spilled past the rect into chrome-owned columns.
+        assert_eq!(row[4], " ", "row: {row:?}");
+    }
+
+    #[test]
+    fn blit_wide_glyph_clipped_by_the_rect_stays_inside_it() {
+        let mut buf = Buffer::empty(RRect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "abコ", Style::default());
+        let mut surface = Surface::new(6, 1);
+        surface.add_change(Change::Text("######".into()));
+        blit(
+            &mut surface,
+            &buf,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 3,
+                rows: 1,
+            },
+        );
+        let row = row_symbols(&mut surface, 0);
+        assert_eq!(&row[..3], ["a", "b", " "], "row: {row:?}");
+        assert_eq!(row[3], "#", "chrome column was overwritten: {row:?}");
+    }
+
+    #[test]
+    fn blit_preserves_source_column_when_termwiz_paints_a_narrower_grapheme() {
+        let mut buf = Buffer::empty(RRect::new(0, 0, 4, 1));
+        buf.set_string(0, 0, "\u{201c}\u{fe01}xy", Style::default());
+        let mut surface = Surface::new(6, 1);
+        blit(
+            &mut surface,
+            &buf,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 4,
+                rows: 1,
+            },
+        );
+        let row = row_symbols(&mut surface, 0);
+        assert_eq!(row[0], "\u{201c}\u{fe01}");
+        assert_eq!(row[1], " ", "source column was not preserved: {row:?}");
+        assert_eq!(row[2], "x", "following glyph shifted: {row:?}");
+        assert_eq!(row[3], "y", "following glyph shifted: {row:?}");
     }
 
     #[test]

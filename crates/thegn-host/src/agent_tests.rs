@@ -1472,7 +1472,7 @@ fn sprite_ssh_argv_wraps_proxycommand_and_remote_shell() {
         joined.contains("ProxyCommand=/usr/bin/thegn sprite-proxy /home/me/wt"),
         "{joined}"
     );
-    assert!(joined.contains("-i /state/sprite_ed25519"));
+    assert!(joined.contains("IdentityFile=\"/state/sprite_ed25519\""));
     assert!(joined.contains("-F /dev/null"), "{joined}");
     assert!(joined.contains("BatchMode=yes"), "{joined}");
     assert!(joined.contains("IdentitiesOnly=yes"), "{joined}");
