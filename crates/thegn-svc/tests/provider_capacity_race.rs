@@ -354,7 +354,12 @@ fn record(name: &str, provider: &str, account: &str) -> VpsRecord {
     }
 }
 
-fn assert_outcomes(results: &[(String, String)], ok_count: usize, atcap_count: usize) {
+fn assert_outcomes(
+    provider: &str,
+    results: &[(String, String)],
+    ok_count: usize,
+    atcap_count: usize,
+) {
     let mut ok_names = HashSet::new();
     let mut atcap: usize = 0;
     for (name, result) in results {
@@ -369,8 +374,15 @@ fn assert_outcomes(results: &[(String, String)], ok_count: usize, atcap_count: u
             other => panic!("child {name} returned unexpected reservation result {other}"),
         }
     }
-    assert_eq!(ok_names.len(), ok_count);
-    assert_eq!(atcap, atcap_count);
+    assert_eq!(
+        ok_names.len(),
+        ok_count,
+        "{provider} capacity reservation: expected accepted reservation count"
+    );
+    assert_eq!(
+        atcap, atcap_count,
+        "{provider} capacity reservation: expected at-cap rejection count"
+    );
 }
 
 fn sprites_record(name: &str, owner: &str, account: &str) -> VpsRecord {
@@ -408,7 +420,7 @@ fn capacity_race_six_processes_fill_a_ceiling_of_two() {
         &child_env,
     );
 
-    assert_outcomes(&results, 2, 4);
+    assert_outcomes("Hetzner", &results, 2, 4);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 2);
     let successful_names: HashSet<&str> = results
@@ -446,7 +458,7 @@ fn capacity_race_provider_scope_ignores_other_providers() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Hetzner", &results, 1, 3);
     assert_eq!(registry::list_at(&directory).len(), 3);
 }
 
@@ -475,7 +487,7 @@ fn capacity_race_other_account_records_do_not_count() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Hetzner", &results, 1, 3);
     assert_eq!(registry::list_at(&directory).len(), 3);
 }
 
@@ -501,7 +513,7 @@ fn sprites_ledger_race_six_processes_fill_a_cap_of_two() {
         &child_env,
     );
 
-    assert_outcomes(&results, 2, 4);
+    assert_outcomes("Sprites", &results, 2, 4);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|record| {
@@ -540,7 +552,7 @@ fn sprites_ledger_race_other_account_records_do_not_count() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Sprites", &results, 1, 3);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 3);
     assert_eq!(
@@ -592,6 +604,6 @@ fn sprites_ledger_race_adopt_and_reserve_share_one_cap() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 5);
+    assert_outcomes("Sprites", &results, 1, 5);
     assert_eq!(registry::list_at(&directory).len(), 1);
 }

@@ -61,6 +61,20 @@ impl Recorded {
     }
 }
 
+pub(crate) fn assert_authorization(actual: &str, expected: &str) {
+    assert!(
+        actual == expected,
+        "Vercel request custody: authorization header matches configured bearer token"
+    );
+}
+
+pub(crate) fn assert_error_excludes_token(shown: &str, token: &str) {
+    assert!(
+        !shown.contains(token),
+        "Vercel error custody: rendered error excludes the token"
+    );
+}
+
 /// One canned answer.
 pub(crate) struct Reply {
     pub(crate) status: &'static str,
@@ -160,31 +174,44 @@ impl Mock {
     /// The custody assertion for a client built with `token`.
     pub(crate) fn assert_custody_of(&self, token: &str, errors: &[&anyhow::Error]) {
         for r in self.requests() {
-            assert!(!r.target.contains(token), "token in target: {}", r.target);
+            assert!(
+                !r.target.contains(token),
+                "Vercel request custody: target excludes the token"
+            );
             assert!(
                 !String::from_utf8_lossy(&r.body).contains(token),
-                "token in body of {} {}",
-                r.method,
-                r.path()
+                "Vercel request custody: body excludes the token"
             );
             for (name, value) in &r.headers {
                 if name != "authorization" {
-                    assert!(!value.contains(token), "token in header {name}");
+                    assert!(
+                        !value.contains(token),
+                        "Vercel request custody: non-authorization header excludes the token"
+                    );
                 }
             }
-            assert_eq!(r.header("authorization"), format!("Bearer {token}"));
+            assert_authorization(r.header("authorization"), &format!("Bearer {token}"));
             assert!(
                 r.header("user-agent").starts_with("thegn/"),
-                "user-agent: {}",
-                r.header("user-agent")
+                "Vercel request custody: user-agent identifies thegn"
             );
-            assert_eq!(r.query().get("teamId").map(String::as_str), Some(TEAM));
+            assert_eq!(
+                r.query().get("teamId").map(String::as_str),
+                Some(TEAM),
+                "Vercel request custody: query contains the configured team"
+            );
         }
         for e in errors {
             for shown in [format!("{e}"), format!("{e:#}"), format!("{e:?}")] {
-                assert!(!shown.contains(token), "token in error: {shown}");
-                assert!(!shown.contains(&self.base), "url in error: {shown}");
-                assert!(!shown.contains("teamId="), "query in error: {shown}");
+                assert_error_excludes_token(&shown, token);
+                assert!(
+                    !shown.contains(&self.base),
+                    "Vercel error custody: rendered error excludes the request URL"
+                );
+                assert!(
+                    !shown.contains("teamId="),
+                    "Vercel error custody: rendered error excludes scoped query parameters"
+                );
             }
         }
     }
