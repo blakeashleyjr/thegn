@@ -14,6 +14,7 @@ use thegn_svc::vps::registry::VpsRecord;
 /// A `creating` ledger entry older than this is stale.
 const STALE_CREATING_SECS: i64 = 3600;
 const SPRITES_REVIEW_COMMAND: &str = "thegn env reap --provider sprites --unrecorded";
+const MAX_UNREADABLE_JOURNAL_NAMES: usize = 4;
 
 fn clean(value: &str) -> String {
     crate::merge_sweep::safe_display(value)
@@ -108,6 +109,41 @@ fn channel_warning(clamped: bool, rows_empty: bool) -> Option<String> {
     (clamped && rows_empty).then(|| {
         "dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (THEGN_CHANNEL=dev)".to_string()
     })
+}
+
+/// A warning row naming journal files that could not be read; readable
+/// entries are still reported.
+fn unreadable_journal_warning(unreadable: &[String]) -> Option<serde_json::Value> {
+    (!unreadable.is_empty()).then(|| {
+        let names = unreadable
+            .iter()
+            .take(MAX_UNREADABLE_JOURNAL_NAMES)
+            .map(|name| escape_filename(name))
+            .collect::<Vec<_>>();
+        let omitted = unreadable.len().saturating_sub(names.len());
+        let omitted_note = if omitted == 0 {
+            String::new()
+        } else {
+            format!(", {omitted} more omitted")
+        };
+        serde_json::json!({
+            "warning": "sync journal has unreadable entries",
+            "sync_journal_error": format!("{}{}", names.join(", "), omitted_note),
+        })
+    })
+}
+
+fn escape_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }
 
 fn report_preamble(rows: &[serde_json::Value]) -> Vec<String> {
@@ -218,9 +254,9 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> Option<
 
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
-    let (journal, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
-        Ok(journal) => (journal, None),
-        Err(error) => (Vec::new(), Some(clean(&error.to_string()))),
+    let (journal, unreadable, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
+        Ok(view) => (view.entries, view.unreadable, None),
+        Err(error) => (Vec::new(), Vec::new(), Some(clean(&error.to_string()))),
     };
     let mut rows = json_with(
         cfg,
@@ -242,6 +278,11 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
             "warning": "sync journal unavailable",
             "sync_journal_error": error,
         }));
+    }
+    if let Some(warning) = unreadable_journal_warning(&unreadable)
+        && let Some(rows) = rows.as_array_mut()
+    {
+        rows.push(warning);
     }
     if let Some(warning) = channel_warning(
         crate::channel_state::clamped(thegn_core::channel::Feature::Providers),
@@ -942,6 +983,25 @@ mod tests {
         assert_eq!(out[0]["login_upload"], "none");
         assert_eq!(out[0]["credentials_warning"], "");
         assert!(!out.to_string().contains("sentinel-b167"));
+    }
+
+    #[test]
+    fn doctor_warns_about_unreadable_journal_entries() {
+        assert_eq!(unreadable_journal_warning(&[]), None);
+
+        let mut names = vec!["aa.json".into(), "b\u{1b}b.json".into()];
+        names.extend((0..MAX_UNREADABLE_JOURNAL_NAMES).map(|index| format!("other-{index}.json")));
+        let warning = unreadable_journal_warning(&names).unwrap();
+
+        assert_eq!(warning["warning"], "sync journal has unreadable entries");
+        let error = warning["sync_journal_error"].as_str().unwrap();
+        assert!(error.contains("aa.json"));
+        assert!(error.contains("b\\u{1b}b.json"));
+        assert!(error.contains("2 more omitted"));
+        assert!(!error.chars().any(char::is_control));
+        let preamble = report_preamble(&[warning]);
+        assert_eq!(preamble.len(), 1);
+        assert!(preamble[0].contains("unreadable entries: aa.json"));
     }
 
     #[test]

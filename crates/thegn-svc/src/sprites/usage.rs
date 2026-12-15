@@ -129,7 +129,8 @@ pub fn parse_usage_reading(v: &serde_json::Value) -> Result<UsageReading> {
 /// The usage window start for a sprite created at `created_at_secs`, floored
 /// to its UTC hour.
 pub fn usage_window_start(created_at_secs: i64) -> i64 {
-    created_at_secs - created_at_secs.rem_euclid(3600)
+    // Saturate: a corrupt `created_at` near `i64::MIN` must not overflow.
+    created_at_secs.saturating_sub(created_at_secs.rem_euclid(3600))
 }
 
 /// The first day of the UTC month containing `now_secs`, at 00:00 UTC.
@@ -352,6 +353,11 @@ mod tests {
         assert_eq!(usage_window_start(3599), 0);
         assert_eq!(usage_window_start(3600), 3600);
         assert_eq!(usage_window_start(7322), 7200);
+        assert_eq!(usage_window_start(-1), -3600);
+        assert_eq!(usage_window_start(i64::MIN), i64::MIN);
+        // i64::MIN + 1808 is the lowest hour boundary; anything below saturates.
+        assert_eq!(usage_window_start(i64::MIN + 1807), i64::MIN);
+        assert_eq!(usage_window_start(i64::MIN + 1808), i64::MIN + 1808);
     }
 
     #[test]
