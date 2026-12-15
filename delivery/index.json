@@ -2997,9 +2997,13 @@
         {
           "issue": "THE-2420",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2421",
+          "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "A pure eligibility gate is implemented; native adapters, exact-session wake and VM qualification remain follow-ups."
+      "summary": "The pure gate and backend-consistent native identity are implemented; process-level adapter, exact-session wake and VM qualification remain open."
     },
     {
       "change": "quiet-agent-readonly-sandbox-noise",
