@@ -331,7 +331,12 @@ const TEAM_KEY_QUERY: &str = concat!(
 
 // ---- team workflow-state resolution ----------------------------------------
 
-const TEAM_STATES_QUERY: &str = "query($id: String!) { issue(id: $id) { team { id states { nodes { id name type position } } } } }";
+/// Upper bound on the team workflow states read in one request. Linear's
+/// default connection page is 50; the catalog is asked for its page maximum
+/// and a longer catalog fails loudly rather than resolving against a prefix.
+const TEAM_STATES_PAGE_SIZE: usize = MAX_PAGE_SIZE;
+
+const TEAM_STATES_QUERY: &str = "query($id: String!) { issue(id: $id) { team { id states(first: 250) { nodes { id name type position } pageInfo { hasNextPage } } } } }";
 
 #[derive(Serialize)]
 struct TeamStatesVars<'a> {
@@ -356,6 +361,8 @@ struct TeamStates {
 #[derive(Deserialize)]
 struct TeamStateNodes {
     nodes: Vec<TeamStateNode>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
 }
 
 #[derive(Deserialize)]
@@ -370,7 +377,9 @@ struct TeamStateNode {
 }
 
 /// The state of `type_str` in the issue's own team, lowest position first. No
-/// match is an explicit error: never another team's state.
+/// match is an explicit error: never another team's state. An incomplete
+/// catalog is also an error: the lowest-position state could be on a page
+/// that was never read.
 fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, IssueError> {
     let team = data
         .issue
@@ -379,6 +388,20 @@ fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, Issu
         .team
         .as_ref()
         .ok_or_else(|| IssueError::Api("Linear issue has no team".into()))?;
+    match &team.states.page_info {
+        None => {
+            return Err(IssueError::Parse(
+                "Linear workflow states incomplete: missing pagination metadata".into(),
+            ));
+        }
+        Some(info) if info.has_next_page => {
+            return Err(IssueError::Api(format!(
+                "the issue's team has more than {TEAM_STATES_PAGE_SIZE} workflow states; \
+                 Linear returned an incomplete list"
+            )));
+        }
+        Some(_) => {}
+    }
     let matches: Vec<&TeamStateNode> = team
         .states
         .nodes
@@ -505,7 +528,10 @@ const ISSUE_FIELDS: &str = r#"
     priority
     assignee { name }
     labels { nodes { name } }
-    attachments { nodes { url } }
+    attachments(first: 50) {
+        nodes { url }
+        pageInfo { hasNextPage endCursor }
+    }
     inverseRelations(first: 10) {
         nodes { type issue { identifier } }
         pageInfo { hasNextPage endCursor }
@@ -514,21 +540,36 @@ const ISSUE_FIELDS: &str = r#"
 "#;
 
 // Mutations need to echo the fields used to verify writes, not the paged
-// blocker connection selected by list and detail reads.
+// blocker connection selected by list and detail reads: `update_issue` reads
+// blockers back separately once the write is verified.
 const ISSUE_MUTATION_FIELDS: &str = r#"
     id identifier title description
     state { type }
     priority
     assignee { name }
     labels { nodes { name } }
-    attachments { nodes { url } }
+    attachments(first: 50) {
+        nodes { url }
+        pageInfo { hasNextPage endCursor }
+    }
     branchName dueDate url updatedAt
 "#;
 
 #[derive(Deserialize, Default)]
 struct LinearAttachmentList {
-    #[serde(default)]
     nodes: Vec<LinearAttachment>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueAttachments {
+    issue: LinearAttachmentDetail,
+}
+
+#[derive(Deserialize)]
+struct LinearAttachmentDetail {
+    attachments: Option<LinearAttachmentList>,
 }
 
 #[derive(Deserialize)]
@@ -787,17 +828,86 @@ fn build_comments_page_query(identifier: &str, after: &str) -> String {
     )
 }
 
-fn build_relations_page_query(identifier: &str, after: &str) -> String {
+/// A page of an issue's inverse relations: the first page when `after` is
+/// `None`, otherwise the page after that cursor.
+fn build_relations_page_query(identifier: &str, after: Option<&str>) -> String {
     let identifier = escape_graphql_str(identifier);
-    let after = escape_graphql_str(after);
+    let after = after
+        .map(|cursor| format!(r#", after: "{}""#, escape_graphql_str(cursor)))
+        .unwrap_or_default();
     format!(
         r#"query {{ issue(id: "{identifier}") {{
-                inverseRelations(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                inverseRelations(first: {MAX_PAGE_SIZE}{after}) {{
                     nodes {{ type issue {{ identifier }} }}
                     pageInfo {{ hasNextPage endCursor }}
                 }}
             }} }}"#
     )
+}
+
+fn build_attachments_page_query(identifier: &str, after: &str) -> String {
+    let identifier = escape_graphql_str(identifier);
+    let after = escape_graphql_str(after);
+    format!(
+        r#"query {{ issue(id: "{identifier}") {{
+                attachments(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                    nodes {{ url }}
+                    pageInfo {{ hasNextPage endCursor }}
+                }}
+            }} }}"#
+    )
+}
+
+/// Follow a per-issue connection to its last page. Missing metadata, a missing
+/// or repeated cursor and the page cap are errors, so a truncated list is never
+/// treated as the whole connection. `what` names the connection in errors.
+async fn collect_connection_pages<N, D>(
+    op: &mut TrackerHttpOperation<'_>,
+    what: &str,
+    mut all: Vec<N>,
+    mut info: Option<LinearPageInfo>,
+    build_query: impl Fn(&str) -> String,
+    next_page: impl Fn(D) -> Option<(Vec<N>, Option<LinearPageInfo>)>,
+) -> Result<(Vec<N>, LinearPageInfo), IssueError>
+where
+    D: for<'de> Deserialize<'de>,
+{
+    #[derive(Serialize)]
+    struct Vars {}
+
+    let mut seen_cursors = std::collections::HashSet::new();
+    for page_number in 0..MAX_LIST_PAGES {
+        let page_info = info.take().ok_or_else(|| {
+            IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: missing metadata"
+            ))
+        })?;
+        if !page_info.has_next_page {
+            return Ok((all, page_info));
+        }
+        let cursor = page_info.end_cursor.ok_or_else(|| {
+            IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: missing end cursor"
+            ))
+        })?;
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: repeated cursor"
+            )));
+        }
+        if page_number + 1 == MAX_LIST_PAGES {
+            break;
+        }
+        let data: D = LinearBackend::gql(op, &build_query(&cursor), Vars {}).await?;
+        let (mut nodes, next_info) = next_page(data).ok_or_else(|| {
+            IssueError::Parse(format!("Linear {what} pagination incomplete: missing page"))
+        })?;
+        all.append(&mut nodes);
+        info = next_info;
+    }
+    Err(IssueError::Parse(format!(
+        "Linear {what} pagination incomplete: page cap reached"
+    )))
 }
 
 /// Read every page of an issue's inverse relations. Returning an error when
@@ -806,46 +916,73 @@ fn build_relations_page_query(identifier: &str, after: &str) -> String {
 async fn collect_relation_pages(
     op: &mut TrackerHttpOperation<'_>,
     identifier: &str,
-    mut page: LinearIssueRelationList,
+    page: LinearIssueRelationList,
+) -> Result<LinearIssueRelationList, IssueError> {
+    let (nodes, info) = collect_connection_pages(
+        op,
+        "blocker",
+        page.nodes,
+        page.page_info,
+        |after| build_relations_page_query(identifier, Some(after)),
+        |data: LinearIssueRelations| {
+            data.issue
+                .inverse_relations
+                .map(|page| (page.nodes, page.page_info))
+        },
+    )
+    .await?;
+    Ok(LinearIssueRelationList {
+        nodes,
+        page_info: Some(info),
+    })
+}
+
+/// Read an issue's blocker relations from scratch: the first page, then every
+/// follow-up page.
+async fn read_relation_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    identifier: &str,
 ) -> Result<LinearIssueRelationList, IssueError> {
     #[derive(Serialize)]
     struct Vars {}
 
-    let mut all = std::mem::take(&mut page.nodes);
-    let mut seen_cursors = std::collections::HashSet::new();
-    for page_number in 0..MAX_LIST_PAGES {
-        let info = page.page_info.ok_or_else(|| {
-            IssueError::Parse("Linear blocker pagination incomplete: missing metadata".into())
-        })?;
-        if !info.has_next_page {
-            return Ok(LinearIssueRelationList {
-                nodes: all,
-                page_info: Some(info),
-            });
-        }
-        let cursor = info.end_cursor.ok_or_else(|| {
-            IssueError::Parse("Linear blocker pagination incomplete: missing end cursor".into())
-        })?;
-        if !seen_cursors.insert(cursor.clone()) {
-            return Err(IssueError::Parse(
-                "Linear blocker pagination incomplete: repeated cursor".into(),
-            ));
-        }
-        if page_number + 1 == MAX_LIST_PAGES {
-            return Err(IssueError::Parse(
-                "Linear blocker pagination incomplete: page cap reached".into(),
-            ));
-        }
-        let query = build_relations_page_query(identifier, &cursor);
-        let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
-        page = data.issue.inverse_relations.ok_or_else(|| {
-            IssueError::Parse("Linear blocker page missing inverseRelations".into())
-        })?;
-        all.append(&mut page.nodes);
-    }
-    Err(IssueError::Parse(
-        "Linear blocker pagination incomplete: page cap reached".into(),
-    ))
+    let query = build_relations_page_query(identifier, None);
+    let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
+    let first = data.issue.inverse_relations.ok_or_else(|| {
+        IssueError::Parse("Linear blocker pagination incomplete: missing page".into())
+    })?;
+    collect_relation_pages(op, identifier, first).await
+}
+
+/// Follow the issue's attachment connection past its first page, so
+/// `integration_urls` is never silently missing links from a long list. An
+/// issue whose response carries no attachment connection is left as is.
+async fn complete_attachment_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    issue: &mut LinearIssue,
+) -> Result<(), IssueError> {
+    let page = issue.attachments.take().ok_or_else(|| {
+        IssueError::Parse("Linear attachment pagination incomplete: missing page".into())
+    })?;
+    let identifier = issue.identifier.clone();
+    let (nodes, info) = collect_connection_pages(
+        op,
+        "attachment",
+        page.nodes,
+        page.page_info,
+        |after| build_attachments_page_query(&identifier, after),
+        |data: LinearIssueAttachments| {
+            data.issue
+                .attachments
+                .map(|page| (page.nodes, page.page_info))
+        },
+    )
+    .await?;
+    issue.attachments = Some(LinearAttachmentList {
+        nodes,
+        page_info: Some(info),
+    });
+    Ok(())
 }
 
 /// One follow-up page of an issue's labels, after `after` (escaped like the
@@ -993,6 +1130,24 @@ where
             // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
             if seen_ids.insert(issue.id.clone()) {
                 all.push(issue);
+            }
+            match complete_attachment_pages(op, issue).await {
+                Err(IssueError::Timeout(_)) if !all.is_empty() => {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.deadline,
+                    });
+                }
+                Err(IssueError::BodyLimit(why))
+                    if why == super::http::OPERATION_BYTES_REASON && !all.is_empty() =>
+                {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.byte_cap,
+                    });
+                }
+                Err(error) => return Err(error),
+                Ok(()) => {}
             }
         }
         let Some(info) = page_info else {
@@ -1186,6 +1341,7 @@ impl IssueBackend for LinearBackend {
                 })?;
             li.issue.inverse_relations =
                 Some(collect_relation_pages(&mut op, identifier, first_relation_page).await?);
+            complete_attachment_pages(&mut op, &mut li.issue).await?;
             let first_label_info = li
                 .issue
                 .labels
@@ -1501,11 +1657,11 @@ impl IssueBackend for LinearBackend {
             };
             let query = build_create_mutation();
             let data: IssueCreateData = Self::gql(&mut op, &query, vars).await?;
-            data.issue_create
+            let mut created = data
+                .issue_create
                 .issue
-                .map(linear_issue_to_domain)
-                .transpose()?
-                .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))
+                .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))?;
+            linear_issue_to_domain(created)
         })
     }
 
@@ -1555,11 +1711,19 @@ impl IssueBackend for LinearBackend {
                 wanted_state_type = Some(type_str);
             }
 
+            let raw_identifier = id.strip_prefix("linear:").unwrap_or(id);
             if fields.is_empty() {
                 // Nothing to change — fetch and return the current state.
-                let query = build_get_query(id.strip_prefix("linear:").unwrap_or(id));
+                let query = build_get_query(raw_identifier);
                 let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
-                return linear_issue_to_domain(data.issue.issue);
+                let mut current = data.issue.issue;
+                let first_relations = current.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+                current.inverse_relations =
+                    Some(collect_relation_pages(&mut op, raw_identifier, first_relations).await?);
+                complete_attachment_pages(&mut op, &mut current).await?;
+                return linear_issue_to_domain(current);
             }
 
             let fields_str = fields.join(", ");
@@ -1571,7 +1735,7 @@ impl IssueBackend for LinearBackend {
             }}"#
             );
             let data: IssueUpdateData = Self::gql(&mut op, &query, Vars {}).await?;
-            let updated = data
+            let mut updated = data
                 .issue_update
                 .issue
                 .ok_or_else(|| IssueError::Api("issueUpdate returned no issue".into()))?;
@@ -1608,6 +1772,24 @@ impl IssueBackend for LinearBackend {
                     source: Box::new(IssueError::Api(
                         "Linear did not apply the requested fields".into(),
                     )),
+                });
+            }
+            // The mutation echo carries no blocker relations, so read them back
+            // rather than return an issue that looks unblocked. The write has
+            // landed by now: a failed read-back reports every field applied.
+            let readback = match read_relation_pages(&mut op, raw_identifier).await {
+                Ok(relations) => {
+                    updated.inverse_relations = Some(relations);
+                    complete_attachment_pages(&mut op, &mut updated).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(source) = readback {
+                return Err(IssueError::PartialUpdate {
+                    applied,
+                    unapplied: Vec::new(),
+                    unverified: Vec::new(),
+                    source: Box::new(source),
                 });
             }
             linear_issue_to_domain(updated)
@@ -2110,6 +2292,86 @@ mod tests {
         assert_eq!(queries.len(), 2);
     }
 
+    #[tokio::test]
+    async fn get_issue_follows_attachment_cursors() {
+        // HUNT-svc-28: only the default first attachment page was read, so
+        // `integration_urls` silently lost PR links on a long list.
+        let mut issue = list_item(1);
+        issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/1"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "a-1"}
+        });
+        issue["comments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, queries) = run_get(vec![
+            json!({"data": {"issue": issue}}),
+            json!({"data": {"issue": {"attachments": {
+                "nodes": [{"url": "https://github.com/acme/repo/pull/2"}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(
+            detail.issue.integration_urls,
+            [
+                "https://github.com/acme/repo/pull/1",
+                "https://github.com/acme/repo/pull/2"
+            ]
+        );
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].contains("attachments(first: 50)"));
+        assert!(queries[1].contains(r#"attachments(first: 250, after: "a-1")"#));
+    }
+
+    #[tokio::test]
+    async fn get_issue_rejects_attachment_page_without_metadata() {
+        let mut issue = list_item(1);
+        issue["attachments"] = json!({"nodes": [{"url": "https://github.com/acme/repo/pull/1"}]});
+        issue["comments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, _) = run_get(vec![json!({"data": {"issue": issue}})]).await;
+        assert!(matches!(
+            result,
+            Err(IssueError::Parse(ref message))
+                if message == "Linear attachment pagination incomplete: missing metadata"
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_issue_rejects_missing_or_null_attachment_connection() {
+        for omitted in [true, false] {
+            let mut issue = list_item(1);
+            if omitted {
+                assert!(issue.as_object_mut().unwrap().remove("attachments").is_some());
+            } else {
+                issue["attachments"] = serde_json::Value::Null;
+            }
+            issue["comments"] = json!({
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            });
+            let (result, _) = run_get(vec![json!({"data": {"issue": issue}})]).await;
+            assert!(matches!(
+                result,
+                Err(IssueError::Parse(ref message))
+                    if message == "Linear attachment pagination incomplete: missing page"
+            ));
+        }
+    }
+
+    #[test]
+    fn attachment_connection_requires_nodes() {
+        let page = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        assert!(serde_json::from_value::<LinearAttachmentList>(page).is_err());
+    }
+
     fn list_item(n: usize) -> serde_json::Value {
         json!({
             "id": format!("linear-id-{n}"),
@@ -2120,6 +2382,10 @@ mod tests {
             "priority": 2,
             "assignee": null,
             "labels": {"nodes": []},
+            "attachments": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "inverseRelations": {
                 "nodes": [],
                 "pageInfo": {"hasNextPage": false, "endCursor": null}
@@ -2645,14 +2911,48 @@ mod tests {
         assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
     }
 
+    /// An empty, complete blocker page: the read-back after a verified update.
+    fn empty_relations_page() -> serde_json::Value {
+        json!({"data": {"issue": {"inverseRelations": {
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        }}}})
+    }
+
     async fn update_with_echoed_issue(issue: serde_json::Value) -> Result<Issue, IssueError> {
+        let echo = json!({"data": {"issueUpdate": {"issue": issue}}});
+        update_with_responses(vec![echo, empty_relations_page()])
+            .await
+            .0
+    }
+
+    /// Runs a title + priority update against `responses`, served in order
+    /// (the last repeats), and returns the result with every query sent.
+    async fn update_with_responses(
+        responses: Vec<serde_json::Value>,
+    ) -> (Result<Issue, IssueError>, Vec<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let response = json!({"data": {"issueUpdate": {"issue": issue}}});
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let responses = Arc::new(responses);
         let server = tokio::spawn(async move {
-            let app = Router::new().fallback(any(move |_: Request| {
-                let response = response.clone();
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let responses = Arc::clone(&responses);
                 async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let mut queries = route_queries.lock().unwrap();
+                    let index = queries.len();
+                    queries.push(request["query"].as_str().unwrap().to_string());
+                    drop(queries);
+                    let response = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .expect("at least one Linear fixture response");
                     let mut result =
                         (StatusCode::OK, Body::from(response.to_string())).into_response();
                     result.headers_mut().insert(
@@ -2682,7 +2982,61 @@ mod tests {
             .await;
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
-        result
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    fn applied_echo() -> serde_json::Value {
+        let mut issue = list_item(1);
+        issue["title"] = json!("Renamed");
+        issue["priority"] = json!(1);
+        json!({"data": {"issueUpdate": {"issue": issue}}})
+    }
+
+    #[tokio::test]
+    async fn update_result_reports_the_issues_blockers() {
+        // HUNT-svc-28: the issueUpdate echo selects no inverseRelations, so a
+        // blocked issue came back with `blocked_by: []`.
+        let (result, queries) = update_with_responses(vec![
+            applied_echo(),
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-9"}}],
+                "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+            }}}}),
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-10"}}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let issue = result.unwrap();
+        assert_eq!(issue.blocked_by, ["linear:ABC-9", "linear:ABC-10"]);
+        assert_eq!(queries.len(), 3);
+        assert!(queries[0].contains("issueUpdate"));
+        assert!(queries[1].contains("inverseRelations(first: 250)"));
+        assert!(queries[2].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
+    }
+
+    #[tokio::test]
+    async fn update_blocker_readback_failure_reports_the_write_as_applied() {
+        let (result, _) = update_with_responses(vec![
+            applied_echo(),
+            json!({"data": {"issue": {"inverseRelations": {"nodes": []}}}}),
+        ])
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                source,
+            }) if applied == ["title", "priority"]
+                && unapplied.is_empty()
+                && unverified.is_empty()
+                && matches!(*source, IssueError::Parse(ref message)
+                    if message == "Linear blocker pagination incomplete: missing metadata")
+        ));
     }
 
     #[tokio::test]
@@ -3337,6 +3691,30 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn attachment_deadline_on_later_issue_page_keeps_completed_rows() {
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(2);
+        let mut second_issue = list_item(2);
+        second_issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/2"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let responses = vec![
+            json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
+            json!({"data":{"issues":{"nodes":[second_issue],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+        ];
+        let (result, queries) = run_list(0, responses, budget).await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear listing deadline reached"
+        ));
+        assert_eq!(queries.len(), 2);
+    }
+
     #[test]
     fn map_state_covers_all_types_and_fallback() {
         assert_eq!(map_state(state("triage").as_ref()), IssueStatus::Backlog);
@@ -3422,7 +3800,10 @@ mod tests {
             "priority": 2,
             "assignee": { "name": "Fox Mulder" },
             "labels": { "nodes": [{ "name": "feature" }] },
-            "attachments": { "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }] },
+            "attachments": {
+                "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "branchName": "abc-123-ship-it",
             "url": "https://linear.app/x/issue/ABC-123",
             "updatedAt": "1970-01-01T00:00:04Z"
@@ -3507,7 +3888,10 @@ mod tests {
             .enumerate()
             .map(|(i, (id, name, ty))| json!({"id": id, "name": name, "type": ty, "position": i}))
             .collect();
-        json!({"data": {"issue": {"team": {"id": "team-a", "states": {"nodes": nodes}}}}})
+        json!({"data": {"issue": {"team": {"id": "team-a", "states": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": false}
+        }}}}})
     }
 
     fn parse_states(v: serde_json::Value) -> TeamStatesData {
@@ -3537,7 +3921,10 @@ mod tests {
             .iter()
             .map(|(id, name, pos)| json!({"id": id, "name": name, "type": "started", "position": pos}))
             .collect();
-        parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {"nodes": nodes}}}}}))
+        parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": false}
+        }}}}}))
     }
 
     #[test]
@@ -3569,6 +3956,36 @@ mod tests {
     fn team_states_query_uses_variables_not_interpolation() {
         assert!(TEAM_STATES_QUERY.contains("$id"));
         assert!(!TEAM_STATES_QUERY.contains("workflowStates"));
+    }
+
+    #[test]
+    fn team_states_query_requests_the_page_maximum_with_page_info() {
+        // HUNT-svc-28: `states { nodes }` took Linear's default page of 50.
+        assert!(
+            TEAM_STATES_QUERY.contains(&format!("states(first: {TEAM_STATES_PAGE_SIZE})")),
+            "{TEAM_STATES_QUERY}"
+        );
+        assert!(TEAM_STATES_QUERY.contains("pageInfo { hasNextPage }"));
+    }
+
+    #[test]
+    fn pick_team_state_incomplete_catalog_is_a_clear_error() {
+        // The wanted type exists on the page read, but a lower-position state
+        // of that type could be on the unread page: never resolve a prefix.
+        let more = parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": [{"id": "a-done", "name": "Done", "type": "completed", "position": 9.0}],
+            "pageInfo": {"hasNextPage": true}
+        }}}}}));
+        let err = pick_team_state(&more, "completed").unwrap_err().to_string();
+        assert!(err.contains("more than 250 workflow states"), "{err}");
+
+        let missing = parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": [{"id": "a-done", "name": "Done", "type": "completed", "position": 0.0}]
+        }}}}}));
+        let err = pick_team_state(&missing, "completed")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing pagination metadata"), "{err}");
     }
 
     #[tokio::test]
