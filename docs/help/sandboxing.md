@@ -77,7 +77,9 @@ cannot disable sandboxing, expose more host environment, widen egress, change
 the Git write policy or execution backend, or redirect execution to another
 host. A repo may select a named environment only when its configured sandbox
 does not weaken the current policy. Denied changes are reported and the trusted
-setting remains effective. `[workspace.<slug>]` settings come from your global
+setting remains effective. A resource request is denied when its configured
+trusted ceiling cannot be compared, and approved repo ports add to rather than
+replace trusted ports. `[workspace.<slug>]` settings come from your global
 config and are trusted owner policy; use them only for repositories you trust.
 
 | Profile         | What it does                                                                                                                                                                                                |

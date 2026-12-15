@@ -1425,8 +1425,10 @@ The effective sandbox for a worktree SHALL be resolved by clamping the repo-root
 `.thegn.{toml,yaml,yml,json}` `[sandbox]` overlay against the trusted base
 (global config plus the active profile overlay). The repo layer, being the
 least-trusted authorship layer, MAY only _request within_ the trusted bound: a
-constraint field may tighten but never weaken, and a field the repo may not set
-is dropped. Every sandbox overlay key, including environment passthrough,
+constraint field may tighten but never weaken; a configured trusted ceiling
+that the clamp cannot compare is retained and the repo request is denied. A
+grant is normalized to a value that the sandbox backend can enforce. A field
+the repo may not set is dropped. Every sandbox overlay key, including environment passthrough,
 egress, nested Git policy and placement selectors, MUST have an explicit
 repo-layer classification; adding a key without a classification MUST fail
 the classification audit. Trusted owner configuration such as
@@ -1474,6 +1476,19 @@ the clamped repo base.
 - **WHEN** a repo overlay sets `network_allow = []`
 - **THEN** the effective policy denies all egress (a universal DNS block)
 
+#### Scenario: An uncomparable trusted resource ceiling is retained
+
+- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
+  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **THEN** the trusted value remains effective and each repo request is denied
+
+#### Scenario: A granted resource limit reaches systemd
+
+- **WHEN** the trusted limits are CPU `2` and memory `4g`, and the repo requests
+  CPU `500m` and memory `32b`
+- **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
+  and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
 ### Requirement: Additive repo requests are trust-on-first-use gated
 
 The system SHALL gate additive sandbox requests from a repo overlay (extra
@@ -1488,7 +1503,8 @@ operation it is attached to. Each unapproved sandbox request (mounts, volumes,
 `thegn config explain --repo <path>` shows it. Ports, image and GPU use the
 `Gated` classification; volumes use `AccumulateGated`. Approval is matched by
 the request's canonical form, so a later edit that changes the requested set
-re-prompts.
+re-prompts. Approved repo ports accumulate onto trusted ports; they MUST NOT
+replace the trusted list.
 
 #### Scenario: An unapproved mount is not applied
 
@@ -1507,6 +1523,12 @@ re-prompts.
 
 - **WHEN** the same requested set has been approved
 - **THEN** the request is applied at the next worktree launch
+
+#### Scenario: An approved repo port preserves trusted ports
+
+- **WHEN** trusted ports are `9000:9000` and `9100:9100`, and the repo requests
+  and receives approval for `3000:3000`
+- **THEN** all three ports are effective
 
 #### Scenario: An unapproved repo hook neither runs nor blocks
 
