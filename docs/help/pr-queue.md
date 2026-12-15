@@ -125,8 +125,10 @@ agent_max_attempts = 2
 ```
 
 A blocker class left out of `watch` is still tracked and displayed; it
-just never gets an agent. With no agent configured, everything is
-reported and nothing is written.
+just never gets an agent. A misspelled `watch` entry is rejected when the
+configuration is admitted, including in a workspace overlay, and
+`thegn config validate` names the unknown value. With no agent configured,
+everything is reported and nothing is written.
 
 The built-in prompts are the **inverse** of the merge queue's: the agent
 _must_ push (that is the only way a PR advances) but must never merge,

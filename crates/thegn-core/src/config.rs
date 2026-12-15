@@ -8223,7 +8223,7 @@ impl Config {
     pub fn value_at(&self, key: &str) -> Option<serde_json::Value> {
         let key = crate::config_compat::canonical_key(key);
         let ptr = crate::config_resolve::dotted_to_pointer(&key);
-        let value = serde_json::to_value(self).ok()?;
+        let value = self.inspection_tree()?;
         if let Some(value) = value.pointer(&ptr) {
             return Some(value.clone());
         }
@@ -8242,6 +8242,41 @@ impl Config {
             "object" => Some(serde_json::Value::Object(serde_json::Map::new())),
             _ => None,
         }
+    }
+
+    /// Serialize effective values used by config inspection and key completion.
+    /// Placement preferences stay absent in the layer model until resolution,
+    /// but inspection should expose the values a placement preset supplies.
+    pub(crate) fn inspection_tree(&self) -> Option<serde_json::Value> {
+        let mut value = serde_json::to_value(self).ok()?;
+        let mut placement = self.placement.clone();
+        placement.preset.expand_into(&mut placement);
+        let preferences = value.get_mut("placement")?.as_object_mut()?;
+        preferences.insert(
+            "mode".to_string(),
+            serde_json::Value::String(placement.mode.unwrap_or_default().as_str().to_string()),
+        );
+        preferences.insert(
+            "pack_strategy".to_string(),
+            serde_json::Value::String(
+                placement
+                    .pack_strategy
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        preferences.insert(
+            "on_exhaustion".to_string(),
+            serde_json::Value::String(
+                placement
+                    .on_exhaustion
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        Some(value)
     }
 }
 

@@ -1842,15 +1842,30 @@ fn walk_union(
     errs: &mut Vec<SchemaDiagnostic>,
     check_types: bool,
 ) {
+    let mut enum_error = None;
+    let enum_prefix = format!("{path}: unknown ");
     let matched = branches.iter().any(|branch| match branch {
         Schema::Bool(allowed) => *allowed,
         Schema::Object(_) => {
             let mut branch_errs = Vec::new();
             walk_schema(branch, root, value, path, &mut branch_errs, check_types);
-            branch_errs.is_empty()
+            let branch_matched = branch_errs.is_empty();
+            if enum_error.is_none()
+                && value.is_string()
+                && let Some(error) = branch_errs.into_iter().find(|error| {
+                    error.starts_with(enum_prefix.as_str()) || error.contains(" is reserved:")
+                })
+            {
+                enum_error = Some(error);
+            }
+            branch_matched
         }
     });
     if matched {
+        return;
+    }
+    if let Some(error) = enum_error {
+        errs.push(error);
         return;
     }
 
