@@ -665,12 +665,19 @@ impl SessionActor {
             let _ = release.await;
         }
         let tomb = self.build_tombstone(exit_code);
+        let final_screen = tomb.final_screen.clone();
         self.tombs
             .lock()
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
 
         self.drain_mailbox_after_exit(&mut msg_rx);
+
+        // Publish the tombstone before closing the mailbox: a service caller
+        // may already hold its sender, or be waiting for capacity, and that
+        // send will fail when close() runs. Buffered snapshots reuse the same
+        // final frame retained by the tombstone.
+        self.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
@@ -1019,8 +1026,14 @@ impl SessionActor {
         // in-process caller that bypasses it must never make the emulator
         // allocate past the bound (it allocates rows x cols cells). The actor
         // has no reply channel, so it clamps rather than refusing.
-        let (rows, cols) = (rows.min(MAX_PTY_ROWS), cols.min(MAX_PTY_COLS));
         let (cur_rows, cur_cols) = self.emulator.size();
+        // Zero is "no size" on the control API (`check_pty_size`): a client
+        // that cannot report its geometry (a proto3 attach with the field
+        // unset) must keep the current axis, not shrink the child's winsize
+        // and the authoritative grid to nothing.
+        let rows = if rows == 0 { cur_rows } else { rows };
+        let cols = if cols == 0 { cur_cols } else { cols };
+        let (rows, cols) = (rows.min(MAX_PTY_ROWS), cols.min(MAX_PTY_COLS));
         if (cur_rows, cur_cols) == (rows, cols) {
             return; // no-op resize: don't SIGWINCH the child
         }
@@ -1309,6 +1322,10 @@ impl SessionActor {
             let _ = reply.send(self.seq);
             return;
         }
+        // `check_matchers` prunes abandoned waiters only when output arrives;
+        // a script polling `wait --until match:` with a short timeout against
+        // a quiet session would otherwise grow this list without bound.
+        self.matchers.retain(|(_, reply)| !reply.is_closed());
         self.matchers.push((re, reply));
     }
 
@@ -1381,33 +1398,72 @@ impl SessionActor {
         }
     }
 
-    fn answer_after_exit(&mut self, msg: SessionMsg) {
-        if let SessionMsg::Record { spec, reply } = msg {
-            let result = match spec {
-                RecordSpec::Start => Err(ControlError::Conflict(format!(
-                    "session {} ended; recording not started",
-                    self.meta.id
-                ))),
-                RecordSpec::Stop => {
-                    self.finalize_recording();
-                    Ok(self.record_status())
+    fn answer_after_exit(&mut self, msg: SessionMsg, final_screen: &EventFrame) {
+        match msg {
+            // A snapshot queued while the session tore down still answers with
+            // the final screen — the frame the tombstone keeps — instead of
+            // dropping its reply, which the service reports as not-found (the
+            // control-plane spec: a late snapshot answers, never 404s).
+            SessionMsg::Snapshot { reply } => {
+                if reply.is_closed() {
+                    return;
                 }
-                RecordSpec::Status => Ok(self.record_status()),
-            };
-            if reply.send(result).is_err() {
-                tracing::debug!(
-                    target: "thegn::daemon",
-                    session = %self.meta.id,
-                    "record reply receiver closed after session exit"
-                );
+                if reply.send(final_screen.clone()).is_err() {
+                    tracing::trace!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "snapshot requester went away after session exit"
+                    );
+                }
             }
+            // An attach that raced the exit gets the conflict a post-exit
+            // attach gets from the service, not a dropped reply read as
+            // not-found.
+            SessionMsg::Attach { reply, .. } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let exited = ControlError::Conflict(format!("session {} exited", self.meta.id));
+                if reply.send(Err(exited)).is_err() {
+                    tracing::trace!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "attach requester went away after session exit"
+                    );
+                }
+            }
+            SessionMsg::Record { spec, reply } => {
+                let result = match spec {
+                    RecordSpec::Start => Err(ControlError::Conflict(format!(
+                        "session {} ended; recording not started",
+                        self.meta.id
+                    ))),
+                    RecordSpec::Stop => {
+                        self.finalize_recording();
+                        Ok(self.record_status())
+                    }
+                    RecordSpec::Status => Ok(self.record_status()),
+                };
+                if reply.send(result).is_err() {
+                    tracing::debug!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "record reply receiver closed after session exit"
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
-    fn drain_mailbox_after_exit(&mut self, msg_rx: &mut mpsc::Receiver<SessionMsg>) {
+    fn drain_mailbox_after_exit(
+        &mut self,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        final_screen: &EventFrame,
+    ) {
         msg_rx.close();
         while let Ok(msg) = msg_rx.try_recv() {
-            self.answer_after_exit(msg);
+            self.answer_after_exit(msg, final_screen);
         }
     }
 
@@ -2243,7 +2299,8 @@ mod tests {
             .await
             .expect("actor accepts queued recording start");
 
-        actor.drain_mailbox_after_exit(&mut msg_rx);
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         let stopped = stop_rx
             .await
@@ -4305,5 +4362,139 @@ mod tests {
         assert_eq!(live.lock().unwrap().last_output_unix_secs, None);
         record_last_output(&live, 1234);
         assert_eq!(live.lock().unwrap().last_output_unix_secs, Some(1234));
+    }
+
+    /// Tear a test actor down (its mailbox may already be closed) and wait for
+    /// the exit frame, so no `cat` child outlives the test.
+    async fn run_to_exit(
+        actor: SessionActor,
+        pane_rx: mpsc::Receiver<PaneEvent>,
+        msg_rx: mpsc::Receiver<SessionMsg>,
+        harness: &mut Harness,
+    ) {
+        // best-effort: a mailbox the test already drained is closed.
+        let _ = harness.msg_tx.try_send(SessionMsg::Kill);
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(harness.feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("actor tears down after test");
+    }
+
+    /// Zero is "no size" on the control API: an interactive attach (or a
+    /// resize) that reports a zero axis keeps the current one instead of
+    /// shrinking the PTY and the authoritative grid to nothing.
+    #[tokio::test]
+    async fn zero_geometry_keeps_the_current_size() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let reply = actor
+            .on_attach("c1".into(), AttachKind::Interactive, 0, 0, false)
+            .expect("attach");
+        assert_eq!(actor.emulator.size(), (24, 80), "0x0 attach is no size");
+        let pty = actor.pty.master.get_size().expect("pty size");
+        assert_eq!((pty.rows, pty.cols), (24, 80), "child winsize untouched");
+        assert!(
+            matches!(
+                &reply.snapshot,
+                EventFrame::PaneSnapshot {
+                    rows: 24,
+                    cols: 80,
+                    ..
+                }
+            ),
+            "snapshot keeps the current geometry"
+        );
+
+        actor.on_resize(0, 100);
+        assert_eq!(actor.emulator.size(), (24, 100), "zero rows keeps rows");
+        actor.on_resize(30, 0);
+        assert_eq!(actor.emulator.size(), (30, 100), "zero cols keeps cols");
+        let live = {
+            let live = actor.live.lock().unwrap();
+            (live.rows, live.cols)
+        };
+        assert_eq!(live, (30, 100));
+        drop(reply);
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
+    }
+
+    /// A `wait --until match:` that timed out must not leave its matcher
+    /// behind on a session that never prints again.
+    #[tokio::test]
+    async fn abandoned_matchers_are_pruned_without_output() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let re = regex::Regex::new("never-printed").unwrap();
+        for _ in 0..50 {
+            let (tx, rx) = oneshot::channel();
+            actor.on_watch(re.clone(), tx);
+            drop(rx); // the waiter timed out
+        }
+        let (tx, _rx) = oneshot::channel();
+        actor.on_watch(re, tx);
+        assert_eq!(
+            actor.matchers.len(),
+            1,
+            "only the live waiter's matcher is retained"
+        );
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
+    }
+
+    /// Requests queued while the session tears down are answered, not
+    /// dropped: a dropped reply reads as not-found at the service.
+    #[tokio::test]
+    async fn snapshot_and_attach_queued_during_teardown_are_answered() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            mut msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        actor.on_output(b"last words\r\n");
+        let (snap_tx, snap_rx) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .expect("queue snapshot");
+        let (attach_tx, attach_rx) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::Attach {
+                client_id: "late".into(),
+                kind: AttachKind::Interactive,
+                rows: 24,
+                cols: 80,
+                history: true,
+                reply: attach_tx,
+            })
+            .await
+            .expect("queue attach");
+
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
+
+        let frame = snap_rx.await.expect("queued snapshot is answered");
+        let (_, text) = snapshot_parts(&frame);
+        assert!(text.contains("last words"), "final screen: {text:?}");
+        assert!(matches!(
+            attach_rx.await.expect("queued attach is answered"),
+            Err(ControlError::Conflict(_))
+        ));
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
     }
 }

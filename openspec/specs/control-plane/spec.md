@@ -1720,3 +1720,14 @@ in the route before the daemon API is called.
 - **WHEN** a client without write scope submits a layout update, or the update
   names a different session than the route
 - **THEN** the request is rejected before the daemon layout API is called
+
+## Findings
+
+### Snapshot replies still omit a known process exit code (medium)
+
+The tombstone and teardown paths now restore the final screen for a snapshot
+that races session exit, but the `PaneSnapshot` wire frame carries no exit-code
+field. A caller snapshotting a session that exited with a known code therefore
+gets the final screen without the complete screen-and-exit-code contract. Add a
+wire-compatible way to deliver the exit code in a separate change and update
+the late-poller scenario to verify both values.
