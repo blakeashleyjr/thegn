@@ -3584,6 +3584,38 @@ fn credential_gate_refuses_agents_only_for_unbound_or_ambiguous_overlays() {
     credential_overlay_gate(&cfg, &db, "foo-2", "shell").expect("a shell always launches");
 }
 
+#[cfg(unix)]
+#[test]
+fn credential_gate_refuses_lossy_registry_path_with_symlink_bound_credentials() {
+    use std::os::unix::fs::symlink;
+    use thegn_core::store::WorkspaceStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("repos").join("foo\u{fffd}");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let link = dir.path().join("links").join("work");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(&checkout, &link).unwrap();
+
+    let db = Db::open_memory().unwrap();
+    let registered = checkout.to_string_lossy().into_owned();
+    db.slug_for_repo(&registered, "foo").unwrap();
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.workspace
+        .entry("work".into())
+        .or_default()
+        .accounts
+        .insert("codex".into(), "work-account".into());
+    cfg.workspace.get_mut("work").unwrap().repo_path = Some(link.to_string_lossy().into_owned());
+
+    let error = credential_overlay_gate(&cfg, &db, "foo", "codex").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("agent launch refused"),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("replacement character"), "{error:#}");
+}
+
 /// THE-440: a permissioned launch through the real daemon seam (`command_for`
 /// → `launch_spec_full`) never reads or writes the repository tree. The grant
 /// rides the process argv as the harness's command-scoped `--settings` layer,
