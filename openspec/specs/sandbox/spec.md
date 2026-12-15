@@ -975,6 +975,26 @@ name `thegn env set <name> --worktree <path>` as the fix.
 - **THEN** a sandbox bound to a worktree in any of those environments is not
   reported as unbound in another environment's row
 
+### Requirement: Vercel directory pulls preserve complete UTF-8 listings
+
+Vercel directory listings SHALL encode entry-name bytes losslessly before
+passing through the JSON log stream. Pulls MUST decode and validate those
+bytes as UTF-8, preserve valid replacement characters, and fail when a name
+contains invalid UTF-8. Listings MUST include complete framing so retained
+stdout tails cannot be mistaken for a complete directory.
+
+#### Scenario: A listed name contains invalid UTF-8
+
+- **WHEN** a Vercel directory contains an entry whose name bytes are not valid
+  UTF-8
+- **THEN** the directory pull fails with an invalid UTF-8 listing error
+
+#### Scenario: A listing exceeds the retained output
+
+- **WHEN** a Vercel directory listing is truncated before its opening frame
+- **THEN** the directory pull fails as an incomplete listing instead of
+  silently omitting entries
+
 ### Requirement: VPS instances are leak-safe by construction
 
 thegn SHALL write an intent record to the local instance ledger **before**

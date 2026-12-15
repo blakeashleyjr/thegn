@@ -167,11 +167,13 @@ pub const LAUNCH_SCRIPT: &str = r#"fail() { echo "thegn-job-launch-failed: $1" >
 cwd=$1
 home=$2
 shift 2
+# Captured once: the musl fallback below prepends assignments to "$@".
+recipe=$1
 rustup_home=${RUSTUP_HOME:-${HOME:-}/.rustup}
 [ -n "${PATH:-}" ] || fail path
 mkdir -p -- "$home/tmp" "$home/cargo" "$home/target" || fail dirs
 cd -- "$cwd" || fail cwd
-if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     # The default sandbox image has no Rust toolchain: install a minimal one
     # into the per-attempt home before the recipe starts.
     command -v curl >/dev/null 2>&1 || fail "no-cargo-and-no-curl: the sandbox image has no Rust toolchain and cannot fetch one; use a runtime image that provides cargo"
@@ -184,7 +186,7 @@ if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     PATH="$home/cargo/bin:$PATH"
     command -v cargo >/dev/null 2>&1 || fail "no-cargo: cargo is missing after the rustup install"
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`: reuse gcc or clang when the image has one rather
     # than installing (a deny-egress sandbox cannot reach a package repository).
     for alt in gcc clang; do
@@ -195,7 +197,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         fi
     done
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`; minimal images ship none.
     echo "thegn-job-launch: installing a C linker" >&2
     sudo=
@@ -238,7 +240,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         command -v cc >/dev/null 2>&1 || fail "no C linker (cc) after the package install"
     fi
 fi
-if [ "$1" = cargo ]; then
+if [ "$recipe" = cargo ]; then
     # A rustc can take ~3 GB, so cargo's default one-job-per-CPU parallelism
     # OOM-kills the build on a memory-tight sandbox (4 vCPU / 8 GB). Unless the
     # sandbox already sets it, use floor(MemTotal / 3 GiB) jobs, at least 1 and
