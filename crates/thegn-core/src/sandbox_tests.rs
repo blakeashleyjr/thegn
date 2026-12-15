@@ -1349,6 +1349,14 @@ fn owner_verdict_classifies_worktree_labels() {
         OwnerVerdict::Foreign("v1-foreign".into())
     );
     assert_eq!(
+        owner_verdict(Some((true, "v1-expected\n/wt/extra".into())), expected),
+        OwnerVerdict::Unknown
+    );
+    assert_eq!(
+        owner_verdict(Some((true, "\nv1-expected".into())), expected),
+        OwnerVerdict::Unknown
+    );
+    assert_eq!(
         owner_verdict(Some((true, "garbage".into())), expected),
         OwnerVerdict::Foreign("garbage".into())
     );
@@ -1360,21 +1368,54 @@ fn owner_verdict_classifies_worktree_labels() {
 }
 
 #[test]
-fn owner_label_probe_reads_only_the_worktree_label() {
-    let spec = spec(Backend::Docker);
-    let argv = owner_label_probe_argv(&spec);
-    let mut expected = oci_prefix(&spec);
-    expected.extend([
-        "container".into(),
-        "inspect".into(),
-        "--format".into(),
-        "{{index .Config.Labels \"thegn.worktree\"}}".into(),
-        spec.name.clone(),
-    ]);
-    assert_eq!(
-        argv, expected,
-        "the runtime must receive a Go template action"
+fn container_inspect_includes_owner_and_image_identity() {
+    let fmt = container_inspect_format();
+    assert!(
+        fmt.contains("thegn-owner-begin{{index .Config.Labels \"thegn.worktree\"}}thegn-owner-end")
     );
+    assert!(fmt.contains("thegn-container-image-begin{{.Image}}thegn-container-image-end"));
+    assert!(fmt.contains("thegn-image-begin\n{{.Id}}\nthegn-image-end"));
+}
+
+#[test]
+fn multi_inspect_requires_complete_single_records_and_rejects_multiline_owner() {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let good = format!(
+        "thegn-container-begin\nRUNNING\n0\nfp\n/wt\nthegn-mounts-end\nthegn-owner-beginowner{id}thegn-owner-endthegn-container-image-begin{id}thegn-container-image-endthegn-container-id-begincontainer-idthegn-container-id-endthegn-container-endthegn-image-begin\n{id}\nthegn-image-end"
+    );
+    let (inspect, image, owner, container_id, requested_image) = split_multi_inspect(&good);
+    assert_eq!(inspect.as_deref(), Some("RUNNING\n0\nfp\n/wt\n"));
+    assert_eq!(image.as_deref(), Some(id));
+    assert_eq!(owner.as_deref(), Some(format!("owner{id}").as_str()));
+    assert_eq!(container_id.as_deref(), Some("container-id"));
+    assert_eq!(requested_image.as_deref(), Some(id));
+
+    let malformed = good.replace(&format!("owner{id}"), "owner\n/wt/extra");
+    let (_, _, owner, _, _) = split_multi_inspect(&malformed);
+    assert_eq!(owner, None);
+    let duplicate = format!("{good}{good}");
+    assert_eq!(split_multi_inspect(&duplicate).0, None);
+}
+
+#[test]
+fn multi_object_inspect_json_requires_one_container_and_one_image() {
+    let image_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let output = format!(
+        r#"[{{"Id":"container-id","State":{{"Running":true}},"Config":{{"Labels":{{"thegn.seal_home":"0","thegn.policy":"fp","thegn.worktree":"owner"}}}},"Mounts":[],"Image":"{image_id}"}},{{"Id":"{image_id}","RepoTags":["the617:mutable"],"RootFS":{{}}}}]"#
+    );
+    let (inspect, container_image, owner, container_id, requested_image) =
+        parse_multi_inspect_json(&output);
+    assert_eq!(inspect.as_deref(), Some("RUNNING\n0\nfp\n"));
+    assert_eq!(container_image.as_deref(), Some(image_id));
+    assert_eq!(owner.as_deref(), Some("owner"));
+    assert_eq!(container_id.as_deref(), Some("container-id"));
+    assert_eq!(requested_image.as_deref(), Some(image_id));
+
+    let incomplete = output.replace("RootFS", "UnknownMetadata");
+    assert_eq!(parse_multi_inspect_json(&incomplete).0, None);
+    let multiline_owner = output.replace("\"owner\"", "\"owner\\nextra\"");
+    let (_, _, owner, _, _) = parse_multi_inspect_json(&multiline_owner);
+    assert_eq!(owner, None);
 }
 
 #[test]
@@ -6143,6 +6184,30 @@ fn split_image_line_keeps_judge_inspect_input_unchanged() {
         judge_inspect(&inspect, &required, false, false, "new-fp"),
         (true, true)
     );
+}
+
+#[test]
+fn split_inspect_metadata_keeps_owner_out_of_mount_evidence() {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let stdout = format!("RUNNING\n0\nfp\n/wt\nthegn-owner:owner-value\nthegn-image:sha256:{id}\n");
+    let (inspect, image, owner) = split_inspect_metadata(&stdout);
+    assert_eq!(inspect, "RUNNING\n0\nfp\n/wt\n");
+    assert_eq!(image.as_deref(), Some(format!("sha256:{id}").as_str()));
+    assert_eq!(owner.as_deref(), Some("owner-value"));
+
+    let required: std::collections::HashSet<&str> = ["/wt"].into_iter().collect();
+    assert_eq!(
+        judge_inspect(&inspect, &required, false, false, "fp"),
+        (true, true)
+    );
+}
+
+#[test]
+fn image_prefetch_skips_only_when_live_image_identity_is_verified() {
+    assert!(!image_prefetch_needed(true, true, true));
+    assert!(image_prefetch_needed(true, false, true));
+    assert!(image_prefetch_needed(false, false, true));
+    assert!(image_prefetch_needed(true, true, false));
 }
 
 /// Observed on macOS (Docker 29.5.2 via colima): `docker container inspect
