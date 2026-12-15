@@ -60,7 +60,7 @@ pub fn parse(buf: &[u8], out: &mut Vec<SwapDev>) {
         }
         let mut row = [None; 5];
         for (index, value) in line
-            .split(u8::is_ascii_whitespace)
+            .split(|byte| *byte == b' ' || *byte == b'\t')
             .filter(|col| !col.is_empty())
             .enumerate()
         {
@@ -94,7 +94,18 @@ pub fn parse(buf: &[u8], out: &mut Vec<SwapDev>) {
         } else {
             SwapKind::Other
         };
-        let name = std::str::from_utf8(name).unwrap_or("");
+        // The kernel octal-escapes space, tab, newline and backslash in the
+        // path (`seq_file_path`), and a path need not be UTF-8: decode both
+        // rather than dropping the device or showing raw escapes.
+        let decoded: std::borrow::Cow<'_, str> = match std::str::from_utf8(name) {
+            Ok(text) if !name.contains(&b'\\') => std::borrow::Cow::Borrowed(text),
+            _ => {
+                let mut bytes = Vec::with_capacity(name.len());
+                super::mountinfo::unescape_into(name, &mut bytes);
+                std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let name = decoded.as_ref();
         if name.is_empty() {
             continue;
         }
@@ -152,5 +163,39 @@ mod tests {
         assert_eq!(rows[0].name.as_ptr(), ptr);
         parse(b"Filename Type Size Used Priority\n", &mut rows);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn decodes_escaped_and_non_utf8_filenames_instead_of_dropping_them() {
+        let mut rows: Vec<SwapDev> = Vec::new();
+        parse(
+            b"Filename\tType\tSize\tUsed\tPriority\n/swap\\040file\tfile\t4\t1\t-2\n/swap-\xff\tfile\t8\t0\t-3\n",
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "/swap file");
+        assert_eq!(rows[0].size_bytes, 4096);
+        assert_eq!(rows[1].name, "/swap-\u{fffd}");
+        assert_eq!(rows[1].size_bytes, 8192);
+    }
+
+    #[test]
+    fn preserves_raw_carriage_return_and_form_feed_in_filenames() {
+        let mut rows: Vec<SwapDev> = Vec::new();
+        parse(
+            b"Filename Type Size Used Priority\n/swap\rfile file 4 1 -2\n/swap\x0cfile file 8 3 -4\n",
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "/swap\rfile");
+        assert_eq!(
+            (rows[0].size_bytes, rows[0].used_bytes, rows[0].priority),
+            (4096, 1024, -2)
+        );
+        assert_eq!(rows[1].name, "/swap\x0cfile");
+        assert_eq!(
+            (rows[1].size_bytes, rows[1].used_bytes, rows[1].priority),
+            (8192, 3072, -4)
+        );
     }
 }

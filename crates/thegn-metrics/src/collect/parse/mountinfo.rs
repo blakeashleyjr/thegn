@@ -26,7 +26,14 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
     let root = left.next()?;
     let mount_point = left.next()?;
     let options = left.next()?;
-    let mut right = fields(right);
+    // The kernel writes `fstype SP source SP super_options` with every field
+    // mangled, so single spaces are exact separators. `source` is the mount's
+    // device name verbatim and may be empty (`mount -t tmpfs "" /mnt`); a
+    // whitespace-run split would shift the super options into `source`.
+    let mut right = right.trim_ascii_end().splitn(3, |byte| *byte == b' ');
+    let fstype = right.next().filter(|value| !value.is_empty())?;
+    let source = right.next()?;
+    let super_options = right.next().filter(|value| !value.is_empty())?;
     Some(MountLine {
         mount_id,
         parent_id,
@@ -35,9 +42,9 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
         root,
         mount_point,
         options,
-        fstype: right.next()?,
-        source: right.next()?,
-        super_options: right.next()?,
+        fstype,
+        source,
+        super_options,
     })
 }
 
@@ -159,6 +166,12 @@ mod tests {
             let _parsed = parse_line(&line[..end]);
         }
         assert!(parse_line(b"1 0 8:1 / / rw ext4 /dev/sda1 rw").is_none());
+        let empty_source =
+            parse_line(b"4 1 0:50 / /mnt/scratch rw - tmpfs  rw,size=1024k\n").unwrap();
+        assert_eq!(empty_source.fstype, b"tmpfs");
+        assert_eq!(empty_source.source, b"");
+        assert_eq!(empty_source.super_options, b"rw,size=1024k");
+        assert!(parse_line(b"1 0 8:1 / / rw - ext4 /dev/sda1").is_none());
         let mut output = Vec::new();
         unescape_into(b"a\\040b\\011c\\012d\\134e\\999", &mut output);
         assert_eq!(output, b"a b\tc\nd\\e\\999");

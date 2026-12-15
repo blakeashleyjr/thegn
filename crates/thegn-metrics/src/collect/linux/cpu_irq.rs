@@ -346,6 +346,9 @@ fn soft_total_rate(
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
+    if current.truncated || old.truncated {
+        return None;
+    }
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
         let old_col = cpu_column(&old.cpu_ids[..old.cpu_count], id)?;
@@ -385,6 +388,9 @@ fn named_total_rate(
     previous_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<f64> {
+    if current.truncated || previous.truncated {
+        return None;
+    }
     let hash = interrupts::name_hash(name);
     let current_row = current.named.iter().find(|row| row.hash == hash)?;
     let old_row = previous.named.iter().find(|row| row.hash == hash)?;
@@ -421,6 +427,9 @@ fn irq_columns_total_rate(
     then: Option<u64>,
     now: u64,
 ) -> Option<f64> {
+    if current.truncated || previous.truncated {
+        return None;
+    }
     let mut delta = 0_u64;
     for (col, &id) in current.cpu_ids[..current.cpu_count].iter().enumerate() {
         let old_col = cpu_column(&previous.cpu_ids[..previous.cpu_count], id)?;
@@ -538,6 +547,100 @@ mod tests {
             super::soft_cell_rate(&current, &previous, 1, 0, Some(6001), 11002),
             None
         );
+    }
+
+    #[test]
+    fn truncated_cpu_columns_keep_cell_rates_but_omit_incomplete_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let soft = dir.path().join("softirqs");
+        let irq = dir.path().join("interrupts");
+        let capture = |last: u32| {
+            let mut soft_text = String::new();
+            let mut irq_text = String::new();
+            for cpu in 0..=crate::collect::parse::MAX_CPUS {
+                soft_text.push_str(&format!(" CPU{cpu}"));
+                irq_text.push_str(&format!(" CPU{cpu}"));
+            }
+            soft_text.push_str("\nTIMER:");
+            irq_text.push_str("\nRES:");
+            for cpu in 0..=crate::collect::parse::MAX_CPUS {
+                let value = if cpu == crate::collect::parse::MAX_CPUS {
+                    last
+                } else {
+                    0
+                };
+                soft_text.push_str(&format!(" {value}"));
+                irq_text.push_str(&format!(" {value}"));
+            }
+            soft_text.push('\n');
+            irq_text.push_str("\nTHR:");
+            for cpu in 0..=crate::collect::parse::MAX_CPUS {
+                let value = if cpu == crate::collect::parse::MAX_CPUS {
+                    last
+                } else {
+                    0
+                };
+                irq_text.push_str(&format!(" {value}"));
+            }
+            irq_text.push_str("\n7:");
+            for cpu in 0..=crate::collect::parse::MAX_CPUS {
+                let value = if cpu == crate::collect::parse::MAX_CPUS {
+                    last
+                } else {
+                    0
+                };
+                irq_text.push_str(&format!(" {value}"));
+            }
+            irq_text.push_str(" device\n");
+            (soft_text, irq_text)
+        };
+        let (soft_first, irq_first) = capture(0);
+        fs::write(&soft, soft_first.as_bytes()).unwrap();
+        fs::write(&irq, irq_first.as_bytes()).unwrap();
+
+        let mut collector = CpuIrqCollector::at(&soft, &irq);
+        assert_eq!(collector.discover(&Env::default()), Health::Warming);
+        let mut frame = MonitorFrame::default();
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 1,
+                    now_ms: 1000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+
+        let (soft_next, irq_next) = capture(1);
+        let write = |path: &std::path::Path, text: &str| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(0).unwrap();
+            file.write_at(text.as_bytes(), 0).unwrap();
+        };
+        write(&soft, &soft_next);
+        write(&irq, &irq_next);
+        collector
+            .sample(
+                &TickCtx {
+                    tick: 2,
+                    now_ms: 2000,
+                },
+                &mut frame,
+            )
+            .unwrap();
+
+        let timer_slot = frame
+            .parts
+            .cpu_irq
+            .softirq_top
+            .iter()
+            .position(|top| top.name_hash == interrupts::name_hash(b"TIMER"))
+            .unwrap();
+        assert_eq!(frame.parts.cpu_irq.softirq_top[timer_slot].total_per_s, None);
+        assert_eq!(frame.parts.cpu_irq.cores[0].softirq_per_s[timer_slot], Some(0.0));
+        assert_eq!(frame.parts.cpu_irq.cores[0].res_per_s, Some(0.0));
+        assert_eq!(frame.parts.cpu_irq.thr_per_s, None);
+        assert!(frame.parts.cpu_irq.numeric_top.is_empty());
     }
 
     #[test]
