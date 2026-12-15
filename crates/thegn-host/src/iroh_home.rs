@@ -54,19 +54,39 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Load the stable home secret key from the keyring, generating + persisting one
-/// on first use so the EndpointId is stable across restarts.
+/// Load the stable home secret key from the keyring (or the owner-only file
+/// fallback that `crate::secret::store` uses when the keyring is unavailable),
+/// generating + persisting one on first use so the EndpointId is stable across
+/// restarts. The key is resolved once per process: the id injected into a
+/// sandbox (`THEGN_HOME_NODE`) and the endpoint later bound must agree even
+/// when nothing could be persisted.
 fn secret_key() -> [u8; 32] {
-    if let Some(hex) = crate::secret::resolve(&format!("keyring:{SECRET_ACCOUNT}"))
-        && let Some(bytes) = decode_hex32(&hex)
-    {
-        return bytes;
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("csprng for iroh home key");
-    // best-effort: a keyring failure just means an ephemeral id this session.
-    let _ = crate::secret::store(SECRET_ACCOUNT, &encode_hex(&bytes));
-    bytes
+    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    load_or_create_secret(
+        &SECRET,
+        || crate::secret::resolve_stored(SECRET_ACCOUNT),
+        |hex| {
+            // best-effort: a persistence failure means an ephemeral id for
+            // this process only.
+            let _ = crate::secret::store(SECRET_ACCOUNT, hex);
+        },
+    )
+}
+
+fn load_or_create_secret(
+    cell: &OnceLock<[u8; 32]>,
+    load: impl FnOnce() -> Option<String>,
+    persist: impl FnOnce(&str),
+) -> [u8; 32] {
+    *cell.get_or_init(|| {
+        if let Some(bytes) = load().as_deref().and_then(decode_hex32) {
+            return bytes;
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("csprng for iroh home key");
+        persist(&encode_hex(&bytes));
+        bytes
+    })
 }
 
 /// The stable home EndpointId string — the value injected as `THEGN_HOME_NODE`.
@@ -87,14 +107,16 @@ pub(crate) fn ensure_started() {
         STARTING.store(false, Ordering::SeqCst);
         return;
     };
-    handle.spawn(async {
+    // Resolve the (keyring-backed, blocking) key before entering the runtime.
+    let secret = secret_key();
+    handle.spawn(async move {
         let verifier: Arc<dyn TokenVerifier> =
             Arc::new(FnVerifier(|h: &thegn_core::iroh_wire::Hello| {
                 thegn_core::db::Db::open()
                     .ok()
                     .and_then(|db| db.verify_iroh_token(&h.token).ok().flatten())
             }));
-        match IrohHome::bind(Some(secret_key()), verifier).await {
+        match IrohHome::bind(Some(secret), verifier).await {
             Ok((home, _registered)) => {
                 let _ = HOME.set(Arc::new(home)); // best-effort: first-set-wins: the first bound home serves for the process
             }
@@ -165,6 +187,91 @@ mod tests {
         }
         assert_eq!(decode_hex32(&encode_hex(&b)), Some(b));
         assert_eq!(decode_hex32("short"), None);
+    }
+
+    #[test]
+    fn home_secret_is_stable_within_a_process_when_nothing_persists() {
+        // Keyring and file fallback both unavailable: every load misses. The
+        // advertised THEGN_HOME_NODE and the bound endpoint must still share
+        // one key, so a second resolution may not mint a fresh one.
+        let cell = OnceLock::new();
+        let mut persisted = 0;
+        let first = load_or_create_secret(&cell, || None, |_| persisted += 1);
+        let second = load_or_create_secret(&cell, || None, |_| persisted += 1);
+        assert_eq!(first, second);
+        assert_eq!(persisted, 1);
+    }
+
+    #[test]
+    fn home_secret_prefers_the_stored_key() {
+        let stored = [7u8; 32];
+        let cell = OnceLock::new();
+        let key = load_or_create_secret(
+            &cell,
+            || Some(encode_hex(&stored)),
+            |_| panic!("a stored key must not be replaced"),
+        );
+        assert_eq!(key, stored);
+    }
+
+    #[test]
+    fn home_secret_loads_owner_only_fallback_when_keyring_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x2a; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cell = OnceLock::new();
+        // The file-specific stored reader models a keyring miss and exercises
+        // the managed owner-only fallback used by production resolution.
+        let key = load_or_create_secret(
+            &cell,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        assert_eq!(key, [0x2a; 32]);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    #[test]
+    fn home_secret_fallback_survives_a_fresh_process_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x5c; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let first_process = OnceLock::new();
+        // Each supplied loader models the keyring miss after a process restart.
+        let first = load_or_create_secret(
+            &first_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        let restarted_process = OnceLock::new();
+        let after_restart = load_or_create_secret(
+            &restarted_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced after restart"),
+        );
+        assert_eq!(first, [0x5c; 32]);
+        assert_eq!(after_restart, first);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
     }
 
     #[test]

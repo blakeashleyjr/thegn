@@ -420,6 +420,33 @@ fn noncanonical_candidate_paths_are_refused_before_mutation() {
 }
 
 #[test]
+fn relative_worktree_backlink_resolves_against_its_admin_directory() {
+    // `worktree.useRelativePaths` (Git 2.48+) writes the admin `gitdir` file
+    // relative to the admin directory, never to thegn's working directory.
+    let f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    let admin = git_path(&f.queued, "--absolute-git-dir").unwrap();
+    let mut relative = PathBuf::new();
+    for _ in admin
+        .strip_prefix(f.queued.parent().unwrap())
+        .unwrap()
+        .components()
+    {
+        relative.push("..");
+    }
+    relative.push(f.queued.file_name().unwrap());
+    relative.push(".git");
+    std::fs::write(admin.join("gitdir"), format!("{}\n", relative.display())).unwrap();
+    let identity = LocalIdentity::read(&f.repo, &f.queued, "queued").unwrap();
+    assert_eq!(identity.worktree, f.queued);
+    // A relative registration that names another checkout is still refused.
+    std::fs::write(admin.join("gitdir"), "../../../../unqueued/.git\n").unwrap();
+    assert!(LocalIdentity::read(&f.repo, &f.queued, "queued").is_err());
+}
+
+#[test]
 fn backlink_reader_requires_bounded_regular_registration() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("gitdir");
