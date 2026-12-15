@@ -9,9 +9,9 @@
 //!    unprivileged bwrap the whole nix store (where home-manager keeps
 //!    `~/.ssh/config` and its includes) is owned by `nobody` (the
 //!    user-namespace overflow uid), so ssh rejects it with "Bad owner or
-//!    permissions". [`prepare_ssh_config`] flattens the resolved config —
-//!    inlining every include, even agenix-backed ones under `/run/agenix` —
-//!    into a single user-owned `0600` file under the state dir; the caller
+//!    permissions". [`prepare_ssh_config`] flattens top-level includes into
+//!    a single user-owned `0600` file under the state dir, while conditional
+//!    includes remain live so OpenSSH retains their scope; the caller
 //!    points sandboxed git at it via `GIT_SSH_COMMAND='ssh -F <file>'`. (We
 //!    cannot bind it over `~/.ssh/config`: when `$HOME` is rw-bound and that
 //!    path is a symlink, bwrap dereferences the symlink onto the read-only
@@ -140,8 +140,7 @@ fn config_identity_paths(flattened: &str, home: &Path) -> Vec<PathBuf> {
         if t.starts_with('#') {
             continue;
         }
-        let mut parts = t.splitn(2, [' ', '\t', '=']);
-        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+        let Some((key, val)) = split_keyword(t) else {
             continue;
         };
         if !key.eq_ignore_ascii_case("identityfile") && !key.eq_ignore_ascii_case("certificatefile")
@@ -200,6 +199,20 @@ fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String
         ));
     }
     None // hop cap: symlink cycle
+}
+
+/// Split one (left-trimmed) ssh_config line into keyword and argument text.
+/// ssh_config(5) separates them by whitespace, or by optional whitespace and
+/// exactly one `=` (`Key value`, `Key=value`, `Key = value`).
+fn split_keyword(line: &str) -> Option<(&str, &str)> {
+    let end = line.find(|c: char| c.is_whitespace() || c == '=')?;
+    let (key, rest) = line.split_at(end);
+    if key.is_empty() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    Some((key, rest))
 }
 
 fn is_covered(path: &Path, covered: &[String]) -> bool {
@@ -261,7 +274,13 @@ fn read_ssh_include(ssh_dir: &Path, home: &str, token: &str) -> Vec<String> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| wildcard_match(&name, &e.file_name().to_string_lossy()))
+            .filter(|e| {
+                let entry = e.file_name();
+                let entry = entry.to_string_lossy();
+                // glob(3), which ssh uses, never matches a leading `.` with a
+                // wildcard: hidden files are only included when named so.
+                (!entry.starts_with('.') || name.starts_with('.')) && wildcard_match(&name, &entry)
+            })
             .map(|e| e.path())
             .collect();
         paths.sort();
@@ -279,17 +298,37 @@ fn read_ssh_include(ssh_dir: &Path, home: &str, token: &str) -> Vec<String> {
 /// to. Depth-guarded against include cycles.
 fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: u8) -> String {
     let mut out = String::new();
+    let mut conditional = false;
     for line in content.lines() {
-        let t = line.trim_start();
-        let is_include = t
-            .get(..7)
-            .is_some_and(|h| h.eq_ignore_ascii_case("include"))
-            && t[7..].starts_with(char::is_whitespace);
-        if is_include && depth < 16 {
-            let args = t[7..].trim();
+        let parsed = split_keyword(line.trim_start());
+        if parsed.is_some_and(|(key, _)| {
+            key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("match")
+        }) {
+            conditional = true;
+        }
+        let include_args = parsed
+            .filter(|(key, _)| key.eq_ignore_ascii_case("include"))
+            .map(|(_, args)| args.trim());
+        if let Some(args) = include_args
+            && depth < 16
+        {
+            // Includes inside Host/Match blocks are parsed in that scope by
+            // OpenSSH. Keep them live rather than flattening Host/Match state
+            // from the included file into subsequent lines.
+            if conditional {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            let Some(tokens) = parse_include_args(args) else {
+                // Preserve syntax we cannot safely tokenize for OpenSSH.
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            };
             writeln!(out, "# thegn: inlined `Include {args}`")
                 .expect("writing to String cannot fail");
-            for token in args.split_whitespace() {
+            for token in tokens {
                 for body in read(token) {
                     out.push_str(&flatten_ssh_config(&body, read, depth + 1));
                     if !out.ends_with('\n') {
@@ -303,6 +342,39 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
         }
     }
     out
+}
+
+/// Parse whitespace-separated ssh_config include arguments, respecting
+/// double-quoted paths (which may contain spaces). Return `None` for malformed
+/// quoting so OpenSSH can parse the original directive itself.
+fn parse_include_args(args: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in args.chars() {
+        if escaped {
+            token.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch.is_whitespace() && !quoted {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+        } else {
+            token.push(ch);
+        }
+    }
+    if quoted || escaped {
+        return None;
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    Some(tokens)
 }
 
 /// Minimal shell-style glob matcher supporting `*` and `?` (no char classes).
@@ -401,6 +473,86 @@ mod tests {
             vec!["GA\n", "GB\n"]
         );
         assert!(read_ssh_include(&ssh, &home_s, "missing").is_empty());
+    }
+
+    #[test]
+    fn read_ssh_include_globs_skip_hidden_files_like_ssh() {
+        let root = scratch("include-hidden");
+        let ssh = root.join("home/.ssh");
+        fs::create_dir_all(ssh.join("config.d")).unwrap();
+        fs::write(ssh.join("config.d/work"), "WORK\n").unwrap();
+        fs::write(ssh.join("config.d/.disabled"), "HIDDEN\n").unwrap();
+        let home_s = s(&root.join("home"));
+        assert_eq!(
+            read_ssh_include(&ssh, &home_s, "config.d/*"),
+            vec!["WORK\n"]
+        );
+        // A pattern that names the leading dot still reaches hidden files.
+        assert_eq!(
+            read_ssh_include(&ssh, &home_s, "config.d/.*"),
+            vec!["HIDDEN\n"]
+        );
+    }
+
+    #[test]
+    fn flatten_ssh_inlines_include_written_with_equals() {
+        let read = |tok: &str| -> Vec<String> {
+            match tok {
+                "inc" => vec!["Host foo\n".to_string()],
+                _ => vec![],
+            }
+        };
+        for form in ["Include=inc\n", "Include = inc\n", "  include =inc\n"] {
+            let out = flatten_ssh_config(form, &read, 0);
+            assert!(out.contains("Host foo"), "{form:?} → {out:?}");
+            assert!(
+                out.lines().all(|l| l.trim_start().starts_with('#')
+                    || !l.trim_start().to_ascii_lowercase().starts_with("include")),
+                "{form:?} left a live Include: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flatten_ssh_preserves_quoted_include_paths() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = flatten_ssh_config(
+            "Include=\"config.d/team keys.conf\"\n",
+            &|tok| {
+                seen.borrow_mut().push(tok.to_string());
+                vec!["Host team\n  User alice\n".to_string()]
+            },
+            0,
+        );
+        assert_eq!(*seen.borrow(), vec!["config.d/team keys.conf"]);
+        assert!(out.contains("Host team") && out.contains("User alice"));
+    }
+
+    #[test]
+    fn flatten_ssh_keeps_conditional_include_scope_live() {
+        let out = flatten_ssh_config(
+            "Host a\nInclude=extra\nPort 2222\n",
+            &|_| vec!["Host *\nUser included\n".to_string()],
+            0,
+        );
+        assert!(out.contains("Host a\nInclude=extra\nPort 2222\n"));
+        assert!(!out.contains("User included"));
+    }
+
+    #[test]
+    fn config_identity_paths_accepts_equals_separator() {
+        let home = PathBuf::from("/home/build-host-1");
+        let cfg = "IdentityFile = ~/.ssh/eq_spaced\n\
+                   IdentityFile=~/.ssh/eq_tight\n\
+                   CertificateFile\t=\t/abs/cert\n";
+        assert_eq!(
+            config_identity_paths(cfg, &home),
+            vec![
+                home.join(".ssh/eq_spaced"),
+                home.join(".ssh/eq_tight"),
+                PathBuf::from("/abs/cert"),
+            ]
+        );
     }
 
     #[test]
