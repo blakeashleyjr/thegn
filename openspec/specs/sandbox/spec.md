@@ -1109,6 +1109,12 @@ require the available image to report a matching source.
 - **THEN** the bake does not start snapshot creation until a poll explicitly
   reports the source stopped
 
+#### Scenario: image-bake stops polling when the snapshot budget expires during the delay
+
+- **WHEN** the remaining snapshot budget expires while the poll is sleeping
+- **THEN** image-bake returns the budget-expired error without sending another
+  provider poll request
+
 ### Requirement: DigitalOcean is a commodity-VPS provider kind
 
 thegn SHALL support DigitalOcean as a `VpsKind` sharing the entire VPS core

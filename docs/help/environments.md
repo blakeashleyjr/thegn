@@ -1145,9 +1145,17 @@ On the dev channel, an unreadable or malformed VPS or Fly ledger record is
 refused rather than treated as absent. Destroy, retarget, address lookup,
 `vps-ssh` and managed-key selection refuse it; a refused destroy keeps SSH
 custody and tells you to fix or remove the record before retrying. SSH keys
-registered with Hetzner, DigitalOcean and machine0 use `thegn-managed-`
-followed by the first 32 hexadecimal characters of the SHA-256 digest of the
-decoded public key. An invalid OpenSSH public key is refused.
+that thegn registers with Hetzner, DigitalOcean and machine0 are named
+`thegn-managed-` followed by the first 32 hexadecimal characters of a
+domain-separated SHA-256 digest over the domain tag, the length-prefixed
+provider and account, and the decoded public key. The same key gets a different
+name for each provider and account, so you cannot recompute the name from the
+public key alone. For Hetzner and DigitalOcean the VPS account input is derived
+from the environment's credential reference and API authority (scheme, host,
+and port), and is empty when no credential reference is set. For machine0 it is
+the managed key's account label. If a key with the same material is already
+registered under any name, thegn reuses it instead of adding another. An
+invalid OpenSSH public key is refused.
 
 On the dev channel, the Fly backend strictly parses an app's machine list and
 rejects malformed lists or duplicate machine IDs. If more than one live
