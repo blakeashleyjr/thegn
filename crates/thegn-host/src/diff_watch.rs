@@ -188,7 +188,12 @@ impl Coverage {
         if ev
             .paths
             .iter()
-            .any(|p| in_git_dir(p, &rules.roots) && crate::git_watch::is_ref_move_path(p))
+            .any(|p| {
+                in_git_dir(p, &rules.roots)
+                    && crate::git_watch::is_ref_move_path(
+                        &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                    )
+            })
         {
             self.bump_refs();
         }
@@ -1052,7 +1057,12 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 if ev
                     .paths
                     .iter()
-                    .any(|p| crate::git_watch::is_ref_move_path(p))
+                    .any(|p| {
+                        in_git_dir(p, &rules.roots)
+                            && crate::git_watch::is_ref_move_path(
+                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                            )
+                    })
                 {
                     let _ = tx.send(RefreshKind::MainRefMoved); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 }
@@ -1061,7 +1071,12 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 if ev
                     .paths
                     .iter()
-                    .any(|p| crate::git_watch::is_head_move_path(p))
+                    .any(|p| {
+                        in_git_dir(p, &rules.roots)
+                            && crate::git_watch::is_head_move_path(
+                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                            )
+                    })
                 {
                     let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 }
@@ -1072,7 +1087,12 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 if ev
                     .paths
                     .iter()
-                    .any(|p| crate::git_watch::is_remote_ref_path(p))
+                    .any(|p| {
+                        in_git_dir(p, &rules.roots)
+                            && crate::git_watch::is_remote_ref_path(
+                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                            )
+                    })
                 {
                     let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     let _ = tx.send(RefreshKind::Ci { force: false }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away

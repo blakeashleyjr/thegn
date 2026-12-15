@@ -296,6 +296,7 @@ const SEALED_ENV_DENY: &[&str] = &[
     "NIX_DAEMON_SOCKET_PATH",
     "NIX_SSHOPTS",
     "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_HTTP_PROXY",
     "THEGN_CONTROL_SOCKET",
 ];
@@ -952,6 +953,10 @@ mod tests {
             "NIX_CONFIG",
             "RUSTC_WRAPPER",
             "CARGO_REGISTRIES_X_TOKEN",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            // The workspace wrapper is the same rustc-wrapper hook (sccache and
+            // friends) under another name; the CARGO_ prefix must not admit it.
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
             "SSH_AUTH_SOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "XDG_RUNTIME_DIR",
