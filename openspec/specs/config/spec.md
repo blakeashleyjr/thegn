@@ -289,7 +289,9 @@ a lower-precedence file. When more than one readable candidate exists, the
 load MUST warn once, naming the file used and the readable file(s) ignored, by
 path only (never echoing file contents). A candidate over the source size
 limit is unreadable, and existing unreadable candidates MUST remain visible to
-config validation and health reporting.
+config validation and health reporting. Queue agent admission MUST refuse to
+proceed when a higher-priority candidate was rejected for exceeding this
+limit, since the omitted file may contain sandbox policy.
 
 #### Scenario: A shadowed overlay is named
 

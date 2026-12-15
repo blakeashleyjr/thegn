@@ -1789,15 +1789,27 @@ fn repo_overlay_parse_error_surfaces_dropped_env_selection() {
 
 #[test]
 fn lenient_env_selector_reads_toml_and_yaml_not_tables() {
-    assert_eq!(lenient_env_selector("env = \"sprites\"\n"), "sprites");
-    assert_eq!(lenient_env_selector("env: bigbox\n"), "bigbox");
+    assert_eq!(
+        lenient_env_selector("env = \"sprites\"\n", OverlayFormat::Toml),
+        "sprites"
+    );
+    assert_eq!(
+        lenient_env_selector("env: bigbox\n", OverlayFormat::Yaml),
+        "bigbox"
+    );
     // Must not match table headers or sibling keys.
     assert_eq!(
-        lenient_env_selector("[env.sprites]\nprovider = \"sprites\"\n"),
+        lenient_env_selector(
+            "[env.sprites]\nprovider = \"sprites\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
     assert_eq!(
-        lenient_env_selector("env_name = \"x\"\nenvironment = \"y\"\n"),
+        lenient_env_selector(
+            "env_name = \"x\"\nenvironment = \"y\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
 }
