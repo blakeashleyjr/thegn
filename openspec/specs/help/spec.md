@@ -58,6 +58,14 @@ alongside their heading outlines.
   contents remain visible, representative body layouts match their goldens,
   and internal links point to registered pages
 
+#### Scenario: Generated references preserve literal keys and following prose
+
+- **WHEN** the effective keymap contains ``Alt-` `` or `Alt-|`
+- **THEN** the generated keybindings page renders each complete chord and its
+  action label in one intact table row
+- **AND** the stable config reference omits `[observe]` tables while preserving
+  the prose immediately preceding the next table
+
 ### Requirement: Actions, zones and panel contexts are documented
 
 Every bindable action id SHALL be claimed by some non-generated page's `actions:` list and MUST be mentioned in that page's body (by chord, id or a distinctive label word); every `zone:*` context SHALL be claimed by a page; every `panel:*` context SHALL be claimed or pinned in `test/help-context-ratchet.txt`. The action and prose allowlists (`test/help-ratchet.txt`, `test/help-prose-ratchet.txt`) are shrink-only.
