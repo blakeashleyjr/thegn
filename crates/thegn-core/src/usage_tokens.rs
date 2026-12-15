@@ -36,20 +36,25 @@ pub struct TranscriptTokens {
 impl TranscriptTokens {
     /// Everything billed as input: fresh input plus both cache paths.
     pub fn total_input(&self) -> u64 {
-        self.input + self.cache_read + self.cache_creation
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
     }
 
     /// Every token in the bucket.
     pub fn total(&self) -> u64 {
-        self.total_input() + self.output
+        self.total_input().saturating_add(self.output)
     }
 
+    /// Saturating: the counters come from files on disk, and one absurd value
+    /// must pin a bucket at `u64::MAX` rather than panic (debug) or wrap to a
+    /// small, plausible-looking total (release).
     fn add(&mut self, o: &TranscriptTokens) {
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_creation += o.cache_creation;
-        self.thinking += o.thinking;
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_creation = self.cache_creation.saturating_add(o.cache_creation);
+        self.thinking = self.thinking.saturating_add(o.thinking);
     }
 }
 
@@ -212,6 +217,10 @@ fn dedup_key(l: &Line, msg: &Message) -> Option<String> {
 /// Fold one transcript file into `acc`, skipping records whose identity is
 /// already in `seen`.
 ///
+/// Lines are decoded one at a time: a live transcript's tail can end mid
+/// multi-byte character, and one undecodable line must cost only that line,
+/// not every response in the file.
+///
 /// `seen` is threaded across files by the caller: the same response can appear
 /// in more than one transcript (a resumed session), and per-file dedup would
 /// miss that.
@@ -221,10 +230,10 @@ pub fn fold_transcript(
     seen: &mut HashSet<String>,
     acc: &mut TokenRollup,
 ) {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    for line in text.lines() {
+    for raw in bytes.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw) else {
+            continue; // e.g. a tail line cut mid-character while being written
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -234,11 +243,6 @@ pub fn fold_transcript(
         };
         let Some(msg) = &l.message else { continue };
         let Some(u) = &msg.usage else { continue };
-        if let Some(key) = dedup_key(&l, msg)
-            && !seen.insert(key)
-        {
-            continue; // streaming re-emit of a response already counted
-        }
         let t = TranscriptTokens {
             input: u.input_tokens.unwrap_or(0),
             output: u.output_tokens.unwrap_or(0),
@@ -253,6 +257,14 @@ pub fn fold_transcript(
         // A record with no counters at all is not a response worth a bucket.
         if t.total() == 0 {
             continue;
+        }
+        // Claim the identity only once the record is known to count: an
+        // all-zero placeholder must not shadow a later line carrying the real
+        // counters for the same response.
+        if let Some(key) = dedup_key(&l, msg)
+            && !seen.insert(key)
+        {
+            continue; // streaming re-emit of a response already counted
         }
         acc.record(
             &l.timestamp.as_deref().map(day_of).unwrap_or_default(),
@@ -437,5 +449,44 @@ mod tests {
         assert_eq!(project_of(Some("C:\\src\\thegn"), "fb"), "thegn");
         assert_eq!(project_of(Some(""), "fb"), "fb");
         assert_eq!(project_of(None, "fb"), "fb");
+    }
+
+    #[test]
+    fn one_non_utf8_line_does_not_drop_the_whole_file() {
+        // A live transcript's tail can be cut mid multi-byte character. That
+        // must cost the broken line, not any complete responses around it.
+        let mut bytes = record("r1", "m1", 10, 20).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"requestId\":\"r2\",\"cwd\":\"/x/caf\xc3");
+        bytes.push(b'\n');
+        bytes.extend_from_slice(record("r3", "m3", 30, 40).as_bytes());
+        let mut acc = TokenRollup::default();
+        let mut seen = HashSet::new();
+        fold_transcript(&bytes, "fallback", &mut seen, &mut acc);
+        assert_eq!(acc.records, 2);
+        assert_eq!(acc.total.input, 40);
+    }
+
+    #[test]
+    fn an_all_zero_line_does_not_claim_the_response_identity() {
+        // A zero-usage placeholder followed by the real counters under the
+        // same identity is one response, and its counters must be counted.
+        let zero = r#"{"requestId":"r1","message":{"id":"m1","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        let r = fold(&[zero, &record("r1", "m1", 10, 20)]);
+        assert_eq!(r.records, 1);
+        assert_eq!(r.total.input, 10);
+    }
+
+    #[test]
+    fn huge_counters_saturate_instead_of_overflowing() {
+        let max = u64::MAX;
+        let line = format!(
+            r#"{{"requestId":"r1","message":{{"id":"m1","usage":{{"input_tokens":{max},"output_tokens":{max},"cache_read_input_tokens":{max}}}}}}}"#
+        );
+        let r = fold(&[&line, &record("r2", "m2", 10, 20)]);
+        assert_eq!(r.records, 2);
+        assert_eq!(r.total.input, u64::MAX);
+        assert_eq!(r.total.total(), u64::MAX);
+        assert_eq!(r.top_projects(1)[0].1.total(), u64::MAX);
     }
 }
