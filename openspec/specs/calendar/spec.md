@@ -415,6 +415,21 @@ series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
 - **THEN** each cancellation record remains in document order, and the series
   is removed once
 
+The cache SHALL retain provider revisions for event rows and cancellation
+fences, scoped by source/account, provider resource, UID and optional
+recurrence ID. A cancellation older than its cached row SHALL leave that row
+unchanged. A cancellation fence SHALL prevent replay of an older event from
+restoring the cancelled identity. Legacy cached rows without revisions SHALL
+remain readable with an explicit unknown revision. Missing provider sequence
+SHALL remain NULL in stored rows and fences while ordering like sequence zero;
+explicit zero ties with missing sequence, and any positive known sequence sorts
+newer. Full replacements SHALL compare matching identities against cached
+revisions before replacing them. A master cancellation applies to all cached
+recurrence components in its resource and UID scope, and its fence SHALL block
+older detached-instance replays. A store page SHALL be able to carry resource
+tombstones and revisioned cancellations together, and replacement snapshots
+MAY carry cancellations as well.
+
 #### Scenario: A tentative event is displayed
 
 - **WHEN** a tentative event appears in the selected day
@@ -479,6 +494,18 @@ order SHALL NOT change parsed components or expanded calendar ordering.
 - **WHEN** a cancelled detached component has the same UID and recurrence ID
   as one generated occurrence
 - **THEN** only that generated occurrence is omitted
+
+#### Scenario: An older cancellation arrives after a newer event
+
+- **WHEN** the cache has a newer revision for the same source, resource, UID
+  and recurrence ID
+- **THEN** the older cancellation leaves that event and unrelated cache rows
+  intact
+
+#### Scenario: An older event is replayed after cancellation
+
+- **WHEN** an older event revision arrives after its cancellation fence
+- **THEN** the event remains absent, while a newer revision may restore it
 
 ### Requirement: Reminders are raised through the notification system
 

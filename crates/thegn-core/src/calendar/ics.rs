@@ -1714,6 +1714,7 @@ impl Builder {
         }
         e.reminders = self.reminders;
         e.updated_at_ms = self.last_modified.or(self.dtstamp).unwrap_or(0);
+        e.sequence = self.sequence;
         e.extra = self.extra;
         if !self.rrules.is_empty() || !self.rdates.is_empty() || !self.exdates.is_empty() {
             e.recurrence = Some(Recurrence {

@@ -265,7 +265,8 @@ mod db_open_memo;
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
 /// v131: indexes notification identity lookups used to deduplicate source events.
 /// v132: warm-pool quarantine diagnostics.
-pub const SCHEMA_VERSION: i64 = 132;
+/// v133: revision-scoped calendar event identities and cancellation fences (THE-479).
+pub const SCHEMA_VERSION: i64 = 133;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2293,6 +2294,7 @@ impl Db {
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
                     crate::db_migrate::verify_v132_schema(&conn)?;
+                    crate::db_migrate::verify_v133_schema(&conn)?;
                     Ok(())
                 };
                 let verified = if let Some(key) = verification_key {
@@ -3081,6 +3083,7 @@ impl Db {
         crate::db_migrate::migrate_v129(&conn)?;
         crate::db_migrate::migrate_v130(&conn)?;
         crate::db_migrate::migrate_v132(&conn)?;
+        crate::db_migrate::migrate_v133(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3203,6 +3206,7 @@ impl Db {
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
             crate::db_migrate::verify_v132_schema(&conn)?;
+            crate::db_migrate::verify_v133_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

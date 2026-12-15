@@ -553,6 +553,7 @@ END:VCALENDAR";
     assert_eq!(report.cancellations().len(), 1);
     assert_eq!(report.cancellations()[0].uid, "cancelled");
     assert_eq!(report.cancellations()[0].sequence, Some(5));
+    assert_eq!(events[0].sequence, Some(2));
 }
 
 #[test]

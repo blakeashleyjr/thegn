@@ -3571,6 +3571,129 @@ pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v133: persist per-occurrence calendar revisions and cancellation fences.
+/// Legacy rows keep a NULL revision, explicitly representing unknown ordering.
+pub(crate) fn migrate_v133(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "calendar_events", "resource_key") {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS calendar_events_span;
+             DROP INDEX IF EXISTS calendar_events_recurring;
+             DROP INDEX IF EXISTS calendar_events_href;
+             CREATE TABLE calendar_events_v133 (
+                 account TEXT NOT NULL,
+                 resource_key TEXT NOT NULL DEFAULT '',
+                 uid TEXT NOT NULL,
+                 calendar TEXT NOT NULL DEFAULT '',
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 recurring INTEGER NOT NULL DEFAULT 0,
+                 json TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL,
+                 href TEXT,
+                 rid TEXT NOT NULL DEFAULT '',
+                 revision INTEGER,
+                 PRIMARY KEY (account, resource_key, uid, rid)
+             );
+             INSERT INTO calendar_events_v133
+                 (account, resource_key, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid)
+             SELECT account, COALESCE(href, ''), uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid
+             FROM calendar_events;
+             DROP TABLE calendar_events;
+             ALTER TABLE calendar_events_v133 RENAME TO calendar_events;
+             CREATE INDEX calendar_events_span ON calendar_events(start_ms, end_ms);
+             CREATE INDEX calendar_events_recurring ON calendar_events(recurring);
+             CREATE INDEX calendar_events_href ON calendar_events(account, href);
+             CREATE TABLE IF NOT EXISTS calendar_cancellation_fences (
+                 account TEXT NOT NULL,
+                 resource_key TEXT NOT NULL DEFAULT '',
+                 uid TEXT NOT NULL,
+                 rid TEXT NOT NULL DEFAULT '',
+                 revision INTEGER,
+                 PRIMARY KEY (account, resource_key, uid, rid)
+             );",
+        )?;
+        tx.commit()?;
+    } else {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS calendar_cancellation_fences (
+                 account TEXT NOT NULL,
+                 resource_key TEXT NOT NULL DEFAULT '',
+                 uid TEXT NOT NULL,
+                 rid TEXT NOT NULL DEFAULT '',
+                 revision INTEGER,
+                 PRIMARY KEY (account, resource_key, uid, rid)
+             );",
+        )?;
+    }
+    if !has_column(conn, "calendar_events", "revision") {
+        conn.execute(
+            "ALTER TABLE calendar_events ADD COLUMN revision INTEGER",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v133_schema(conn: &Connection) -> Result<()> {
+    for column in ["resource_key", "revision"] {
+        if !has_column(conn, "calendar_events", column) {
+            anyhow::bail!("schema v133 migration did not add calendar_events.{column}");
+        }
+    }
+    if !has_column(conn, "calendar_cancellation_fences", "revision") {
+        anyhow::bail!("schema v133 migration did not create calendar_cancellation_fences");
+    }
+    for (table, column, expected) in [
+        ("calendar_events", "account", 1),
+        ("calendar_events", "resource_key", 2),
+        ("calendar_events", "uid", 3),
+        ("calendar_events", "rid", 4),
+        ("calendar_cancellation_fences", "account", 1),
+        ("calendar_cancellation_fences", "resource_key", 2),
+        ("calendar_cancellation_fences", "uid", 3),
+        ("calendar_cancellation_fences", "rid", 4),
+    ] {
+        let pk: Option<i64> = conn
+            .query_row(
+                "SELECT pk FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if pk != Some(expected) {
+            anyhow::bail!(
+                "schema v133 {table}.{column} has primary-key position {pk:?}, expected {expected}"
+            );
+        }
+    }
+    let fence_revision_not_null: Option<i64> = conn
+        .query_row(
+            r#"SELECT "notnull" FROM pragma_table_info('calendar_cancellation_fences') WHERE name = 'revision'"#,
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if fence_revision_not_null != Some(0) {
+        anyhow::bail!("schema v133 cancellation fence revision must preserve unknown NULL values");
+    }
+    for index_name in [
+        "calendar_events_span",
+        "calendar_events_recurring",
+        "calendar_events_href",
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+            [index_name],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            anyhow::bail!("schema v133 migration did not create {index_name}");
+        }
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -8584,5 +8707,101 @@ mod tests {
         super::migrate_v132(&conn).unwrap();
         super::migrate_v132(&conn).unwrap();
         super::verify_v132_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn v133_preserves_legacy_rows_with_unknown_revision_and_rekeys_resources() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE calendar_events (
+                 account TEXT NOT NULL, uid TEXT NOT NULL, calendar TEXT NOT NULL DEFAULT '',
+                 start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                 recurring INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL, href TEXT, rid TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY(account, uid, rid)
+             );
+             CREATE INDEX calendar_events_span ON calendar_events(start_ms, end_ms);
+             CREATE INDEX calendar_events_recurring ON calendar_events(recurring);
+             CREATE INDEX calendar_events_href ON calendar_events(account, href);
+             INSERT INTO calendar_events VALUES ('source-a','shared','','1','2',0,'legacy',3,'/one','');",
+        )
+        .unwrap();
+        assert!(super::verify_v133_schema(&conn).is_err());
+        super::migrate_v133(&conn).unwrap();
+        super::migrate_v133(&conn).unwrap();
+        super::verify_v133_schema(&conn).unwrap();
+        let legacy: (String, Option<i64>, String) = conn
+            .query_row(
+                "SELECT resource_key, revision, json FROM calendar_events WHERE uid='shared'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, ("/one".into(), None, "legacy".into()));
+        conn.execute(
+            "INSERT INTO calendar_events
+             (account, resource_key, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid, revision)
+             VALUES ('source-a', '/two', 'shared', '', 1, 2, 0, 'other resource', 3, '/two', '', 1)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM calendar_events WHERE uid='shared'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn open_at_migrates_v124_calendar_layout_and_reopens_v133() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v124-calendar.sqlite");
+        {
+            let db = Db::open_at(&path).unwrap();
+            super::verify_v133_schema(db.conn()).unwrap();
+            db.conn().execute_batch(
+                "DROP TABLE calendar_events;
+                 CREATE TABLE calendar_events (
+                     account TEXT NOT NULL, uid TEXT NOT NULL, calendar TEXT NOT NULL DEFAULT '',
+                     start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                     recurring INTEGER NOT NULL DEFAULT 0, json TEXT NOT NULL,
+                     fetched_at INTEGER NOT NULL, href TEXT, rid TEXT NOT NULL DEFAULT '',
+                     PRIMARY KEY (account, uid, rid)
+                 );
+                 CREATE INDEX calendar_events_span ON calendar_events(start_ms, end_ms);
+                 CREATE INDEX calendar_events_recurring ON calendar_events(recurring);
+                 CREATE INDEX calendar_events_href ON calendar_events(account, href);
+                 INSERT INTO calendar_events
+                   (account, uid, calendar, start_ms, end_ms, recurring, json, fetched_at, href, rid)
+                   VALUES ('acct', 'legacy', '', 1, 2, 0, '{\"uid\":\"legacy\"}', 3, '/resource', '');
+                 PRAGMA user_version = 124;",
+            ).unwrap();
+        }
+        {
+            let db = Db::open_at(&path).unwrap();
+            super::verify_v133_schema(db.conn()).unwrap();
+            let row: (String, Option<i64>, String) = db
+                .conn()
+                .query_row(
+                    "SELECT resource_key, revision, json FROM calendar_events WHERE uid = 'legacy'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                ("/resource".into(), None, r#"{"uid":"legacy"}"#.into())
+            );
+        }
+        let db = Db::open_at(&path).unwrap();
+        super::verify_v133_schema(db.conn()).unwrap();
+        let version: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
     }
 }
