@@ -580,7 +580,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
                     cur_pids,
                     &mut e.hot_pids,
                     wall,
-                    cfg.runaway_core_fraction,
+                    cfg.runaway_core_fraction(),
                     cfg.runaway_secs,
                 ) {
                     tracing::warn!(
@@ -2130,6 +2130,31 @@ mod tests {
             !hot.contains_key(&7),
             "the streak must be dropped, not carried"
         );
+    }
+
+    #[test]
+    fn a_nan_core_fraction_never_turns_idle_processes_into_runaways() {
+        // `runaway_core_fraction = nan` is admitted with a warning. Raw, the
+        // bar is NaN, `delta < NaN` is false, and an idle process (delta 0)
+        // was counted hot and reported once `runaway_secs` elapsed.
+        let cfg = crate::config::ActivityConfig {
+            runaway_core_fraction: f64::NAN,
+            ..Default::default()
+        };
+        let mut hot = BTreeMap::new();
+        let idle = pids(&[(7, 100)]);
+        for _ in 0..10 {
+            let out = track_runaways(
+                &idle,
+                &idle,
+                &mut hot,
+                10.0,
+                cfg.runaway_core_fraction(),
+                30.0,
+            );
+            assert!(out.is_empty(), "an idle process is not a runaway");
+        }
+        assert!(hot.is_empty(), "no pid may carry a hot streak");
     }
 
     #[test]

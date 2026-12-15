@@ -161,6 +161,12 @@ documented behaviour.
 - **THEN** it is clamped to a usable minimum rather than collapsing the state
   machine
 
+#### Scenario: Non-finite activity thresholds
+
+- **WHEN** `cpu_percent` or `runaway_core_fraction` is configured as `nan`
+- **THEN** configuration admission warns and continues loading, and the
+  activity detector uses that threshold's documented default
+
 ### Requirement: An explicit OSC attention signal is live state, not an inbox event
 
 A raised hand from `OSC 9` / `OSC 777;notify` SHALL be recorded as live
