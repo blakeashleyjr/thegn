@@ -2401,8 +2401,11 @@ impl DaemonService {
                             .await;
                     if require_roster {
                         let roster_spec = spec2.clone();
-                        self.with_db(move |db| validate_confined_agent_roster(db, &roster_spec))
-                            .await?;
+                        // A roster refusal is a conflict, as it was before the
+                        // check moved ahead of the peer connection.
+                        self.with_db(move |db| Ok(validate_confined_agent_roster(db, &roster_spec)))
+                            .await?
+                            .map_err(|e| ControlError::Conflict(e.to_string()))?;
                     }
                     let shared_db = self.db.clone();
                     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
