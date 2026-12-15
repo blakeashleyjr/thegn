@@ -342,6 +342,10 @@ worktree removal successful, including when `--yes --discard-sandbox` is used.
 That forced-removal combination MUST NOT require a live remote branch read to
 resolve a registered worktree; it MAY use the recorded branch when the caller
 supplied a branch name. Deprecated `--force` has the same behavior.
+Cleanup MUST validate the recorded remote path before invoking `rm -rf` and
+pass that exact path as a quoted operand after `--`. Paths that lexically name
+the remote root or login directory MUST be skipped, including alternate
+spellings such as `//`, `/a/..`, and `.`.
 
 #### Scenario: An unreachable remote does not hold up forced removal
 
@@ -356,6 +360,12 @@ supplied a branch name. Deprecated `--force` has the same behavior.
   worktree whose host cannot be reached
 - **THEN** the command uses the recorded branch to identify the worktree and
   completes local removal without a live branch probe
+
+#### Scenario: Cleanup skips alternate spellings of protected paths
+
+- **WHEN** remote cleanup is asked to remove a recorded path that resolves
+  lexically to the remote root or login directory, such as `//` or `/a/..`
+- **THEN** it skips the remote removal command
 
 ### Requirement: Hook failure semantics are per-event with safe defaults
 

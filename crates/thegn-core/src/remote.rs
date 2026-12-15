@@ -130,6 +130,9 @@ pub enum MuxOffReason {
     WindowsOpenSsh,
     /// The socket path would exceed [`SUN_PATH_BUDGET`].
     PathTooLong,
+    /// The run dir holds whitespace, a quote, a backslash, a `%` or a control
+    /// byte: ssh would split or percent-expand the `ControlPath` option.
+    UnsafePath,
     /// The caller knows no host (the bare [`ssh_base`] wrapper).
     NoHost,
     /// A jump route is not part of the destination-keyed ControlPath.
@@ -142,6 +145,7 @@ impl MuxOffReason {
         match self {
             MuxOffReason::WindowsOpenSsh => "Win32-OpenSSH has no ControlMaster",
             MuxOffReason::PathTooLong => "control socket path too long",
+            MuxOffReason::UnsafePath => "control socket path has characters ssh cannot take",
             MuxOffReason::NoHost => "no host",
             MuxOffReason::JumpHost => "explicit jump host",
         }
@@ -166,6 +170,20 @@ pub fn control_mux_on(
 ) -> ControlMux {
     if os == crate::sandbox_backend::HostOs::Windows {
         return ControlMux::Off(MuxOffReason::WindowsOpenSsh);
+    }
+    // The template rides as one `-o ControlPath=…` word, which ssh tokenizes
+    // (whitespace, quotes, backslashes) and expands (`%`, `~`, `${…}`): such
+    // a run dir would make every multiplexed call fail, so share nothing instead.
+    let unsafe_for_ssh = run_dir.to_str().is_none_or(|text| {
+        text.contains("//")
+            || text.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '"' | '\'' | '\\' | '%' | '~' | '$')
+            })
+    });
+    if unsafe_for_ssh {
+        return ControlMux::Off(MuxOffReason::UnsafePath);
     }
     let concrete = run_dir.join(format!("ssh-{user}@{host}:{port}"));
     if concrete.as_os_str().len() > SUN_PATH_BUDGET {
@@ -725,7 +743,9 @@ impl GitLoc {
     /// remote checkout, so it would otherwise leak. ONLY the worktree dir is
     /// removed; the shared base image + warm volumes (labelled
     /// `thegn.managed`) are untouched. No-op for a local loc (the caller
-    /// removes that itself) or an empty/`~`/`/` path (never `rm -rf /`).
+    /// removes that itself), an empty or `~` path, or any path that resolves
+    /// lexically to the root or the login dir (`/`, `//`, `/a/..`, `.`) — never
+    /// `rm -rf /`.
     ///
     /// THE-2731: bounded by a 10 s deadline, and complete when the ssh client
     /// exits even if a `ControlPersist` mux master it spawned keeps the
@@ -733,11 +753,10 @@ impl GitLoc {
     /// lingering remote dir is reclaimable via `host rm-cache`.
     pub fn remove_remote_dir(&self) -> Result<(), String> {
         let path = self.path();
-        let p = path.trim();
-        if p.is_empty() || p == "/" || p == "~" {
+        if path.is_empty() || path == "~" || !names_a_directory_below_root(&path) {
             return Ok(());
         }
-        let script = format!("rm -rf {}", util::sh_quote(p));
+        let script = format!("rm -rf -- {}", util::sh_quote(&path));
         let command = match self {
             GitLoc::Local(_) => return Ok(()),
             GitLoc::Remote { ssh, .. } => self.ssh_command(ssh, script),
@@ -929,43 +948,78 @@ impl GitLoc {
     /// Resolve a path inside the repo's private gitdir via
     /// `git rev-parse --git-path` — never a literal `.git/…`, which breaks in
     /// linked worktrees where `.git` is a redirect file.
-    fn resolve_git_path(&self, rel: &str) -> std::io::Result<String> {
-        let p = self
-            .git_text(&["rev-parse", "--git-path", rel])
-            .map_err(|error| {
-                std::io::Error::other(format!("git rev-parse --git-path {rel:?} failed: {error}"))
-            })?;
-        if p.is_empty() {
-            return Err(std::io::Error::other(format!(
-                "git rev-parse --git-path {rel:?} returned no path"
-            )));
+    ///
+    /// A local location reads and anchors the path losslessly, so a worktree
+    /// whose path is not UTF-8 resolves to its real gitdir rather than to a
+    /// lossy spelling that reads as absent. A remote or provider path is UTF-8
+    /// (see [`Self::git_out_path`]).
+    fn resolve_git_path(&self, rel: &str) -> std::io::Result<PathBuf> {
+        let args = ["rev-parse", "--git-path", rel];
+        let p = match self {
+            GitLoc::Local(worktree) => util::git_out_raw(worktree, &args)
+                .map_err(util::GitPathError::Git)
+                .and_then(|bytes| git_path_from_single_output(&bytes, false)),
+            _ => self.git_out_raw_path(&args),
         }
+        .map_err(|error| match error {
+            util::GitPathError::Empty => std::io::Error::other(format!(
+                "git rev-parse --git-path {rel:?} returned no path"
+            )),
+            error => std::io::Error::other(format!(
+                "git rev-parse --git-path {rel:?} failed: {error}"
+            )),
+        })?;
         // rev-parse may answer relative to the worktree; anchor it.
-        if p.starts_with('/') {
-            Ok(p)
-        } else {
-            Ok(format!("{}/{p}", self.path()))
+        Ok(match self {
+            GitLoc::Local(worktree) if !p.is_absolute() => worktree.join(p),
+            GitLoc::Local(_) => p,
+            _ => {
+                let text = p.to_string_lossy();
+                if text.starts_with('/') {
+                    PathBuf::from(text.as_ref())
+                } else {
+                    remote_join_path(&self.path(), &text)
+                }
+            }
+        })
+    }
+
+    fn git_out_raw_path(&self, args: &[&str]) -> Result<PathBuf, util::GitPathError> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let remote = !matches!(self, GitLoc::Local(_));
+        match self.git_run(
+            args,
+            &crate::git_run::GitPolicy::read(GITLOC_READ_DEADLINE),
+            &cancel,
+        ) {
+            crate::git_run::GitOutcome::Ok(bytes) => git_path_from_single_output(&bytes, remote),
+            crate::git_run::GitOutcome::EmptyOk => Err(util::GitPathError::Empty),
+            other => Err(util::GitPathError::Git(other)),
         }
     }
 
     fn resolve_git_common_dir(&self) -> std::io::Result<PathBuf> {
-        let common_dir = match self.git_out_path(&["rev-parse", "--git-common-dir"]) {
-            Ok(path) => path,
-            Err(util::GitPathError::Empty) => {
-                return Err(std::io::Error::other(
-                    "git rev-parse --git-common-dir returned no path",
-                ));
-            }
-            Err(error) => {
-                return Err(std::io::Error::other(format!(
+        let common_dir = self
+            .git_out_raw_path(&["rev-parse", "--git-common-dir"])
+            .map_err(|error| match error {
+                util::GitPathError::Empty => {
+                    std::io::Error::other("git rev-parse --git-common-dir returned no path")
+                }
+                error => std::io::Error::other(format!(
                     "git rev-parse --git-common-dir failed: {error}"
-                )));
+                )),
+            })?;
+        Ok(match self {
+            GitLoc::Local(worktree) if !common_dir.is_absolute() => worktree.join(common_dir),
+            GitLoc::Local(_) => common_dir,
+            _ => {
+                let text = common_dir.to_string_lossy();
+                if text.starts_with('/') {
+                    PathBuf::from(text.as_ref())
+                } else {
+                    remote_join_path(&self.path(), &text)
+                }
             }
-        };
-        Ok(if common_dir.is_absolute() {
-            common_dir
-        } else {
-            Path::new(&self.path()).join(common_dir)
         })
     }
 
@@ -1007,11 +1061,11 @@ impl GitLoc {
                 Err(error) => Err(error),
             },
             GitLoc::Remote { ssh, .. } => {
-                let script = tagged_git_path_read_ssh_command(&p);
+                let script = tagged_git_path_read_ssh_command(&p.to_string_lossy());
                 read_tagged_bounded(self.ssh_command(ssh, script), rel, limit)
             }
             GitLoc::Provider { control_prefix, .. } => {
-                let script = tagged_git_path_read_script(&p);
+                let script = tagged_git_path_read_script(&p.to_string_lossy());
                 read_tagged_bounded(self.provider_command(control_prefix, script), rel, limit)
             }
         }
@@ -1021,7 +1075,7 @@ impl GitLoc {
     pub fn write_git_path(&self, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
         let p = self.resolve_git_path(rel)?;
         if let GitLoc::Local(_) = self {
-            let path = Path::new(&p);
+            let path = p.as_path();
             match std::fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(std::io::Error::other(format!(
@@ -1032,9 +1086,7 @@ impl GitLoc {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            let nonce = GIT_PATH_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
-            let temporary =
-                PathBuf::from(format!("{}.thegn-tmp.{}.{}", p, std::process::id(), nonce));
+            let temporary = git_path_write_temporary(path);
             crate::fsperm::write_owner_only_new(&temporary, bytes)?;
             let result = crate::fsperm::rename_replace(&temporary, path);
             if let Err(error) = &result {
@@ -1049,6 +1101,7 @@ impl GitLoc {
             }
             return result;
         }
+        let p = p.to_string_lossy();
         let script = atomic_git_path_write_script(&p);
         let mut cmd = match self {
             GitLoc::Remote { ssh, .. } => {
@@ -1092,8 +1145,9 @@ impl GitLoc {
     pub fn write_git_path_new(&self, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
         let p = self.resolve_git_path(rel)?;
         if let GitLoc::Local(_) = self {
-            return crate::fsperm::write_owner_only_new(Path::new(&p), bytes);
+            return crate::fsperm::write_owner_only_new(&p, bytes);
         }
+        let p = p.to_string_lossy();
         let mut cmd = match self {
             GitLoc::Remote { ssh, .. } => {
                 self.ssh_command(ssh, exclusive_git_path_write_ssh_command(&p))
@@ -1158,14 +1212,14 @@ impl GitLoc {
         wait: Duration,
     ) -> std::io::Result<()> {
         let p = self.resolve_git_path(rel)?;
-        if let GitLoc::Local(_) = self {
-            let _lock = crate::util::try_lock_git_mutations_within(Path::new(&self.path()), wait)
+        if let GitLoc::Local(worktree) = self {
+            let _lock = crate::util::try_lock_git_mutations_within(worktree, wait)
                 .map_err(|error| {
                 std::io::Error::other(format!(
                     "refusing to rewrite git path {rel:?}: git-mutation lock unavailable: {error}"
                 ))
             })?;
-            let path = Path::new(&p);
+            let path = p.as_path();
             match std::fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(std::io::Error::other(format!(
@@ -1175,9 +1229,7 @@ impl GitLoc {
                 Ok(_) => {}
                 Err(error) => return Err(error),
             }
-            let nonce = GIT_PATH_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
-            let temporary =
-                PathBuf::from(format!("{}.thegn-tmp.{}.{}", p, std::process::id(), nonce));
+            let temporary = git_path_write_temporary(path);
             crate::fsperm::write_owner_only_new(&temporary, bytes)?;
             let result = (|| {
                 let mut current = crate::fsperm::open_regular_file_nofollow(path)?;
@@ -1203,10 +1255,10 @@ impl GitLoc {
             return result;
         }
 
+        let p = p.to_string_lossy();
         let expected_len = expected.len();
         let common_dir = self.resolve_git_common_dir()?;
-        let lock_path = common_dir
-            .join("thegn-git.lock")
+        let lock_path = remote_join_path(&common_dir.to_string_lossy(), "thegn-git.lock")
             .to_string_lossy()
             .into_owned();
         let wait_secs = wait.as_secs().max(1);
@@ -1408,6 +1460,22 @@ impl GitLoc {
     }
 }
 
+/// Whether `path`, resolved lexically, still names something below its root:
+/// `//`, `/.`, `/a/..`, `.` and `..` all collapse to the root or the remote
+/// login directory and must never reach `rm -rf` (BusyBox `rm` has no
+/// `--preserve-root`).
+fn names_a_directory_below_root(path: &str) -> bool {
+    let mut depth = 0usize;
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => depth = depth.saturating_sub(1),
+            _ => depth += 1,
+        }
+    }
+    depth > 0
+}
+
 fn run_remote_cleanup(mut command: Command, deadline: Duration) -> Result<(), String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let policy = crate::git_run::GitPolicy {
@@ -1456,6 +1524,53 @@ fn remote_path_from_bytes(bytes: &[u8]) -> Result<PathBuf, util::GitPathError> {
     std::str::from_utf8(body)
         .map(PathBuf::from)
         .map_err(|_| util::GitPathError::UnsupportedRemotePath)
+}
+
+/// Decode one `rev-parse --git-path` result. Unlike the general path decoder,
+/// this accepts embedded newlines because Git emits the path followed by one
+/// final line terminator, and a directory component may itself contain `\n`.
+fn git_path_from_single_output(
+    bytes: &[u8],
+    remote: bool,
+) -> Result<PathBuf, util::GitPathError> {
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let body = if body.len() != bytes.len() {
+        body.strip_suffix(b"\r").unwrap_or(body)
+    } else {
+        body
+    };
+    if body.is_empty() {
+        return Err(util::GitPathError::Empty);
+    }
+    if body.contains(&0) {
+        return Err(util::GitPathError::Malformed);
+    }
+    if remote {
+        std::str::from_utf8(body)
+            .map(PathBuf::from)
+            .map_err(|_| util::GitPathError::UnsupportedRemotePath)
+    } else {
+        util::path_from_git_bytes(body).ok_or(util::GitPathError::Malformed)
+    }
+}
+
+/// Join paths emitted by a remote Git process using POSIX separators even when
+/// the client itself runs on Windows.
+fn remote_join_path(base: &str, child: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        child.trim_start_matches('/')
+    ))
+}
+
+/// A fresh sibling of `path` for an atomic local replace: pid plus a
+/// per-process nonce, built on the OS string so a non-UTF-8 path stays exact.
+fn git_path_write_temporary(path: &Path) -> PathBuf {
+    let nonce = GIT_PATH_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".thegn-tmp.{}.{}", std::process::id(), nonce));
+    PathBuf::from(name)
 }
 
 fn checked_ssh_destination(host: &str) -> Result<&str, String> {
@@ -1784,6 +1899,29 @@ mod tests {
     }
 
     #[test]
+    fn run_dir_ssh_would_mangle_disables_mux() {
+        // ssh splits `-o ControlPath=…` on whitespace and expands `%` tokens,
+        // so these run dirs would make every multiplexed ssh call fail.
+        for run in [
+            "/home/a b/.thegn/run",
+            "/r%d",
+            "/r\"q",
+            "/r'q",
+            "/r\\q",
+            "/r\tq",
+            "/srv//home/blake/run",
+            "/srv/~/run",
+            "/srv/${HOME}/run",
+        ] {
+            let mux = control_mux_on(HostOs::Linux, Path::new(run), "u", "h", 22);
+            assert_eq!(mux, ControlMux::Off(MuxOffReason::UnsafePath), "{run:?}");
+            let joined = mux_args(&mux, 300).join(" ");
+            assert!(joined.contains("ControlPath=none"), "{joined}");
+        }
+        assert!(!MuxOffReason::UnsafePath.as_str().is_empty());
+    }
+
+    #[test]
     fn control_path_none_when_off() {
         // Mirrors `control_path`: Some iff the decision is Auto.
         let auto = control_mux_on(HostOs::Linux, &short_run(), "u", "h", 22);
@@ -1864,6 +2002,105 @@ mod tests {
 
         let loc = GitLoc::Local(dir.path().to_path_buf());
         assert!(loc.read_git_path_checked("dangling-marker").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_git_path_io_resolves_a_non_utf8_worktree() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join(std::ffi::OsStr::from_bytes(b"wt-\xff"));
+        match std::fs::create_dir(&worktree) {
+            Ok(()) => std::fs::remove_dir(&worktree).unwrap(),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return,
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
+        init_gitloc_fixture(&worktree);
+        std::fs::write(worktree.join(".git/BISECT_LOG"), b"bisect\n").unwrap();
+
+        let loc = GitLoc::Local(worktree.clone());
+        assert_eq!(
+            loc.read_git_path_checked("BISECT_LOG").unwrap().as_deref(),
+            Some(&b"bisect\n"[..]),
+            "a present gitdir file must not read as absent"
+        );
+        loc.write_git_path("thegn-marker", b"x").unwrap();
+        assert_eq!(
+            std::fs::read(worktree.join(".git/thegn-marker")).unwrap(),
+            b"x"
+        );
+
+        std::fs::write(worktree.join(".git/conditional-marker"), b"before").unwrap();
+        let held = util::try_lock_git_mutations(&worktree).unwrap();
+        let error = loc
+            .write_git_path_if_unchanged_within(
+                "conditional-marker",
+                b"before",
+                b"after",
+                Duration::from_millis(10),
+            )
+            .expect_err("the real non-UTF-8 worktree lock must block the conditional write");
+        assert!(error.to_string().contains("git-mutation lock"), "{error}");
+        assert_eq!(
+            std::fs::read(worktree.join(".git/conditional-marker")).unwrap(),
+            b"before"
+        );
+        drop(held);
+        loc.write_git_path_if_unchanged("conditional-marker", b"before", b"after")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(worktree.join(".git/conditional-marker")).unwrap(),
+            b"after"
+        );
+    }
+
+    #[test]
+    fn remote_relative_git_paths_keep_posix_marker_and_lock_separators() {
+        let marker = remote_join_path("/workspace", ".git/BISECT_LOG");
+        let lock = remote_join_path("/repo/common", "thegn-git.lock");
+        assert_eq!(marker.to_string_lossy(), "/workspace/.git/BISECT_LOG");
+        assert_eq!(lock.to_string_lossy(), "/repo/common/thegn-git.lock");
+        let script = cas_git_path_write_script(
+            &marker.to_string_lossy(),
+            0,
+            &lock.to_string_lossy(),
+            1
+        );
+        assert!(script.contains("p='/workspace/.git/BISECT_LOG'"), "{script}");
+        assert!(script.contains("l='/repo/common/thegn-git.lock'"), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_git_path_preserves_newline_in_common_repo_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("repo\nname");
+        let linked = dir.path().join("linked");
+        init_gitloc_fixture(&main);
+        assert!(util::git_cmd(&main)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"])
+            .args(["commit", "--allow-empty", "-m", "fixture"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(util::git_cmd(&main)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&linked)
+            .arg("HEAD")
+            .status()
+            .unwrap()
+            .success());
+
+        let loc = GitLoc::Local(linked);
+        let resolved = loc.resolve_git_path("BISECT_LOG").unwrap();
+        assert!(resolved.as_os_str().as_bytes().contains(&b'\n'));
+        loc.write_git_path("BISECT_LOG", b"marker\n").unwrap();
+        assert_eq!(
+            loc.read_git_path_checked("BISECT_LOG").unwrap(),
+            Some(b"marker\n".to_vec())
+        );
     }
 
     #[test]
@@ -2525,6 +2762,59 @@ mod tests {
             };
             loc.remove_remote_dir().unwrap(); // returns without spawning ssh
         }
+    }
+
+    #[test]
+    fn remove_remote_dir_guards_root_spelled_another_way() {
+        // `false` as the control prefix: any path that reaches the transport
+        // reports a failure, so `Ok` proves the guard skipped the command.
+        let loc = |path: &str| GitLoc::Provider {
+            control_prefix: vec!["false".into()],
+            path: path.into(),
+        };
+        assert!(
+            loc("/workspace").remove_remote_dir().is_err(),
+            "an ordinary path must reach the transport"
+        );
+        for p in [
+            "//",
+            "/.",
+            "/./",
+            "/..",
+            "/workspace/..",
+            "///.//",
+            ".",
+            "./",
+            "..",
+        ] {
+            loc(p)
+                .remove_remote_dir()
+                .unwrap_or_else(|error| panic!("{p:?} reached `rm -rf`: {error}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_remote_dir_preserves_trailing_space_in_recorded_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sibling = dir.path().join("checkout");
+        let recorded = dir.path().join("checkout ");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::create_dir(&recorded).unwrap();
+        // The provider seam runs the generated command locally. Forward the
+        // appended `/bin/sh -lc <script>` arguments to execute that script.
+        let loc = GitLoc::Provider {
+            control_prefix: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec \"$0\" \"$1\" \"$2\"".into(),
+            ],
+            path: recorded.to_string_lossy().into_owned(),
+        };
+
+        loc.remove_remote_dir().unwrap();
+        assert!(sibling.is_dir(), "the unspaced sibling must remain");
+        assert!(!recorded.exists(), "the exact recorded path must be removed");
     }
 
     #[cfg(unix)]
