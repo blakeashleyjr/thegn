@@ -207,7 +207,10 @@ fn log_issues_velocity(ctx: &SectionCtx) -> Vec<PanelRow> {
                 let tail: Vec<u32> = docs.weekly.iter().rev().take(12).rev().copied().collect();
                 rows.push(PanelRow::plain(Line::split(
                     vec![seg(g2(), "VELOCITY").bold(), seg(g3(), " · commits/wk")],
-                    vec![seg(d(), docs.total.to_string()), seg(g(), " commits")],
+                    vec![
+                        seg(d(), docs.total.to_string()),
+                        seg(g(), format!(" commits ({} wk)", docs.weekly.len())),
+                    ],
                 )));
                 let max = tail.iter().copied().max().unwrap_or(0).max(1) as f32;
                 let vals: Vec<f32> = tail.iter().map(|&c| c as f32 / max).collect();
@@ -717,7 +720,22 @@ mod tests {
         let rendered = render_velocity(successful);
 
         assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
-        assert!(rendered.contains("108 commits"), "rendered: {rendered}");
+        assert!(rendered.contains("108 commits (36 wk)"), "rendered: {rendered}");
+    }
+
+    #[test]
+    fn velocity_labels_total_when_commits_fall_outside_the_plotted_tail() {
+        let mut weekly = vec![0; 36];
+        weekly[0] = 1;
+        let rendered = render_velocity(GitDocs {
+            weekly,
+            log: Vec::new(),
+            total: 1,
+            error: None,
+        });
+
+        assert!(rendered.contains("1 commits (36 wk)"), "rendered: {rendered}");
+        assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
     }
 
     #[test]

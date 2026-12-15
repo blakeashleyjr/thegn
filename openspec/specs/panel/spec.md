@@ -30,6 +30,18 @@ count is already known to be zero MUST NOT show a loading placeholder.
 - **WHEN** the stash list is empty and the known stash count is zero
 - **THEN** the view says `no stashes` instead of `loading stashes`
 
+### Requirement: VELOCITY labels its count window
+
+The VELOCITY headline SHALL identify the number of calendar weeks included in
+its commit count. Its strip SHALL plot the newest 12 weeks from that fetched
+window.
+
+#### Scenario: Commits fall outside the plotted tail
+
+- **WHEN** the fetched window has commits only in weeks older than the newest 12
+- **THEN** the headline shows the wider window's count and labels that window,
+  while the strip shows the newest 12 weeks
+
 ### Requirement: Copy selected commit details to the system clipboard
 
 In the Git commits view, `y` SHALL copy the selected commit SHA values to the
