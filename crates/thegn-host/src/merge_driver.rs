@@ -2,7 +2,7 @@
 //! time, dispatching a headless CLI agent to rebase/resolve/fix a branch that
 //! doesn't land clean, then re-attempting the fold.
 //!
-//! This is the autopilot on top of the pure fold engine ([`thegn_core::fold`])
+//! This is the autopilot on top of the pure fold engine (`thegn_core::fold`)
 //! and the single-branch land primitive (`crate::integrate::attempt_land`). The
 //! per-branch loop is: try to land → on a textual conflict or a red gate, run the
 //! configured `agent_command` *inside the branch's own worktree* (never the
@@ -664,6 +664,11 @@ pub(crate) fn drive_queue(
                 {
                     return crate::agent_run::AgentRunVerdict::NotStarted(
                         thegn_core::merge_identity_drift::worktree_drift_detail(&reason),
+                    );
+                }
+                if crate::fold_cancel::requested() {
+                    return crate::agent_run::AgentRunVerdict::NotStarted(
+                        "merge drain cancelled before the fixing agent started".into(),
                     );
                 }
                 let result = run_agent(cfg, template, worktree, branch, target, failure, sandbox);
@@ -1511,6 +1516,23 @@ fn drive_queue_with(
 
             // A land failure. Dispatch the agent to fix it, if we still can.
             if use_agent && agent_runs < cfg.agent_max_attempts {
+                // A cancel that arrived while the fold or gate ran must not
+                // start a fixing agent: hold the row without spending an
+                // attempt; the top of the item loop then stops the drain.
+                if crate::fold_cancel::requested() {
+                    let reason = "merge drain cancelled before the fixing agent started; held, no attempt spent";
+                    let fields = set(db, MqStatus::AgentBlocked, None, Some(reason));
+                    stop_on_write_error!('attempt);
+                    progress(&DriveStep {
+                        fields: &fields,
+                        worktree: &item.worktree,
+                        branch: &item.branch,
+                        status: MqStatus::AgentBlocked.as_str(),
+                        detail: reason,
+                    });
+                    out.agent_blocked.push(item.branch.clone());
+                    break;
+                }
                 // The queue stores remote worktree identifiers as opaque host
                 // identities. Until a remote executor exists, never reinterpret
                 // one as a target-host path for sandbox resolution or `current_dir`.
@@ -1560,6 +1582,23 @@ fn drive_queue_with(
                     }
                     crate::agent_run::AgentDispatch::Run(spec) => spec,
                 };
+                // Admission can provision a sandbox or verify the checkout,
+                // either of which may take long enough for Ctrl-C to arrive.
+                // Recheck before reserving an attempt or launching the fixer.
+                if crate::fold_cancel::requested() {
+                    let reason = "merge drain cancelled before the fixing agent started; held, no attempt spent";
+                    let fields = set(db, MqStatus::AgentBlocked, None, Some(reason));
+                    stop_on_write_error!('attempt);
+                    progress(&DriveStep {
+                        fields: &fields,
+                        worktree: &item.worktree,
+                        branch: &item.branch,
+                        status: MqStatus::AgentBlocked.as_str(),
+                        detail: reason,
+                    });
+                    out.agent_blocked.push(item.branch.clone());
+                    break;
+                }
                 let budget_exhausted = if let Some(claim) = claim.borrow().as_ref() {
                     if claim.lost() {
                         out.warnings.push(format!(
@@ -1931,9 +1970,9 @@ fn run_with_drain_cancellation<T: Send>(run: impl FnOnce(&AtomicBool) -> T + Sen
     })
 }
 
-/// Map a [`Failure`] to its task kind, template variables, and rendered prompt.
+/// Map a `Failure` to its task kind, template variables, and rendered prompt.
 ///
-/// Split out of [`run_agent`] so the merge queue's own prompt path stays
+/// Split out of `run_agent` so the merge queue's own prompt path stays
 /// unit-testable now that rendering itself lives in `thegn_core::agent_task` —
 /// what needs covering here is the *mapping* (a conflict fills `{paths}`, a red
 /// gate fills `{log}`), not the substitution.
@@ -1969,7 +2008,7 @@ fn compose(
             TaskKind::GateFailure,
             TaskVars::new()
                 .set("target_base", target_base.as_str())
-                .set("log", tail_line(log)),
+                .set("log", log_tail(log)),
         ),
     };
     let vars = vars
@@ -2012,6 +2051,30 @@ fn detail_with_log(headline: &str, log: &str) -> String {
 }
 
 const MAX_LOG_LINE_BYTES: usize = 2000;
+
+const PROMPT_LOG_OMISSION_MARKER: &str = "... earlier gate output omitted ...\n";
+
+/// The bounded gate-log tail for the agent prompt, limited to the renderer's
+/// `{log}` input budget and retaining more than the final summary line.
+fn log_tail(log: &str) -> String {
+    let max_bytes = thegn_core::agent_task::input_max_bytes(
+        thegn_core::agent_task::TaskKind::GateFailure,
+        "log",
+    );
+    let log = log.trim_end().replace('\0', "\\0");
+    if log.trim().is_empty() {
+        return tail_line(&log);
+    }
+    if log.len() <= max_bytes {
+        return log;
+    }
+    let tail_budget = max_bytes - PROMPT_LOG_OMISSION_MARKER.len();
+    let mut cut = log.len() - tail_budget;
+    while !log.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("{PROMPT_LOG_OMISSION_MARKER}{}", &log[cut..])
+}
 
 /// The last non-empty line of a log (for a one-line status detail), falling back
 /// to a headline when the command produced no output at all — a bare `exit 1`
@@ -2370,7 +2433,98 @@ mod tests {
         .unwrap();
         assert_eq!(kind, thegn_core::agent_task::TaskKind::GateFailure);
         assert!(prompt.len() <= thegn_core::agent_task::MAX_RENDERED_PROMPT_BYTES);
-        assert!(prompt.contains("task data omitted"));
+        assert!(prompt.contains("earlier gate output omitted"));
+    }
+
+    #[test]
+    fn gate_prompt_carries_the_log_tail_not_only_its_last_line() {
+        let cfg = MergeQueueConfig::default();
+        let log = "error[E0308]: mismatched types\n --> src/lib.rs:3:5\n\nerror: aborting due to 1 previous error\n";
+        let (_, vars, prompt) = compose(
+            &cfg,
+            "/work/feature",
+            "feature",
+            "main",
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log: log.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(vars.get("log"), Some(log.trim_end()));
+        assert!(prompt.contains("mismatched types"));
+        assert!(prompt.contains("src/lib.rs:3:5"));
+        assert!(prompt.contains("aborting due to 1 previous error"));
+    }
+
+    #[test]
+    fn gate_prompt_keeps_a_long_utf8_suffix_contiguous_within_the_log_budget() {
+        let mut cfg = MergeQueueConfig::default();
+        cfg.prompts.gate_failure = "{log}".into();
+        let diagnostic = "diagnostic-about-8k-from-end\n";
+        let suffix = format!("{diagnostic}{}last line", "界".repeat(2_700));
+        let log = format!("{}{}", "earlier output\n".repeat(2_000), suffix);
+
+        let (_, vars, prompt) = compose(
+            &cfg,
+            "/work/feature",
+            "feature",
+            "main",
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log,
+            },
+        )
+        .unwrap();
+
+        assert!(vars.get("log").unwrap().len()
+            <= thegn_core::agent_task::input_max_bytes(
+                thegn_core::agent_task::TaskKind::GateFailure,
+                "log",
+            ));
+        assert!(prompt.contains(&suffix));
+    }
+
+    #[test]
+    fn gate_prompt_escapes_nul_and_can_be_passed_to_a_subprocess() {
+        let mut cfg = MergeQueueConfig::default();
+        cfg.prompts.gate_failure = "{log}".into();
+        let (_, vars, prompt) = compose(
+            &cfg,
+            "/work/feature",
+            "feature",
+            "main",
+            &Failure::Gate {
+                target_base: "0123456789abcdef".into(),
+                log: "binary\0output\ncompilation failed\n".into(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(vars.get("log"), Some("binary\\0output\ncompilation failed"));
+        assert!(prompt.contains("compilation failed"));
+        assert!(!prompt.contains('\0'));
+        let child = util::git_cmd(Path::new("."))
+            .args(["hash-object", "--stdin"])
+            .env("THEGN_TASK_PROMPT", &prompt)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+    }
+
+    #[test]
+    fn log_tail_keeps_the_end_of_a_long_multibyte_log() {
+        let log_budget = thegn_core::agent_task::input_max_bytes(
+            thegn_core::agent_task::TaskKind::GateFailure,
+            "log",
+        );
+        let log = format!("{}\nlast: 界", "界".repeat(log_budget));
+        let tail = log_tail(&log);
+        assert!(tail.starts_with("... earlier gate output omitted ...\n"));
+        assert!(tail.ends_with("last: 界"));
+        assert!(tail.len() <= log_budget);
+        assert!(log_tail("  \n").contains("no output"));
     }
 
     #[test]
@@ -3956,6 +4110,75 @@ mod tests {
             assert_eq!(outcome.warnings.len(), 1);
             assert!(outcome.warnings[0].contains("2 queued row(s) left untouched"));
             assert!(outcome.landed.is_empty());
+        }
+
+        #[test]
+        fn cancellation_during_fixer_admission_refunds_no_attempt_and_leaves_later_row_queued() {
+            let (_fixture, root, feat_wt) = clean_repo("cancelled-fixer-admission");
+            let db = Db::open_memory().unwrap();
+            let queued = item(&db, &feat_wt);
+            db.put_worktree(
+                "second",
+                root.to_str().unwrap(),
+                "/queued/second",
+                "second",
+                None,
+                None,
+            )
+            .unwrap();
+            db.enqueue_merge("/queued/second", "second", "main")
+                .unwrap();
+            let later = QueueItem {
+                worktree: "/queued/second".into(),
+                branch: "second".into(),
+                location: String::new(),
+            };
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = std::sync::Arc::clone(&cancelled);
+            let _scope = crate::fold_cancel::scope(move || {
+                probe.load(std::sync::atomic::Ordering::Acquire)
+            });
+            let mut mq = cfg("true", 1);
+            mq.conflict_handoff = ConflictHandoff::Agent;
+            let fixer_started = std::cell::Cell::new(false);
+            let outcome = drive_queue_with(
+                &mq,
+                &Config::default(),
+                &root,
+                &db,
+                vec![queued, later],
+                |_| {},
+                DriveActions {
+                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                        Ok(AttemptOutcome::GateFailed {
+                            base: "0123456789abcdef".into(),
+                            log: "compilation failed".into(),
+                        })
+                    },
+                    floor: |_: &str| {
+                        cancelled.store(true, std::sync::atomic::Ordering::Release);
+                        crate::agent_run::AgentDispatch::Run(None)
+                    },
+                    runner: |_: &str,
+                             _: &str,
+                             _: &str,
+                             _: &str,
+                             _: &Failure,
+                             _: Option<thegn_core::sandbox::SandboxSpec>| {
+                        fixer_started.set(true);
+                        crate::agent_run::AgentRunVerdict::Exited(Some(0))
+                    },
+                },
+            );
+
+            assert!(!fixer_started.get());
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            let rows = db.list_merge_queue().unwrap();
+            let active = rows.iter().find(|row| row.branch == "feat").unwrap();
+            let later = rows.iter().find(|row| row.branch == "second").unwrap();
+            assert_eq!(active.status, "agent_blocked");
+            assert_eq!(active.agent_attempts, 0);
+            assert_eq!(later.status, "queued");
         }
 
         #[test]

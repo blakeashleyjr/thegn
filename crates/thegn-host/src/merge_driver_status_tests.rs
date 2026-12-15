@@ -1509,3 +1509,60 @@ fn driver_refusal_goes_to_needs_human_without_the_agent() {
     );
     fixture.close();
 }
+
+#[test]
+fn cancellation_during_fold_does_not_dispatch_fixing_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.sqlite");
+    let db = Db::open_at(&path).unwrap();
+    let item = queued(&db, 0);
+    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let probe = std::rc::Rc::clone(&cancelled);
+    let _scope = crate::fold_cancel::scope(move || probe.get());
+    let mut dispatched = false;
+    let out = drive_queue_with(
+        &agent_config(),
+        &Config::default(),
+        Path::new(WORKTREE),
+        &db,
+        vec![item],
+        |_| {},
+        DriveActions {
+            attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                // Ctrl-C arrives while the fold is running; the fold itself
+                // still reports the conflict it found.
+                cancelled.set(true);
+                Ok(AttemptOutcome::Conflict {
+                    base: "target-base".into(),
+                    paths: vec!["src/a.rs".into()],
+                    submodule_conflicts: Vec::new(),
+                    driver_refusal: None,
+                })
+            },
+            floor: |_: &str| crate::agent_run::AgentDispatch::Run(None),
+            runner: |_: &str,
+                     _: &str,
+                     _: &str,
+                     _: &str,
+                     _: &super::Failure,
+                     _: Option<thegn_core::sandbox::SandboxSpec>| {
+                dispatched = true;
+                crate::agent_run::AgentRunVerdict::Exited(Some(0))
+            },
+        },
+    );
+    assert!(
+        !dispatched,
+        "a cancelled drain must not start a fixing agent"
+    );
+    assert_eq!(out.agent_blocked, ["feature"]);
+    let saved = db
+        .list_merge_queue()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.branch == "feature")
+        .unwrap();
+    assert_eq!(saved.status, "agent_blocked");
+    assert_eq!(saved.agent_attempts, 0, "no attempt is spent on cancel");
+    assert!(saved.error_detail.as_deref().unwrap().contains("cancelled"));
+}

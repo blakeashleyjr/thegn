@@ -303,6 +303,20 @@ quarantined while ownership is unresolved.
 - **THEN** the active row is recorded as `gate_error` with class `cancelled`,
   later rows remain queued, and no candidate is blamed
 
+#### Scenario: Cancellation after a failed fold does not start a fixing agent
+
+- **WHEN** cancellation arrives while a row's fold or gate is running and that
+  attempt still reports a conflict or a red gate, agent handoff is enabled, and
+  an agent attempt remains
+- **THEN** no fixing agent is started, the row is held `agent_blocked` without
+  spending an agent attempt, and later rows remain queued
+
+- **WHEN** cancellation arrives for a conflict with notify handoff, or for a
+  red gate after one or more fixer attempts exhaust the budget
+- **THEN** the existing outcome is recorded (`deferred` for a conflict with
+  notify handoff, `needs_human` for an exhausted red-gate handoff), without
+  entering the cancellation hold
+
 #### Scenario: A descendant retains a reused gate pipe
 
 - **WHEN** a command's direct child exits but a descendant retains stdout or

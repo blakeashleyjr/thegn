@@ -755,6 +755,19 @@ fn cancelled_fixer_returns_row_to_queue_and_releases_its_claim() {
 }
 
 #[test]
+fn lease_equal_to_now_is_still_held_not_expired() {
+    let view = MergeClaimView {
+        worktree: "/worktrees/feature".into(),
+        generation: 2,
+        phase: "claimed_no_child".into(),
+        lease_until_ms: Some(100),
+        owner_hint: None,
+    };
+
+    assert!(!expired_recoverable(&view, 100));
+}
+
+#[test]
 fn expired_claim_on_landed_or_agent_running_row_is_not_recovered() {
     for (status, result_oid) in [
         ("landed", Some("0123456789abcdef0123456789abcdef01234567")),
