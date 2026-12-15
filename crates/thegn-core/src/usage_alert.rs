@@ -52,6 +52,9 @@ pub struct UsageAlertEvent {
     /// True when this is a periodic re-fire of a standing alert rather than a
     /// fresh crossing, so the host can word it differently or drop it.
     pub repeat: bool,
+    /// Rounded reset period whose claims ended when this event was emitted.
+    /// Set only on an authoritative rollover clear.
+    pub ended_period: Option<i64>,
 }
 
 impl UsageAlertEvent {
@@ -109,6 +112,10 @@ struct Latch {
     seen: bool,
     missing_since_ms: Option<u64>,
     reset_period: Option<i64>,
+    reset_at: Option<i64>,
+    /// The owning account's key, so pruning can tell whose latch this is
+    /// without parsing the map key (account keys may themselves contain `#`).
+    account_key: String,
 }
 
 const PRUNE_GRACE_MS: u64 = 120_000;
@@ -186,18 +193,38 @@ impl UsageAlertState {
 
             let l = self.latches.entry(key.clone()).or_default();
             l.missing_since_ms = None;
-            let reset_period = w.resets_at.map(|at| (at + 450) / 900);
+            if l.account_key != account.key {
+                l.account_key.clone_from(&account.key);
+            }
+            let observed_reset_at = w.resets_at;
+            let reset_period = observed_reset_at.map(|at| (at + 450) / 900);
             // Providers may omit reset metadata for one poll. Preserve the
             // known period through that gap so the latch and durable claim do
             // not flap between a timestamp and `none`.
             let reset_period = reset_period.or(l.reset_period);
-            if l.seen && l.reset_period != reset_period {
+            // A changed timestamp is not enough to prove rollover: providers
+            // can add or correct metadata before the previously known deadline.
+            // Require the old deadline to have elapsed before resetting a latch.
+            let period_rolled = l.seen
+                && l.reset_period.is_some_and(|old| reset_period.is_some_and(|new| new > old))
+                && l.reset_at.is_some_and(|old| (now_ms / 1000) as i64 >= old);
+            let ended_period = if period_rolled {
+                l.reset_period.map(|period| period * 900)
+            } else {
+                None
+            };
+            let period_cleared =
+                period_rolled && l.fired > AlertLevel::Ok && now_level == AlertLevel::Ok;
+            if period_rolled {
                 l.fired = AlertLevel::Ok;
                 l.candidate = AlertLevel::Ok;
                 l.since_ms = now_ms;
                 l.last_fired_ms = now_ms;
             }
             l.reset_period = reset_period;
+            if observed_reset_at.is_some() {
+                l.reset_at = observed_reset_at;
+            }
             // Rule 3: while an alert stands, "back to Ok" needs the retreat to
             // clear the threshold by `margin`, not merely to touch it.
             let effective = if l.fired > AlertLevel::Ok && now_level < l.fired {
@@ -228,9 +255,18 @@ impl UsageAlertState {
                 threshold: threshold(&rule, level).unwrap_or(0.0),
                 resets_at: event_resets_at,
                 repeat,
+                ended_period: if level == AlertLevel::Ok {
+                    ended_period
+                } else {
+                    None
+                },
             };
 
-            if effective > l.fired {
+            if period_cleared && effective == AlertLevel::Ok {
+                // The window reset: the provider's own boundary is authoritative,
+                // so the clear needs no `sustain_secs` debounce.
+                out.push(event(AlertLevel::Ok, false));
+            } else if effective > l.fired {
                 // Rule 1: rising edge, but only once it has been sustained.
                 if held >= sustain_ms {
                     l.fired = effective;
@@ -265,11 +301,7 @@ impl UsageAlertState {
         let live: std::collections::HashSet<&str> =
             observed.iter().map(|(k, _, _)| k.as_str()).collect();
         self.latches.retain(|k, latch| {
-            if live.contains(k.as_str())
-                || unreadable
-                    .iter()
-                    .any(|a| k.starts_with(&format!("{}#", a.key)))
-            {
+            if live.contains(k.as_str()) || unreadable.iter().any(|a| a.key == latch.account_key) {
                 return true;
             }
             let missing_since = latch.missing_since_ms.get_or_insert(now_ms);
@@ -536,7 +568,119 @@ mod tests {
             None,
             vec![UsageWindow::new("5h", 80.0, Some(1_700_001_000))],
         );
-        assert_eq!(s.observe(&[next], &cfg(), 1_000).len(), 1);
+        assert_eq!(
+            s.observe(&[next], &cfg(), 1_700_000_000_000).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_window_reset_emits_the_clear_edge() {
+        // Regression: a real reset moves `resets_at` AND drops usage to ~0. The
+        // period change used to zero the latch silently, so `notify_clear`
+        // never announced the very event its docs name ("usually the window
+        // resetting") and the host never got a clear edge to re-arm on.
+        let c = UsageAlertsConfig {
+            notify_clear: true,
+            sustain_secs: 30,
+            ..cfg()
+        };
+        let mut s = UsageAlertState::new();
+        let before = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 95.0, Some(1_700_000_000))],
+        );
+        s.observe(std::slice::from_ref(&before), &c, 1_700_000_000_000);
+        assert_eq!(
+            s.observe(std::slice::from_ref(&before), &c, 1_700_000_030_000).len(),
+            1
+        );
+        let after = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 1.0, Some(1_700_018_000))],
+        );
+        let ev = s.observe(std::slice::from_ref(&after), &c, 1_700_001_001_000);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].level, AlertLevel::Ok);
+        assert_eq!(ev[0].resets_at, Some(1_700_018_000));
+        assert_eq!(ev[0].ended_period, Some(1_700_000_100));
+        // And only once.
+        assert!(s.observe(&[after], &c, 1_700_001_002_000).is_empty());
+    }
+
+    #[test]
+    fn first_reset_metadata_does_not_bypass_sustained_margin_recovery() {
+        let c = UsageAlertsConfig {
+            sustain_secs: 30,
+            ..cfg()
+        };
+        let mut s = UsageAlertState::new();
+        let mut unknown = account("a", 76.0);
+        unknown.windows[0].resets_at = None;
+        assert!(s.observe(&[unknown.clone()], &c, 0).is_empty());
+        assert_eq!(s.observe(&[unknown], &c, 30_000).len(), 1);
+
+        assert!(s.observe(&[account("a", 74.0)], &c, 31_000).is_empty());
+        assert!(s.observe(&[account("a", 74.0)], &c, 60_000).is_empty());
+        assert_eq!(
+            s.level(&account("a", 74.0), &UsageWindow::new("5h", 0.0, None)),
+            AlertLevel::Warn
+        );
+
+        assert!(s.observe(&[account("a", 70.0)], &c, 61_000).is_empty());
+        assert!(s.observe(&[account("a", 70.0)], &c, 90_999).is_empty());
+        assert_eq!(s.observe(&[account("a", 70.0)], &c, 91_000)[0].level, AlertLevel::Ok);
+    }
+
+    #[test]
+    fn corrected_reset_period_before_deadline_uses_recovery_debounce() {
+        let c = UsageAlertsConfig {
+            sustain_secs: 30,
+            ..cfg()
+        };
+        let mut s = UsageAlertState::new();
+        let before = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 80.0, Some(1_700_001_000))],
+        );
+        assert_eq!(s.observe(&[before], &c, 1_700_000_000_000).len(), 1);
+        let corrected = AccountUsage::ok(
+            "claude",
+            "work",
+            None,
+            vec![UsageWindow::new("5h", 70.0, Some(1_700_002_000))],
+        );
+        assert!(s.observe(&[corrected.clone()], &c, 1_700_000_001_000).is_empty());
+        assert!(s.observe(&[corrected.clone()], &c, 1_700_000_030_999).is_empty());
+        assert_eq!(
+            s.observe(&[corrected], &c, 1_700_000_031_000)[0].level,
+            AlertLevel::Ok
+        );
+    }
+
+    #[test]
+    fn unreadable_account_protects_only_its_own_latches() {
+        // Regression: pruning matched latches to an unreadable account by the
+        // `"{key}#"` prefix, so a failing account `claude:/p/a` kept alive the
+        // latches of a removed account whose home path was `/p/a#b`.
+        let mut s = UsageAlertState::new();
+        s.observe(
+            &[account("claude:/p/a", 95.0), account("claude:/p/a#b", 95.0)],
+            &cfg(),
+            0,
+        );
+        let mut down = AccountUsage::unavailable("claude", "work", "fetch failed");
+        down.key = "claude:/p/a".into();
+        s.observe(std::slice::from_ref(&down), &cfg(), 1000);
+        s.observe(&[down], &cfg(), PRUNE_GRACE_MS + 2_001);
+        assert_eq!(s.latches.len(), 1, "{:?}", s.latches.keys());
+        assert!(s.latches.contains_key("claude:/p/a#5h"));
     }
 
     #[test]
@@ -599,6 +743,7 @@ mod tests {
             threshold: 90.0,
             resets_at: Some(now + 2 * 3600 + 14 * 60),
             repeat: false,
+            ended_period: None,
         };
         assert_eq!(
             ev.message(now),

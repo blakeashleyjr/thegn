@@ -994,9 +994,13 @@ impl From<CodexTokenUsage> for TokenTotals {
             reasoning_output: u.reasoning_output_tokens.unwrap_or(0),
             // Codex sends its own total; only derive one when it didn't, so we
             // never contradict the harness about its own arithmetic.
-            total: u
-                .total_tokens
-                .unwrap_or_else(|| u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0)),
+            total: u.total_tokens.unwrap_or_else(|| {
+                // Saturating: the counters are file input, and `+` panics
+                // in debug (wraps in release) on a hostile pair.
+                u.input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(u.output_tokens.unwrap_or(0))
+            }),
         }
     }
 }
@@ -1615,6 +1619,18 @@ mod tests {
             forecast_exhaustion(&[(i64::MIN, 10.0), (i64::MAX, 20.0)], i64::MAX, None),
             None
         );
+    }
+
+    #[test]
+    fn codex_derived_token_total_saturates_instead_of_overflowing() {
+        // Regression: the derived total used `+`, so a rollout line with huge
+        // counters panicked the gather in debug builds and wrapped in release.
+        let line = format!(
+            r#"{{"payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{max},"output_tokens":{max}}}}},"rate_limits":{{"primary":{{"used_percent":10.0}}}}}}}}"#,
+            max = u64::MAX
+        );
+        let usage = parse_codex_rollup(line.as_bytes(), 1000).expect("usage");
+        assert_eq!(usage.tokens.expect("tokens").total, u64::MAX);
     }
 
     #[test]

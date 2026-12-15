@@ -174,9 +174,14 @@ one entry per account, window, alert level and reset period; repeats update its
 message in place without changing its read state. Dismissing or deleting a row
 stays in effect until the window resets or usage retreats below the clear line,
 which re-arms the alert even when clear notifications are disabled. A one-poll
-gap in reset metadata preserves the last known period. `repeat_secs` controls
-in-app toast reminders; inbox repeats still update the existing row. The other
-knobs are the same ones `[stats.alerts]` uses and mean the same things:
+gap or correction in reset metadata preserves the active alert until the normal
+clear margin and sustain rules are met. A reset immediately clears the alert
+only when the previous reset deadline has elapsed and the provider reports a
+later period below every alert threshold; that clear re-arms claims for the
+ended period while preserving claims already recorded for the new period.
+`repeat_secs` controls in-app toast reminders; inbox repeats still update the
+existing row. The other knobs are the same ones `[stats.alerts]` uses and mean
+the same things:
 
 - `sustain_secs` — how long a crossing must persist before it fires.
 - `repeat_secs` — how often a standing alert reminds you. `0` never repeats.

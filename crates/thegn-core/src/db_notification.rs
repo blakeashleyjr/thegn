@@ -109,6 +109,29 @@ impl NotificationStore for Db {
         Ok(())
     }
 
+    fn rearm_usage_alert_period(&self, account_window: &str, ended_period: i64) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        tx.execute(
+            r#"UPDATE notifications SET read=1
+                WHERE id IN (
+                    SELECT notification_id
+                    FROM usage_alert_claims
+                    WHERE account_window=?1
+                      AND substr(claim_key, -length(?2)-1)='#'||?2
+                      AND notification_id IS NOT NULL
+                )"#,
+            params![account_window, ended_period.to_string()],
+        )?;
+        tx.execute(
+            r#"DELETE FROM usage_alert_claims
+                WHERE account_window=?1
+                  AND substr(claim_key, -length(?2)-1)='#'||?2"#,
+            params![account_window, ended_period.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn has_cleanup_dispatch(&self, worktree_path: &str) -> Result<bool> {
         let mut statement = self.conn().prepare(
             "SELECT status, pending_worktree_path FROM agent_dispatches WHERE worktree_path=?1 OR pending_worktree_path=?1",

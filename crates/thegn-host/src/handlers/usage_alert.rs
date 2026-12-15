@@ -58,7 +58,10 @@ enum UsageRouteWrite {
         key: String,
         message: String,
     },
-    Rearm(String),
+    Rearm {
+        key: String,
+        ended_period: Option<i64>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,7 +75,10 @@ fn route(ev: &UsageAlertEvent, cfg: &UsageAlertsConfig, now: i64) -> UsageRoute 
     if ev.level == AlertLevel::Ok {
         UsageRoute {
             toast: cfg.notify_clear,
-            write: Some(UsageRouteWrite::Rearm(ev.key())),
+            write: Some(UsageRouteWrite::Rearm {
+                key: ev.key(),
+                ended_period: ev.ended_period,
+            }),
         }
     } else {
         UsageRoute {
@@ -111,10 +117,14 @@ pub(crate) fn observe_and_route_at(
             );
         }
         match routed.write {
-            Some(UsageRouteWrite::Rearm(key)) => {
+            Some(UsageRouteWrite::Rearm { key, ended_period }) => {
                 crate::db_task::persist(move |db| {
                     use thegn_core::store::NotificationStore;
-                    if let Err(error) = db.rearm_usage_alerts(&key, None) {
+                    let result = match ended_period {
+                        Some(period) => db.rearm_usage_alert_period(&key, period),
+                        None => db.rearm_usage_alerts(&key, None),
+                    };
+                    if let Err(error) = result {
                         tracing::debug!(target: "thegn::usage_alert", %error, "usage alert re-arm failed");
                     }
                 });
@@ -310,7 +320,10 @@ mod tests {
                 route(&retreat[0], &cfg, 1_700_000_001),
                 UsageRoute {
                     toast: false,
-                    write: Some(UsageRouteWrite::Rearm(retreat[0].key())),
+                    write: Some(UsageRouteWrite::Rearm {
+                        key: retreat[0].key(),
+                        ended_period: None,
+                    }),
                 }
             );
             db.rearm_usage_alerts(&retreat[0].key(), None).unwrap();
@@ -345,6 +358,7 @@ mod tests {
             threshold: 75.0,
             resets_at: Some(1_700_001_000),
             repeat: false,
+            ended_period: None,
         };
         let quiet_inbox = UsageAlertsConfig {
             notify: false,
@@ -365,7 +379,10 @@ mod tests {
             route(&clear, &quiet_inbox, 1_700_000_000),
             UsageRoute {
                 toast: false,
-                write: Some(UsageRouteWrite::Rearm(clear.key())),
+                write: Some(UsageRouteWrite::Rearm {
+                    key: clear.key(),
+                    ended_period: None,
+                }),
             }
         );
     }
@@ -433,6 +450,57 @@ mod tests {
     }
 
     #[test]
+    fn delayed_reset_clear_retires_only_the_ended_period_claim() {
+        with_test_db(|db, notify| {
+            let cfg = usage_cfg();
+            let old_period = 1_700_001_000;
+            let new_period = 1_700_002_000;
+            let mut latch_b = UsageAlertState::new();
+            let old_alert = latch_b.observe(&[usage_account(80.0, Some(old_period))], &cfg, 0);
+            assert!(matches!(
+                persist_event(db, notify, &old_alert[0]),
+                UsageAlertWrite::Inserted(_)
+            ));
+
+            // A separate session has already recorded the next period.
+            let mut latch_a = UsageAlertState::new();
+            let new_alert = latch_a.observe(&[usage_account(80.0, Some(new_period))], &cfg, 0);
+            assert!(matches!(
+                persist_event(db, notify, &new_alert[0]),
+                UsageAlertWrite::Inserted(_)
+            ));
+
+            // B's delayed poll sees the reset only after the old deadline.
+            let clear = latch_b.observe(
+                &[usage_account(2.0, Some(new_period))],
+                &cfg,
+                (old_period as u64 + 1) * 1000,
+            );
+            assert_eq!(clear.len(), 1);
+            assert_eq!(clear[0].ended_period, Some(old_period));
+            let Some(UsageRouteWrite::Rearm {
+                key,
+                ended_period: Some(period),
+            }) = route(&clear[0], &cfg, old_period + 1).write
+            else {
+                panic!("rollover clear carries the ended period to persistence");
+            };
+            db.rearm_usage_alert_period(&key, period).unwrap();
+
+            let repeated = latch_b.observe(
+                &[usage_account(80.0, Some(new_period))],
+                &cfg,
+                (old_period as u64 + 2) * 1000,
+            );
+            assert_eq!(repeated.len(), 1);
+            assert_eq!(persist_event(db, notify, &repeated[0]), UsageAlertWrite::Updated);
+            let rows = db.get_all_notifications(10).unwrap();
+            assert_eq!(rows.iter().filter(|row| !row.read).count(), 1);
+            assert!(rows.iter().any(|row| !row.read && row.message.contains("80%")));
+        });
+    }
+
+    #[test]
     fn escalation_supersedes_warn() {
         with_test_db(|db, notify| {
             let cfg = usage_cfg();
@@ -462,6 +530,7 @@ mod tests {
             threshold: 90.0,
             resets_at: None,
             repeat: false,
+            ended_period: None,
         }
     }
 
