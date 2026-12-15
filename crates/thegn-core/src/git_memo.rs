@@ -927,11 +927,13 @@ pub fn checkout_fingerprint(
 
 /// Inputs of the default-base probe (`symbolic-ref origin/HEAD`, then
 /// `show-ref --verify refs/heads/<b>` for the candidates): the `origin/HEAD`
-/// symref file by content, the loose heads that could be the answer, and the
+/// symref file by content, the loose ref it points at (`for-each-ref` skips a
+/// dangling symref), the loose heads that could be the answer, and the
 /// packed-refs stamp. Cheap stats; equal prints mean the probe answers the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseRefsPrint {
     origin_head: Option<String>,
+    origin_target: Stamp,
     loose: Vec<(PathBuf, Stamp)>,
     packed: Stamp,
 }
@@ -954,12 +956,14 @@ pub fn base_refs_print(dir: &Path) -> Option<BaseRefsPrint> {
     // `None` for an absent symref (no origin/HEAD) and for an oversized/unreadable one.
     let origin_head = read_config(&common.join("refs/remotes/origin/HEAD"));
     let mut names: Vec<String> = vec!["main".into(), "master".into()];
+    let mut origin_target = Stamp(None);
     if let Some(target) = origin_head
         .as_deref()
         .and_then(|c| c.trim().strip_prefix("ref: refs/remotes/origin/"))
         && !target.is_empty()
         && !target.split('/').any(|c| c == ".." || c == ".")
     {
+        origin_target = stamp(&common.join("refs/remotes/origin").join(target));
         names.push(target.to_string());
     }
     let loose = names
@@ -972,6 +976,7 @@ pub fn base_refs_print(dir: &Path) -> Option<BaseRefsPrint> {
         .collect();
     Some(BaseRefsPrint {
         origin_head,
+        origin_target,
         loose,
         packed: stamp(&common.join("packed-refs")),
     })
@@ -1779,6 +1784,11 @@ mod tests {
         std::fs::write(repo.join(".git/refs/heads/trunk"), "0\n").unwrap();
         let c = base_refs_print(&repo).unwrap();
         assert_ne!(b, c);
+        // The symref's target appearing makes it resolvable.
+        std::fs::write(repo.join(".git/refs/remotes/origin/trunk"), "0\n").unwrap();
+        let c2 = base_refs_print(&repo).unwrap();
+        assert_ne!(c, c2, "origin/HEAD target appearing");
+        let c = c2;
         std::fs::write(repo.join(".git/refs/heads/main"), "0\n").unwrap();
         assert_ne!(c, base_refs_print(&repo).unwrap(), "main appearing");
         std::fs::write(repo.join(".git/packed-refs"), "# pack-refs\n").unwrap();

@@ -965,8 +965,51 @@ pub fn default_branch(root: &Path) -> String {
     }
 }
 
+/// Repositories whose default branch is remembered; past this the memo starts
+/// over (one entry per repository, not per worktree).
+const DEFAULT_BRANCH_MEMO_CAP: usize = 256;
+
 /// Read the default branch while preserving failures from Git probes.
+///
+/// A local repository's answer, including the "no origin/HEAD" fallback to
+/// `main`/`master`/`HEAD`, is memoised per root under
+/// [`crate::git_memo::base_refs_print`], the stat print of every ref the probe
+/// reads, so hydration does not fork two or three `git` processes per
+/// registry row on every pass. Failures are never stored; a repository the
+/// print cannot model (reftable) asks git every call.
 pub fn default_branch_checked(root: &Path) -> Result<String, String> {
+    type Memo = std::collections::HashMap<PathBuf, (crate::git_memo::BaseRefsPrint, String)>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    // Taken BEFORE the probe: a ref moving during it is stored under the old
+    // print and re-probed on the next call, never served stale.
+    let Some(print) = crate::git_memo::base_refs_print(root) else {
+        return default_branch_probe(root);
+    };
+    let hit = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|memo| memo.get(root))
+        .filter(|(stored, _)| *stored == print)
+        .map(|(_, branch)| branch.clone());
+    if let Some(branch) = hit {
+        return Ok(branch);
+    }
+    let result = default_branch_probe(root);
+    if let Ok(branch) = &result {
+        let mut guard = MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let memo = guard.get_or_insert_with(std::collections::HashMap::new);
+        if memo.len() >= DEFAULT_BRANCH_MEMO_CAP && !memo.contains_key(root) {
+            memo.clear();
+        }
+        memo.insert(root.to_path_buf(), (print, branch.clone()));
+    }
+    result
+}
+
+fn default_branch_probe(root: &Path) -> Result<String, String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let origin_head = crate::git_run::git_run(
         root,
@@ -2662,6 +2705,42 @@ mod tests {
         let not_repo = scratch.path().join("not-repo");
         std::fs::create_dir(&not_repo).unwrap();
         assert!(default_branch_checked(&not_repo).is_err());
+    }
+
+    /// The no-origin/HEAD answer is remembered per repository (no git on a
+    /// repeat call) and re-probed as soon as a ref it depends on moves.
+    #[test]
+    fn default_branch_is_memoised_per_repository_until_its_refs_change() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        let before = util::core_git_spawn_count();
+        for _ in 0..5 {
+            assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        }
+        assert_eq!(util::core_git_spawn_count(), before, "memo hits spawn no git");
+
+        assert!(
+            util::git_cmd(&repo)
+                .args(["update-ref", "refs/remotes/origin/trunk", "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/trunk",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(default_branch_checked(&repo).unwrap(), "trunk");
     }
 
     #[test]
