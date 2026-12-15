@@ -100,7 +100,9 @@ or `~` chip beside the scope. Exact-case and whole-word SHALL apply to literal
 and regex matching and be ignored by fuzzy matching. An invalid regular
 expression SHALL show an inline error instead of an empty result list. Recent
 non-empty queries SHALL remain available in memory for the current session and
-be recallable with `Ctrl+r`.
+be recallable with `Ctrl+r`. Search SHALL default to literal matching with
+smart-case behavior; `Alt+f` SHALL switch to fuzzy matching and back to literal
+matching.
 
 #### Scenario: Regex matches only matching history lines
 
