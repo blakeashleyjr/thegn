@@ -724,7 +724,11 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                 let running = current.iter().filter(|r| r.running).count();
                 let failed = current
                     .iter()
-                    .filter(|r| !r.running && r.exit_code != 0)
+                    .filter(|r| {
+                        !r.running
+                            && r.end != crate::task::RunEnd::Stopped
+                            && r.exit_code != 0
+                    })
                     .count();
                 if running > 0 {
                     vec![
@@ -1799,6 +1803,37 @@ mod spec {
         ));
         let s = seg_text(&summary(Section::Notifications, &m));
         assert_eq!(s, "⚑ 1");
+    }
+
+    #[test]
+    fn jobs_summary_does_not_count_stopped_runs_as_failed() {
+        let mut model = FrameModel::default();
+        model.panel.task_specs = vec![thegn_core::config::Task {
+            name: "build".into(),
+            command: "cargo".into(),
+            args: vec!["build".into()],
+            cwd: None,
+            env: Default::default(),
+            kind: thegn_core::config::TaskKind::Build,
+            matcher: None,
+            scope: None,
+        }];
+        model.panel.task_last_runs.insert(
+            "build".into(),
+            crate::panel::TaskRunRecord {
+                name: "build".into(),
+                exit_code: -1,
+                end: crate::task::RunEnd::Stopped,
+                ..Default::default()
+            },
+        );
+
+        let rendered = summary(Section::Jobs, &model)
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert_eq!(rendered, "1");
+        assert!(!rendered.contains('✗'), "summary: {rendered}");
     }
 
     #[test]

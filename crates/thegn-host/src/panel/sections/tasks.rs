@@ -231,9 +231,12 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         .values()
         .filter(|r| !r.running && r.end != crate::task::RunEnd::Stopped && r.exit_code != 0)
         .count();
+    // Only a clean exit passes: a stopped job keeps the running record's
+    // default exit code 0 (and a job may exit 0 on SIGTERM), so the row reads
+    // `stopped` and the header must not count it as `✓`.
     let passed = runs
         .values()
-        .filter(|r| !r.running && r.exit_code == 0)
+        .filter(|r| !r.running && r.end == crate::task::RunEnd::Exited && r.exit_code == 0)
         .count();
 
     // Header
@@ -545,6 +548,52 @@ mod tests {
         });
         let header = format!("{:?}", rows.first().unwrap());
         assert!(header.contains("\u{2717} 1"), "{header}");
+    }
+
+    #[test]
+    fn full_header_does_not_count_a_stopped_job_as_passed() {
+        let tasks = vec![thegn_core::config::Task {
+            name: "serve".into(),
+            command: "true".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            kind: TaskKind::Run,
+            matcher: None,
+            scope: None,
+        }];
+        // What the `s` key leaves behind: the running record (exit_code 0 by
+        // default) flipped to not-running + Stopped.
+        let task_last_runs = std::collections::HashMap::from([(
+            "serve".into(),
+            crate::panel::TaskRunRecord {
+                name: "serve".into(),
+                exit_code: 0,
+                end: crate::task::RunEnd::Stopped,
+                ..Default::default()
+            },
+        )]);
+        let model = FrameModel {
+            panel: crate::panel::PanelData {
+                task_specs: tasks,
+                task_last_runs,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = full_view(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let header = format!("{:?}", rows.first().unwrap());
+        assert!(!header.contains('\u{2713}'), "{header}");
+        assert!(!header.contains('\u{2717}'), "{header}");
     }
 
     #[test]
