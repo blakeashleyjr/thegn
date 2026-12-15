@@ -6101,3 +6101,255 @@ async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
     .expect("unauthorized audit resource");
     assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
 }
+
+
+/// Lists one live and one exited session; records every spec `open` gets.
+#[derive(Default)]
+struct SplitApi {
+    opened: Mutex<Vec<OpenSpec>>,
+    list_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ControlApi for SplitApi {
+    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        self.list_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async {
+            Ok(vec![
+                SessionInfo {
+                    id: "live".into(),
+                    worktree: Some("/w".into()),
+                    cwd: Some("/w/sub".into()),
+                    rows: 40,
+                    cols: 120,
+                    ..Default::default()
+                },
+                SessionInfo {
+                    id: "dead".into(),
+                    worktree: Some("/w".into()),
+                    rows: 40,
+                    cols: 120,
+                    exited_at_ms: Some(1),
+                    ..Default::default()
+                },
+            ])
+        })
+    }
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.opened.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "child".into(),
+                ..Default::default()
+            })
+        })
+    }
+    fn attach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        panic!("unexpected attach")
+    }
+    fn detach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach")
+    }
+    fn send_input<'a>(
+        &'a self,
+        _session: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected send_input")
+    }
+    fn resize<'a>(
+        &'a self,
+        _session: &'a str,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected resize")
+    }
+    fn snapshot<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
+        panic!("unexpected snapshot")
+    }
+    fn kill<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected kill")
+    }
+    fn open_worktree<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected open_worktree")
+    }
+    fn merge_add<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected merge_add")
+    }
+    fn merge_clear<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
+        panic!("unexpected merge_clear")
+    }
+    fn merge_list<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
+        panic!("unexpected merge_list")
+    }
+    fn git_status<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<GitFileStatus>>> {
+        panic!("unexpected git_status")
+    }
+    fn git_stage<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _paths: &'a [String],
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected git_stage")
+    }
+    fn git_commit<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected git_commit")
+    }
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+        panic!("unexpected pr_status")
+    }
+    fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
+        panic!("unexpected notify_push")
+    }
+    fn lease_status(&self) -> BoxFuture<'_, ControlResult<Vec<LeaseRow>>> {
+        panic!("unexpected lease_status")
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
+        panic!("unexpected subscribe")
+    }
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        panic!("unexpected shutdown")
+    }
+}
+
+/// The default `ControlApi::split` (the path the gRPC adapter takes with no
+/// target lookup of its own) refuses a missing or exited target without
+/// opening anything, and the sibling inherits the live target's worktree,
+/// cwd and geometry instead of opening a worktree-less 1x1 pane.
+#[tokio::test]
+async fn default_split_requires_a_live_target_and_inherits_its_context() {
+    let api = SplitApi::default();
+    let bare = OpenSpec {
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    for target in ["ghost", "dead"] {
+        match api
+            .split(target, super::SplitDir::Right, bare.clone())
+            .await
+        {
+            Err(super::ControlError::NotFound(what)) => assert!(what.contains(target), "{what}"),
+            other => panic!("split of {target} gave {:?}", other.map(|info| info.id)),
+        }
+    }
+    assert!(api.opened.lock().unwrap().is_empty());
+
+    let child = api
+        .split("live", super::SplitDir::Down, bare.clone())
+        .await
+        .unwrap();
+    assert_eq!(child.id, "child");
+    let explicit = OpenSpec {
+        cwd: Some("/elsewhere".into()),
+        rows: 10,
+        cols: 20,
+        ..bare.clone()
+    };
+    api.split("live", super::SplitDir::Right, explicit)
+        .await
+        .unwrap();
+    let opened = api.opened.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        vec![
+            OpenSpec {
+                cwd: Some("/w/sub".into()),
+                worktree: Some("/w".into()),
+                rows: 40,
+                cols: 120,
+                ..bare.clone()
+            },
+            OpenSpec {
+                cwd: Some("/elsewhere".into()),
+                worktree: Some("/w".into()),
+                rows: 10,
+                cols: 20,
+                ..bare
+            },
+        ]
+    );
+}
+
+/// HTTP leaves unset split fields to the shared method, so the target roster
+/// is resolved once and that snapshot supplies the inherited open context.
+#[tokio::test]
+async fn http_split_resolves_target_once_and_inherits_its_context() {
+    let api = Arc::new(SplitApi::default());
+    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    let state = ControlState {
+        api: api.clone(),
+        store: db.clone(),
+        local_admin: false,
+        daemon_euid: None,
+        require_approval: false,
+        server_label: "test thegn".into(),
+        cors_origins: Vec::new(),
+        event_streams: Default::default(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+    };
+    let bearer = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read,write"),
+        "test",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        db.lock().unwrap().put_pairing(&bearer.row).unwrap();
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/live/split")
+        .header("authorization", format!("Bearer {}", bearer.token))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"dir":"right","argv":["sh"]}"#))
+        .unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        api.list_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        *api.opened.lock().unwrap(),
+        vec![OpenSpec {
+            argv: vec!["sh".into()],
+            cwd: Some("/w/sub".into()),
+            worktree: Some("/w".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        }]
+    );
+}

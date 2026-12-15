@@ -520,6 +520,13 @@ by catalog surface declarations rather than excuses.
   `POST /v1/merge/add`, and an under-scoped call is rejected with
   `PermissionDenied` before any action
 
+#### Scenario: Split resolves and inherits the same live target on every transport
+
+- **WHEN** a client splits a missing or exited session over HTTP or gRPC
+- **THEN** the request returns `NotFound` and does not open a session; when
+  the target is live, the sibling inherits its worktree, cwd and geometry for
+  every field the request leaves unset
+
 #### Scenario: An unimplemented intended gRPC method is visible debt
 
 - **WHEN** an intended catalog capability has no gRPC method
