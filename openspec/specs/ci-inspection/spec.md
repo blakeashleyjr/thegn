@@ -216,6 +216,25 @@ logs per worktree so the table stays bounded.
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
 
+### Requirement: CI detail log drills report bounded results honestly
+
+The interactive failed-job log drill SHALL serve cached logs even after its
+provider-fetch deadline, inspect no more than 16 failed jobs, and summarize how
+many logs were served out of the full failed-job count whenever the result is
+incomplete because of the deadline, job limit, or failed fetch.
+
+#### Scenario: Cached jobs remain served after the fetch deadline
+
+- **WHEN** the provider-fetch deadline has passed but some failed-job logs are
+  cached
+- **THEN** those cached logs are served and the summary counts them as served
+
+#### Scenario: The failed-job list exceeds the drill cap
+
+- **WHEN** a run has more than 16 failed jobs
+- **THEN** at most 16 are inspected and the summary reports the served count
+  against the full failed-job count and identifies the job limit
+
 ### Requirement: CI cache reads require known matching provider context
 
 Run and log cache reads SHALL be treated as current only when the cached

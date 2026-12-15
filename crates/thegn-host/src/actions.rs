@@ -371,7 +371,8 @@ fn os_opener_for(platform: &str) -> Vec<String> {
 
 /// Ordered argv templates to try. An explicit `browser` (`[forward] browser`)
 /// is one command and is final; otherwise `$BROWSER` (colon-separated fallbacks,
-/// `%s` placeholder, arguments, no shell), then the OS opener.
+/// `%s` placeholder, arguments, no shell), then the OS opener. A malformed
+/// `$BROWSER` is ignored in favor of the OS opener.
 fn opener_candidates(
     browser: &str,
     env_browser: Option<&str>,
@@ -384,7 +385,16 @@ fn opener_candidates(
         ]);
     }
     let mut c = match env_browser {
-        Some(b) => ul::parse_candidates(b).map_err(OpenError::Template)?,
+        Some(b) => match ul::parse_candidates(b) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(
+                    error = error.label(),
+                    "ignoring malformed $BROWSER command; using the OS opener"
+                );
+                Vec::new()
+            }
+        },
         None => Vec::new(),
     };
     c.push(os_opener());
@@ -685,6 +695,7 @@ struct DrillLogParams<'a> {
 #[derive(Default)]
 struct DrillLogs {
     log_tail: Vec<String>,
+    log_summary: Option<String>,
     log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
     /// The flight token was cancelled between jobs; deliver nothing.
     cancelled: bool,
@@ -692,14 +703,15 @@ struct DrillLogs {
 
 /// Gather the failed jobs' log tails for the drill. Cached entries are served
 /// first and at any time; a provider `logs` call starts only before
-/// `deadline` and while the flight is not cancelled. Jobs skipped by the wall
-/// are reported by one cut line at the end of `log_tail`.
+/// `deadline` and while the flight is not cancelled. A summary line reports
+/// served logs when jobs are skipped by a limit or an unsuccessful fetch.
 fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
     use std::sync::atomic::Ordering;
     let total = params.jobs.len();
     let mut out = DrillLogs::default();
-    let mut cut_at: Option<usize> = None;
-    for (index, &job) in params.jobs.iter().enumerate() {
+    let mut time_limited = false;
+    let mut served = 0;
+    for &job in params.jobs.iter().take(CI_DETAIL_MAX_LOG_JOBS) {
         if params.cancel.load(Ordering::Relaxed) {
             out.cancelled = true;
             return out;
@@ -707,9 +719,7 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
         let entry = match (params.cached)(job) {
             Some(entry) => Some(entry),
             None if std::time::Instant::now() >= params.deadline => {
-                if cut_at.is_none() {
-                    cut_at = Some(index);
-                }
+                time_limited = true;
                 None
             }
             None => params.client.and_then(|client| {
@@ -718,6 +728,7 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
             }),
         };
         if let Some(mut entry) = entry {
+            served += 1;
             let (text, truncated) = thegn_core::ci_log::served_window(
                 &entry.text,
                 None,
@@ -735,9 +746,15 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
             out.log_entries.push(entry);
         }
     }
-    if let Some(done) = cut_at {
-        out.log_tail.push(format!(
-            "\u{2500}\u{2500} log fetch stopped after {done} of {total} failed jobs (time limit) \u{2500}\u{2500}"
+    if served < total || total > CI_DETAIL_MAX_LOG_JOBS {
+        let reason = match (time_limited, total > CI_DETAIL_MAX_LOG_JOBS) {
+            (true, true) => "time and job limits",
+            (true, false) => "time limit",
+            (false, true) => "job limit",
+            (false, false) => "unavailable logs",
+        };
+        out.log_summary = Some(format!(
+            "\u{2500}\u{2500} served logs for {served} of {total} failed jobs ({reason}) \u{2500}\u{2500}"
         ));
     }
     out
@@ -857,6 +874,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
             incomplete,
             detail_error,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
@@ -875,7 +893,6 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         .jobs
         .iter()
         .filter(|j| j.state == CiState::Fail)
-        .take(CI_DETAIL_MAX_LOG_JOBS)
         .collect();
     let detail_id = detail.id.clone();
     let detail_sha = detail.sha.clone();
@@ -924,6 +941,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
     };
     let DrillLogs {
         log_tail,
+        log_summary,
         log_entries,
         cancelled,
     } = collect_drill_logs(&DrillLogParams {
@@ -948,6 +966,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         incomplete,
         detail_error,
         log_tail,
+        log_summary,
         log_entries,
     };
     if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
@@ -1183,10 +1202,12 @@ fn spawn_usage_rollup(
     let tx = refresh_tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
+        let mut reservation = UsageRollupReservation::new(usage_rollup_schedule());
         let started = std::time::Instant::now();
         let Some(r) = thegn_svc::usage::token_rollup(&cfg) else {
             return;
         };
+        reservation.succeed();
         tracing::debug!(
             target: "thegn::usage",
             records = r.rollup.records,
@@ -1228,20 +1249,75 @@ const ROLLUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600
 /// so an interactive refresh and the ticker share one budget — otherwise
 /// opening the overlay repeatedly would rescan every time.
 fn usage_rollup_due() -> bool {
-    use std::sync::Mutex;
     use std::sync::OnceLock;
     static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let Ok(mut last) = LAST.lock() else {
+    let Ok(mut schedule) = usage_rollup_schedule().lock() else {
         return false; // poisoned: skip the expensive work, never panic the task
     };
     let now = std::time::Instant::now();
     let started = *STARTED.get_or_init(|| now);
-    if usage_rollup_due_at(started, *last, now) {
-        *last = Some(now);
-        true
-    } else {
-        false
+    usage_rollup_begin_at(&mut schedule, started, now)
+}
+
+#[derive(Default)]
+struct UsageRollupSchedule {
+    last: Option<std::time::Instant>,
+    in_flight: bool,
+}
+
+fn usage_rollup_schedule() -> &'static std::sync::Mutex<UsageRollupSchedule> {
+    static SCHEDULE: std::sync::OnceLock<std::sync::Mutex<UsageRollupSchedule>> =
+        std::sync::OnceLock::new();
+    SCHEDULE.get_or_init(|| std::sync::Mutex::new(UsageRollupSchedule::default()))
+}
+
+fn usage_rollup_begin_at(
+    schedule: &mut UsageRollupSchedule,
+    started: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    if schedule.in_flight || !usage_rollup_due_at(started, schedule.last, now) {
+        return false;
+    }
+    schedule.in_flight = true;
+    true
+}
+
+fn usage_rollup_finish_at(
+    schedule: &mut UsageRollupSchedule,
+    now: std::time::Instant,
+    succeeded: bool,
+) {
+    if succeeded {
+        schedule.last = Some(now);
+    }
+    schedule.in_flight = false;
+}
+
+/// Record the interval only after the transcript scan returned a rollup.
+struct UsageRollupReservation<'a> {
+    schedule: &'a std::sync::Mutex<UsageRollupSchedule>,
+    succeeded: bool,
+}
+
+impl<'a> UsageRollupReservation<'a> {
+    fn new(schedule: &'a std::sync::Mutex<UsageRollupSchedule>) -> Self {
+        Self {
+            schedule,
+            succeeded: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for UsageRollupReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut schedule) = self.schedule.lock() {
+            usage_rollup_finish_at(&mut schedule, std::time::Instant::now(), self.succeeded);
+        }
     }
 }
 
@@ -3129,6 +3205,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_usage_token_rollup_does_not_consume_hourly_interval() {
+        let started = std::time::Instant::now();
+        let first = started + ROLLUP_STARTUP_DELAY;
+        let mut schedule = UsageRollupSchedule::default();
+        assert!(usage_rollup_begin_at(&mut schedule, started, first));
+        assert!(!usage_rollup_begin_at(&mut schedule, started, first));
+        usage_rollup_finish_at(&mut schedule, first, false);
+        assert!(usage_rollup_begin_at(&mut schedule, started, first));
+        usage_rollup_finish_at(&mut schedule, first, true);
+        assert!(!usage_rollup_begin_at(&mut schedule, started, first));
+        assert!(usage_rollup_begin_at(
+            &mut schedule,
+            started,
+            first + ROLLUP_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn unwound_usage_token_rollup_releases_reservation_for_next_gather() {
+        let started = std::time::Instant::now();
+        let first = started + ROLLUP_STARTUP_DELAY;
+        let schedule = std::sync::Mutex::new(UsageRollupSchedule::default());
+        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+        let _ = std::panic::catch_unwind(|| {
+            let _reservation = UsageRollupReservation::new(&schedule);
+            panic!("simulate a token rollup panic");
+        });
+        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+    }
+
+    #[test]
     fn ci_lower_r_reruns_failed_upper_r_reruns_all() {
         assert!(matches!(
             ci_key_action('r', Some("run".into())),
@@ -3409,6 +3516,10 @@ mod tests {
             opener_candidates("ff 'x", None),
             Err(OpenError::Template(_))
         ));
+        assert_eq!(
+            opener_candidates("", Some("ff 'x")).unwrap(),
+            vec![os_opener()]
+        );
     }
 
     #[test]
@@ -3858,7 +3969,7 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<&str>>(),
             [
-                "\u{2500}\u{2500} log fetch stopped after 0 of 2 failed jobs (time limit) \u{2500}\u{2500}"
+                "\u{2500}\u{2500} served logs for 0 of 2 failed jobs (time limit) \u{2500}\u{2500}"
             ]
         );
     }
@@ -3885,10 +3996,8 @@ mod tests {
         );
         assert!(logs.log_tail.iter().any(|line| line == "cached tail"));
         assert_eq!(
-            logs.log_tail.last().map(String::as_str),
-            Some(
-                "\u{2500}\u{2500} log fetch stopped after 0 of 2 failed jobs (time limit) \u{2500}\u{2500}"
-            )
+            logs.log_summary.as_deref(),
+            Some("\u{2500}\u{2500} served logs for 1 of 2 failed jobs (time limit) \u{2500}\u{2500}")
         );
     }
 
@@ -3906,6 +4015,27 @@ mod tests {
         assert_eq!(fake.calls(), 2);
         assert_eq!(logs.log_entries.len(), 2);
         assert!(!logs.log_tail.iter().any(|line| line.contains("time limit")));
+    }
+
+    #[test]
+    fn ci_detail_drill_reports_failed_jobs_beyond_log_job_limit() {
+        let fake = DrillFakeCi::new();
+        let loc = thegn_core::remote::GitLoc::Local("/wt-drill".into());
+        let jobs = (0..CI_DETAIL_MAX_LOG_JOBS + 2)
+            .map(|index| drill_job(&format!("job-{index}")))
+            .collect::<Vec<_>>();
+        let job_refs = jobs.iter().collect::<Vec<_>>();
+        let cached = |job: &thegn_core::ci::CiJob| Some(drill_entry(job, "cached tail\n"));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let future = std::time::Instant::now() + CI_DETAIL_WALL;
+        let logs = collect_drill_logs(&drill_params(
+            &fake, &loc, &job_refs, &cached, future, &cancel,
+        ));
+        assert_eq!(logs.log_entries.len(), CI_DETAIL_MAX_LOG_JOBS);
+        assert_eq!(
+            logs.log_summary.as_deref(),
+            Some("\u{2500}\u{2500} served logs for 16 of 18 failed jobs (job limit) \u{2500}\u{2500}")
+        );
     }
 
     #[test]

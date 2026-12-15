@@ -25,6 +25,8 @@ pub struct CiDetailPayload {
     /// Why the full run detail could not be fetched; the drill then shows the cached run.
     pub detail_error: Option<String>,
     pub log_tail: Vec<String>,
+    /// Coverage summary shown alongside structured log rows.
+    pub log_summary: Option<String>,
     /// Cache metadata for each displayed failed-job excerpt.  The text is
     /// already bounded and redacted by the producer.
     pub log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
@@ -196,6 +198,7 @@ impl DetailOverlay {
         run: &thegn_core::ci::CiRun,
         discarded_jobs: usize,
         log_tail: Vec<String>,
+        log_summary: Option<String>,
         log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
         incomplete: Option<&str>,
         detail_error: Option<&str>,
@@ -252,7 +255,7 @@ impl DetailOverlay {
                 }
             }
         }
-        if !log_tail.is_empty() || !log_entries.is_empty() {
+        if !log_tail.is_empty() || !log_entries.is_empty() || log_summary.is_some() {
             secs.push(Section::Heading {
                 label: "log tail".into(),
                 note: Some(
@@ -266,7 +269,7 @@ impl DetailOverlay {
                     },
                 ),
             });
-            let lines: Vec<String> = if log_entries.is_empty() {
+            let mut lines: Vec<String> = if log_entries.is_empty() {
                 log_tail
             } else {
                 log_entries
@@ -280,6 +283,9 @@ impl DetailOverlay {
                     })
                     .collect()
             };
+            if let Some(summary) = log_summary {
+                lines.push(summary);
+            }
             let rows: Vec<Vec<Cell>> = lines
                 .iter()
                 .map(|line| {
@@ -384,6 +390,7 @@ pub fn apply_ci_detail(slot: &mut Option<DetailOverlay>, payload: CiDetailPayloa
             &payload.run,
             payload.discarded_jobs,
             payload.log_tail,
+            payload.log_summary,
             payload.log_entries,
             payload.incomplete.as_deref(),
             payload.detail_error.as_deref(),
@@ -486,6 +493,7 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: vec![],
+                log_summary: None,
                 log_entries: vec![],
             },
         );
@@ -521,6 +529,7 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: vec!["error: boom".into()],
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),
@@ -636,6 +645,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
 
@@ -648,6 +658,65 @@ mod tests {
             "foreign-origin detail leaves the drill pending"
         );
         assert!(apply_ci_detail(&mut slot, payload("/wt/b")));
+    }
+
+    #[test]
+    fn ci_detail_render_keeps_log_rows_and_coverage_summary() {
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let entry = thegn_core::ci_log::CiLogEntry {
+            worktree: "/wt/repo".into(),
+            run_id: "42".into(),
+            job_id: "j1".into(),
+            job_name: "build".into(),
+            text: "error: compile failed\n".into(),
+            truncated: false,
+            redacted: true,
+            policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+            fetched_at: 7,
+            head_sha: String::new(),
+            context: String::new(),
+            attempt: None,
+            redaction_changed: Some(false),
+        };
+        assert!(apply_ci_detail(
+            &mut slot,
+            CiDetailPayload {
+                run,
+                origin: "/wt/repo".into(),
+                discarded_jobs: 0,
+                incomplete: None,
+                detail_error: None,
+                log_tail: Vec::new(),
+                log_summary: Some("served logs for 1 of 2 failed jobs (time limit)".into()),
+                log_entries: vec![entry],
+            }
+        ));
+
+        let DetailContent::Sections(content) = &slot.as_ref().expect("overlay").content else {
+            panic!("CI drill should render sections");
+        };
+        let rows = content
+            .sections
+            .iter()
+            .filter_map(|section| match section {
+                Section::Table(table) => Some(&table.rows),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .filter_map(|cell| match cell {
+                Cell::Text(text, _) => Some(text.as_str()),
+                Cell::Bar(_, _, _) => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(rows.contains(&"error: compile failed"));
+        assert!(rows.contains(&"served logs for 1 of 2 failed jobs (time limit)"));
     }
 
     #[test]
@@ -673,6 +742,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_branch));
@@ -687,6 +757,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_head));
@@ -701,6 +772,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_attempt));
@@ -724,6 +796,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
         assert!(apply_ci_detail(&mut slot, matching));
@@ -745,6 +818,7 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
         };
 
@@ -776,6 +850,7 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: Vec::new(),
             }
         ));
@@ -838,6 +913,7 @@ mod tests {
                 incomplete: Some("job list stopped after 50 pages (page budget)".into()),
                 detail_error: None,
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),
@@ -922,6 +998,7 @@ mod tests {
                 incomplete: None,
                 detail_error: Some("CI provider unreachable".into()),
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),

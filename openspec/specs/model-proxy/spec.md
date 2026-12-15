@@ -656,6 +656,12 @@ and hourly refresh interval SHALL remain unchanged.
 - **WHEN** at least 60 seconds have passed after the first usage gather
 - **THEN** the transcript rollup may run if the hourly refresh interval is due
 
+#### Scenario: A failed transcript scan can retry
+
+- **WHEN** a due transcript scan returns no rollup
+- **THEN** the hourly interval is not consumed and a later usage gather may
+  retry the scan
+
 ### Requirement: Budget rolls up through the worktree's zone
 
 When a request's identity resolves to a worktree scope, the proxy SHALL resolve
