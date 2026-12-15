@@ -202,6 +202,23 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
+fn rollback_confirmation_requires_the_bound_visible_worktree() {
+    let worktree_a = std::path::Path::new("/worktrees/a");
+    let worktree_b = std::path::Path::new("/worktrees/b");
+    let opened_for = Some(worktree_a);
+
+    // The modal's paths came from A, but the sidebar activated B before Enter.
+    assert!(!rollback_confirm_allowed(opened_for, worktree_b, false));
+    // Enter must also be inert when resizing hides the modal below its minimum.
+    let resized_cols = 19;
+    let resized_rows = 5;
+    let too_small = resized_cols < crate::layout::MIN_TERMINAL_COLS
+        || resized_rows < crate::layout::MIN_TERMINAL_ROWS;
+    assert!(!rollback_confirm_allowed(opened_for, worktree_a, too_small));
+    assert!(rollback_confirm_allowed(opened_for, worktree_a, false));
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

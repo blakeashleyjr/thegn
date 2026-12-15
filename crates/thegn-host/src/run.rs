@@ -3625,6 +3625,16 @@ fn enqueue_git_op(
     });
 }
 
+/// A rollback confirmation is valid only for the worktree that supplied its
+/// rows and while the terminal is large enough to show the confirmation UI.
+fn rollback_confirm_allowed(
+    bound_worktree: Option<&std::path::Path>,
+    active_worktree: &std::path::Path,
+    too_small: bool,
+) -> bool {
+    !too_small && bound_worktree == Some(active_worktree)
+}
+
 /// A fetched git document for the line-cursor views.
 enum GitDoc {
     Stage(gitui::StageDocState),
@@ -7803,6 +7813,7 @@ async fn event_loop<T: Terminal>(
     // (Option, keys captured first, painted last). The modal itself is the
     // destructive op's confirm boundary; Enter enqueues a batch discard.
     let mut rollback: Option<crate::panel::rollback::RollbackModal> = None;
+    let mut rollback_worktree: Option<std::path::PathBuf> = None;
     let mut host_input: Option<(menu::InputOverlay, HostInputKind)> = None;
     // A live rebase_status read is out (dedupes the safety-net re-kicks).
     let mut rebase_sync_inflight = false;
@@ -23453,11 +23464,31 @@ async fn event_loop<T: Terminal>(
                         }
                         crate::panel::rollback::RollbackOutcome::Cancel => {
                             rollback = None;
+                            rollback_worktree = None;
                             model.status = "rollback cancelled".into();
                         }
                         crate::panel::rollback::RollbackOutcome::Confirm => {
+                            let active_worktree = active_tab_path(&session);
+                            if !rollback_confirm_allowed(
+                                rollback_worktree.as_deref(),
+                                &active_worktree,
+                                too_small,
+                            ) {
+                                if too_small {
+                                    model.status =
+                                        "rollback: terminal too small to confirm discard".into();
+                                } else {
+                                    model.status =
+                                        "rollback: active worktree changed; reopen to discard".into();
+                                    rollback = None;
+                                    rollback_worktree = None;
+                                }
+                                dirty = true;
+                                continue;
+                            }
                             let paths = m.marked_paths();
                             rollback = None;
+                            rollback_worktree = None;
                             if paths.is_empty() {
                                 model.status = "rollback: nothing selected".into();
                             } else {
@@ -32851,6 +32882,7 @@ async fn event_loop<T: Terminal>(
                                         );
                                     }
                                     rollback = Some(modal);
+                                    rollback_worktree = Some(active_tab_path(&session));
                                 }
                             }
                             Action::SummonPin(n) => {

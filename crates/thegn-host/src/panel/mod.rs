@@ -541,6 +541,9 @@ pub struct ChangeRow {
     /// Display status ("M", "A", "D", "!U", "?").
     pub status: String,
     pub stage: Stage,
+    /// Git reports the staged side as `A`: this path has no HEAD version, so
+    /// rollback removes it even when the display status is projected to `M`.
+    pub staged_new: bool,
     /// Directory prefix (possibly shortened), "" for repo-root files.
     pub dir: String,
     /// File name (the bright part).
@@ -567,6 +570,7 @@ impl Default for ChangeRow {
         Self {
             status: String::new(),
             stage: Stage::default(),
+            staged_new: false,
             dir: String::new(),
             name: String::new(),
             path: String::new(),
@@ -1185,7 +1189,7 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
                 out.push(FileEntry {
                     name: parts[d - 1].to_string(),
                     path: dir,
-                    depth: (d - 1) as u8,
+                    depth: tree_depth(d - 1),
                     is_dir: true,
                 });
             }
@@ -1193,11 +1197,17 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
         out.push(FileEntry {
             name: parts[parts.len() - 1].to_string(),
             path: path.clone(),
-            depth: (parts.len() - 1) as u8,
+            depth: tree_depth(parts.len() - 1),
             is_dir: false,
         });
     }
     out
+}
+
+/// Clamp a nesting level to the tree's `u8` depth. A plain `as u8` wrapped a
+/// path nested 256+ levels back to depth 0, drawing it as a top-level row.
+fn tree_depth(level: usize) -> u8 {
+    u8::try_from(level).unwrap_or(u8::MAX)
 }
 
 /// Aggregated changed-file counts and diffstat for a directory.
@@ -1775,6 +1785,7 @@ pub fn build_change_rows(
             ChangeRow {
                 status: status_str,
                 stage,
+                staged_new: f.staged == 'A',
                 dir,
                 name,
                 incoming: incoming.contains(&f.path),
@@ -2299,6 +2310,22 @@ mod tests {
     }
 
     #[test]
+    fn rollback_marks_am_staged_new_file_as_delete_without_changing_glyph() {
+        let rows = build_change_rows(
+            &[fstat('A', 'M', "fresh.rs")],
+            &[],
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(rows[0].status, "M", "the Changes display glyph stays projected");
+
+        let modal = rollback::RollbackModal::from_changes(&rows);
+        assert!(modal.rows[0].deletes);
+        assert!(!modal.rows[0].untracked);
+        assert_eq!(modal.deletes_in_selection(), 1);
+        assert_eq!(modal.badge(), " 1 selected · 1 delete ");
+    }
+
+    #[test]
     fn binary_change_rows_keep_typed_binary_count() {
         let status = [fstat('M', ' ', "assets/logo.png")];
         let diff = [thegn_svc::git::DiffEntry {
@@ -2727,6 +2754,21 @@ mod tests {
                 ("src/cmd/pr.rs".into(), 2, false),
                 ("src/main.rs".into(), 1, false),
             ]
+        );
+    }
+
+    #[test]
+    fn file_tree_depth_saturates_instead_of_wrapping() {
+        // 300 components: the leaf sits at level 299, which `as u8` wrapped
+        // to 43 (and the 257th dir to 0, rendering as top-level).
+        let path = vec!["d"; 299].join("/") + "/leaf.rs";
+        let tree = build_file_tree(&[path]);
+        let leaf = tree.last().unwrap();
+        assert!(!leaf.is_dir);
+        assert_eq!(leaf.depth, u8::MAX);
+        assert!(
+            tree.windows(2).all(|w| w[1].depth >= w[0].depth),
+            "depth never wraps back toward 0"
         );
     }
 

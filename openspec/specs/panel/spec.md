@@ -175,6 +175,35 @@ reuses entries within their TTL.
   it completes
 - **THEN** the stale fetch result does not repopulate the shared branch cache
 
+### Requirement: Rollback discard is selection-aware and bound to its worktree
+
+The rollback modal SHALL list the active worktree's non-conflicted changes,
+discard marked rows on Enter, and use the cursor row when nothing is marked.
+It SHALL identify rows that will be deleted, including staged-new files whose
+display status is projected to `M`. Confirmation SHALL be rejected if the
+active worktree changed after the modal opened or if the terminal is below the
+minimum size at which the modal is rendered.
+
+#### Scenario: Confirm with no marks
+
+- **WHEN** the user opens rollback and presses Enter without marking a row
+- **THEN** the cursor row is discarded and the modal's selection and delete counts include it
+
+#### Scenario: Staged-new file has later edits
+
+- **WHEN** a staged-new file is edited again and appears with porcelain status `AM`
+- **THEN** rollback keeps the display glyph `M` and warns that discarding deletes the file
+
+#### Scenario: Worktree changes while rollback is open
+
+- **WHEN** a sidebar action activates another worktree before the user confirms
+- **THEN** rollback discards no files and asks the user to reopen it for the active worktree
+
+#### Scenario: Terminal shrinks below the modal minimum
+
+- **WHEN** the terminal is resized below its minimum dimensions while rollback is open
+- **THEN** pressing Enter does not enqueue a discard
+
 ### Requirement: Key references do not displace panel content
 
 The PANE KEYS and LAYOUT KEYS reference blocks SHALL render only when the panel

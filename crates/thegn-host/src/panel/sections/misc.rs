@@ -92,7 +92,11 @@ pub(super) fn files(ctx: &SectionCtx) -> Vec<PanelRow> {
     // Hit indices count every visible row (dirs AND files are actionable).
     // Dirs toggle collapse; files open in bat.
     for (fi, (_, e)) in visible.iter().enumerate() {
-        let indent = 2 * e.depth as usize;
+        // Saturated tree depths must not push the actionable label off-screen.
+        // Leave room for the directory chevron and at least one label cell.
+        let indent = (2 * e.depth as usize)
+            .min(16)
+            .min(ctx.cols.saturating_sub(4));
         let line = if e.is_dir {
             let collapsed = ctx.ui.files_collapsed.contains(&e.path);
             let chevron = if collapsed { "▸ " } else { "▾ " };
@@ -1941,6 +1945,30 @@ mod tests {
         assert!(rendered.contains("a.rs"));
         assert!(rows[0].hit.is_none(), "note row has no hit");
         assert_eq!(files_len(&ctx), ready_len);
+    }
+
+    #[test]
+    fn deeply_nested_file_keeps_its_label_visible_in_files_render() {
+        let mut model = files_model(crate::panel::gitui::DocLoad::Ready);
+        model.panel.file_tree = vec![crate::panel::FileEntry {
+            path: format!("{}/leaf.rs", vec!["d"; 256].join("/")),
+            name: "leaf.rs".into(),
+            depth: u8::MAX,
+            is_dir: false,
+        }];
+        let ui = PanelUi {
+            open: Section::Files,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 20,
+        };
+
+        let rendered = text(&files(&ctx));
+        assert!(rendered.contains("leaf.rs"), "deep file label was clipped: {rendered}");
     }
 
     #[test]
