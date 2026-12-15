@@ -474,12 +474,19 @@ impl EventPage {
     }
 
     /// Nothing changed since `sync_token`: keep the cache, keep the cursor.
-    pub fn unchanged(sync_token: impl Into<String>) -> Self {
-        EventPage {
+    pub fn unchanged(
+        sync_token: impl Into<String>,
+        admission: &AccountAdmission,
+    ) -> Result<Self, CalendarError> {
+        let sync_token = sync_token.into();
+        let mut meter = admission.meter();
+        meter.charge_retained(sync_token.len())?;
+        Ok(EventPage {
             mode: PageMode::Unchanged,
-            sync_token: sync_token.into(),
+            sync_token,
+            lease: meter.into_lease(),
             ..Default::default()
-        }
+        })
     }
 
     /// Seal a fetch whose events and deletions were admitted through `meter`
@@ -1163,14 +1170,15 @@ impl CalendarRouter {
             accounts: self.accounts.len(),
             ..PassStats::default()
         };
-        let mut queues: [VecDeque<&AccountBackend>; 3] = std::array::from_fn(|_| VecDeque::new());
-        for account in &self.accounts {
-            queues[account.class.index()].push_back(account);
+        let mut queues: [VecDeque<(usize, &AccountBackend)>; 3] =
+            std::array::from_fn(|_| VecDeque::new());
+        for (index, account) in self.accounts.iter().enumerate() {
+            queues[account.class.index()].push_back((index, account));
         }
         let deadline = tokio::time::Instant::now() + pass_deadline;
         let mut running = [0_usize; 3];
         let mut in_flight = FuturesUnordered::new();
-        let mut pending: Vec<&AccountBackend> = Vec::new();
+        let mut pending: Vec<(usize, &AccountBackend)> = Vec::new();
         let mut stopped_starting = false;
         loop {
             if tokio::time::Instant::now() >= deadline
@@ -1194,13 +1202,13 @@ impl CalendarRouter {
                             stopped_starting = true;
                             break 'launch;
                         }
-                        let Some(account) = queues[class_index].pop_front() else {
+                        let Some((account_index, account)) = queues[class_index].pop_front() else {
                             break 'launch;
                         };
                         running[class_index] += 1;
                         let token = tokens.get(&account.name).map(String::as_str).unwrap_or("");
-                        in_flight.push(fetch_account(account, &window, token));
-                        pending.push(account);
+                        in_flight.push(fetch_account(account_index, account, &window, token));
+                        pending.push((account_index, account));
                         stats.started += 1;
                         stats.peak_active = stats.peak_active.max(pending.len());
                     }
@@ -1273,7 +1281,7 @@ impl CalendarRouter {
 }
 
 fn report_pass_deadline(
-    pending: &mut Vec<&AccountBackend>,
+    pending: &mut Vec<(usize, &AccountBackend)>,
     skipped: usize,
     sink: &mut impl FnMut(AccountResult),
 ) {
@@ -1284,7 +1292,7 @@ fn report_pass_deadline(
         skipped,
         "calendar pass deadline reached"
     );
-    for account in pending.drain(..) {
+    for (_index, account) in pending.drain(..) {
         sink(AccountResult {
             account: account.name.clone(),
             provider: account.inner.provider_id(),

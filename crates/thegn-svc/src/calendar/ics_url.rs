@@ -185,10 +185,13 @@ impl CalendarBackend for IcsUrlBackend {
                         "server returned 304 without a matching calendar cursor".into(),
                     ));
                 }
+                // The 304 has no response document to retain. Release its
+                // reservation before the unchanged page charges the cursor.
+                meter.release_transient(MAX_BODY_BYTES);
                 // Nothing changed. Return the SAME token and `unchanged`, so the
                 // caller leaves the cache exactly as it is rather than reading an
                 // empty page as "the calendar was emptied".
-                return Ok(EventPage::unchanged(sync_token));
+                return EventPage::unchanged(sync_token, &self.admission);
             }
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                 || resp.status() == reqwest::StatusCode::FORBIDDEN
