@@ -1508,7 +1508,14 @@ impl Db {
         }
         self.conn().execute(
             "UPDATE notifications SET message=?2, created_at_ms=?3 WHERE id=?1",
-            params![id, with_repeat_count(base, count + 1), util::now()],
+            // Saturating: the count is parsed from stored text, so a message
+            // already reading `(×4294967295)` must not overflow (a debug panic,
+            // and in release a wrap to 0 that silently drops the count).
+            params![
+                id,
+                with_repeat_count(base, count.saturating_add(1)),
+                util::now()
+            ],
         )?;
         Ok(Some(id))
     }
@@ -1644,6 +1651,22 @@ mod tests {
         );
         assert_eq!(split_repeat_count("a (\u{d7}4)"), ("a", 4));
         assert_eq!(split_repeat_count("a"), ("a", 1));
+    }
+
+    #[test]
+    fn repeat_count_at_u32_max_saturates_instead_of_overflowing() {
+        let db = Db::open_memory().unwrap();
+        let full = format!("boom (\u{d7}{})", u32::MAX);
+        let id = db
+            .put_notification("process_failed", "p", &full, "/wt")
+            .unwrap();
+        assert_eq!(
+            db.collapse_repeat_notification("process_failed", "/wt", "boom")
+                .unwrap(),
+            Some(id)
+        );
+        let rows = db.get_all_notifications(10).unwrap();
+        assert_eq!(rows[0].message, full, "the count stays pinned at the max");
     }
 
     #[test]
