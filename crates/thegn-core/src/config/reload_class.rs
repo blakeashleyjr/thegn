@@ -229,6 +229,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("diagnostics.*", Restart, H::None),
     // Privacy policy is read by each scrub/output handoff.
     ("privacy.*", NextUse, H::None),
+    // Harness worktree grouping in the sidebar (THE-3035); applied on restart.
+    ("sidebar", Restart, H::None),
+    ("sidebar.*", Restart, H::None),
     ("database.*", Restart, H::None),
     // Client policy is published by the unconditional current_config swap;
     // no plugin or automation worker needs rebuilding for these keys.
