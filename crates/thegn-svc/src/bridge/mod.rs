@@ -3582,10 +3582,7 @@ mod tests {
         let (unwatch_tx, unwatch_rx) = channel();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let writer = OutboundWriter::new(
-                stream.try_clone().unwrap(),
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
+            let writer: SharedWriter = Arc::new(Mutex::new(Box::new(stream.try_clone().unwrap())));
             let mut reader = FramedReader::new(stream);
             while let Ok(Some(body)) = reader.read_message() {
                 let request: Request = serde_json::from_str(&body).unwrap();
