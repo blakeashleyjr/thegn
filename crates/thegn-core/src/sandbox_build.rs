@@ -245,6 +245,10 @@ pub(crate) fn context_sha256_bounded(
     Ok(crate::util::hex_lower(state.hasher.finalize()))
 }
 
+/// Longest basename slug [`content_tag`] keeps, reserving room for Docker's
+/// `docker.io/library/` normalization before the OCI name limit is checked.
+const CONTENT_TAG_SLUG_MAX: usize = 255 - "docker.io/library/thegn-dc-".len();
+
 /// A stable, local image tag for a build. The versioned SHA-256 covers the
 /// build declaration, Dockerfile bytes, and bounded build-context digest when
 /// safely available. If both digests are absent, the tag covers only the build
@@ -279,7 +283,11 @@ pub fn content_tag(
             }
         })
         .collect();
+    // Docker validates the normalized `docker.io/library/<name>` repository,
+    // so reserve room for that prefix as well as our own. The slug is ASCII,
+    // making byte slicing char-safe.
     let slug = slug.trim_matches('-');
+    let slug = slug[..slug.len().min(CONTENT_TAG_SLUG_MAX)].trim_end_matches('-');
     let slug = if slug.is_empty() { "img" } else { slug };
     format!(
         "thegn-dc-{slug}:{digest_hex}",
@@ -354,6 +362,13 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("devcontainer build: no image tag on spec"))?;
     let rt = spec.backend.binary();
+    // A placement without a control transport (agent-only, or a provider with
+    // no exec prefix) has nowhere to run the build: its control argv is empty
+    // (an index panic below) or a bare host `/bin/sh` (the build would run on
+    // this machine instead of the placement). Refuse before spawning.
+    if let Some(reason) = spec.placement.transport_refusal() {
+        anyhow::bail!("{rt} build of {tag} refused: {reason}");
+    }
     let mut argv = oci_prefix(spec);
     argv.extend(build_argv(tag, build));
     let argv = spec.placement.control_argv(&argv);
@@ -532,6 +547,62 @@ mod tests {
             content_tag("///", &build(), Some("dockerfile-digest"), None)
                 .starts_with("thegn-dc-img:")
         );
+    }
+
+    #[test]
+    fn tag_name_stays_within_the_image_name_limit_for_a_long_basename() {
+        // Docker normalizes an unqualified repository with `docker.io/library/`
+        // before applying its 255-character limit.
+        let long = "a".repeat(255);
+        let tag = content_tag(&long, &build(), Some("dockerfile-digest"), None);
+        let (name, digest) = tag.split_once(':').unwrap();
+        let normalized_name = format!("docker.io/library/{name}");
+        assert!(
+            normalized_name.len() <= 255,
+            "normalized image name is {} chars",
+            normalized_name.len()
+        );
+        assert_eq!(normalized_name.len(), 255);
+        assert!(name.starts_with("thegn-dc-aaaa"));
+        assert_eq!(digest.len(), 64);
+        // A separator exactly at the truncation boundary is trimmed.
+        let dashed = format!("{}-b", "a".repeat(CONTENT_TAG_SLUG_MAX - 1));
+        let name = content_tag(&dashed, &build(), None, None);
+        let name = name.split_once(':').unwrap().0;
+        assert!(!name.ends_with('-'), "{name}");
+        assert!(format!("docker.io/library/{name}").len() <= 255);
+        // Short basenames are unchanged.
+        assert!(content_tag("repo", &build(), None, None).starts_with("thegn-dc-repo:"));
+    }
+
+    #[test]
+    fn build_image_refuses_a_placement_without_control_transport() {
+        // An agent-only placement's control argv is empty: indexing it panicked.
+        // A provider without a control prefix wraps as a bare host `/bin/sh`,
+        // which would have run the build on this machine.
+        let provider = crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+            provider: "build-host-1".into(),
+            id: "thegn-test".into(),
+            interactive_prefix: vec![],
+            control_prefix: vec![],
+            up_command: vec![],
+            down_command: vec![],
+        });
+        let agent_only = crate::placement::Placement::AgentOnly {
+            provider: "build-host-1".into(),
+            environment: "env".into(),
+        };
+        for placement in [agent_only, provider] {
+            let spec = SandboxSpec {
+                backend: crate::sandbox::Backend::Podman,
+                placement,
+                image: Some("thegn-dc-x:abc".into()),
+                build: Some(build()),
+                ..SandboxSpec::default()
+            };
+            let error = build_image(&spec).expect_err("no transport must refuse the build");
+            assert!(error.to_string().contains("refused"), "{error}");
+        }
     }
 
     #[test]
