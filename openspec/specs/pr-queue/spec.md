@@ -233,6 +233,18 @@ Rebinding a row's verified identity or checkout SHALL require the explicit
 - **WHEN** a user adds a queued PR whose bound checkout has changed
 - **THEN** the add is refused and directs the user to `pr queue rebind --pr <number>`
 
+#### Scenario: A verified duplicate legacy row is dropped during full migration
+
+- **WHEN** a full migration finds both a legacy `{root}#{number}` row and an
+  identity-keyed row verified to belong to the same repository and pull request
+  (an older build wrote the legacy row under the allow-old-build override)
+- **THEN** the legacy row is removed, the identity-keyed row is kept unchanged,
+  and the database opens instead of failing on the key collision
+
+If the identity-key collision belongs to a different repository or pull
+request, the legacy row SHALL remain under its legacy key with `needs_human`
+status and collision detail.
+
 ### Requirement: Queued pull requests are polled and classified off the event loop
 
 thegn SHALL refresh each queued pull request's remote state on a bounded

@@ -69,6 +69,12 @@ provide a forward migration. On Unix, an empty or relative
 - **WHEN** `XDG_STATE_HOME` is empty or relative on a Unix host
 - **THEN** the state database is opened at `$HOME/.local/state/thegn/thegn.db`
 
+#### Scenario: Malformed legacy tab layout is preserved during migration
+
+- **WHEN** a legacy `tab_layout` row cannot be decoded during the v6 migration
+- **THEN** the migration warns, preserves the entire legacy table, and database
+  initialization continues with a fresh layout
+
 ### Requirement: State database open failures are recoverable
 
 When the state database cannot be opened or migrated because it is locked,

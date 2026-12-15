@@ -4816,6 +4816,97 @@ fn migrate_v6_skips_extra_kind_rows_with_empty_name() {
 }
 
 #[test]
+fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
+    // THE-3457: a legacy row whose focused_pane is non-numeric TEXT used to be
+    // silently skipped, after which `DROP TABLE tab_layout` lost it for good.
+    // A decode error must abort the migration and keep the legacy table.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA user_version = 5;
+            CREATE TABLE tab_layout (
+              session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+              pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER,
+              PRIMARY KEY (session_name, tab_name));
+            CREATE TABLE session_state (
+              session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+            INSERT INTO tab_layout VALUES
+              ('/r', 'app/good', 'branch', '/r/good', '{"leaf":0}', 0, 0),
+              ('/r', 'app/bad',  'branch', '/r/bad',  '{"leaf":1}', 1, 'not-a-number');
+            "#,
+        )
+        .unwrap();
+    }
+    let db = Db::open_at(&path).unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tab_layout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, 2, "legacy tab_layout must survive a decode failure");
+}
+
+#[test]
+fn v82_preserves_legacy_pr_row_when_identity_key_belongs_to_another_checkout() {
+    // THE-3457: the new key can already belong to a different checkout's
+    // legacy PR row, even when that row has no PR URL to disambiguate it.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    drop(Db::open_at(&path).unwrap());
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=81;
+             INSERT INTO pr_queue
+               (key,repo_root,number,branch,forge,status,queued_at,updated_at,
+                pr_url,forge_host,project,checkout_gen)
+             VALUES
+               ('/src/r#github:github.com/acme/repo#7',
+                '/src/r#github:github.com/acme/repo',7,'other','github','watching',1,1,
+                NULL,NULL,NULL,0),
+               ('/src/r#7','/src/r',7,'feature','github','watching',2,2,
+                'https://github.com/acme/repo/pull/7',NULL,NULL,0);",
+        )
+        .unwrap();
+    }
+
+    // Opening from v81 runs the full migration ladder, including v82.
+    let db = Db::open_at(&path).unwrap();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT key,status,detail,pr_url FROM pr_queue WHERE number=7 ORDER BY repo_root",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    assert_eq!(rows.len(), 2, "both unrelated PR queue rows must survive");
+    assert_eq!(rows[0].0, "/src/r#7");
+    assert_eq!(rows[0].1, "needs_human");
+    assert!(rows[0]
+        .2
+        .as_deref()
+        .is_some_and(|detail| detail.contains("collides")));
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some("https://github.com/acme/repo/pull/7")
+    );
+    assert_eq!(rows[1].0, "/src/r#github:github.com/acme/repo#7");
+    assert_eq!(rows[1].1, "watching");
+    assert_eq!(rows[1].3, None);
+}
+
+#[test]
 fn migrates_v2_drops_and_recreates_session_tables() {
     // A pre-v3 DB (user_version < 3) with the old per-session schema: the
     // v2→v3 remap drops worktrees/workspaces but preserves the `repos`
