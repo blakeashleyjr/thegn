@@ -320,6 +320,39 @@ exit nonzero.
 - **THEN** the launch is labelled `host`, is flagged as degraded, and carries a warning naming the
   backend that was unavailable
 
+### Requirement: Host pane CPU scope checks are bounded and reused
+
+When a local host pane needs a systemd CPU scope, the systemd user-manager
+usability check SHALL have a finite deadline and SHALL be reused briefly only
+for the user-manager environment that was checked. A failed scoped pane open
+SHALL invalidate the manager key used to compose that launch so a later open
+can probe again. A normal shell exit status SHALL NOT invalidate the result.
+Concurrent probes for one manager SHALL NOT republish a result from before an
+invalidation. Cold and expired control-API probes SHALL run outside async
+request workers, including raw session opens and forks.
+When the scope check is unavailable or fails, the pane SHALL keep the existing
+plain-shell fallback behavior.
+
+#### Scenario: A stopped user manager does not stall a host pane open
+
+- **WHEN** a host pane needs a CPU scope and the user manager is stopped or
+  unresponsive
+- **THEN** the scope check finishes within its deadline and the pane uses the
+  existing fallback
+
+#### Scenario: A recent check is reused only for the same manager
+
+- **WHEN** another host pane opens before the scope-check result expires with
+  the same runtime directory and bus address
+- **THEN** it reuses that result without launching another probe
+- **AND** a changed runtime directory or bus address requires a new probe
+
+#### Scenario: A failed scoped pane open clears its cached check
+
+- **WHEN** a pane launch using a cached systemd scope fails
+- **THEN** the cached result for the current user manager is discarded
+- **AND** the next host pane open probes that manager again
+
 ### Requirement: Provider panes need no remote preinstall
 
 Sprites SHALL use the host's bundled static `thegn-musl` resident bridge,
