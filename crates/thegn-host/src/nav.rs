@@ -100,9 +100,13 @@ pub(crate) fn worktree_parts(model: &crate::chrome::FrameModel) -> Option<(Strin
     if model.worktree.is_empty() {
         return None;
     }
-    match model.worktree.split_once('/') {
+    // Sanitize before the tab strip measures these: `draw_text` paints a
+    // zero-width or bidi control as a one-cell `�`, so a raw width would
+    // reserve fewer cells than the label occupies.
+    let worktree = crate::chrome_text::chrome_safe_text(&model.worktree);
+    match worktree.split_once('/') {
         Some((ws, leaf)) => Some((ws.to_uppercase(), leaf.to_string())),
-        None => Some((String::new(), model.worktree.clone())),
+        None => Some((String::new(), worktree.into_owned())),
     }
 }
 

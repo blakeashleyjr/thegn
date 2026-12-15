@@ -46,6 +46,12 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting uses the shared UI-core cell measure, and the terminal
   frontend paints the surviving rows within the same measured cell budget
 
+#### Scenario: A badge followed by a widget keeps its spacer when fitting
+
+- **WHEN** a statusbar badge is followed by a widget such as the update chip
+- **THEN** fitting reserves the same one-cell separator that painting emits,
+  and the widget's hit span begins after that separator
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position
