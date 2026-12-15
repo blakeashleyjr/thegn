@@ -1035,7 +1035,8 @@ fn parse_layer(
     // key in a security-relevant table refuses (an ignored policy key can
     // mean policy silently not applied), everywhere else it is an ignorable
     // warning so a newer build's key cannot brick an older build.
-    let (schema_errors, unknown_keys) = config_validate::validate_config_layer_schema_value(&json);
+    let (schema_errors, unknown_keys) =
+        config_validate::validate_config_layer_schema_value_for_admission(&json);
     if !schema_errors.is_empty() {
         return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
     }
@@ -1265,7 +1266,7 @@ fn validate_cli_override_shape(
     // `--set` is a supplied value on the authority path, but it is checked
     // against the same layer policy: an unknown non-security key is ignored
     // by this build rather than refused.
-    if config_validate::validate_config_layer_schema_value(&tree)
+    if config_validate::validate_config_layer_schema_value_for_admission(&tree)
         .0
         .is_empty()
     {
@@ -1396,7 +1397,7 @@ fn check_final_config(cfg: &Config, schema_walk: bool) -> Result<(), ConfigAdmis
         // `bounded_json_value` bounds the serialization itself; the strict
         // host structure limits are enforced by `check_normalized_candidate`.
         let value = bounded_json_value(cfg)?;
-        if !config_validate::validate_config_layer_schema_value(&value)
+        if !config_validate::validate_config_layer_schema_value_for_admission(&value)
             .0
             .is_empty()
         {

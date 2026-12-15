@@ -131,7 +131,9 @@ The available keys are:
 - `min_priority` — `"info"`, `"notice"`, or `"alert"`; sound below this
   priority is suppressed.
 - `always_kinds` — notification kind names that bypass only `min_priority`.
-  The defaults are `agent_done`, `agent_attention`, and `agent_failed`.
+  The defaults are `agent_done`, `agent_attention`, and `agent_failed`. Names
+  must exactly match the notification catalog; padded or unknown names fail
+  config validation.
 - `suppress_focused` — when true, suppresses sound for the worktree currently
   in view; it does not suppress the inbox or other eligible channels.
 - `pack` — an absolute or `~`-expanded trusted directory containing sound
@@ -143,7 +145,8 @@ The available keys are:
 - `per_priority` — legacy command-mode overrides keyed by `info`, `notice`, or
   `alert`.
 - `per_kind` — a map from the single notification catalog's snake_case names
-  to sound references.
+  to sound references. Names must exactly match the catalog; padded or unknown
+  names fail config validation.
 
 `per_kind` values are deliberately not a command language. Accepted values
 are `off`/`none`, `bell`/`terminal`, `builtin:bell`, `pack:<name>`, or an

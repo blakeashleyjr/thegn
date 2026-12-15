@@ -62,6 +62,8 @@ pub struct ProviderEntry {
     /// Stable provider id referenced by `[[model_proxy.routes]].backends`.
     pub name: String,
     /// Wire protocol (implemented or reserved).
+    #[serde(deserialize_with = "de_provider_kind")]
+    #[schemars(with = "ModelProviderKind")]
     pub kind: ModelProviderKind,
     /// Upstream base URL, e.g. `https://api.anthropic.com` or an Ollama endpoint.
     pub base_url: String,
@@ -96,6 +98,25 @@ pub struct ProviderEntry {
     /// Per-provider default request-body params merged for keys the caller left
     /// unset (caller values always win).
     pub defaults: BTreeMap<String, serde_json::Value>,
+}
+
+/// Deserialize a provider `kind`, keeping a reserved kind as itself so the
+/// proxy can exclude it from routing. The generic `config_enum!` deserializer
+/// maps a reserved value to the default (`openai`), which would route a
+/// `kind = "gemini"` entry over the OpenAI wire protocol. Only an unknown value
+/// still falls back to the default; both cases warn.
+fn de_provider_kind<'de, D>(deserializer: D) -> Result<ModelProviderKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(match ModelProviderKind::from_str_validated(&raw) {
+        Ok(kind) => kind,
+        Err(error) => {
+            config_warn(&error);
+            ModelProviderKind::from_str_any(&raw).unwrap_or_default()
+        }
+    })
 }
 
 impl Default for ProviderEntry {
@@ -441,9 +462,27 @@ impl ModelProxyConfig {
                 }
             }
         }
+        // Provider lookup keeps the last declaration, while route lookup uses
+        // the first match; duplicate names would make lookup order-dependent.
+        let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for p in &self.providers {
+            if !known.insert(p.name.as_str()) {
+                errs.push(format!(
+                    "[[model_proxy.providers]] name = {:?} is declared more than once",
+                    p.name
+                ));
+            }
+        }
+        let mut seen_routes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for r in &self.routes {
+            if !seen_routes.insert(r.name.as_str()) {
+                errs.push(format!(
+                    "[[model_proxy.routes]] name = {:?} is declared more than once",
+                    r.name
+                ));
+            }
+        }
         // Every route backend must reference a declared provider.
-        let known: std::collections::HashSet<&str> =
-            self.providers.iter().map(|p| p.name.as_str()).collect();
         for r in &self.routes {
             if r.auto_max_tokens == Some(0) {
                 errs.push(format!(
@@ -1109,6 +1148,62 @@ mod tests {
                 "{field} = {set} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn reserved_provider_kind_survives_deserialization() {
+        // A reserved kind must stay reserved so the proxy excludes it, never
+        // silently become the `openai` default and route over that protocol.
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "g"
+            kind = "gemini"
+            [[providers]]
+            name = "alias"
+            kind = "google"
+            [[providers]]
+            name = "typo"
+            kind = "anthropc"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::Gemini);
+        assert_eq!(c.providers[1].kind, ModelProviderKind::Gemini);
+        // An unknown value keeps the repo-wide warn-and-default contract.
+        assert_eq!(c.providers[2].kind, ModelProviderKind::Openai);
+    }
+
+    #[test]
+    fn duplicate_provider_and_route_names_are_errors() {
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(provider("p", "env:A"));
+        c.providers.push(provider("p", "env:B"));
+        for _ in 0..2 {
+            c.routes.push(RouteEntry {
+                name: "standard".into(),
+                backends: vec![RouteBackend {
+                    provider: "p".into(),
+                    model: "m".into(),
+                }],
+                ..Default::default()
+            });
+        }
+        let errs = c.validate();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("providers") && e.contains("more than once")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("routes") && e.contains("more than once")),
+            "{errs:?}"
+        );
+        assert_eq!(errs.len(), 2, "{errs:?}");
     }
 
     #[test]

@@ -682,9 +682,11 @@ program as `***redacted***`. The MCP config view uses the same redaction.
 Some provider `kind` values are **reserved**: the name is accepted so a
 config stays forward-compatible (for example `[ci] provider = "drone"`,
 `[[forges]] kind = "forgejo"`, `[media] backend = "jellyfin"`), but this build
-has no implementation behind it. A reserved value loads with a warning and
-falls back to the default; `thegn config validate` rejects it by name, and
-`thegn doctor` lists it as unavailable with the reason.
+has no implementation behind it. Most reserved values load with a warning and
+fall back to the default. Reserved `[model_proxy.providers].kind` values are
+retained so the proxy can omit those lanes while routing implemented providers.
+`thegn config validate` rejects reserved values by name, and `thegn doctor`
+lists them as unavailable with the reason.
 
 ## Layers, env vars, unknown keys
 
