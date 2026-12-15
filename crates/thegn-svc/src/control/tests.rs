@@ -65,6 +65,14 @@ struct FakeApi {
     suppress_pairing_frames: std::sync::atomic::AtomicBool,
     attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
+    /// What `list_sessions` answers (empty by default).
+    sessions: Mutex<Vec<SessionInfo>>,
+    /// Every `split` spec, in call order.
+    split_specs: Mutex<Vec<OpenSpec>>,
+    next_attachment: std::sync::atomic::AtomicU64,
+    current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
+    attachment_senders:
+        Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::Sender<EventFrame>>>,
 }
 
 impl FakeApi {
@@ -196,7 +204,38 @@ impl ControlApi for FakeApi {
 
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
         self.record("list_sessions");
-        Box::pin(async { Ok(vec![]) })
+        let sessions = self.sessions.lock().unwrap().clone();
+        Box::pin(async move { Ok(sessions) })
+    }
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: super::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        self.record(&format!("split:{session}"));
+        self.split_specs.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "s2".into(),
+                ..Default::default()
+            })
+        })
+    }
+    fn wait<'a>(
+        &'a self,
+        _session: &'a str,
+        cond: super::WaitCondition,
+        _timeout_ms: Option<i64>,
+    ) -> BoxFuture<'a, ControlResult<super::WaitOutcome>> {
+        self.record(&format!("wait:{cond:?}"));
+        Box::pin(async {
+            Ok(super::WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
+            })
+        })
     }
     fn shared_layout<'a>(
         &'a self,
@@ -441,8 +480,8 @@ impl ControlApi for FakeApi {
     }
     fn attach<'a>(
         &'a self,
-        _client_id: &'a str,
-        _session: &'a str,
+        client_id: &'a str,
+        session: &'a str,
         _kind: AttachKind,
         _rows: u16,
         _cols: u16,
@@ -450,12 +489,29 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
         *self.active_attachments.lock().unwrap() += 1;
-        Box::pin(async {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            if self.keep_attach_open.load(std::sync::atomic::Ordering::Relaxed) {
-                *self.attach_sender.lock().unwrap() = Some(tx);
-            }
+        let attachment_id = self
+            .next_attachment
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let previous = self
+            .current_attachments
+            .lock()
+            .unwrap()
+            .insert((session.to_string(), client_id.to_string()), attachment_id);
+        if let Some(previous) = previous {
+            self.attachment_senders.lock().unwrap().remove(&previous);
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        if self.keep_attach_open.load(std::sync::atomic::Ordering::Relaxed) {
+            *self.attach_sender.lock().unwrap() = Some(tx.clone());
+        }
+        self.attachment_senders
+            .lock()
+            .unwrap()
+            .insert(attachment_id, tx);
+        Box::pin(async move {
             Ok(AttachReply {
+                attachment_id,
                 snapshot: EventFrame::PaneSnapshot {
                     session: "s1".into(),
                     seq: 0,
@@ -496,6 +552,21 @@ impl ControlApi for FakeApi {
         self.record("detach");
         let mut attachments = self.active_attachments.lock().unwrap();
         *attachments = attachments.saturating_sub(1);
+        Box::pin(async { Ok(()) })
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!(
+            "detach_attachment:{client_id}:{session}:{attachment_id}"
+        ));
+        let mut current = self.current_attachments.lock().unwrap();
+        if current.get(&(session.to_string(), client_id.to_string())) == Some(&attachment_id) {
+            current.remove(&(session.to_string(), client_id.to_string()));
+        }
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -4705,6 +4776,14 @@ impl ControlApi for PluginsStatusApi {
     ) -> BoxFuture<'a, ControlResult<()>> {
         panic!("unexpected detach")
     }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
+    }
     fn send_input<'a>(
         &'a self,
         _session: &'a str,
@@ -6546,4 +6625,252 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
             "{capability}"
         );
     }
+}
+
+
+#[cfg(feature = "control-grpc")]
+fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
+    use thegn_core::store::ControlStore;
+    super::grpc::GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    }
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_request<T>(r: &Rig, scope: &str, message: T) -> tonic::Request<T> {
+    let bearer = token(r, scope);
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    request
+}
+
+/// Wait (bounded) until `cond` holds; the gRPC stream producers run on
+/// spawned tasks.
+#[cfg(feature = "control-grpc")]
+async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
+/// A gRPC attach must unregister the expected client and session when an idle
+/// response is dropped; no frame arrival should be needed to notice hangup.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let reply = grpc
+        .attach(grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                observer: false,
+                rows: 24,
+                cols: 80,
+            },
+        ))
+        .await
+        .unwrap();
+    // Keep the frame sender alive so only dropping the response detects hangup.
+    let mut stream = reply.into_inner();
+    assert!(stream.next().await.is_some(), "the snapshot frame");
+    drop(stream);
+    assert!(
+        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await,
+        "idle attach stream did not detach its client and session: {:?}",
+        r.api.calls()
+    );
+}
+
+/// Replacing a client's old frame sender wakes its producer, but cleanup must
+/// preserve the replacement subscription that reused the client ID.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let request = || {
+        grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let mut old = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(old.next().await.is_some(), "old snapshot");
+    let mut replacement = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(replacement.next().await.is_some(), "replacement snapshot");
+    assert!(
+        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await
+    );
+
+    let delta = EventFrame::PaneDelta {
+        session: "s1".into(),
+        seq: 1,
+        bytes: b"live".to_vec(),
+    };
+    let replacement_sender = r.api.attachment_senders.lock().unwrap()[&2].clone();
+    replacement_sender
+        .send(delta)
+        .await
+        .unwrap();
+    assert!(
+        replacement.next().await.is_some(),
+        "replacement should receive a delta"
+    );
+    assert_eq!(
+        r.api.current_attachments
+            .lock()
+            .unwrap()
+            .get(&("s1".into(), "c1".into())),
+        Some(&2)
+    );
+}
+
+/// Dropping a gRPC event stream must release the broadcast receiver right
+/// away, not only after the next published event.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let mut stream = grpc
+        .events(grpc_request(&r, "read", proto::EventsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream.next().await.is_some(), "hello frame");
+    assert_eq!(r.api.event_receivers(), 1);
+    drop(stream);
+    assert!(
+        eventually(|| r.api.event_receivers() == 0).await,
+        "an idle feed kept its subscription after the client hung up"
+    );
+}
+
+/// `SplitRequest` documents "empty cwd / 0 rows,cols = inherit the target's";
+/// the new pane must also land in the target's worktree, and a split of an
+/// unknown or finished session is NOT_FOUND, as on HTTP.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        SessionInfo {
+            id: "s1".into(),
+            worktree: Some("/w".into()),
+            cwd: Some("/w/sub".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        },
+        SessionInfo {
+            id: "dead".into(),
+            exited_at_ms: Some(1),
+            ..Default::default()
+        },
+    ];
+    let grpc = grpc_rig(&r);
+    let split = |session: &str, dir: &str| proto::SplitRequest {
+        session: session.into(),
+        dir: dir.into(),
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    grpc.split(grpc_request(&r, "write", split("s1", "")))
+        .await
+        .unwrap();
+    let spec = r.api.split_specs.lock().unwrap()[0].clone();
+    assert_eq!(spec.worktree.as_deref(), Some("/w"));
+    assert_eq!(spec.cwd.as_deref(), Some("/w/sub"));
+    assert_eq!((spec.rows, spec.cols), (40, 120));
+
+    for missing in ["nope", "dead"] {
+        let error = grpc
+            .split(grpc_request(&r, "write", split(missing, "down")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound, "{missing}");
+    }
+    let error = grpc
+        .split(grpc_request(&r, "write", split("s1", "left")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(r.api.split_specs.lock().unwrap().len(), 1);
+}
+
+/// An unknown `condition_kind` (a typo such as `idel`) is refused instead of
+/// silently waiting for the PTY to exit.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_wait_rejects_an_unknown_condition_kind() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let default = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(default.into_inner().condition, "exited");
+    let error = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                condition_kind: "idel".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        r.api.calls().iter().filter(|c| c.starts_with("wait:")).count(),
+        1,
+        "only the empty default should reach ControlApi::wait: {:?}",
+        r.api.calls()
+    );
 }

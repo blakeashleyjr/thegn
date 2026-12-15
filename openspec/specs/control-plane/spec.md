@@ -848,6 +848,25 @@ busy, an output-match wait MUST consider retained scrollback at registration
 time, and no state transition may be lost between a waiter's registration and
 its first level probe.
 
+The gRPC `Wait` method SHALL treat an empty `condition_kind` as `exited` and
+reject any other unrecognized value with `INVALID_ARGUMENT`. The gRPC `Split`
+method SHALL accept only `right` or `down` for `dir` (empty means `right`),
+require a live target session, and inherit the target's worktree, cwd, rows,
+and columns when the request leaves those fields empty or zero.
+
+#### Scenario: gRPC wait defaults and rejects unknown kinds
+
+- **WHEN** a caller sends an empty `condition_kind` to gRPC `Wait`
+- **THEN** the request waits for `exited`, while an unrecognized kind returns
+  `INVALID_ARGUMENT`
+
+#### Scenario: gRPC split validates and inherits its live target
+
+- **WHEN** a caller splits a live session with an empty direction, cwd, and
+  zero rows and columns
+- **THEN** the split uses `right` and inherits the target's worktree, cwd, and
+  geometry, while an invalid direction or non-live target is rejected
+
 #### Scenario: Waiting for a worker to finish
 
 - **WHEN** a caller waits on a session with a done condition and a timeout

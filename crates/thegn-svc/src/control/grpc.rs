@@ -456,13 +456,21 @@ impl Control for GrpcControl {
             .await
             .map_err(Status::from)?;
         let snapshot = frame_to_proto(&reply.snapshot);
+        let attachment_id = reply.attachment_id;
         let mut frames = reply.frames;
+        let api = Arc::clone(&self.api);
         let stream = async_stream(move |tx| async move {
-            let _ = tx.send(Ok(snapshot)).await; // best-effort: client may be gone
+            // A failed snapshot send means the client is gone: skip the loop
+            // and fall through to the detach below.
+            let live = tx.send(Ok(snapshot)).await.is_ok();
             let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
             expiry_check.tick().await;
+            if live {
             loop {
                 tokio::select! {
+                    // The client hung up: notice it now, not on the next
+                    // frame an idle session may never produce.
+                    () = tx.closed() => break,
                     _ = expiry_check.tick() => {
                         if !pairing_is_live(store.clone(), &ctx).await {
                             let _ = tx
@@ -470,19 +478,26 @@ impl Control for GrpcControl {
                                     "pairing revoked or expired",
                                 )))
                                 .await;
-                            return;
+                            break;
                         }
                     }
                     frame = frames.recv() => match frame {
                         Some(frame) => {
                             if tx.send(Ok(frame_to_proto(&frame))).await.is_err() {
-                                return;
+                                break;
                             }
                         }
-                        None => return,
+                        None => break, // session ended / subscriber dropped
                     }
                 }
             }
+            }
+            // As the WebSocket adapter does: unregister the client on the way
+            // out, or it keeps counting as attached (holding off the relay
+            // lease) until the session next prints.
+            let _ = api
+                .detach_attachment(&r.client_id, &r.session, attachment_id)
+                .await; // best-effort: nothing to report to a closed stream
         });
         Ok(Response::new(stream))
     }
@@ -694,14 +709,7 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::WaitReply>, Status> {
         self.authed(&req, Verb::Wait)?;
         let r = req.into_inner();
-        let cond = match r.condition_kind.as_str() {
-            "idle" => WaitCondition::Idle,
-            "blocked" => WaitCondition::Blocked,
-            "done" => WaitCondition::Done,
-            "output_matches" => WaitCondition::OutputMatches { regex: r.regex },
-            // Default (and the explicit "exited"): wait for the PTY to exit.
-            _ => WaitCondition::Exited,
-        };
+        let cond = wait_condition(&r.condition_kind, r.regex)?;
         let outcome = self
             .api
             .wait(&r.session, cond, r.timeout_ms)
@@ -720,22 +728,38 @@ impl Control for GrpcControl {
     ) -> Result<Response<proto::SessionInfo>, Status> {
         self.authed(&req, Verb::Split)?;
         let r = req.into_inner();
-        let dir = if r.dir == "down" {
-            SplitDir::Down
-        } else {
-            SplitDir::Right
+        let dir = match r.dir.as_str() {
+            "" | "right" => SplitDir::Right,
+            "down" => SplitDir::Down,
+            _ => return Err(Status::invalid_argument("dir must be right or down")),
         };
+        // Inherit the live target's worktree, cwd and geometry (the proto's
+        // "empty/0 = inherit the target's" contract, as on HTTP); a finished
+        // session is not a split target.
+        let target = self
+            .api
+            .list_sessions()
+            .await
+            .map_err(Status::from)?
+            .into_iter()
+            .find(|si| si.id == r.session && si.exited_at_ms.is_none())
+            .ok_or_else(|| {
+                Status::from(ControlError::NotFound(format!("session {}", r.session)))
+            })?;
         let argv = if r.argv.is_empty() {
             vec![default_shell()]
         } else {
             r.argv
         };
+        let rows = r.rows.min(u16::MAX as u32) as u16;
+        let cols = r.cols.min(u16::MAX as u32) as u16;
         let spec = OpenSpec {
             argv,
-            cwd: (!r.cwd.is_empty()).then_some(r.cwd),
+            cwd: nonempty(&r.cwd).map(str::to_string).or(target.cwd),
             env: r.env.into_iter().map(|e| (e.key, e.value)).collect(),
-            rows: r.rows.min(u16::MAX as u32) as u16,
-            cols: r.cols.min(u16::MAX as u32) as u16,
+            rows: if rows == 0 { target.rows } else { rows },
+            cols: if cols == 0 { target.cols } else { cols },
+            worktree: target.worktree,
             ..Default::default()
         };
         let info = self
@@ -942,11 +966,16 @@ impl Control for GrpcControl {
         }));
         let mut rx = self.api.subscribe();
         let stream = async_stream(move |tx| async move {
-            let _ = tx.send(Ok(hello)).await; // best-effort: client may be gone
+            if tx.send(Ok(hello)).await.is_err() {
+                return; // client already gone
+            }
             let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
             expiry_check.tick().await;
             loop {
                 tokio::select! {
+                    // Release the broadcast receiver as soon as the client
+                    // hangs up, not on the next published event.
+                    () = tx.closed() => return,
                     _ = expiry_check.tick() => {
                         if !pairing_is_live(store.clone(), &ctx).await {
                             let _ = tx
@@ -1525,6 +1554,26 @@ fn bounded_string(value: String, field: &str) -> Result<String, Status> {
 #[allow(clippy::result_large_err)]
 fn bounded_optional(value: Option<String>, field: &str) -> Result<Option<String>, Status> {
     value.map(|value| bounded_string(value, field)).transpose()
+}
+
+/// Map the proto's `condition_kind` string onto a [`WaitCondition`]. Empty
+/// means the documented default (`exited`); anything outside the documented
+/// set is refused, as the HTTP body's closed enum is, rather than silently
+/// becoming a wait for the PTY to exit.
+#[allow(clippy::result_large_err)]
+fn wait_condition(kind: &str, regex: String) -> Result<WaitCondition, Status> {
+    Ok(match kind {
+        "" | "exited" => WaitCondition::Exited,
+        "idle" => WaitCondition::Idle,
+        "blocked" => WaitCondition::Blocked,
+        "done" => WaitCondition::Done,
+        "output_matches" => WaitCondition::OutputMatches { regex },
+        _ => {
+            return Err(Status::invalid_argument(
+                "condition_kind must be exited, idle, blocked, done or output_matches",
+            ));
+        }
+    })
 }
 
 fn nonempty(value: &str) -> Option<&str> {

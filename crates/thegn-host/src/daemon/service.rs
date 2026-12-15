@@ -3366,6 +3366,24 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            let tx = self.entry_tx(session).await?;
+            let _ = tx
+                .send(SessionMsg::DetachAttachment {
+                    client_id: client_id.to_string(),
+                    attachment_id,
+                })
+                .await;
+            Ok(())
+        })
+    }
+
     fn send_typed_input<'a>(
         &'a self,
         session: &'a str,
@@ -13106,6 +13124,7 @@ mod tests {
                     let (_tx, rx) = mpsc::channel(1);
                     // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     let _ = reply.send(Ok(AttachReply {
+                        attachment_id: 0,
                         snapshot: EventFrame::PaneSnapshot {
                             session: "stub".into(),
                             seq: 0,
