@@ -386,6 +386,36 @@ impl NotificationStore for Db {
         ))
     }
 
+    fn get_latest_notification_by_source(
+        &self,
+        source_ref: &str,
+    ) -> Result<Option<crate::notification::Notification>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+                 FROM notifications WHERE issue_id=?1 \
+                 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                [source_ref],
+                |row| {
+                    let kind_name = row.get::<_, String>(1)?;
+                    let kind = serde_json::from_str(&format!("\"{kind_name}\""))
+                        .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+                    Ok(crate::notification::Notification {
+                        id: row.get(0)?,
+                        kind,
+                        source_ref: row.get(2)?,
+                        message: row.get(3)?,
+                        created_at_ms: row.get(4)?,
+                        read: row.get::<_, i64>(5)? != 0,
+                        worktree_path: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Inbox ordering keeps every unread row ahead of read history.
     fn get_inbox_notifications(
         &self,

@@ -140,6 +140,12 @@ pub trait NotificationStore {
         limit: usize,
     ) -> Result<(Vec<crate::notification::Notification>, usize)>;
 
+    /// The newest notification matching a source reference, regardless of read state.
+    fn get_latest_notification_by_source(
+        &self,
+        source_ref: &str,
+    ) -> Result<Option<crate::notification::Notification>>;
+
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.
     fn get_inbox_notifications(

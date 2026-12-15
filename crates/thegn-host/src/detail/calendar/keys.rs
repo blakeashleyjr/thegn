@@ -22,6 +22,12 @@ use super::{CalPane, CalState};
 /// The `pending` guard is what keeps a user paging quickly through months from
 /// firing a burst of duplicate fetches for the same one.
 fn ensure_loaded(st: &mut CalState) -> DetailOutcome {
+    request_month(st, false)
+}
+
+/// Request the visible month unless it is loaded or already pending. `force`
+/// is the `r` key: the sync behind it ignores the `ttl_secs` freshness guard.
+fn request_month(st: &mut CalState, force: bool) -> DetailOutcome {
     let month = st.cursor.visible_month();
     if !st.ui.has_sources || st.loaded.contains(&month) || st.pending == Some(month) {
         return DetailOutcome::Pending;
@@ -36,6 +42,7 @@ fn ensure_loaded(st: &mut CalState) -> DetailOutcome {
         month: month.1,
         from,
         to,
+        force,
     })
 }
 
@@ -125,7 +132,7 @@ pub(crate) fn handle_calendar_key(
         KeyCode::Char('r') | KeyCode::Char('R') => {
             st.loaded.remove(&st.cursor.visible_month());
             st.pending = None;
-            ensure_loaded(st)
+            request_month(st, true)
         }
 
         KeyCode::Enter => match st.pane {
