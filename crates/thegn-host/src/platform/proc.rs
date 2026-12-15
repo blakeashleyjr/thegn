@@ -491,11 +491,11 @@ pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
 /// Decode a `KERN_PROCARGS2` blob into argv.
 ///
 /// Layout: a `u32` argc, then the NUL-terminated executable path, then padding
-/// NULs, then exactly `argc` NUL-terminated argument strings (the environment
-/// follows, and is ignored). The exec path is deliberately skipped — it is the
-/// resolved binary, whereas `argv[0]` is what the caller actually invoked, which
-/// is what the Linux `/proc/<pid>/cmdline` arm yields and what the pane
-/// relaunch hint wants.
+/// NULs, then argument strings (the environment follows, and is ignored). The
+/// exec path is deliberately skipped — it is the resolved binary, whereas
+/// `argv[0]` is what the caller actually invoked. Only complete strings up to
+/// argc are captured. Leading zero padding makes an empty `argv[0]` ambiguous;
+/// this parser currently skips it, so that case can misidentify the boundary.
 ///
 /// Kept out of the `cfg(target_os = "macos")` gate for `test` so the parsing —
 /// the only part with real edge cases — is exercised on the Linux dev/CI box.
@@ -510,7 +510,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let after_path = rest.iter().position(|&b| b == 0)? + 1;
     let rest = &rest[after_path..];
     let start = rest.iter().position(|&b| b != 0)?;
-    let rest = &rest[start..];
+    let mut rest = &rest[start..];
 
     let mut parts: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
     // When the blob ends before argc arguments, the piece after its final NUL
@@ -742,6 +742,42 @@ mod tests {
             parse_procargs2(&b),
             Some(vec!["sh".to_string(), "-c".to_string()])
         );
+    }
+
+    #[test]
+    fn procargs2_keeps_interior_empty_arguments() {
+        // `grep "" file`: dropping the empty pattern would relaunch `grep file`,
+        // which reads stdin instead of matching every line of `file`.
+        let b = blob(3, "/usr/bin/grep", 3, &["grep", "", "file"], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        // A genuine trailing empty argument is inside argc, so it stays too.
+        let b = blob(3, "/usr/bin/printf", 0, &["printf", "x", ""], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["printf".to_string(), "x".to_string(), String::new()])
+        );
+    }
+
+    #[test]
+    fn procargs2_omits_unterminated_last_argument() {
+        let mut b = blob(2, "/usr/bin/tool", 2, &["tool", "worker"], &[]);
+        // Cut the buffer in the middle of the last argument, before its NUL.
+        b.truncate(b.len() - 3);
+        assert_eq!(parse_procargs2(&b), Some(vec!["tool".to_string()]));
+    }
+
+    /// Interior empty arguments are real argv entries (`grep "" file`);
+    /// trailing ones are kept too (THE-3494), only the final NUL is consumed.
+    #[test]
+    fn cmdline_keeps_interior_empty_arguments() {
+        assert_eq!(
+            parse_proc_cmdline(b"grep\0\0file\0"),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        assert_eq!(parse_proc_cmdline(b""), None);
     }
 
     #[test]

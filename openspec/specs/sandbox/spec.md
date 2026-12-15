@@ -680,6 +680,14 @@ launch proceeds. Remote placements SHALL NOT create local placeholders.
 - **WHEN** a listed executable-config entry is a symlink
 - **THEN** thegn reports it and does not pin it
 
+#### Scenario: Failed placeholder write preserves a concurrently installed config
+
+- **WHEN** placeholder contents fail to write or sync while a user config is
+  installed at the destination
+- **THEN** the incomplete placeholder is never published, the installed config
+  remains untouched, and a later launch can retry creation if the destination
+  is absent
+
 ### Requirement: Sealed profiles hide the host HOME
 
 The `sealed` and `sealed-tunnel` profiles SHALL NOT expose the ambient host
