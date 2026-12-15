@@ -366,7 +366,8 @@ pub fn open_layer(surface: &mut Surface, screen: Rect, spec: &LayerSpec) -> Opti
     // Key-chip badge in the top border, right-aligned.
     if let Some(badge) = &spec.badge {
         let chip = Seg::key(badge.clone());
-        let bl = badge.chars().count();
+        // Display cells, not chars: a wide glyph occupies two columns.
+        let bl = thegn_core::ui_text::text_cells(badge);
         if bw > bl + 4 {
             seg::draw_line(
                 surface,
@@ -817,6 +818,36 @@ mod tests {
             .take(inner.cols)
             .collect();
         assert_eq!(mid.trim(), "");
+    }
+
+    #[test]
+    fn wide_glyph_badge_is_measured_in_cells_not_chars() {
+        let mut s = surface_with_text(40, 12, &" ".repeat(40));
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 12,
+        };
+        let spec = LayerSpec {
+            title: "t".into(),
+            badge: Some(" \u{6f22}\u{5b57} ".into()),
+            cols: 20,
+            rows: 4,
+            ..LayerSpec::default()
+        };
+        let boxr = box_rect(&spec, screen).expect("box fits");
+        open_layer(&mut s, screen, &spec).expect("layer fits");
+        let cells = s.screen_cells();
+        let top = &cells[boxr.y];
+        let right = boxr.x + boxr.cols;
+        // The 6-cell chip keeps the same right inset as an ASCII chip (its
+        // last cell three columns left of the corner) and is not truncated.
+        assert_eq!(top[right - 1].str(), "╮");
+        assert_eq!(top[right - 9].str(), " ");
+        assert_eq!(top[right - 8].str(), "\u{6f22}");
+        assert_eq!(top[right - 6].str(), "\u{5b57}");
+        assert_eq!(top[right - 4].str(), " ");
     }
 
     #[test]
