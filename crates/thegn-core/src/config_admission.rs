@@ -1028,9 +1028,8 @@ fn parse_layer(
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
     config_budget::check_toml_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
-    let mut json = serde_json::to_value(&raw)
+    let json = serde_json::to_value(raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
-    replace_activity_nan_in_schema_projection(&raw, &mut json);
     // One shared config.toml is read by builds of different ages: an unknown
     // key in a security-relevant table refuses (an ignored policy key can
     // mean policy silently not applied), everywhere else it is an ignorable
@@ -1080,31 +1079,6 @@ fn parse_layer(
         normalized: normalized.body,
         diagnostics,
     }))
-}
-
-/// JSON has no NaN representation, so serde_json projects a TOML NaN to null.
-/// These two activity thresholds are warning-only compatibility values;
-/// project them as their typed defaults for the schema walk while leaving the
-/// raw TOML value intact for deserialization and diagnostics.
-fn replace_activity_nan_in_schema_projection(raw: &toml::Value, schema: &mut serde_json::Value) {
-    let Some(raw_activity) = raw.get("activity").and_then(toml::Value::as_table) else {
-        return;
-    };
-    let Some(schema_activity) = schema
-        .get_mut("activity")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    let defaults = crate::config::ActivityConfig::default();
-    for (key, default) in [
-        ("cpu_percent", defaults.cpu_percent),
-        ("runaway_core_fraction", defaults.runaway_core_fraction),
-    ] {
-        if matches!(raw_activity.get(key), Some(toml::Value::Float(value)) if value.is_nan()) {
-            schema_activity.insert(key.to_string(), serde_json::json!(default));
-        }
-    }
 }
 
 fn apply_layer_overlay(cfg: &mut Config, normalized: &str) -> Result<(), ConfigAdmissionError> {

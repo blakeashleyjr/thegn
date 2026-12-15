@@ -131,28 +131,9 @@ impl ActivityConfig {
     /// CPU time per wall-second that counts as busy, in the jiffy units the scan
     /// reports (`CLK_TCK` = 100, so 1% of a core = 1 jiffy/s). Clamped to a sane
     /// band: `0` would make *any* sample busy forever, and a value over 100%
-    /// per core would need every core pinned to register. A NaN (TOML `nan`
-    /// is admitted with a warning) falls back to the default: `f64::clamp`
-    /// passes NaN through, and `delta >= NaN` is never true, so the dot would
-    /// otherwise never show work.
+    /// per core would need every core pinned to register.
     pub fn active_jiffies_per_sec(&self) -> f64 {
-        if self.cpu_percent.is_nan() {
-            return Self::default().cpu_percent;
-        }
         self.cpu_percent.clamp(0.1, 100.0)
-    }
-
-    /// [`Self::runaway_core_fraction`] for the runaway detector. A NaN (admitted
-    /// with a warning, like an out-of-range value) falls back to the default:
-    /// passed through raw, `delta < NaN` is never true, so every sampled
-    /// process — idle ones included — would count as holding a core and be
-    /// reported as a runaway once `runaway_secs` elapsed.
-    pub fn runaway_core_fraction(&self) -> f64 {
-        if self.runaway_core_fraction.is_nan() {
-            Self::default().runaway_core_fraction
-        } else {
-            self.runaway_core_fraction
-        }
     }
 
     /// [`Self::quiet_grace_secs`], clamped.
@@ -234,28 +215,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hot.active_jiffies_per_sec(), 100.0);
-    }
-
-    #[test]
-    fn nan_thresholds_fall_back_to_the_defaults() {
-        // `cpu_percent = nan` / `runaway_core_fraction = nan` are admitted with
-        // a warning ("the value is kept"); the getters must not hand NaN to
-        // the FSM, where every comparison against it is false.
-        let a = ActivityConfig {
-            cpu_percent: f64::NAN,
-            runaway_core_fraction: f64::NAN,
-            ..Default::default()
-        };
-        let d = ActivityConfig::default();
-        assert_eq!(a.active_jiffies_per_sec(), d.cpu_percent);
-        assert_eq!(a.runaway_core_fraction(), d.runaway_core_fraction);
-        // Finite values pass through unchanged (the fraction is not clamped:
-        // an out-of-range value is kept, as documented).
-        let b = ActivityConfig {
-            runaway_core_fraction: 0.5,
-            ..Default::default()
-        };
-        assert_eq!(b.runaway_core_fraction(), 0.5);
     }
 
     #[test]
