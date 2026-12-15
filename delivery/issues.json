@@ -2248,6 +2248,14 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
+
+    },
+    {
+      "issue": "THE-3283",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "fix-tg-kit-input-followups"
+      ]
     }
   ]
 }

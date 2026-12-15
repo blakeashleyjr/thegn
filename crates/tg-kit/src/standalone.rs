@@ -69,7 +69,6 @@ struct InputRouter {
 
 struct Attach {
     spawn_reader: bool,
-    replay: Vec<Event>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,18 +85,29 @@ impl InputRouter {
         if self.sink.is_some() {
             return Err(AlreadyActive);
         }
+        while let Some(event) = self.pending.pop_front() {
+            if let Err(mpsc::SendError(Wake::Event(event))) = sink.send(Wake::Event(event)) {
+                self.pending.push_front(event);
+                return Err(AlreadyActive);
+            }
+        }
         self.sink = Some(sink);
-        let replay = self.pending.drain(..).collect();
         let spawn_reader = !self.reader_alive;
         self.reader_alive = true;
-        Ok(Attach {
-            spawn_reader,
-            replay,
-        })
+        Ok(Attach { spawn_reader })
     }
 
     fn detach(&mut self) {
         self.sink = None;
+    }
+
+    fn detach_and_recover(&mut self, rx: &mpsc::Receiver<Wake>) {
+        self.sink = None;
+        for wake in rx.try_iter() {
+            if let Wake::Event(event) = wake {
+                self.park(event);
+            }
+        }
     }
 
     fn route(&mut self, event: Event) -> Route {
@@ -137,16 +147,37 @@ static INPUT: LazyLock<Mutex<InputRouter>> = LazyLock::new(|| Mutex::new(InputRo
 static HARNESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 
-struct InputAttachment;
+struct InputAttachment {
+    rx: mpsc::Receiver<Wake>,
+    spawn_reader: bool,
+    spawned: bool,
+}
 
 impl Drop for InputAttachment {
     fn drop(&mut self) {
         let mut input = INPUT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        input.detach();
+        input.detach_and_recover(&self.rx);
+        input.reader_spawn_finished(self.spawn_reader, self.spawned);
         HARNESS_ACTIVE.store(false, Ordering::SeqCst);
     }
+}
+
+fn attach_input(
+    tx: mpsc::Sender<Wake>,
+    rx: mpsc::Receiver<Wake>,
+) -> Result<InputAttachment, AlreadyActive> {
+    let mut input = INPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let attached = input.attach(tx)?;
+    HARNESS_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(InputAttachment {
+        rx,
+        spawn_reader: attached.spawn_reader,
+        spawned: false,
+    })
 }
 
 /// Run `build`'s tile to completion as a standalone TUI. `build` receives the
@@ -156,61 +187,44 @@ pub fn run(
     build: impl FnOnce(ChangeHook) -> anyhow::Result<Box<dyn AppTile>>,
 ) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel::<Wake>();
+    with_input_attachment(tx.clone(), rx, |attachment| {
+        install_panic_hook_once();
 
-    let Attach {
-        spawn_reader,
-        replay,
-    } = {
-        let mut input = INPUT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let attached = input
-            .attach(tx.clone())
-            .map_err(|_| anyhow::anyhow!("standalone harness already running"))?;
-        HARNESS_ACTIVE.store(true, Ordering::SeqCst);
-        attached
-    };
-    let _attachment = InputAttachment;
+        let pump = std::sync::Arc::new(PumpSignal {
+            queued: AtomicBool::new(false),
+            sink: tx.clone(),
+        });
+        let hook_pump = pump.clone();
+        let hook: ChangeHook = std::sync::Arc::new(move || hook_pump.post());
 
-    for event in replay {
-        if let Err(_error) = tx.send(Wake::Event(event)) {
-            // The fresh receiver is alive here; keep a defensive best-effort boundary.
-            break;
-        }
-    }
+        let result = (|| {
+            let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+            let tile = build(hook)?;
 
-    install_panic_hook_once();
+            let mut ops = CrosstermTerminalOps;
+            run_lifecycle(&mut ops, tile, |tile| {
+                // Start blocking input only after terminal setup succeeded.
+                if attachment.spawn_reader {
+                    std::thread::Builder::new()
+                        .name("tg-kit-input".into())
+                        .spawn(input_reader)?;
+                    attachment.spawned = true;
+                }
+                event_loop(tile, &mut term, &attachment.rx, &pump)
+            })
+        })();
+        result
+    })
+}
 
-    let pump = std::sync::Arc::new(PumpSignal {
-        queued: AtomicBool::new(false),
-        sink: tx.clone(),
-    });
-    let hook_pump = pump.clone();
-    let hook: ChangeHook = std::sync::Arc::new(move || hook_pump.post());
-
-    let mut spawned = false;
-    let result = (|| {
-        let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        let tile = build(hook)?;
-
-        let mut ops = CrosstermTerminalOps;
-        run_lifecycle(&mut ops, tile, |tile| {
-            // Start blocking input only after terminal setup succeeded.
-            if spawn_reader {
-                std::thread::Builder::new()
-                    .name("tg-kit-input".into())
-                    .spawn(input_reader)?;
-                spawned = true;
-            }
-            event_loop(tile, &mut term, &rx, &pump)
-        })
-    })();
-
-    let mut input = INPUT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    input.reader_spawn_finished(spawn_reader, spawned);
-    result
+fn with_input_attachment<T>(
+    tx: mpsc::Sender<Wake>,
+    rx: mpsc::Receiver<Wake>,
+    run: impl FnOnce(&mut InputAttachment) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut attachment =
+        attach_input(tx, rx).map_err(|_| anyhow::anyhow!("standalone harness already running"))?;
+    run(&mut attachment)
 }
 
 fn input_reader() {
@@ -525,6 +539,19 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
     }
 
+    fn key_b() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE))
+    }
+
+    static GLOBAL_INPUT_TEST: Mutex<()> = Mutex::new(());
+
+    fn reset_global_input() {
+        *INPUT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = InputRouter::default();
+        HARNESS_ACTIVE.store(false, Ordering::SeqCst);
+    }
+
     #[derive(Default)]
     struct FakeTerminal {
         calls: Vec<&'static str>,
@@ -709,21 +736,19 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let first = input.attach(tx).unwrap();
         assert!(first.spawn_reader);
-        assert!(first.replay.is_empty());
 
         input.detach();
         assert_eq!(input.route(key_a()), Route::Exit);
 
-        let (tx, _rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let second = input.attach(tx).unwrap();
         assert!(second.spawn_reader);
-        assert_eq!(second.replay, [key_a()]);
+        assert!(matches!(rx.try_recv(), Ok(Wake::Event(event)) if event == key_a()));
 
         input.detach();
         let (tx, _rx) = mpsc::channel();
         let third = input.attach(tx).unwrap();
         assert!(!third.spawn_reader);
-        assert!(third.replay.is_empty());
     }
 
     #[test]
@@ -746,6 +771,106 @@ mod tests {
         assert_eq!(input.pending, [key_a()]);
         assert!(input.sink.is_none());
         assert!(!input.reader_alive);
+    }
+
+    #[test]
+    fn run_attachment_recovers_unread_routed_event_and_hands_off_to_next_run() {
+        let _serial = GLOBAL_INPUT_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_global_input();
+
+        let (tx, rx) = mpsc::channel();
+        with_input_attachment(tx, rx, |_| {
+            let mut input = INPUT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(input.route(key_a()), Route::Continue);
+            Ok(())
+        })
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        with_input_attachment(tx, rx, |attachment| {
+            assert!(HARNESS_ACTIVE.load(Ordering::SeqCst));
+            let mut input = INPUT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(input.route(key_b()), Route::Continue);
+            drop(input);
+            assert!(matches!(
+                attachment.rx.try_recv(),
+                Ok(Wake::Event(event)) if event == key_a()
+            ));
+            assert!(matches!(
+                attachment.rx.try_recv(),
+                Ok(Wake::Event(event)) if event == key_b()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        reset_global_input();
+    }
+
+    #[test]
+    fn run_attachment_recovers_replay_when_constructor_returns_error() {
+        let _serial = GLOBAL_INPUT_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_global_input();
+        INPUT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .extend([key_a(), key_b()]);
+
+        let (tx, rx) = mpsc::channel();
+        let result = with_input_attachment(tx, rx, |_| -> anyhow::Result<()> {
+            anyhow::bail!("constructor failed")
+        });
+        assert!(result.is_err());
+
+        let (tx, rx) = mpsc::channel();
+        with_input_attachment(tx, rx, |attachment| {
+            assert!(matches!(
+                attachment.rx.try_recv(),
+                Ok(Wake::Event(event)) if event == key_a()
+            ));
+            assert!(matches!(
+                attachment.rx.try_recv(),
+                Ok(Wake::Event(event)) if event == key_b()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        reset_global_input();
+    }
+
+    #[test]
+    fn attach_queues_replay_before_routing_live_input() {
+        let mut input = InputRouter::default();
+        input.pending.extend([key_a(), key_b()]);
+        let (tx, rx) = mpsc::channel();
+        input.attach(tx).unwrap();
+
+        assert_eq!(
+            input.route(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::NONE
+            ))),
+            Route::Continue
+        );
+        assert!(matches!(rx.try_recv(), Ok(Wake::Event(event)) if event == key_a()));
+        assert!(matches!(rx.try_recv(), Ok(Wake::Event(event)) if event == key_b()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Wake::Event(Event::Key(KeyEvent {
+                code: KeyCode::Char('c'),
+                ..
+            })))
+        ));
     }
 
     #[test]
