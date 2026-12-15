@@ -283,6 +283,23 @@ impl CacheStore for Db {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    fn get_all_issue_cache_with_accounts(
+        &self,
+        repo_root: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT provider, account, json FROM issue_cache WHERE repo_root=?1")?;
+        let rows = stmt.query_map(params![repo_root], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     fn put_issue_cache(
         &self,
         repo_root: &str,

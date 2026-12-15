@@ -24,11 +24,9 @@ pub(crate) fn panel_issue_router(
     repo_root: &Path,
     cwd: &Path,
 ) -> thegn_svc::issue::IssueRouter {
-    let mut router = thegn_svc::issue::IssueRouter::from_config_at(
-        &app_cfg.repo_issues(Some(repo_root)),
-        Some(cwd),
-    );
-    crate::plugin_providers::extend_issue_router(&mut router);
+    let issues_cfg = app_cfg.repo_issues(Some(repo_root));
+    let mut router = thegn_svc::issue::IssueRouter::from_config_at(&issues_cfg, Some(cwd));
+    crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
     router
 }
 
