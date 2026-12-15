@@ -7,8 +7,8 @@
 //! input line to 8 KiB and pushes at most 64 records / 64 KiB estimated parsed
 //! payload per batch. This queue retains at most 2,000 records / 1 MiB of
 //! estimated parsed strings plus record overhead. The host retains 1,000
-//! display rows. The parser estimate counts original, message, timestamp, and
-//! worktree strings; queue and transient batches are separate bounds.
+//! display rows. The parser estimate counts original, message, timestamp,
+//! worktree, and target strings; queue and transient batches are separate bounds.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,6 +68,7 @@ pub(crate) fn parsed_cost(log: &ParsedLog) -> usize {
         + log.message.len()
         + log.timestamp.len()
         + log.worktree.as_ref().map_or(0, String::len)
+        + log.target.as_ref().map_or(0, String::len)
 }
 
 /// Truncate a raw line on a UTF-8 boundary and append an explicit marker.
@@ -217,6 +218,29 @@ mod tests {
         let stats = queue.stats();
         assert!(stats.pending_bytes <= MAX_PENDING_BYTES, "{stats:?}");
         assert!(stats.dropped_total > 0);
+    }
+
+    #[test]
+    fn cost_counts_the_separately_owned_target() {
+        // A Brand text line owns its target twice: in `message` and in `target`.
+        let target = "t".repeat(4096);
+        let log = rec(&format!("2026-01-01T00:00:00Z INFO {target} msg"));
+        assert_eq!(log.target.as_deref(), Some(target.as_str()));
+        let owned = log.original.len()
+            + log.message.len()
+            + log.timestamp.len()
+            + log.worktree.as_ref().map_or(0, String::len)
+            + target.len();
+        assert_eq!(parsed_cost(&log), RECORD_OVERHEAD + owned);
+
+        // The aggregate bound therefore holds for retained target bytes too.
+        let queue = LogIngress::new();
+        for _ in 0..400 {
+            queue.push(vec![log.clone()]);
+        }
+        let stats = queue.stats();
+        let retained = stats.pending * (RECORD_OVERHEAD + owned);
+        assert!(retained <= MAX_PENDING_BYTES, "{stats:?}");
     }
 
     #[test]

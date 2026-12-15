@@ -5559,6 +5559,49 @@ mod tests {
     }
 
     #[test]
+    fn over_limit_non_utf8_publication_marks_exact_path_lost_through_reader() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
+        else {
+            return;
+        };
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let uri = path_to_uri_os(&path);
+        assert!(!uri.is_empty(), "fixture path must encode as a file URI");
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","diagnostics":[{}]}}}}"#,
+            (0..=limits::MAX_CONTAINER_ITEMS)
+                .map(|_| r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"message":"m"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+
+        assert!(!diag_rx.has_pending(), "the superseded older value is not delivered");
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1);
+        assert_eq!(marks.documents[0].path, path);
+        assert!(marks.streams.is_empty(), "{marks:?}");
+    }
+
+    #[test]
     fn encoded_uri_of_a_bounded_path_is_accepted() {
         // 1,300 three-byte characters: ~3.9 KiB decoded, ~11.7 KiB encoded.
         let path = format!("/{}", "€".repeat(1_300));
