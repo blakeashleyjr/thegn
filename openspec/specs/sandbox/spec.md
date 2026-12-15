@@ -2091,6 +2091,13 @@ produce diagnostics.
 - **WHEN** an unapproved mise config is selected in auto mode
 - **THEN** doctor reports shims/safe fallback and the pending trust reason
 
+#### Scenario: Old missing-tool diagnostics refresh off-loop
+
+- **WHEN** an approved local toolchain has a successful cache record from an
+  older missing-tool diagnostic format
+- **THEN** launch and status keep using the cached activation while refreshing
+  missing-tool diagnostics outside the event loop
+
 ### Requirement: machine0 is an MCP-native managed-sandbox provider
 
 thegn SHALL support machine0 (machine0.io) as a first-class

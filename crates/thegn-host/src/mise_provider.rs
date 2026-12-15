@@ -39,6 +39,21 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TARGET_DETECT_TIMEOUT: Duration = Duration::from_secs(60);
+const MISSING_TOOLS_DIAGNOSTICS_VERSION: u8 = 1;
+const REMOTE_SHIMS_SCRIPT: &str = r#"
+case "${MISE_DATA_DIR:-}" in
+  /*) data="$MISE_DATA_DIR" ;;
+  *) case "${XDG_DATA_HOME:-}" in
+       /*) data="$XDG_DATA_HOME/mise" ;;
+       *) case "${HOME:-}" in
+            /*) data="$HOME/.local/share/mise" ;;
+            *) exit 0 ;;
+          esac ;;
+     esac ;;
+esac
+d="$data/shims"
+[ -d "$d" ] && printf '%s' "$d"
+"#;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedActivation {
@@ -47,6 +62,8 @@ struct CachedActivation {
     env: Vec<(String, String)>,
     #[serde(default)]
     missing_tools: Vec<String>,
+    #[serde(default)]
+    missing_tools_version: u8,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -333,19 +350,24 @@ fn resolve_remote_cache_sync(
 }
 
 fn shims_dir() -> Option<PathBuf> {
-    let data = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from);
-    let data = data.or_else(|| {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("mise"))
-    });
-    let data = data.or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join(".local/share/mise"))
-    })?;
-    let shims = data.join("shims");
+    let shims = shims_candidate(&|key| std::env::var_os(key))?;
     shims.is_dir().then_some(shims)
+}
+
+/// The shims directory mise would use. An empty or relative variable is
+/// treated as unset (as the XDG spec requires and as the remote `${VAR:-..}`
+/// probe does): a relative entry would land on the pane `PATH` and resolve
+/// against the pane's working directory, i.e. inside the repository.
+fn shims_candidate(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |key: &str| {
+        env(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data = absolute("MISE_DATA_DIR")
+        .or_else(|| absolute("XDG_DATA_HOME").map(|p| p.join("mise")))
+        .or_else(|| absolute("HOME").map(|p| p.join(".local/share/mise")))?;
+    Some(data.join("shims"))
 }
 
 fn executable_available() -> bool {
@@ -498,12 +520,15 @@ fn remote_binary_available(loc: &GitLoc) -> bool {
 }
 
 fn remote_shims_dir(loc: &GitLoc) -> Option<PathBuf> {
-    let script = r#"
-d="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims"
-[ -d "$d" ] && printf '%s' "$d"
-"#;
-    let (ok, output) = target_script(loc, script, Duration::from_secs(5), 4096).ok()?;
-    (ok && !output.trim().is_empty()).then(|| PathBuf::from(output.trim()))
+    let (ok, output) =
+        target_script(loc, REMOTE_SHIMS_SCRIPT, Duration::from_secs(5), 4096).ok()?;
+    ok.then(|| output.trim())
+        .filter(|path| !path.is_empty())
+        .and_then(|path| absolute_shims_path(PathBuf::from(path)))
+}
+
+fn absolute_shims_path(path: PathBuf) -> Option<PathBuf> {
+    path.is_absolute().then_some(path)
 }
 
 fn remote_env(loc: &GitLoc) -> Result<ActivationLayer, String> {
@@ -534,6 +559,10 @@ fn read_cache_record(identity: &ConfigSetIdentity) -> Option<CachedActivation> {
     let raw = std::fs::read_to_string(path).ok()?;
     let cached = serde_json::from_str::<CachedActivation>(&raw).ok()?;
     (cached.identity == *identity).then_some(cached)
+}
+
+fn missing_tools_diagnostics_stale(cached: &CachedActivation) -> bool {
+    cached.missing_tools_version < MISSING_TOOLS_DIAGNOSTICS_VERSION
 }
 
 fn read_remote_cache(worktree: &str, loc: &GitLoc) -> Option<CachedRemote> {
@@ -593,7 +622,9 @@ fn remote_cached_activation(
     let desired = policy(cfg, allowed);
     let provider = MiseProvider {
         binary: cached.binary,
-        shims: cached.shims.map(PathBuf::from),
+        shims: cached
+            .shims
+            .and_then(|path| absolute_shims_path(PathBuf::from(path))),
         cached: (desired == ActivationPolicy::Environment && allowed)
             .then(|| cached_layer(cached.layer.clone()))
             .flatten(),
@@ -845,6 +876,7 @@ fn write_cache(
             .unwrap_or_default(),
         env: layer.map(|layer| layer.env).unwrap_or_default(),
         missing_tools,
+        missing_tools_version: MISSING_TOOLS_DIAGNOSTICS_VERSION,
         reason,
     })
     .map_err(|e| e.to_string())?;
@@ -968,13 +1000,32 @@ fn parse_missing_tools(raw: &str) -> Vec<String> {
             match value {
                 serde_json::Value::Array(items) => values.extend(items),
                 serde_json::Value::Object(object) => {
-                    if object.get("installed").and_then(|v| v.as_bool()) == Some(false)
-                        || object.get("missing").and_then(|v| v.as_bool()) == Some(true)
-                    {
+                    if missing_entry(object) {
                         for key in ["name", "tool", "plugin"] {
                             if let Some(name) = object.get(key).and_then(|v| v.as_str()) {
                                 names.insert(name.to_string());
                             }
+                        }
+                    }
+                    // `mise ls --json` keys each tool's version entries by the
+                    // tool name (`{"node": [{"version": .., "installed": false}]}`);
+                    // the entries themselves carry no name field.
+                    for (tool, entries) in object {
+                        if let serde_json::Value::Array(entries) = entries
+                            && entries.iter().any(|entry| {
+                                entry.as_object().is_some_and(|record| {
+                                    missing_entry(record)
+                                        && record.get("version").is_some()
+                                        && !["name", "tool", "plugin"].iter().any(|key| {
+                                            record
+                                                .get(*key)
+                                                .and_then(|value| value.as_str())
+                                                .is_some()
+                                        })
+                                })
+                            })
+                        {
+                            names.insert(tool.clone());
                         }
                     }
                     values.extend(object.values());
@@ -984,6 +1035,11 @@ fn parse_missing_tools(raw: &str) -> Vec<String> {
         }
     }
     names.into_iter().collect()
+}
+
+fn missing_entry(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.get("installed").and_then(|v| v.as_bool()) == Some(false)
+        || object.get("missing").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn resolve_cached(worktree: &Path, identity: &ConfigSetIdentity) {
@@ -1010,10 +1066,22 @@ fn resolve_cached(worktree: &Path, identity: &ConfigSetIdentity) {
 }
 
 fn prewarm(worktree: &Path, identity: &ConfigSetIdentity) {
+    let cached = read_cache_record(identity);
+    if cached
+        .as_ref()
+        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(record))
+    {
+        refresh_missing_tools_off_loop(worktree, identity);
+        return;
+    }
     // A degraded record is diagnostic state, not a successful cache hit. It
     // must remain retryable so a transient mise/plugin failure does not become
     // permanent for this unchanged config identity.
-    if read_cache(identity).is_some() || !executable_available() {
+    if cached
+        .as_ref()
+        .is_some_and(|record| record.reason.is_none())
+        || !executable_available()
+    {
         return;
     }
     let Ok(mut keys) = in_flight().lock() else {
@@ -1037,6 +1105,50 @@ fn prewarm(worktree: &Path, identity: &ConfigSetIdentity) {
         if let Ok(mut keys) = in_flight().lock() {
             keys.remove(&key);
         }
+    }
+}
+
+fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity) {
+    let Ok(mut keys) = in_flight().lock() else {
+        return;
+    };
+    if !keys.insert(identity.hash.clone()) {
+        return;
+    }
+    let worktree = worktree.to_path_buf();
+    let identity = identity.clone();
+    let key = identity.hash.clone();
+    if thegn_core::thread_name::try_spawn_named("thegn-mise-diag", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let refreshed = read_cache_record(&identity).filter(|cached| {
+            cached.reason.is_none() && missing_tools_diagnostics_stale(cached)
+        });
+        if let Some(cached) = refreshed
+            && let Ok(raw) = run_info(
+                &worktree,
+                &["ls", "--missing", "--json"],
+                Duration::from_secs(5),
+            )
+        {
+            let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
+            if let Err(reason) = write_cache(
+                &identity,
+                Some(layer),
+                parse_missing_tools(&raw),
+                cached.reason,
+            ) {
+                tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
+            } else {
+                pulse_refresh();
+            }
+        }
+        if let Ok(mut keys) = in_flight().lock() {
+            keys.remove(&key);
+        }
+    })
+    .is_err()
+    {
+        keys.remove(&key);
     }
 }
 
@@ -1264,11 +1376,15 @@ pub(crate) fn activation_for_launch(
         config_set_identity_with_mise_env(worktree, Path::new(worktree), &detected, mise_env)
     });
     let desired = policy(cfg, approved);
+    let stale_diagnostics = identity
+        .as_ref()
+        .and_then(read_cache_record)
+        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(&record));
     let cached = identity.as_ref().and_then(read_cache);
     if desired == ActivationPolicy::Environment
         && approved
         && let Some(identity) = &identity
-        && cached.is_none()
+        && (cached.is_none() || stale_diagnostics)
     {
         prewarm(Path::new(worktree), identity);
     }
@@ -1383,6 +1499,14 @@ pub(crate) fn status(
         || pending_request(cfg, worktree, repo_root, &approved).is_some();
     let mode = cfg.toolchain.mise.inject.as_str().to_string();
     let cached = identity.as_ref().and_then(read_cache_record);
+    if !pending
+        && let Some(identity) = &identity
+        && cached.as_ref().is_some_and(|record| {
+            record.reason.is_none() && missing_tools_diagnostics_stale(record)
+        })
+    {
+        refresh_missing_tools_off_loop(worktree, identity);
+    }
     let state = if requirements.toolchain_files.is_empty()
         || cfg.toolchain.mise.inject == MiseInject::Off
     {
@@ -1520,6 +1644,105 @@ mod tests {
         assert_eq!(tools, vec!["node", "python"]);
     }
 
+    /// Regression: real `mise ls --missing --json` output is a map from tool
+    /// name to version entries, and the entries carry no name field.
+    #[test]
+    fn missing_tool_parser_reads_mise_tool_keyed_output() {
+        let tools = parse_missing_tools(
+            r#"{
+                "node": [{"version": "20.11.0", "requested_version": "20",
+                          "install_path": "/data/installs/node/20.11.0",
+                          "source": {"type": "mise.toml", "path": "/wt/mise.toml"},
+                          "installed": false, "active": true}],
+                "python": [{"version": "3.12.1", "install_path": "/p",
+                            "installed": true, "active": true}]
+            }"#,
+        );
+        assert_eq!(tools, vec!["node"]);
+    }
+
+    #[test]
+    fn missing_tool_parser_preserves_names_in_wrapped_records() {
+        let tools = parse_missing_tools(r#"{"tools":[{"name":"node","installed":false}]}"#);
+        assert_eq!(tools, vec!["node"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_shim_discovery_rejects_relative_paths() {
+        let target = tempfile::tempdir().unwrap();
+        let relative_shims = target.path().join("mise/shims");
+        let xdg = target.path().join("xdg");
+        let xdg_shims = xdg.join("mise/shims");
+        std::fs::create_dir_all(&relative_shims).unwrap();
+        std::fs::create_dir_all(&xdg_shims).unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(REMOTE_SHIMS_SCRIPT)
+            .current_dir(target.path())
+            .env_clear()
+            .env("MISE_DATA_DIR", "mise")
+            .env("XDG_DATA_HOME", &xdg)
+            .env("HOME", target.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            xdg_shims.to_string_lossy().into_owned()
+        );
+        assert_eq!(absolute_shims_path(PathBuf::from("mise/shims")), None);
+        assert_eq!(
+            absolute_shims_path(PathBuf::from("/data/mise/shims")),
+            Some(PathBuf::from("/data/mise/shims"))
+        );
+    }
+
+    #[test]
+    fn existing_remote_cache_relative_shims_are_not_activated() {
+        let cached_shims = Some("mise/shims".to_string());
+        assert_eq!(
+            cached_shims.and_then(|path| absolute_shims_path(PathBuf::from(path))),
+            None
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_cache_marks_missing_tool_diagnostics_stale() {
+        let raw = r#"{"identity":{"hash":"abc","files":["mise.toml"]},"path_entries":["/shim"],"env":[],"missing_tools":[],"reason":null}"#;
+        let cached = serde_json::from_str::<CachedActivation>(raw).unwrap();
+        assert_eq!(cached.missing_tools_version, 0);
+        assert!(missing_tools_diagnostics_stale(&cached));
+    }
+
+    /// Regression: an empty or relative data-dir variable must not produce a
+    /// relative shims entry that resolves inside the pane's working directory.
+    #[test]
+    fn shims_candidate_ignores_empty_and_relative_data_dirs() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let home_only = env(&[
+            ("MISE_DATA_DIR", ""),
+            ("XDG_DATA_HOME", "rel/data"),
+            ("HOME", "/home/build-host-1"),
+        ]);
+        assert_eq!(
+            shims_candidate(&home_only),
+            Some(PathBuf::from("/home/build-host-1/.local/share/mise/shims"))
+        );
+        let xdg = env(&[("MISE_DATA_DIR", "mise"), ("XDG_DATA_HOME", "/data")]);
+        assert_eq!(
+            shims_candidate(&xdg),
+            Some(PathBuf::from("/data/mise/shims"))
+        );
+        assert_eq!(shims_candidate(&env(&[("HOME", "")])), None);
+    }
+
     #[test]
     fn cache_round_trip_is_identity_stamped() {
         let identity = ConfigSetIdentity {
@@ -1532,6 +1755,7 @@ mod tests {
             path_entries: layer.path_entries.clone(),
             env: layer.env.clone(),
             missing_tools: Vec::new(),
+            missing_tools_version: MISSING_TOOLS_DIAGNOSTICS_VERSION,
             reason: None,
         };
         let raw = serde_json::to_string(&cached).unwrap();
