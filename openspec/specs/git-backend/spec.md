@@ -179,6 +179,26 @@ remote-tracking and tag rows.
 - **THEN** local branch write actions such as checkout, delete, push, and
   fast-forward are not dispatched
 
+### Requirement: Git panel offers a keep-index stash
+
+The Git panel SHALL offer a named keep-index stash choice that invokes
+`git stash push --keep-index`. The operation SHALL capture staged and
+unstaged changes in the stash while leaving the staged changes applied in the
+index and worktree. The staged-only and unstaged-only choices SHALL retain
+their separate semantics.
+
+#### Scenario: Keep-index stash with staged and unstaged changes
+
+- **WHEN** the user chooses keep-index in a worktree with staged and unstaged
+  changes
+- **THEN** both changes are captured in the stash and the staged change
+  remains applied in the index and worktree
+
+#### Scenario: Keep-index stash cannot start
+
+- **WHEN** the keep-index stash cannot acquire the repository mutation lock
+- **THEN** it fails without changing the stash, index, or worktree
+
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
 Tracked-file hydration SHALL request `git ls-files -z --deduplicate` and accept

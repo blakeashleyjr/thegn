@@ -5711,9 +5711,13 @@ fn handle_git_msg(
             }
         }
         // ---- stash --------------------------------------------------------
-        GitMsg::StashPush | GitMsg::StashStaged | GitMsg::StashUnstaged => {
+        GitMsg::StashPush
+        | GitMsg::StashStaged
+        | GitMsg::StashKeepIndex
+        | GitMsg::StashUnstaged => {
             let mode = match &msg {
                 GitMsg::StashStaged => crate::gitmut::StashMode::Staged,
+                GitMsg::StashKeepIndex => crate::gitmut::StashMode::KeepIndex,
                 GitMsg::StashUnstaged => crate::gitmut::StashMode::Unstaged,
                 _ => crate::gitmut::StashMode::All,
             };
