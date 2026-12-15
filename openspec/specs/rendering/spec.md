@@ -199,6 +199,20 @@ an ellipsis.
 - **WHEN** a loading hint or detail exceeds the configured wrapped-line limit
 - **THEN** the last line permitted by that limit ends with the active caps ellipsis
 
+### Requirement: Splash text stays inside its drawing rectangle
+
+Every splash text row SHALL budget cells according to the surface painter's
+grapheme advancement, including a standalone zero-width grapheme that occupies
+one painted cell. Text and neighboring cells outside the supplied splash
+rectangle MUST remain untouched.
+
+#### Scenario: A combining mark begins a clipped Text splash label
+
+- **WHEN** a Text splash label begins with a standalone combining mark and
+  continues to the rectangle's right edge
+- **THEN** the painted label stays inside the rectangle and the adjacent cell
+  remains unchanged
+
 ### Requirement: No stale cells survive a geometry change
 
 When computed geometry differs from the previous frame, or a terminal resize is observed, the host SHALL force a full repaint (explicit screen clear + front-buffer diff) so that no cell from the previous geometry survives.
