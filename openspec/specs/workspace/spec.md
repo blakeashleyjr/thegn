@@ -302,6 +302,14 @@ completes.
 - **THEN** the global entries run first, then the workspace entries, before
   `git worktree remove`
 
+#### Scenario: Failed isolation pin rollback preserves a concurrent retry
+
+- **WHEN** worktree registration fails while persisting its explicit isolation
+  pin and another create registers the same deterministic checkout path during
+  rollback hooks
+- **THEN** the failed registration does not remove the retry's registry row or
+  isolation pin
+
 ### Requirement: Remote checkout cleanup is bounded and best-effort
 
 After removing a local worktree registered at a remote or provider location,

@@ -373,7 +373,10 @@ pub(crate) fn new_core(
         thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
             .map_err(anyhow::Error::new)?;
     }
-    if from_issue.is_none()
+    // A blank `--from-issue` is ignored below (no issue is fetched and the
+    // positional name is used), so it must not skip the name validation.
+    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
+    if issue_id.is_none()
         && let Some(raw_name) = name.as_deref()
     {
         thegn_core::identity::validate_path_identity_name(raw_name, "worktree name", true)
@@ -399,7 +402,6 @@ pub(crate) fn new_core(
     // `issue_branch_seed` rule the `D` key and `worktrees.create` use) and links
     // the issue after registration, so the three doors cannot drift. It ignores
     // any positional `name`.
-    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
     let issue_resolution = match &issue_id {
         Some(id) => Some(resolve_issue_branch(
             cfg,
@@ -636,13 +638,32 @@ fn create_and_register(
     // non-interactive CLI path may do the bounded work synchronously.
     crate::skill_seed::seed_if_enabled(cfg, &path, thegn_core::skills::SeedPhase::Create);
 
-    // Register (git stays the source of truth; the DB row is what the sidebar
-    // + session resurrection read). put_worktree is the primary path; the env
-    // pin upserts after it.
+    // Register the row and isolation pin atomically. A failed pin must leave
+    // no row behind before Git rollback frees this deterministic path for a
+    // concurrent retry.
     let root_s = root.to_string_lossy().into_owned();
     let path_s = path.to_string_lossy().into_owned();
     let tab = thegn_core::repo::branch_tab(&workspace, branch);
-    if let Err(e) = db.put_worktree(&tab, &root_s, &path_s, branch, None, None) {
+    let registration = db.transaction(|db| {
+        db.put_worktree(&tab, &root_s, &path_s, branch, None, None)?;
+        if let Some(profile) = options.profile {
+            let ambient_env = options
+                .env
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::wizard::ambient_env_name(Some(db), cfg, root));
+            let ambient_selection = thegn_core::sandbox_pin::EnvSelection::named(&ambient_env);
+            let location = thegn_core::remote::GitLoc::Local(root.to_path_buf());
+            let ambient_profile = cfg
+                .resolve_env(root, &location, root, &ambient_selection)
+                .sandbox
+                .profile;
+            if profile != ambient_profile {
+                db.set_worktree_sandbox_profile(&path_s, Some(profile))?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = registration {
         let message = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch) {
             Ok(()) => format!("db: {e}"),
             Err(cleanup) => format!("db: {e}; rollback failed: {cleanup}"),
@@ -657,28 +678,6 @@ fn create_and_register(
     {
         // best-effort: the worktree exists; a missed pin re-resolves ambient.
         let _ = db.set_worktree_env(&path_s, e);
-    }
-    if let Some(profile) = options.profile {
-        let ambient_env = options
-            .env
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::wizard::ambient_env_name(Some(db), cfg, root));
-        let ambient_selection = thegn_core::sandbox_pin::EnvSelection::named(&ambient_env);
-        let location = thegn_core::remote::GitLoc::Local(root.to_path_buf());
-        let ambient_profile = cfg
-            .resolve_env(root, &location, root, &ambient_selection)
-            .sandbox
-            .profile;
-        if profile != ambient_profile
-            && let Err(error) = db.set_worktree_sandbox_profile(&path_s, Some(profile))
-        {
-            let message = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch)
-            {
-                Ok(()) => format!("db: {error}"),
-                Err(cleanup) => format!("db: {error}; rollback failed: {cleanup}"),
-            };
-            return Err(anyhow::anyhow!(message));
-        }
     }
     // A CLI has no compositor to keep alive, so it waits for post-create
     // completion before printing success and exiting. Warn-only failures are
@@ -2974,6 +2973,156 @@ mod folder_tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[test]
+    fn wt_new_blank_from_issue_still_validates_the_raw_name() {
+        // A blank `--from-issue` is ignored (the positional name is used), so
+        // it must not switch off the path-identity check for that name.
+        for blank in ["", "   "] {
+            let error = new_core(
+                &Config::default(),
+                NewOptions {
+                    name: Some("../topic".into()),
+                    repo: Some("/".into()),
+                    base: None,
+                    env: None,
+                    profile: None,
+                    from_issue: Some(blank.into()),
+                    account: None,
+                    exact_branch: false,
+                    folder: None,
+                },
+                std::path::Path::new("."),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("worktree name"),
+                "blank --from-issue {blank:?} skipped name validation: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_during_failed_profile_pin_rollback_keeps_its_row_and_pin() {
+        let state = crate::testenv::IsolatedState::new();
+        let scratch = state.root().join("wt-profile-rollback");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = Db::open().unwrap();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let hook_started = scratch.join("post-destroy-started");
+        let retry_done = scratch.join("retry-registered");
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            hooks: thegn_core::hooks::HooksConfig {
+                post_destroy: vec![thegn_core::hooks::HookEntry::Command(format!(
+                    "touch {} && i=0; while [ ! -e {} ] && [ $i -lt 1000 ]; \
+                     do i=$((i + 1)); sleep 0.01; done; [ -e {} ]",
+                    thegn_core::util::sh_quote(&hook_started.to_string_lossy()),
+                    thegn_core::util::sh_quote(&retry_done.to_string_lossy()),
+                    thegn_core::util::sh_quote(&retry_done.to_string_lossy()),
+                ))],
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let path = thegn_core::worktree::allocate_worktree_path(
+            &repo,
+            "tg/profile-rollback",
+            &cfg,
+        )
+        .unwrap();
+        let retry_repo = repo.clone();
+        let retry_path = path.clone();
+        let retry_hook_started = hook_started.clone();
+        let retry_done_for_thread = retry_done.clone();
+        let retry = std::thread::spawn(move || -> anyhow::Result<()> {
+            let result = (|| {
+                for _ in 0..1000 {
+                    if retry_hook_started.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !retry_hook_started.exists() {
+                    anyhow::bail!("rollback hook did not start");
+                }
+                let retry_cfg = Config {
+                    worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+                    ..Config::default()
+                };
+                thegn_core::worktree::add_checked_with_state(
+                    &retry_repo,
+                    "tg/profile-rollback",
+                    "main",
+                    &retry_path,
+                    &retry_cfg,
+                )?;
+                let retry_db = Db::open()?;
+                let root_s = retry_repo.to_string_lossy().into_owned();
+                let path_s = retry_path.to_string_lossy().into_owned();
+                let tab = thegn_core::repo::branch_tab("repo", "tg/profile-rollback");
+                retry_db.transaction(|db| {
+                    db.put_worktree(
+                        &tab,
+                        &root_s,
+                        &path_s,
+                        "tg/profile-rollback",
+                        None,
+                        None,
+                    )?;
+                    db.set_worktree_sandbox_profile(
+                        &path_s,
+                        Some(thegn_core::config::SandboxProfile::Sealed),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(())
+            })();
+            match (result, std::fs::write(&retry_done_for_thread, "done")) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Err(error)) => Err(error.into()),
+                (Ok(()), Ok(())) => Ok(()),
+            }
+        });
+
+        // The store refuses to pin sealed-tunnel. During the resulting
+        // PostDestroy hook, a retry recreates and registers the same path.
+        let error = create_and_register(
+            &cfg,
+            &repo,
+            "tg/profile-rollback",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: Some(thegn_core::config::SandboxProfile::SealedTunnel),
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only standard and sealed can be pinned"),
+            "expected injected sandbox profile pin failure: {error}"
+        );
+        retry.join().unwrap().unwrap();
+        let path_s = path.to_string_lossy().into_owned();
+        let row = db
+            .worktrees()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == path_s)
+            .expect("retry registration was removed during the first create's rollback");
+        assert_eq!(row.sandbox_profile.as_deref(), Some("sealed"));
+        assert!(path.is_dir(), "retry checkout was removed during rollback");
+        assert!(thegn_core::worktree::branch_exists(
+            &repo,
+            "tg/profile-rollback"
+        ));
     }
 
     #[test]
