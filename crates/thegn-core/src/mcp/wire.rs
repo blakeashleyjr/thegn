@@ -640,7 +640,10 @@ fn yaml_entry_lines(pad: usize, key: &str, command: &str, args: &[&str]) -> Vec<
 fn yaml_body_end(lines: &[String], hdr: usize) -> usize {
     let mut end = hdr + 1;
     let mut last = hdr + 1;
-    while end < lines.len() && (yaml_indent(&lines[end]) > 0 || yaml_blank_or_comment(&lines[end]))
+    while end < lines.len()
+        && (lines[end].starts_with(' ')
+            || lines[end].starts_with('\t')
+            || yaml_blank_or_comment(&lines[end]))
     {
         if !yaml_blank_or_comment(&lines[end]) {
             last = end + 1;
@@ -715,14 +718,17 @@ pub fn apply_yaml(
     if content.iter().any(|i| lines[*i].starts_with('\t')) {
         return Err("tab indentation — refusing to edit".into());
     }
+    let child = content.first().map_or(2, |i| yaml_indent(&lines[*i]));
     if content
         .iter()
-        .any(|i| lines[*i].trim_start().starts_with("- "))
+        .any(|i| {
+            let item = lines[*i].trim_start_matches(' ');
+            yaml_indent(&lines[*i]) == child
+                && (item == "-" || item.starts_with("- ") || item.starts_with("-\t"))
+        })
     {
         return Err(format!("`{container}` is a sequence — refusing to edit"));
     }
-    let child = content.first().map_or(2, |i| yaml_indent(&lines[*i]));
-
     let mut found: Option<usize> = None;
     for &i in &content {
         if yaml_indent(&lines[i]) == child && yaml_key_of(&lines[i]).is_some_and(|(k, _)| k == key)
@@ -1682,6 +1688,45 @@ mod tests {
                 "{bad}"
             );
         }
+        // Regression: a compact sequence and a tab-indented body used to be
+        // missed by the container scan, so wiring could corrupt the file.
+        for bad in [
+            "mcp_servers:\n- a\nother: 1\n",
+            "mcp_servers:\n# note\n-\n",
+            "mcp_servers:\n  -\n    command: x\n",
+            "mcp_servers:\n\tthegn:\n\t\tcommand: x\n",
+        ] {
+            for remove in [false, true] {
+                assert!(
+                    apply_yaml(bad, "mcp_servers", "thegn", "t", &[], remove).is_err(),
+                    "{bad:?} remove={remove}"
+                );
+            }
+        }
+        let tab_after_valid_entry =
+            "mcp_servers:\n  git:\n    command: git-mcp\n\tthegn:\n\t\tcommand: mine\n";
+        for remove in [false, true] {
+            assert!(
+                apply_yaml(
+                    tab_after_valid_entry,
+                    "mcp_servers",
+                    "git",
+                    "t",
+                    &[],
+                    remove,
+                )
+                .is_err(),
+                "tab-indented content must be rejected before remove={remove}"
+            );
+        }
+        let marked_then_tab = format!(
+            "mcp_servers:\n{}\tother:\n\t\tcommand: mine\n",
+            yaml_entry_lines(2, "thegn", "t", &[]).join("\n") + "\n"
+        );
+        assert!(
+            apply_yaml(&marked_then_tab, "mcp_servers", "thegn", "t", &[], true).is_err(),
+            "removal must reject tab-indented content after a marked entry"
+        );
         let (text, out) = apply_yaml("a: 1\n", "mcp_servers", "thegn", "t", &[], true).unwrap();
         assert_eq!(
             (text.as_str(), out),
