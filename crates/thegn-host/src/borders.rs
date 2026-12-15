@@ -84,7 +84,8 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
 
 /// Embed `title` in the top border row of `rect` (see [`fitted_title`]).
 fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &CardStyle) {
-    let Some(shown) = fitted_title(title, rect.cols) else {
+    let safe_title = thegn_core::neutralize_bidi_controls(title);
+    let Some(shown) = fitted_title(&safe_title, rect.cols) else {
         return;
     };
     surface.add_change(Change::CursorPosition {
@@ -339,6 +340,30 @@ mod tests {
         assert_eq!(cell_text(&mut s, 0, 2), "│");
         assert_eq!(cell_text(&mut s, 19, 2), "│");
         assert_eq!(cell_text(&mut s, 5, 2), " ");
+    }
+
+    #[test]
+    fn card_neutralizes_bidi_controls_and_preserves_ordinary_rtl_text() {
+        let mut s = Surface::new(40, 3);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 3,
+        };
+        draw_card(
+            &mut s,
+            r,
+            "provider ‮evil⁦ branch · שלום",
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        let top = row_text(&mut s, 0);
+        assert!(top.contains("provider evil branch · שלום"), "{top:?}");
+        assert!(!top.contains('\u{202e}') && !top.contains('\u{2066}'), "{top:?}");
     }
 
     #[test]
