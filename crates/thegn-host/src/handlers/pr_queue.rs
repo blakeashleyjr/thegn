@@ -307,7 +307,14 @@ pub(crate) fn drive_blocking(
                 return;
             }
         };
-        let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)
+        let rows = match pr_driver::rows_for_repo(&db, &root) {
+            Ok(rows) => rows,
+            Err(e) => {
+                send(PrqMsg::Failed(format!("db: {e}")));
+                return;
+            }
+        };
+        let items: Vec<PrItem> = rows
             .iter()
             .filter(|r| !matches!(r.status.as_str(), "merged" | "closed" | "needs_human"))
             .map(PrItem::from)
@@ -1309,6 +1316,31 @@ mod tests {
         assert!(
             matches!(&sent[0], PrqMsg::Failed(m) if m.contains("refused") && m.contains("`ACME`")),
             "refusal must be reported, not a drive pass"
+        );
+    }
+
+    #[test]
+    fn drive_reports_a_local_queue_read_failure() {
+        let (_state, repo) = refused_acme();
+        let db = Db::open().unwrap();
+        rusqlite::Connection::open(thegn_core::db::state_db_path())
+            .unwrap()
+            .execute_batch("DROP TABLE pr_queue")
+            .unwrap();
+        drop(db);
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        let sent = std::cell::RefCell::new(Vec::new());
+
+        drive_blocking(&cfg, &repo, DriveMode::Ui, |message| {
+            sent.borrow_mut().push(message);
+        });
+
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0], PrqMsg::Failed(message) if message.contains("pr_queue")),
+            "an unreadable local queue must be a failed pass, not an empty one"
         );
     }
 
