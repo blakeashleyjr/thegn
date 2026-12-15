@@ -11,12 +11,12 @@
 //! The synchronous paths (`handle_key`, `prime`, `apply_scope`) exist for tests
 //! and as the fallback when no worker thread can be spawned.
 //!
-//! Every result carries the worktree · tab · program label of the pane whose
-//! rendered history holds that line (`search_sources::build_search_sources`)
-//! and its capture age when available (`now`, `5m`, `3h`). Visible hits from
-//! one pane share a group label. The selected result also shows nearby lines in
-//! the preview. History search is retrospective ("where did I see that?"), so a
-//! bare line is not an answer.
+//! A row says where the line came from. Every result carries the worktree ·
+//! tab · program label of the pane whose rendered history holds that line
+//! (`search_sources::build_search_sources`), its capture age when available
+//! (`now`, `5m`, `3h`), and — for the selected row — the lines around it in the
+//! preview strip. History search is retrospective ("where did I see that?"),
+//! so a bare line is not an answer.
 //!
 //! Layout (approximate, actual size adapts to the screen):
 //!
@@ -24,14 +24,9 @@
 //! ┌─ Search history ───────────────────── worktree ▾ ─┐
 //! │ ❯ query_____________                              │
 //! ├───────────────────────────────────────────────────┤
-//! │   tab 2 · feat/auth                                │
-//! │ ●  3m  cargo build --release                       │
-//! │    12h error: linker `cc` not                      │
-//! │    2d  warning: unused vars                        │
-//! ├───────────────────────────────────────────────────┤
-//! │   context before the selected line                 │
-//! │   selected line with the hit highlighted           │
-//! │   context after the selected line                  │
+//! │ ● tab 2 · feat/auth  3m  cargo build --release    │
+//! │   tab 1 · main      12h  error: linker `cc` not   │
+//! │   tab 2 · feat/auth  2d  warning: unused vars     │
 //! ├───────────────────────────────────────────────────┤
 //! │ ↑↓ move   ↵ jump   Tab scope   esc dismiss   3 ✓  │
 //! └───────────────────────────────────────────────────┘
@@ -632,25 +627,24 @@ impl SearchOverlay {
                 continue;
             };
             self.preview.push(PreviewRow {
-                text: line.to_string(),
+                text: preview_line(line),
                 hit: idx == selected.line_idx,
-                span: (idx == selected.line_idx)
-                    .then_some(selected.span)
-                    .flatten(),
             });
         }
     }
 
-    /// Draw the overlay into `surface`. `screen` is the full terminal viewport.
+    /// Draw the overlay into `surface`. `screen` is the center rect (the area
+    /// the overlay may use).
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
         let engine = &self.engine;
         let matches = engine.matches();
 
+        let max_rows = (screen.rows * 2 / 3).saturating_sub(4);
+        let shown = matches.len().min(max_rows).max(3);
+        let width = screen.cols.saturating_sub(4).clamp(40, 120);
         let preview_reserve = self.preview.len().min(PREVIEW_MAX_ROWS);
-        // Use almost all of the terminal for this reading surface. open_layer
-        // clamps these desired dimensions on terminals below the sensible size.
-        let width = screen.cols.saturating_sub(8).max(40);
-        let content_rows = screen.rows.saturating_sub(5).max(8);
+        // rows: prompt(1) + rule(1) + results(shown) + preview + rule(1) + footer(1)
+        let content_rows = 4 + shown.max(1) + preview_reserve;
 
         let mut scope_pill = format!(" {} ▾", engine.scope().label());
         let options = engine.options();
@@ -675,7 +669,7 @@ impl SearchOverlay {
             badge: Some(scope_pill),
             cols: width,
             rows: content_rows,
-            anchor: Anchor::Center,
+            anchor: Anchor::TopThird,
             dim: true,
             shadow: true,
             ..LayerSpec::default()
@@ -719,46 +713,15 @@ impl SearchOverlay {
 
         // ── Result rows ───────────────────────────────────────────────────────
         let selected_idx = engine.selected_idx();
-        let preview_rows = preview_reserve.min(inner.rows.saturating_sub(8));
-        let rows_without_header = inner.rows.saturating_sub(4 + preview_rows);
-        let first_without_header =
-            selected_idx.saturating_sub(rows_without_header.saturating_sub(1));
-        let visible_without_header = matches
-            .iter()
-            .skip(first_without_header)
-            .take(rows_without_header);
-        let same_pane = visible_without_header.clone().next().is_some_and(|first| {
-            visible_without_header
-                .clone()
-                .all(|m| m.pane_id == first.pane_id)
-        });
-        let group_header = usize::from(same_pane);
-        let result_rows = rows_without_header.saturating_sub(group_header);
+        let preview_rows = preview_reserve.min(inner.rows.saturating_sub(4));
+        let result_rows = inner.rows.saturating_sub(4 + preview_rows); // prompt + 2 rules + preview + footer
         let first = selected_idx.saturating_sub(result_rows.saturating_sub(1));
+        // The capture-age column costs five extra cells; on a narrow panel the
+        // matched text is worth more than the age, so it drops first.
         let show_age = inner.cols >= 60;
-        let label_cols = if same_pane { 0 } else { 20.min(inner.cols / 3) };
-        let prefix_cols =
-            4 + label_cols + if same_pane { 0 } else { 2 } + if show_age { 5 } else { 0 };
-        if same_pane
-            && inner.rows > 2
-            && let Some(first_visible) = matches.get(first)
-        {
-            let label = first_visible.pane_label.as_str();
-            seg::draw_line(
-                surface,
-                inner.x,
-                inner.y + 2,
-                inner.cols,
-                &Line::segs(vec![
-                    sp(2),
-                    seg(
-                        Tok::Slot(S::Ghost2),
-                        seg::clip_end(label, inner.cols.saturating_sub(4)),
-                    ),
-                ]),
-                panel,
-            );
-        }
+        let label_cols = if show_age { 26 } else { 22 };
+        // bullet(2) + label + [space + age(4)] + gap(2)
+        let prefix_cols = 2 + label_cols + if show_age { 7 } else { 2 };
         let age_now = crate::e2e_freeze::clock();
         for (row, (i, m)) in matches
             .iter()
@@ -770,10 +733,17 @@ impl SearchOverlay {
             let selected = i == selected_idx;
             let bg = if selected { Tok::SelAccent } else { panel };
 
-            let bullet = if selected {
-                seg(Tok::Slot(S::Accent), "● ").bold()
+            // Label column: "● label age" or "  label age"
+            let (bullet, label_tok) = if selected {
+                (
+                    seg(Tok::Slot(S::Accent), "● ").bold(),
+                    seg(Tok::Slot(S::Text), fit_label(&m.pane_label, label_cols)).bold(),
+                )
             } else {
-                seg(Tok::Slot(S::Ghost3), "  ")
+                (
+                    seg(Tok::Slot(S::Ghost3), "  "),
+                    seg(Tok::Slot(S::Ghost2), fit_label(&m.pane_label, label_cols)),
+                )
             };
 
             // Content column: the matched line, windowed around the hit.
@@ -785,26 +755,14 @@ impl SearchOverlay {
                 .cols
                 .saturating_sub(prefix_cols)
                 .saturating_sub(suffix_width);
-            // Tabs survive PTY history capture. Render them as one-cell spaces
-            // before measuring so byte spans and display widths remain aligned.
-            let display_line = normalize_horizontal_whitespace(&m.line);
             let (lcut, pre, hit, post, rcut) =
-                window_around(&display_line, m.span.unwrap_or((0, 0)), line_avail);
+                window_around(&m.line, m.span.unwrap_or((0, 0)), line_avail);
             let text_tok = if selected {
                 Tok::Slot(S::Text)
             } else {
                 Tok::Slot(S::Dim)
             };
-            let mut segs = vec![bullet];
-            if !same_pane {
-                let label_tok = if selected {
-                    Tok::Slot(S::Text)
-                } else {
-                    Tok::Slot(S::Ghost2)
-                };
-                segs.push(seg(label_tok, fit_label(&m.pane_label, label_cols)));
-                segs.push(sp(2));
-            }
+            let mut segs = vec![bullet, label_tok];
             if show_age {
                 // How old the line was when captured: "now", "5m", "3h", "2d".
                 segs.push(sp(1));
@@ -814,9 +772,9 @@ impl SearchOverlay {
             if lcut {
                 segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
             }
-            segs.push(seg(text_tok, sanitize_display(pre)));
-            segs.push(seg(Tok::Slot(S::Accent), sanitize_display(hit)).bold());
-            segs.push(seg(text_tok, sanitize_display(post)));
+            segs.push(seg(text_tok, pre.to_string()));
+            segs.push(seg(Tok::Slot(S::Accent), hit.to_string()).bold());
+            segs.push(seg(text_tok, post.to_string()));
             if rcut {
                 segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
             }
@@ -826,7 +784,7 @@ impl SearchOverlay {
             seg::draw_line(
                 surface,
                 inner.x,
-                inner.y + 2 + group_header + row,
+                inner.y + 2 + row,
                 inner.cols,
                 &Line::segs(segs),
                 bg,
@@ -864,23 +822,8 @@ impl SearchOverlay {
         // Keep the preview immediately above the footer rule. A clamped layer
         // on a tiny screen may not have room for all requested rows.
         let preview_start = inner.y + inner.rows - 2 - preview_rows;
-        let selected_preview = self.preview.iter().position(|line| line.hit).unwrap_or(0);
-        let preview_offset = selected_preview
-            .saturating_sub(preview_rows.saturating_sub(1) / 2)
-            .min(self.preview.len().saturating_sub(preview_rows));
-        for (row, line) in self
-            .preview
-            .iter()
-            .skip(preview_offset)
-            .take(preview_rows)
-            .enumerate()
-        {
-            let display_line = normalize_horizontal_whitespace(&line.text);
-            let (left_cut, before, hit, after, right_cut) = if let Some(span) = line.span {
-                window_around(&display_line, span, inner.cols.saturating_sub(4))
-            } else {
-                (false, "", display_line.as_str(), "", false)
-            };
+        for (row, line) in self.preview.iter().take(preview_rows).enumerate() {
+            let text = seg::clip_end(&line.text, inner.cols.saturating_sub(2));
             // The matched line wears the same highlight as its result row, so
             // the eye lands on it instead of scanning the neighbours.
             let (tok, bg) = if line.hit {
@@ -888,20 +831,12 @@ impl SearchOverlay {
             } else {
                 (Tok::Slot(S::Ghost3), panel)
             };
-            let mut row_segs = vec![sp(2)];
-            if left_cut {
-                row_segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
-            if line.hit && line.span.is_some() {
-                row_segs.push(seg(tok, sanitize_display(before)));
-                row_segs.push(seg(Tok::Slot(S::Accent), sanitize_display(hit)).bold());
-                row_segs.push(seg(tok, sanitize_display(after)));
+            let text_seg = if line.hit {
+                seg(tok, text).bold()
             } else {
-                row_segs.push(seg(tok, sanitize_display(hit)));
-            }
-            if right_cut {
-                row_segs.push(seg(Tok::Slot(S::Ghost3), ellipsis().to_string()));
-            }
+                seg(tok, text)
+            };
+            let row_segs = vec![sp(2), text_seg];
             seg::draw_line(
                 surface,
                 inner.x,
@@ -935,50 +870,26 @@ impl SearchOverlay {
             } else {
                 count_str
             };
-            let mut left = Vec::new();
-            let mut left_width = 0;
-            for part in ["↑↓ move", "↵ jump", "Tab scope", "esc dismiss"] {
-                let gap = if left.is_empty() { 0 } else { 3 };
-                let part_width = unicode_width::UnicodeWidthStr::width(part);
-                if left_width + gap + part_width > inner.cols.saturating_sub(8) {
-                    break;
-                }
-                if gap > 0 {
-                    left.push(sp(gap));
-                }
-                left.push(seg(Tok::Slot(S::Ghost), part));
-                left_width += gap + part_width;
-            }
-            let right_parts = [
-                (count_str.as_str(), Tok::Slot(S::Ghost3)),
-                ("Alt+c Aa", Tok::Slot(S::Ghost2)),
-                ("Alt+w ab", Tok::Slot(S::Ghost2)),
-                ("Alt+r .*", Tok::Slot(S::Ghost2)),
-                ("Alt+f fuzzy", Tok::Slot(S::Ghost2)),
-                ("Alt+e errors", Tok::Slot(S::Ghost2)),
-                ("Alt+a agents", Tok::Slot(S::Ghost2)),
-            ];
-            let mut right = Vec::new();
-            let mut right_width = 0;
-            let right_budget = inner.cols.saturating_sub(left_width + 1);
-            for (part, token) in right_parts {
-                let gap = if right.is_empty() { 0 } else { 2 };
-                let part_width = unicode_width::UnicodeWidthStr::width(part);
-                if right_width + gap + part_width > right_budget {
-                    break;
-                }
-                if gap > 0 {
-                    right.push(sp(gap));
-                }
-                right.push(seg(token, part));
-                right_width += gap + part_width;
-            }
-            // Admit only complete navigation and toggle hints. `cut` never
-            // gets a key name or hint to split in the middle.
+            let mode_hint = "Alt+c Aa  Alt+w ab  Alt+r .*  Alt+f fuzzy  Alt+e errors  Alt+a agents";
+            // The navigation legend keeps its full width; the right cluster
+            // (count, then the toggle hint) truncates from its tail instead.
             let footer = Line::SplitMinLeft {
-                min_l: left_width,
-                l: left,
-                r: right,
+                min_l: 42,
+                l: vec![
+                    seg(Tok::Slot(S::Ghost2), "↑↓"),
+                    seg(Tok::Slot(S::Ghost), " move   "),
+                    seg(Tok::Slot(S::Ghost2), "↵"),
+                    seg(Tok::Slot(S::Ghost), " jump   "),
+                    seg(Tok::Slot(S::Ghost2), "Tab"),
+                    seg(Tok::Slot(S::Ghost), " scope   "),
+                    seg(Tok::Slot(S::Ghost2), "esc"),
+                    seg(Tok::Slot(S::Ghost), " dismiss"),
+                ],
+                r: vec![
+                    seg(Tok::Slot(S::Ghost3), count_str),
+                    sp(2),
+                    seg(Tok::Slot(S::Ghost2), mode_hint),
+                ],
             };
             seg::draw_line(surface, inner.x, fy + 1, inner.cols, &footer, panel);
         }
@@ -1073,8 +984,10 @@ fn is_escape(key: &KeyCode, mods: Modifiers) -> bool {
             ))
 }
 
+const PREVIEW_MAX_COLS: usize = 120;
+
 /// Lines of context shown above and below the matched line in the preview.
-const PREVIEW_CONTEXT_LINES: usize = 4;
+const PREVIEW_CONTEXT_LINES: usize = 2;
 
 /// Rows the preview area may claim (the matched line plus both context blocks).
 const PREVIEW_MAX_ROWS: usize = 2 * PREVIEW_CONTEXT_LINES + 1;
@@ -1110,14 +1023,9 @@ fn age_cell(captured_at: SystemTime, now: SystemTime) -> String {
     )
 }
 
-fn normalize_horizontal_whitespace(line: &str) -> String {
-    line.chars()
-        .map(|c| if c == '\t' { ' ' } else { c })
-        .collect()
-}
-
-fn sanitize_display(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+fn preview_line(line: &str) -> String {
+    let filtered: String = line.chars().filter(|c| !c.is_control()).collect();
+    seg::clip_end(&filtered, PREVIEW_MAX_COLS)
 }
 
 /// One context row under the results: the line to draw and whether it is the
@@ -1125,7 +1033,6 @@ fn sanitize_display(text: &str) -> String {
 struct PreviewRow {
     text: String,
     hit: bool,
-    span: Option<(usize, usize)>,
 }
 
 fn repeat_suffix(repeat: u32) -> Option<String> {
@@ -1259,7 +1166,7 @@ fn window_around(line: &str, span: (usize, usize), avail: usize) -> (bool, &str,
         (take_prefix(post, right_budget - 1), true)
     };
     let used_right = UnicodeWidthStr::width(post_out) + usize::from(rcut);
-    let left_budget = budget.saturating_sub(used_right);
+    let left_budget = budget - used_right;
     let (pre_out, lcut) = if pre_w <= left_budget {
         (pre, false)
     } else if left_budget == 0 {
@@ -1275,7 +1182,7 @@ fn window_around(line: &str, span: (usize, usize), avail: usize) -> (bool, &str,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::history::{AnsiStripper, HistoryBuffer, feed_bytes_to_history_at};
+    use thegn_core::history::HistoryBuffer;
     use thegn_core::search::{MatchOptions, SearchSource};
 
     fn buf_from(lines: &[&str]) -> HistoryBuffer {
@@ -1340,214 +1247,6 @@ mod tests {
 
         let out = draw(&ov, 100, 30);
         assert!(out.contains("repeat ×2"), "{out}");
-    }
-
-    #[test]
-    fn rendered_matches_preserve_spaces_in_history_lines() {
-        let buf = buf_from(&["that configured package is already recorded"]);
-        let srcs = sources(1, &buf);
-        let mut ov = overlay(1);
-        typed(&mut ov, "configured", &srcs);
-
-        let out = draw(&ov, 100, 30);
-        assert!(out.contains("that configured package"), "{out}");
-    }
-
-    #[test]
-    fn pty_history_tabs_render_as_spaces_in_the_result_row() {
-        use std::time::SystemTime;
-
-        let mut buf = HistoryBuffer::new(100);
-        let mut partial = Vec::new();
-        let mut stripper = AnsiStripper::default();
-        let pty_output = format!(
-            "{}that\tconfigured\tpackage\t{}\n",
-            "prefix\t".repeat(120),
-            "\t".repeat(80)
-        );
-        feed_bytes_to_history_at(
-            pty_output.as_bytes(),
-            &mut buf,
-            &mut partial,
-            &mut stripper,
-            SystemTime::UNIX_EPOCH,
-        );
-        let srcs = sources(1, &buf);
-        let mut ov = overlay(1);
-        typed(&mut ov, "configured", &srcs);
-
-        let out = draw(&ov, 100, 30);
-        assert!(
-            out.lines().any(|row| row.contains('●')
-                && row.contains("that configured package is already recorded")),
-            "the result row preserves PTY tabs as visible spaces: {out}"
-        );
-    }
-
-    #[test]
-    fn narrow_footer_keeps_complete_hints_and_navigation_labels() {
-        let buf = buf_from(&["needle"]);
-        let srcs = sources(1, &buf);
-        let mut ov = overlay(1);
-        typed(&mut ov, "needle", &srcs);
-
-        for cols in [64, 52, 44] {
-            let frame = draw(&ov, cols, 24);
-            assert!(!frame.contains("Alt+…"), "{cols} columns: {frame}");
-            if frame.contains("Alt+") {
-                assert!(
-                    [
-                        "Alt+c Aa",
-                        "Alt+w ab",
-                        "Alt+r .*",
-                        "Alt+f fuzzy",
-                        "Alt+e errors",
-                        "Alt+a agents"
-                    ]
-                    .iter()
-                    .any(|hint| frame.contains(hint)),
-                    "any displayed toggle hint is complete: {frame}"
-                );
-            }
-            assert!(
-                !frame.contains("dismiss…"),
-                "navigation hint is complete: {frame}"
-            );
-        }
-    }
-
-    #[test]
-    fn grouping_tracks_visible_results_as_selection_scrolls() {
-        use std::time::{Duration, SystemTime};
-
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        let mut first = HistoryBuffer::new(100);
-        for i in 0..15 {
-            first.push_line_at(format!("needle same pane {i}"), now);
-        }
-        let mut second = HistoryBuffer::new(100);
-        second.push_line_at("needle other pane", now - Duration::from_secs(10_000));
-        let srcs: Vec<SearchSource<'_>> = vec![
-            (1, "build-host-1 · tab 1 · same-pane-program", &first),
-            (2, "example-host · tab 2 · other-pane-program", &second),
-        ];
-        let mut ov = SearchOverlay::new(SearchScope::Workspace, 1, 100);
-        typed(&mut ov, "needle", &srcs);
-
-        let first_view = draw(&ov, 100, 30);
-        assert_eq!(
-            first_view.matches("same-pane-program").count(),
-            1,
-            "{first_view}"
-        );
-        assert!(!first_view.contains("other-pane-program"), "{first_view}");
-
-        for _ in 0..15 {
-            ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE, &srcs);
-        }
-        let mixed_view = draw(&ov, 100, 30);
-        assert!(mixed_view.contains("other-pane-program"), "{mixed_view}");
-        assert!(
-            mixed_view.matches("same-pane-program").count() > 1,
-            "mixed visible rows retain their own pane labels: {mixed_view}"
-        );
-    }
-
-    #[test]
-    fn mixed_pane_row_budget_keeps_right_context_and_repeat_suffix() {
-        let line = format!("{}NEEDLE {}", "left ".repeat(30), "right ".repeat(30));
-        let mut first = HistoryBuffer::new(100);
-        first.push_line(line.clone());
-        first.push_line(line);
-        let second = buf_from(&["other NEEDLE result"]);
-        let srcs: Vec<SearchSource<'_>> = vec![
-            (1, "build-host-1 · tab 1 · long-program-name", &first),
-            (2, "example-host · tab 2 · other-program", &second),
-        ];
-        let mut ov = SearchOverlay::new(SearchScope::Workspace, 1, 100);
-        typed(&mut ov, "NEEDLE", &srcs);
-
-        let frame = draw(&ov, 100, 30);
-        let repeated = frame
-            .lines()
-            .find(|row| row.contains("×2"))
-            .expect("the duplicate result row is rendered");
-        assert!(repeated.contains("NEEDLE"), "{repeated}");
-        assert!(
-            repeated.contains("right"),
-            "the fitted window keeps right context: {repeated}"
-        );
-        assert!(
-            repeated.contains("×2"),
-            "the fitted window keeps its suffix: {repeated}"
-        );
-    }
-
-    #[test]
-    fn history_overlay_frames_at_common_terminal_sizes() {
-        use std::time::{Duration, SystemTime};
-
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        let mut buf = HistoryBuffer::new(100);
-        for (line, age) in [
-            ("before one context".to_string(), 6),
-            ("before two context".to_string(), 5),
-            ("before three context".to_string(), 4),
-            ("before four context".to_string(), 3),
-            (
-                format!("{}needle first match{}", "x".repeat(180), "y".repeat(180)),
-                2,
-            ),
-            ("after one context".to_string(), 0),
-            ("after two context".to_string(), 0),
-            ("after three context".to_string(), 0),
-            ("after four context".to_string(), 0),
-            ("second needle hit".to_string(), 0),
-        ] {
-            buf.push_line_at(line, now - Duration::from_secs(age));
-        }
-        let srcs: Vec<SearchSource<'_>> =
-            vec![(1, "build-host-1 · tab 1 · thunderbird-mail-bridge", &buf)];
-        let mut ov = overlay(1);
-        typed(&mut ov, "needle", &srcs);
-        ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE, &srcs);
-
-        for (cols, rows) in [(100, 30), (160, 45)] {
-            let frame = draw(&ov, cols, rows);
-            assert_eq!(
-                frame.lines().count(),
-                rows,
-                "full frame rows at {cols}x{rows}"
-            );
-            assert!(
-                frame.contains("thunderbird-mail-bridge"),
-                "{cols}x{rows}: {frame}"
-            );
-            assert_eq!(
-                frame.matches("thunderbird-mail-bridge").count(),
-                1,
-                "the shared pane label is a single group header at {cols}x{rows}: {frame}"
-            );
-            assert!(
-                frame
-                    .lines()
-                    .any(|row| row.contains("●") && row.contains("needle first match")),
-                "the centered selected result is visible at {cols}x{rows}: {frame}"
-            );
-            assert!(
-                frame.contains("before four context"),
-                "{cols}x{rows}: {frame}"
-            );
-            assert!(
-                frame.contains("after four context"),
-                "{cols}x{rows}: {frame}"
-            );
-            assert!(
-                frame.contains("needle first match"),
-                "{cols}x{rows}: {frame}"
-            );
-            assert!(frame.contains("Alt+c Aa"), "{cols}x{rows}: {frame}");
-        }
     }
 
     #[test]
@@ -1703,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_shows_four_lines_each_side_of_the_match_when_available() {
+    fn preview_shows_two_lines_each_side_of_the_match() {
         let buf = buf_from(&["a", "b", "c", "match", "e", "f", "g"]);
         let srcs = sources(1, &buf);
         let mut ov = overlay(1);
@@ -1711,47 +1410,17 @@ mod tests {
         assert_eq!(
             preview(&ov),
             [
-                ("a", false),
                 ("b", false),
                 ("c", false),
                 ("match", true),
                 ("e", false),
                 ("f", false),
-                ("g", false),
             ]
         );
         assert_eq!(
             ov.preview.len(),
-            7,
-            "the preview stops at the available context"
-        );
-    }
-
-    #[test]
-    fn compact_preview_keeps_the_selected_line_visible() {
-        let buf = buf_from(&[
-            "before one",
-            "before two",
-            "before three",
-            "before four",
-            "needle selected",
-            "after one",
-            "after two",
-            "after three",
-            "after four",
-        ]);
-        let srcs = sources(1, &buf);
-        let mut ov = overlay(1);
-        typed(&mut ov, "needle", &srcs);
-
-        let frame = draw(&ov, 100, 14);
-        assert!(
-            frame
-                .lines()
-                .filter(|row| row.contains("needle selected"))
-                .count()
-                >= 2,
-            "compact preview retains the selected line in addition to its result: {frame}"
+            PREVIEW_MAX_ROWS,
+            "the preview stops at its row budget"
         );
     }
 

@@ -141,31 +141,6 @@ matching.
 - **WHEN** the user reopens terminal search and presses `Ctrl+r`
 - **THEN** the most recent non-empty query from this session is restored
 
-### Requirement: History results are readable at terminal size
-
-The history overlay SHALL preserve spaces in matched lines, center the visible
-window on the first hit with context on both sides, and show a multi-line
-preview around the selected hit. When visible results share a pane, its label
-SHALL appear once as a group header. The overlay SHALL use most of the
-available terminal area, adapt to terminal dimensions, and keep footer key hints
-whole when space is limited.
-
-#### Scenario: Shared pane results are easy to scan
-
-- **WHEN** several visible results come from the same pane
-- **THEN** the pane label appears once and the match text retains its spaces
-
-#### Scenario: Selected history line has context
-
-- **WHEN** a result is selected
-- **THEN** the overlay centers its hit in the result row and shows several
-  surrounding history lines with the selected line highlighted
-
-#### Scenario: Footer narrows to available width
-
-- **WHEN** the terminal is too narrow for every key hint
-- **THEN** omitted hints remain whole and no key name is clipped mid-key
-
 ### Requirement: Category filters identify errors and agent panes
 
 The history overlay SHALL provide `all`, `errors`, `agents` and `commands`

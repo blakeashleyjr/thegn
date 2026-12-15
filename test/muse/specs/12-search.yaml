@@ -4,7 +4,7 @@ name: search
 case_tmp_env: XDG_STATE_HOME
 matrix:
   profiles: [xterm]
-  sizes: ["100x30", "160x45"]
+  sizes: ["100x30"]
 spawn:
   - sh
   - -c
@@ -32,15 +32,14 @@ steps:
   # Startup: the statusbar mode and the pane's (fixed, `$ `) prompt.
   - expect_visible: {text: "NORMAL", timeout_ms: 20000}
   - expect_visible: {regex: "│\\$ ", timeout_ms: 20000}
-  - write: "printf 'before one context\\nbefore two context\\n'; printf '%*s' 180 '' | tr ' ' x; printf 'needle first match'; printf '%*s\\n' 180 '' | tr ' ' y; printf 'between first and second\\nsecond needle hit\\nafter one context\\nafter two context\\n'\n"
-  - expect_visible: {text: "second needle hit", timeout_ms: 5000}
+  - write: "echo needle-in-pane\n"
+  - expect_visible: {regex: "^.*needle-in-pane", timeout_ms: 5000}
   - key: {key: "/", mods: [ctrl, alt]}
   - sleep_ms: 30
   - sleep_ms: 400
   - write: "needle"
   - sleep_ms: 400
   - expect_count: {text: "needle", min: 2, timeout_ms: 5000}
-  - snapshot: {name: history_overlay}
   - key: {key: "escape"}
   - sleep_ms: 120
   - sleep_ms: 300

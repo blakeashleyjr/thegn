@@ -7271,6 +7271,11 @@ fn compose_corner(
 
 // ── Search helpers ────────────────────────────────────────────────────────────
 
+/// Compute the overlay rect: centered horizontally, upper third of the center.
+fn search_overlay_rect(center: Rect) -> Rect {
+    center // run.rs passes center directly; open_layer handles sizing
+}
+
 fn palette_cancel_key(
     palette: &crate::palette::Palette,
     key: &KeyCode,
@@ -18857,10 +18862,10 @@ async fn event_loop<T: Terminal>(
                 {
                     ov.render(&mut scratch, chrome.center, rec);
                 }
-                // The reading overlay is sized against the full viewport, above
-                // center content and side chrome, below menus.
+                // Search overlay is composited above the center, below menus.
                 if let Some(ref ov) = search {
-                    ov.render(&mut scratch, screen);
+                    let rect = search_overlay_rect(chrome.center);
+                    ov.render(&mut scratch, rect);
                 }
                 if let Some(m) = &active_menu {
                     m.render(&mut scratch, screen);
