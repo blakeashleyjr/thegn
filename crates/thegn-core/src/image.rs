@@ -16,10 +16,25 @@ pub const DEFAULT_BASE_IMAGE: &str = "ghcr.io/thegn/thegn-sandbox:v1";
 /// resolves its digest at `ImageResolving` time.
 pub const DEFAULT_BASE_DIGEST: &str = "";
 
-/// A validated `sha256:<64 hex>` content digest.
+/// A validated `sha256:<64 hex>` content digest. Deserialization goes
+/// through [`Digest::parse`], so a decoded value upholds the same invariant
+/// (and [`Digest::short`] cannot panic on it).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "String", try_from = "String")]
 pub struct Digest(String);
+
+impl TryFrom<String> for Digest {
+    type Error = String;
+    fn try_from(s: String) -> Result<Digest, String> {
+        Digest::parse(&s)
+    }
+}
+
+impl From<Digest> for String {
+    fn from(d: Digest) -> String {
+        d.0
+    }
+}
 
 impl Digest {
     pub fn parse(s: &str) -> Result<Digest, String> {
@@ -353,6 +368,18 @@ mod tests {
             Digest::from_hex(&D1["sha256:".len()..]).unwrap().as_str(),
             D1
         );
+    }
+
+    #[test]
+    fn digest_deserialize_validates_like_parse() {
+        let digest = Digest::parse(D1).unwrap();
+        assert_eq!(serde_json::to_string(&digest).unwrap(), format!("\"{D1}\""));
+
+        let ok: Digest = serde_json::from_str(&format!("\"{}\"", D1.to_uppercase())).unwrap();
+        assert_eq!(ok.as_str(), D1, "deserialize case-folds like parse");
+        for bad in ["\"\"", "\"sha256:short\"", "\"md5:abc\"", "\"é\""] {
+            assert!(serde_json::from_str::<Digest>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
