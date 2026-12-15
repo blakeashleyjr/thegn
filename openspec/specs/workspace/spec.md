@@ -580,6 +580,25 @@ upstream SHALL be not measured only when no upstream is configured.
 - **THEN** upstream and ahead-of-upstream are unknown rather than unset and not
   measured
 
+### Requirement: Program assignment requires a repository path
+
+`thegn program assign <name> [repo]` SHALL resolve an omitted path from the
+current directory and SHALL refuse an explicitly empty path instead of
+interpreting it as the current directory. `thegn program assign none [repo]`
+SHALL continue to unassign by the stored path when Git metadata for that
+checkout is unavailable.
+
+#### Scenario: Empty explicit path is refused
+
+- **WHEN** `thegn program assign <name> ""` runs from inside a checkout
+- **THEN** it refuses without assigning the current checkout
+
+#### Scenario: Removed checkout metadata does not prevent unassignment
+
+- **WHEN** `thegn program assign none` runs from a previously assigned
+  directory whose `.git` metadata has been removed
+- **THEN** it clears membership using the starting directory path
+
 ### Requirement: Merged worktree pruning skips missing or broken worktrees
 
 `thegn wt prune --merged` SHALL continue when a Git-registered worktree's
@@ -686,3 +705,16 @@ cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 - **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
 - **THEN** its uncommitted changes are committed before the folder is removed
+
+### Requirement: Release preparation pins and validates its source
+
+`thegn release prepare` SHALL resolve `--from` to a commit before reading
+release files. Reads, the current-branch check, and any release branch creation
+SHALL use that same resolved commit. If the target is the current branch,
+preparation SHALL refuse unless the resolved commit is the checked-out commit.
+
+#### Scenario: A different source commit cannot overwrite the current branch
+
+- **WHEN** `release prepare` targets the current branch and `--from` resolves
+  to another commit
+- **THEN** it refuses without changing the checkout, including in dry-run mode

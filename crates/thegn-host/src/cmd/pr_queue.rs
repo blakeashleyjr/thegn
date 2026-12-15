@@ -252,8 +252,8 @@ fn add(cfg: &Config, pr: Option<u64>, worktree: Option<String>) -> Result<()> {
     outln!(
         "Queued PR #{} ({} → {}){}.",
         status.number,
-        status.head_ref_name,
-        status.base_ref_name,
+        thegn_core::terminal_text::display_text(&status.head_ref_name),
+        thegn_core::terminal_text::display_text(&status.base_ref_name),
         if bound_worktree.is_some() {
             String::new()
         } else {
@@ -524,18 +524,8 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         if json {
             return;
         }
-        // Only settled transitions are worth a line; `merging`/`agent_running`
-        // are transient and would just be noise before the outcome.
-        match step.status {
-            "merged" | "ready" | "needs_human" | "closed" => {
-                let d = if step.detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", step.detail)
-                };
-                outln!("  #{} {}{}", step.number, step.status, d);
-            }
-            _ => {}
+        if let Some(line) = drain_step_line(step) {
+            outln!("{line}");
         }
     });
 
@@ -543,7 +533,7 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         return super::emit_json(&drain_json(&out));
     }
     for w in &out.warnings {
-        outln!("Warning: {w}");
+        outln!("Warning: {}", thegn_core::terminal_text::display_text(w));
     }
     outln!(
         "Done: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} still blocked, {} need a human, {} left the queue.",
@@ -558,6 +548,26 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         out.dropped.len()
     );
     Ok(())
+}
+
+/// The human log line for one drain transition, or `None` for a transient one.
+/// Only settled transitions are worth a line; `merging`/`agent_running` are
+/// transient and would just be noise before the outcome. The detail can carry
+/// forge-supplied text (check names, PR URLs, forge errors), so it is made
+/// inert the same way `list` does.
+fn drain_step_line(step: &PrStep) -> Option<String> {
+    if !matches!(step.status, "merged" | "ready" | "needs_human" | "closed") {
+        return None;
+    }
+    let d = if step.detail.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " — {}",
+            thegn_core::terminal_text::display_text(step.detail)
+        )
+    };
+    Some(format!("  #{} {}{}", step.number, step.status, d))
 }
 
 /// The `drain --json` document. One shape for every exit path, including the
@@ -827,8 +837,33 @@ mod typed_branch_tests {
 
 #[cfg(test)]
 mod drain_json_tests {
-    use super::drain_json;
-    use crate::pr_driver::PrOutcome;
+    use super::{drain_json, drain_step_line};
+    use crate::pr_driver::{PrOutcome, PrStep};
+
+    #[test]
+    fn drain_step_line_makes_forge_text_inert() {
+        let step = PrStep {
+            key: "/repo#7",
+            number: 7,
+            branch: "feat",
+            status: "needs_human",
+            detail: "identity mismatch: https://forge.example/pr/7\u{1b}]52;c;cHduZWQ=\u{7}\nfake line",
+        };
+        let line = drain_step_line(&step).expect("settled transitions are logged");
+        assert!(
+            line.starts_with("  #7 needs_human — identity mismatch"),
+            "{line}"
+        );
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\n'), "{line:?}");
+
+        let transient = PrStep {
+            status: "agent_running",
+            ..step
+        };
+        assert!(drain_step_line(&transient).is_none());
+    }
 
     #[test]
     fn auto_merge_armed_is_additive_and_not_reported_as_merged() {
