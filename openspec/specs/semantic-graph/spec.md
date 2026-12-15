@@ -223,8 +223,10 @@ existing fs-watcher and `source_hash` skip. The crawl and every refresh
 MUST run off the event loop, MUST walk the git file listing (never raw
 directory recursion into ignored or out-of-root trees), and MUST be capped
 by configuration so an oversized worktree yields an honestly partial index
-rather than unbounded work. The index MUST NOT require a language server:
-parsing is tree-sitter, and edges remain LSP-sourced and optional.
+rather than unbounded work. Only files with a tree-sitter-supported extension
+count toward the crawl cap; an extensionless git-listed file named `go` or `rs`
+is not a source file. The index MUST NOT require a language server: parsing is
+tree-sitter, and edges remain LSP-sourced and optional.
 
 #### Scenario: First open populates the index off the loop
 
