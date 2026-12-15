@@ -652,6 +652,36 @@ fn map_admission_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issu
     })
 }
 
+fn after_evidence_issue_alias_is_unambiguous(
+    issue_id: &str,
+    candidate: &str,
+    roster: &[String],
+) -> bool {
+    if !crate::pipeline_identity::same_issue(issue_id, candidate) {
+        return false;
+    }
+    let (wanted_provider, key) = crate::pipeline_identity::split_issue_id(issue_id.trim());
+    let providers = roster
+        .iter()
+        .filter(|known| crate::pipeline_identity::same_issue(key, known))
+        .filter_map(|known| {
+            crate::pipeline_identity::split_issue_id(known.trim())
+                .0
+                .map(str::to_ascii_lowercase)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    match crate::pipeline_identity::split_issue_id(candidate.trim()).0 {
+        Some(candidate_provider) => wanted_provider
+            .is_some_and(|provider| provider.eq_ignore_ascii_case(candidate_provider)),
+        None => match wanted_provider {
+            Some(provider) => {
+                providers.len() == 1 && providers.contains(&provider.to_ascii_lowercase())
+            }
+            None => providers.is_empty(),
+        },
+    }
+}
+
 impl Db {
     /// Read only active rows plus terminal rows for this issue/worktree pair.
     /// Wide human and worker text is deliberately excluded from admission.
@@ -660,26 +690,51 @@ impl Db {
         issue_id: &str,
         worktree_path: &str,
     ) -> Result<Vec<crate::issue::AgentDispatch>> {
+        // Keep active rows on the status index, and load terminal payloads
+        // only for stored issue spellings that conservatively alias this id.
+        let mut stored_spellings = self
+            .dispatch_issue_ids()?
+            .into_iter()
+            .filter(|stored| crate::pipeline_identity::same_issue(stored, issue_id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if stored_spellings.is_empty() {
+            stored_spellings.push(issue_id.to_string());
+        }
+        let issue_placeholders = (7..7 + stored_spellings.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = format!(
             "SELECT {ADMISSION_DISPATCH_COLS} FROM agent_dispatches \
-             WHERE status IN (?1, ?2, ?3, ?4, ?5) OR (issue_id=?6 AND worktree_path=?7) \
+             WHERE status IN (?1, ?2, ?3, ?4, ?5) \
+             OR (worktree_path=?6 AND issue_id IN ({issue_placeholders})) \
              ORDER BY dispatched_at_ms DESC, id DESC"
         );
         let statuses = ADMISSION_ACTIVE_STATUSES.map(AgentDispatchStatus::as_str);
+        let mut values = statuses
+            .iter()
+            .map(|status| rusqlite::types::Value::Text((*status).to_string()))
+            .collect::<Vec<_>>();
+        values.push(rusqlite::types::Value::Text(worktree_path.to_string()));
+        values.extend(
+            stored_spellings
+                .into_iter()
+                .map(rusqlite::types::Value::Text),
+        );
         let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                statuses[0],
-                statuses[1],
-                statuses[2],
-                statuses[3],
-                statuses[4],
-                issue_id,
-                worktree_path
-            ],
-            map_admission_dispatch,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), map_admission_dispatch)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row?;
+            if ADMISSION_ACTIVE_STATUSES.contains(&row.status)
+                || crate::pipeline_identity::same_issue(&row.issue_id, issue_id)
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
@@ -1151,8 +1206,9 @@ impl Db {
     /// Bind a daemon session id to a dispatch row that was recorded without one
     /// (a UI tracker dispatch launching into a daemon pane, THE-733). Only an
     /// ACTIVE, session-less row is bound, so a relaunch that already published
-    /// its own identity is never overwritten. Bumps `run_gen` like every other
-    /// run publication. Returns whether a row was bound.
+    /// its own identity is never overwritten. Bumps `run_gen` and clears the
+    /// previous run's exit stamp like every other run publication. Returns
+    /// whether a row was bound.
     pub fn bind_dispatch_session(&self, id: i64, session_id: &str) -> Result<bool> {
         if session_id.is_empty() {
             return Ok(false);
@@ -1173,7 +1229,8 @@ impl Db {
             return Ok(false);
         }
         let changed = self.conn().execute(
-            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
+            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
+             exit_code=NULL, exited_at_ms=NULL \
              WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=''",
             rusqlite::params![session_id, id, status],
         )?;
@@ -2095,7 +2152,13 @@ impl Db {
                         else {
                             continue;
                         };
-                        if row.stage.as_deref() == new.stage {
+                        if row.stage.as_deref() == new.stage
+                            && after_evidence_issue_alias_is_unambiguous(
+                                new.issue_id,
+                                &row.issue_id,
+                                &existing_issue_ids,
+                            )
+                        {
                             after_candidates.push(crate::pipeline_chunk::AfterCandidate {
                                 row: row.id,
                                 path: path.to_string(),
@@ -5528,6 +5591,37 @@ mod tests {
     }
 
     #[test]
+    fn binding_a_session_clears_the_legacy_runs_exit_stamp() {
+        let (db, _dir) = temp_db();
+        let id = put_row(&db, "linear:X-BIND", "/wt/bind");
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        // An identity-less (legacy) exit stamps the session-less run.
+        let legacy_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(legacy_run.session_id, "");
+        assert_eq!(
+            db.stamp_dispatch_exit(&legacy_run, Some(1)).unwrap(),
+            ExitStamp::Stamped
+        );
+
+        // A relaunch binds its daemon session: that is a new run, and the old
+        // run's exit must not make the live worker read as exited.
+        assert!(db.bind_dispatch_session(id, "bound-session").unwrap());
+        let bound = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(bound.exit_code, None);
+        assert_eq!(bound.exited_at_ms, None);
+
+        // The bound run's own exit is recorded rather than read as a repeat.
+        let bound_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(bound_run.run_gen > legacy_run.run_gen);
+        assert_eq!(
+            db.stamp_dispatch_exit(&bound_run, Some(0)).unwrap(),
+            ExitStamp::Stamped
+        );
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exit_code, Some(0));
+    }
+
+    #[test]
     fn a_retried_run_clears_only_the_previous_runs_exit_stamp() {
         let (db, _dir) = temp_db();
         let id = put_row(&db, "linear:X-9", "/wt/x");
@@ -6286,6 +6380,34 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_terminal_with_malformed_projection_does_not_block_claim() {
+        let db = Db::open_memory().unwrap();
+        let unrelated = put_row(&db, "linear:OTHER-MALFORMED", "/wt/admission-malformed");
+        db.update_dispatch_status(unrelated, AgentDispatchStatus::Done)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code='not-an-integer' WHERE id=?1",
+                [unrelated],
+            )
+            .unwrap();
+
+        let result = db.claim_dispatch(
+            crate::issue::NewDispatch::new(
+                "linear:THE-259-MALFORMED",
+                "/wt/admission-malformed",
+                "claude",
+            ),
+            2,
+            None,
+        );
+        assert!(
+            result.as_ref().is_ok_and(|admission| admission.is_ok()),
+            "unrelated terminal payload should not block admission: {result:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_issue_dispatch_refused() {
         let db = Db::open_memory().unwrap();
         let request =
@@ -6801,6 +6923,80 @@ mod tests {
             result.is_ok(),
             "merged prerequisite should satisfy after: {result:?}"
         );
+    }
+
+    #[test]
+    fn after_gate_sees_a_done_prerequisite_filed_under_an_issue_alias() {
+        // Issue ids are one issue case-insensitively and without a provider
+        // prefix; the done prerequisite must satisfy `after:` even when the
+        // claimant spells the issue differently from the stored row.
+        let db = Db::open_memory().unwrap();
+        after_gate_put(&db, "code", "code/chunk-1.md", AgentDispatchStatus::Done);
+        let mut prepared = admitted_chunk("code/chunk-3.md", Vec::new(), Vec::new());
+        prepared.scope.after = vec!["chunk-1".to_string()];
+        let result = db
+            .claim_dispatch_admitted(
+                crate::issue::NewDispatch {
+                    stage: Some("code"),
+                    chunk_path: Some("code/chunk-3.md"),
+                    ..crate::issue::NewDispatch::new("the-1094", "/wt/after-gate", "claude")
+                },
+                10,
+                None,
+                Some(&prepared),
+                None,
+            )
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "an aliased done prerequisite should satisfy after: {result:?}"
+        );
+    }
+
+    #[test]
+    fn after_gate_does_not_use_ambiguous_legacy_provider_evidence() {
+        let db = Db::open_memory().unwrap();
+        for issue in ["linear:THE-1094", "jira:THE-1094"] {
+            let id = put_row(&db, issue, "/wt/after-gate");
+            db.update_dispatch_status(id, AgentDispatchStatus::Done)
+                .unwrap();
+        }
+        let legacy = db
+            .put_agent_dispatch(crate::issue::NewDispatch {
+                stage: Some("code"),
+                chunk_path: Some("code/chunk-1.md"),
+                ..crate::issue::NewDispatch::new("THE-1094", "/wt/after-gate", "claude")
+            })
+            .unwrap();
+        db.update_dispatch_status(legacy, AgentDispatchStatus::Done)
+            .unwrap();
+
+        let result = after_gate_claim(&db, "code", "code/chunk-3.md", &["chunk-1"]);
+        let Err(DispatchAdmissionDecision::ScopeRefused(reason)) = result else {
+            panic!("expected provider-ambiguous prerequisite refusal, got {result:?}");
+        };
+        assert!(
+            reason.contains("after chunk-1 is not done (no code dispatch row for it)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn admission_rows_include_terminal_rows_of_issue_aliases_only() {
+        let db = Db::open_memory().unwrap();
+        let mine = put_row(&db, "linear:THE-77", "/wt/alias");
+        db.update_dispatch_status(mine, AgentDispatchStatus::Done)
+            .unwrap();
+        let other = put_row(&db, "linear:THE-78", "/wt/alias");
+        db.update_dispatch_status(other, AgentDispatchStatus::Done)
+            .unwrap();
+        let ids: Vec<i64> = db
+            .admission_rows("THE-77", "/wt/alias")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![mine]);
     }
 
     #[test]
