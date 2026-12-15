@@ -110,6 +110,12 @@ and provider credentials (other than the client's own channel above). Literal
 `secret` or `token` values in `config.toml` are
 stored in plain text; move them to `"env:NAME"` or `"file:PATH"`. Move any bore
 secret passed through `extra_args` to `[share.bore] secret` instead.
+When `[share.bore] secret` is omitted or empty, Bore starts without a secret.
+An explicitly configured Bore `secret` reference must resolve, including
+`env:BORE_SECRET`; an unset variable, or a missing, empty or refused file,
+stops the share with an error naming the setting instead of starting it without
+credentials. FRP's default `env:FRP_TOKEN` remains optional when unset. Any
+other configured FRP `token` reference must resolve.
 
 ## Auto port forwards (`[forward]`)
 
