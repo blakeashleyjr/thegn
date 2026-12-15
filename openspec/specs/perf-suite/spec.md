@@ -281,7 +281,24 @@ RSS sample is unavailable, enforce the fixed 0.12-core CPU ceiling and the
 caller-provided RSS ceiling, and emit exactly one JSON result on stdout even
 when a ceiling is exceeded. The existing shorter idle recipe SHALL remain
 available to its current callers. Darwin CPU output SHALL require the target in
-both `top` samples and use the second sample for the measured interval.
+both `top` samples and use the second sample for the measured interval. The
+five-minute recipe SHALL count host and daemon child execs in each of the five
+settled minutes. Linux SHALL retain the `strace` trace; Darwin SHALL use
+Endpoint Security exec events so short-lived children are observed. Darwin
+collection SHALL run in its own process group, prove event delivery before the
+window, verify sequence continuity through a delivered post-window event, and
+fail closed when coverage is missing, dropped, or truncated. It SHALL seed
+existing in-scope descendants and preserve process identity across PID reuse.
+Every minute SHALL have zero launches across the measured process trees. Darwin
+SHALL report host and daemon minute arrays separately. The gate SHALL apply only
+to the exact five-minute idle recipe; shorter Darwin soak runs SHALL not require
+Endpoint Security. Linux CPU rates SHALL use the elapsed time around the CPU
+counter reads, independently of the explicit five-minute spawn buckets. The
+five-minute idle gate SHALL count fixture pane shells launched during the
+window, while the legacy soak report SHALL retain its pane-shell subtree
+exclusion. Already-open pane descendants SHALL remain in scope on both
+platforms. Missing or unavailable collector evidence SHALL fail the run instead
+of passing as zero.
 
 #### Scenario: Five-minute idle result respects its configured fixture
 
@@ -292,6 +309,25 @@ both `top` samples and use the second sample for the measured interval.
 - **AND** stdout contains one JSON result for that window
 - **AND** missing required samples, a missing Darwin end sample, or an exceeded
   ceiling fails the recipe while preserving the one JSON result
+- **AND** spawn counts report zero launches in each of the five minutes
+- **AND** Darwin reports separate host and daemon minute arrays
+- **AND** missing spawn collector evidence fails the recipe while preserving
+  the one JSON result
+
+#### Scenario: Darwin evidence or a required process is incomplete
+
+- **WHEN** Endpoint Security emits only collector markers, has a sequence gap,
+  ends before a confirmed post-window event, or the host or daemon root exits
+  before the window ends
+- **THEN** the spawn receipt is failed and the benchmark exits nonzero
+- **AND** no missing event is interpreted as a zero-spawn minute
+
+#### Scenario: A pane descendant predates the measurement window
+
+- **WHEN** a host or daemon descendant exists before the collector starts and
+  launches a child during one of the five measured minutes
+- **THEN** the ancestry seed attributes that child to the correct root
+- **AND** that minute fails the zero-spawn gate
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 

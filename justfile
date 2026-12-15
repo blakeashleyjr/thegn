@@ -502,6 +502,8 @@ perf-selftest:
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
     bash test/perf/idle-cpu-selftest.sh
+    bash test/perf/darwin-spawn-selftest.sh
+    python3 -B test/perf/lib/spawn-trace.py --self-test
 
 # Build thegn with the in-process sampling profiler (release + profiling
 # feature). SIGUSR2 toggles a flamegraph capture written to
