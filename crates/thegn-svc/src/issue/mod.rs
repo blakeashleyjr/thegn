@@ -865,6 +865,22 @@ impl IssueRouter {
                             validate_issues(issues).map(|issues| stamp_issues(issues, &account))
                         }
                         Err(IssueError::PartialList { issues, reason }) => {
+                            // Partial rows cross the same identity boundary as
+                            // complete ones: drop any that fail validation.
+                            let issues = issues
+                                .into_iter()
+                                .filter(|issue| match validate_issue_identity(issue) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            account = %account,
+                                            error = %error,
+                                            "partial issue identity rejected"
+                                        );
+                                        false
+                                    }
+                                })
+                                .collect();
                             Err(IssueError::PartialList {
                                 issues: stamp_issues(issues, &account),
                                 reason,
@@ -921,7 +937,7 @@ impl IssueRouter {
         account: &str,
     ) -> Result<IssueDetail, IssueError> {
         validate_control_issue_id(id)?;
-        let provider = id.split_once(':').map_or(id, |(provider, _)| provider);
+        let provider = issue_id_provider(id);
         self.get_issue_ref(
             &IssueRef::new(provider, account, id).map_err(|e| IssueError::Parse(e.to_string()))?,
         )
@@ -1118,7 +1134,7 @@ impl IssueRouter {
         validate_control_issue_id(id)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.add_comment(id, body).await,
-            Ok(None) => Err(IssueError::NotConfigured),
+            Ok(None) => Err(self.id_miss(id)),
             Err(error) => Err(error),
         }
     }
@@ -1128,7 +1144,7 @@ impl IssueRouter {
         validate_control_issue_id(id)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.attach_label(id, label).await,
-            Ok(None) => Err(IssueError::NotConfigured),
+            Ok(None) => Err(self.id_miss(id)),
             Err(error) => Err(error),
         }
     }
@@ -1138,7 +1154,7 @@ impl IssueRouter {
         validate_control_issue_id(id)?;
         match self.backend_for_id(id) {
             Ok(Some(b)) => b.inner.detach_label(id, label).await,
-            Ok(None) => Err(IssueError::NotConfigured),
+            Ok(None) => Err(self.id_miss(id)),
             Err(error) => Err(error),
         }
     }
@@ -1225,6 +1241,19 @@ impl IssueRouter {
         }
         Ok(merge_fair(per_account, limit))
     }
+}
+
+/// The provider namespace of an issue id: `plugin:<namespace>` for plugin
+/// ids (whose namespace itself contains a colon), else the text before the
+/// first `:`, else the whole (bare) id.
+fn issue_id_provider(id: &str) -> &str {
+    const PLUGIN: &str = "plugin:";
+    if let Some(rest) = id.strip_prefix(PLUGIN)
+        && let Some((namespace, _)) = rest.split_once(':')
+    {
+        return &id[..PLUGIN.len() + namespace.len()];
+    }
+    id.split_once(':').map_or(id, |(provider, _)| provider)
 }
 
 fn validate_issue_ref(issue_ref: &IssueRef) -> Result<(), IssueError> {
@@ -2568,6 +2597,137 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].title, "partial row");
         assert_eq!(issues[0].account.as_deref(), Some("partial"));
+    }
+
+    /// A partial page holding one valid row and one whose id and provider
+    /// namespaces disagree.
+    struct MixedPartialBackend;
+
+    impl IssueBackend for MixedPartialBackend {
+        fn provider_id(&self) -> &str {
+            "linear"
+        }
+        fn caps(&self) -> IssueCaps {
+            IssueCaps::default()
+        }
+        fn list_issues<'a>(
+            &'a self,
+            _filter: &'a IssueFilter,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            let valid = PartialListBackend::partial_issue();
+            let invalid = Issue {
+                id: "github:owner/repo#2".into(),
+                ..PartialListBackend::partial_issue()
+            };
+            Box::pin(async move {
+                Err(IssueError::PartialList {
+                    issues: vec![valid, invalid],
+                    reason: "test partial page",
+                })
+            })
+        }
+        fn get_issue<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn create_issue<'a>(
+            &'a self,
+            _draft: &'a IssueDraft,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn update_issue<'a>(
+            &'a self,
+            _id: &'a str,
+            _patch: &'a IssuePatch,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// `list_per_provider` feeds `thegn issue list`, which prints partial rows
+    /// directly. Router validation also keeps malformed rows out of the
+    /// hydrator's shared-ID calculation; the hydrator separately validates
+    /// rows before persistence. Drop malformed rows here but preserve the
+    /// partial result.
+    #[test]
+    fn per_provider_partial_rows_are_identity_validated() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend("partial".into(), Box::new(MixedPartialBackend))
+            .unwrap();
+        let runtime = create_runtime();
+        let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        match &per_provider[0].2 {
+            Err(IssueError::PartialList { issues, .. }) => {
+                let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected PartialList, got {other:?}"),
+        }
+        let best_effort = runtime
+            .block_on(router.list_issues(&IssueFilter::default()))
+            .unwrap();
+        assert_eq!(best_effort.len(), 1);
+    }
+
+    /// A by-id comment/label on an id that names no configured tracker must
+    /// not claim "no issue provider configured" when one is configured.
+    #[test]
+    fn by_id_comment_and_label_misses_name_the_configured_trackers() {
+        let router = fixed_router(vec![("work", Vec::new())]);
+        let runtime = create_runtime();
+        let id = "github:owner/repo#1";
+        let results = runtime.block_on(async {
+            [
+                router.add_comment(id, "hi").await,
+                router.attach_label(id, "bug").await,
+                router.detach_label(id, "bug").await,
+            ]
+        });
+        for result in results {
+            match result {
+                Err(IssueError::Api(message)) => {
+                    assert!(message.contains("configured: linear"), "{message}");
+                }
+                other => panic!("expected an id-miss Api error, got {other:?}"),
+            }
+        }
+        let empty = IssueRouter::from_config(&IssuesConfig::default());
+        assert!(matches!(
+            runtime.block_on(empty.add_comment(id, "hi")),
+            Err(IssueError::NotConfigured)
+        ));
+    }
+
+    /// A plugin id's provider is `plugin:<namespace>`, not `plugin`: fetching
+    /// it through a named account must reach that plugin backend.
+    #[test]
+    fn get_issue_for_account_routes_plugin_ids_to_the_plugin_backend() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend(
+                "demo".into(),
+                Box::new(PluginMarker {
+                    id: "plugin:demo".into(),
+                }),
+            )
+            .unwrap();
+        let runtime = create_runtime();
+        let result = runtime.block_on(router.get_issue_for_account("plugin:demo:key-1", "demo"));
+        assert!(
+            matches!(&result, Err(IssueError::Api(message)) if message == "marker"),
+            "{result:?}"
+        );
+        assert_eq!(issue_id_provider("plugin:demo:a:b"), "plugin:demo");
+        assert_eq!(issue_id_provider("linear:THE-1"), "linear");
+        assert_eq!(issue_id_provider("THE-1"), "THE-1");
     }
 
     struct PluginMarker {
