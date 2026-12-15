@@ -39,14 +39,68 @@ pub(crate) fn export_recording(
         return format!("Export failed: could not create {}: {e}", dir.display());
     }
     crate::platform::restrict_dir_owner_only(&dir);
-    let (path, file) = match create_export_file(&dir, pane_id) {
+    let directory = match open_export_directory(&dir) {
+        Ok(directory) => directory,
+        Err(e) => return format!("Export failed: could not open {}: {e}", dir.display()),
+    };
+    let (path, file) = match create_export_file(&dir, pane_id, directory.as_ref()) {
         Ok(file) => file,
         Err(e) => return format!("Export failed: {e}"),
     };
-    match rec.export_cast(BufWriter::new(file)) {
+    match write_or_remove(&path, file, directory.as_ref(), |out| rec.export_cast(out)) {
         Ok(span_ms) => export_message(span_ms, rec.history_truncated(), &path),
         Err(e) => format!("Export failed: {e}"),
     }
+}
+
+/// Run `write` into the freshly created export file, deleting the file when the
+/// write fails: a failed export must not leave a truncated `.cast` behind that
+/// looks like a finished recording (and piles up on every retry, e.g. on a
+/// full disk).
+fn write_or_remove(
+    path: &Path,
+    file: std::fs::File,
+    directory: Option<&std::fs::File>,
+    write: impl FnOnce(BufWriter<std::fs::File>) -> std::io::Result<u64>,
+) -> std::io::Result<u64> {
+    let cleanup_file = match file.try_clone() {
+        Ok(file) => file,
+        Err(error) => {
+            if let Err(cleanup_error) = remove_export_file(path, directory, &file) {
+                tracing::debug!(target: "thegn::replay", %cleanup_error, path = %path.display(), "could not remove partial cast export");
+            }
+            return Err(error);
+        }
+    };
+    let result = write(BufWriter::new(file));
+    if result.is_err() && let Err(error) = remove_export_file(path, directory, &cleanup_file) {
+        tracing::debug!(target: "thegn::replay", %error, path = %path.display(), "could not remove partial cast export");
+    }
+    result
+}
+
+fn open_export_directory(_dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(_dir).map(Some)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+}
+
+fn remove_export_file(
+    path: &Path,
+    directory: Option<&std::fs::File>,
+    file: &std::fs::File,
+) -> std::io::Result<()> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename")
+    })?;
+    let parent_path = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = directory.unwrap_or(file);
+    crate::platform::unlink_cleanup_file_at(parent, parent_path, name, file)
 }
 
 fn export_message(span_ms: u64, truncated: bool, path: &Path) -> String {
@@ -75,6 +129,7 @@ fn now_ms() -> i64 {
 fn create_export_file(
     dir: &Path,
     pane_id: u32,
+    directory: Option<&std::fs::File>,
 ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
     static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..32 {
@@ -85,7 +140,7 @@ fn create_export_file(
             std::process::id(),
             sequence
         ));
-        match crate::platform::create_private_file_new(&path) {
+        match create_export_file_at(&path, directory) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -95,6 +150,41 @@ fn create_export_file(
         std::io::ErrorKind::AlreadyExists,
         "could not allocate a unique cast filename",
     ))
+}
+
+fn create_export_file_at(
+    path: &Path,
+    directory: Option<&std::fs::File>,
+) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    if let Some(directory) = directory {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::CString::new(
+            path.file_name()
+                .ok_or_else(|| std::io::Error::other("missing filename"))?
+                .as_bytes(),
+        )
+        .map_err(std::io::Error::other)?;
+        // SAFETY: `name` is one filename component and the descriptor is a
+        // retained recordings-directory handle. The flags make creation
+        // exclusive, owner-only and resistant to symlink substitution.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
+    }
+    crate::platform::create_private_file_new(path)
 }
 
 /// Compact human duration for the export toast (e.g. `2m03s`, `12s`, `340ms`).
@@ -113,7 +203,7 @@ fn fmt_span(ms: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{create_export_file, export_message, fmt_span};
+    use super::{create_export_file, export_message, fmt_span, write_or_remove};
     use crate::replay::Recording;
     use thegn_core::config::ReplayConfig;
 
@@ -159,11 +249,66 @@ mod tests {
         );
     }
 
+    /// Regression: a write error mid-export left a truncated `.cast` file in
+    /// the recordings dir that looked like a finished export.
+    #[test]
+    fn failed_export_removes_the_partial_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let directory = open_export_directory(dir.path()).unwrap();
+        let (path, file) = create_export_file(dir.path(), 3, directory.as_ref()).unwrap();
+        let result = write_or_remove(&path, file, directory.as_ref(), |mut out| {
+            out.write_all(b"{\"version\": 2}\n")?;
+            out.flush()?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert!(!path.exists(), "partial export must be removed");
+
+        let directory = open_export_directory(dir.path()).unwrap();
+        let (path, file) = create_export_file(dir.path(), 3, directory.as_ref()).unwrap();
+        let result = write_or_remove(&path, file, directory.as_ref(), |mut out| {
+            out.write_all(b"ok\n")?;
+            out.flush()?;
+            Ok(5)
+        });
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ok\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_export_cleanup_stays_anchored_to_created_directory() {
+        use std::io::Write;
+
+        let parent = tempfile::tempdir().unwrap();
+        let configured = parent.path().join("recordings");
+        std::fs::create_dir(&configured).unwrap();
+        let directory = open_export_directory(&configured).unwrap();
+        let (path, file) = create_export_file(&configured, 9, directory.as_ref()).unwrap();
+        let name = path.file_name().unwrap().to_owned();
+        let moved = parent.path().join("recordings-moved");
+        std::fs::rename(&configured, &moved).unwrap();
+        std::fs::create_dir(&configured).unwrap();
+        let replacement_entry = configured.join(&name);
+        std::fs::write(&replacement_entry, b"keep me").unwrap();
+
+        let result = write_or_remove(&path, file, directory.as_ref(), |mut out| {
+            out.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+
+        assert!(result.is_err());
+        assert!(!moved.join(&name).exists(), "partial export is removed from original directory");
+        assert_eq!(std::fs::read(replacement_entry).unwrap(), b"keep me");
+    }
+
     #[test]
     fn cast_export_files_are_created_exclusively_with_distinct_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let (first_path, _first) = create_export_file(dir.path(), 7).unwrap();
-        let (second_path, _second) = create_export_file(dir.path(), 7).unwrap();
+        let directory = open_export_directory(dir.path()).unwrap();
+        let (first_path, _first) = create_export_file(dir.path(), 7, directory.as_ref()).unwrap();
+        let (second_path, _second) = create_export_file(dir.path(), 7, directory.as_ref()).unwrap();
 
         assert_ne!(first_path, second_path);
         assert!(first_path.exists());

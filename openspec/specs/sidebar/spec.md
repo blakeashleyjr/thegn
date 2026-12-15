@@ -259,13 +259,23 @@ urgent worktree needing the user (tiers blocked/failure/waiting), cycling
 through that set on repeat with wrap-around. It MUST work regardless of the
 active sort mode and MUST cross workspaces (switching workspace when the
 target lives in a dormant one). When nothing needs the user it MUST be a
-harmless no-op with a status message.
+harmless no-op with a status message. By default, the cycle SHALL include only
+worktrees in the active worktree's repository; a terminal tab uses its session
+repository. The System ▸ Notifications `g` toggle SHALL widen the cycle to all
+worktrees, and toggling it back SHALL restore the repository scope.
 
 #### Scenario: Jump cycles the needs-you set
 
 - **WHEN** the user presses the jump key repeatedly with three worktrees
   needing attention
 - **THEN** focus visits them most-urgent-first and wraps back to the first
+
+#### Scenario: Jump defaults to the active repo and the all-worktrees toggle widens it
+
+- **WHEN** the user presses `Alt a` while a worktree in repo A is active and a
+  sibling repo B also has a worktree needing attention
+- **THEN** the cycle stays within repo A by default, and includes repo B only
+  while the System ▸ Notifications `g` toggle is enabled
 
 ### Requirement: Statusbar needs-you chip with drill-down
 
