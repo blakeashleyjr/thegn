@@ -1139,3 +1139,96 @@ fn usage_panel_io_and_steal_rows_show_label_and_latest_percent() {
         }
     }
 }
+
+#[test]
+fn scrolled_braille_heatmap_rows_match_their_core_labels() {
+    // Seven cores, two per braille row, three visible rows. Core 5 first
+    // paints the lower half of the middle row; scrolling to core 6 leaves that
+    // stale scratch slot beyond the newly copied rows and must not reuse it.
+    let mut model = CpuModel::default();
+    model.cpu_stat.cores.extend((0..7).map(|id| CoreSample {
+        id,
+        online: true,
+        ..CoreSample::default()
+    }));
+    model.core_busy_history = (0..7)
+        .map(|core| {
+            let mut ring = SampleRing::default();
+            for _ in 0..64 {
+                ring.push(if core == 5 { 1.0 } else { f32::NAN });
+            }
+            ring
+        })
+        .collect();
+    let rect = Rect::full(60, 5);
+    let mut surface = Surface::new(60, 5);
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        super::paint::paint_view(&model, Some(5), &mut surface, CORES, rect);
+        super::paint::paint_view(&model, Some(6), &mut surface, CORES, rect);
+        let table = caps::raster_table();
+        let lines = lines(&surface);
+        let graph = |row: usize| -> String { lines[1 + row].chars().skip(27).take(32).collect() };
+        assert!(
+            graph(2).contains(table.half_upper),
+            "core 6 must paint the upper half of the row labelled 6 alone: {:?}",
+            graph(2)
+        );
+        assert!(!graph(2).contains(table.half_lower));
+        assert!(!graph(1).contains(table.half_upper) && !graph(1).contains(table.half_lower));
+    });
+}
+
+#[test]
+fn core_detail_without_cores_does_not_repaint_a_previous_history() {
+    let mut model = CpuModel::default();
+    absorb_fixture_core_history(&mut model, &fixture_frame());
+    let rect = Rect::full(60, 10);
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut surface = Surface::new(60, 10);
+        super::paint::paint_view(&model, Some(0), &mut surface, CORE, rect);
+        assert!(graph_column_has_ink(&surface, 58), "fixture history paints");
+
+        let empty = CpuModel::default();
+        let mut surface = Surface::new(60, 10);
+        super::paint::paint_view(&empty, Some(0), &mut surface, CORE, rect);
+        let lines = lines(&surface);
+        for line in &lines[2..8] {
+            let inner: String = line.chars().skip(1).take(58).collect();
+            assert!(
+                inner.trim().is_empty(),
+                "an empty model must not show stale core history: {inner:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn frequency_bar_starts_right_after_a_label_with_absent_marks() {
+    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart {
+        policies: vec![CpuPolicy {
+            policy: 0,
+            cur_khz: Some(2_000_000),
+            scaling_min_khz: Some(1_000_000),
+            scaling_max_khz: Some(3_000_000),
+            ..CpuPolicy::default()
+        }],
+        ..Default::default()
+    };
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mark = caps::active_glyphs().emdash;
+        assert!(mark.len() > 1, "the absent mark is multi-byte in Full");
+        let label = format!("P0 2000MHz 1000-3000MHz {mark}/{mark}");
+        let mut grid = crate::monitor::kit::grid::CellGrid::new(60, 6);
+        super::paint::paint_freq(&mut grid, Rect::full(60, 6), &part, Health::Ok);
+        let row: String = (1..59)
+            .map(|x| grid.get(x, 2).map_or(' ', |cell| cell.ch))
+            .collect();
+        assert!(row.starts_with(&label), "{row:?}");
+        let after: String = row.chars().skip(label.chars().count()).collect();
+        assert!(
+            !after.starts_with(' '),
+            "the gauge must start in the column after the label: {row:?}"
+        );
+        assert_eq!(after.chars().count(), 58 - label.chars().count());
+    });
+}
