@@ -170,7 +170,12 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    it from `main`, enter the published tag, and type `RETRACT <tag>` exactly.
    The `release-retirement` environment must have required reviewers configured;
    the workflow refuses drafts and removes only the GitHub Release and its
-   assets, retaining the Git tag. Do not use this path for routine retries or
+   assets, retaining the Git tag. Treat the policy as unqualified until the
+   repository owner verifies the required reviewers in repository Settings →
+   Environments → `release-retirement` and records the confirmation and date
+   in the THE-423 handoff. Keep the workflow run URL with that record; its
+   approval event and step summary are the retirement audit evidence. Do not
+   dispatch the path before the owner check, or use it for routine retries or
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
