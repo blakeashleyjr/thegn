@@ -577,6 +577,13 @@ set `[merge_queue] gate_sandbox = "off"`.
   "sandboxed gate (network: none)" and never lands.
 - **Backend:** local bwrap. A sandbox with the Nix daemon socket or
   any socket or device mount is refused, so `nix develop` gates cannot run sealed.
+  A retained directory mount is refused if the bounded socket scan finds a
+  socket or cannot finish: it checks four directory levels and 10,000 entries,
+  and treats unreadable entries, child symlinks, and deeper subtrees as
+  incomplete. The main checkout and its git metadata mounts are discarded
+  before this check. Mounts covering `/run`, `/var/run`, `/dev`,
+  `/tmp/.X11-unix`, `/tmp/.ICE-unix` or an ssh-agent dir `/tmp/ssh-*` are
+  refused unconditionally (so a `/tmp` mount is refused).
 
 If no supported sandbox can start, install bubblewrap or set
 `[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an

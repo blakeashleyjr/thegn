@@ -4001,12 +4001,24 @@ mod tests {
         let canon = std::fs::canonicalize(dir.path()).unwrap();
         let top = git_out_path(dir.path(), &["rev-parse", "--show-toplevel"]).unwrap();
         assert_eq!(std::fs::canonicalize(top).unwrap(), canon);
+        let common = git_out_path(
+            dir.path(),
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .unwrap();
+        assert_eq!(common, canon.join(".git"));
 
         let spaced = dir.path().join("repo ");
         init_repo_at(&spaced);
         let top = git_out_path(&spaced, &["rev-parse", "--show-toplevel"]).unwrap();
         assert_eq!(top, std::fs::canonicalize(&spaced).unwrap());
         assert!(top.to_string_lossy().ends_with("repo "));
+        let common = git_out_path(
+            &spaced,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .unwrap();
+        assert_eq!(common, std::fs::canonicalize(&spaced).unwrap().join(".git"));
 
         if let Some(name) = path_from_git_bytes(b"bad\xffdir") {
             let odd = dir.path().join(name);
@@ -4014,6 +4026,12 @@ mod tests {
                 init_repo_at(&odd);
                 let top = git_out_path(&odd, &["rev-parse", "--show-toplevel"]).unwrap();
                 assert_eq!(top, std::fs::canonicalize(&odd).unwrap());
+                let common = git_out_path(
+                    &odd,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .unwrap();
+                assert_eq!(common, std::fs::canonicalize(&odd).unwrap().join(".git"));
             }
         }
     }

@@ -257,6 +257,17 @@ by default and run host gates only when the user explicitly sets
 - **WHEN** a merge gate runs in the sealed runner and reaches a user-facing result
 - **THEN** no untrusted label is shown
 
+#### Scenario: A retained mount that can expose a host socket holds the gate
+
+- **WHEN** a sealed gate has a retained configured directory mount containing a
+  host socket, or its bounded socket scan cannot inspect the full tree
+- **THEN** resolution refuses the gate as an infrastructure hold before any
+  command runs, never falls back to the host, and does not blame the branch
+- **AND** a socket inside the main checkout does not cause a refusal because
+  that mount is discarded before the gate starts
+- **AND** mounts reaching `/run`, `/var/run`, `/dev`, `/tmp/.X11-unix`,
+  `/tmp/.ICE-unix` or `/tmp/ssh-*` remain unconditionally refused
+
 ### Requirement: Gate output, deadlines, and cancellation preserve infrastructure holds
 
 The merge gate SHALL stream stdout and stderr into independent fixed-capacity

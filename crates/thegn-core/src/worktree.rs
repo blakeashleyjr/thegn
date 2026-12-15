@@ -1021,6 +1021,13 @@ impl std::fmt::Display for AddError {
 
 impl std::error::Error for AddError {}
 
+/// Keep `.worktrees/` out of git locally (the common dir's `info/exclude`)
+/// without touching a tracked `.gitignore`. Best-effort, through the same
+/// no-follow, newline-terminating writer the core add path uses.
+pub fn exclude_in_repo_worktrees(root: &Path) {
+    append_worktree_exclude(&util::git_common_dir(root));
+}
+
 /// [`add`] with the failure reason returned instead of warned, for callers
 /// that surface errors in their own UI (the new-worktree progress overlay).
 pub fn add_checked(
