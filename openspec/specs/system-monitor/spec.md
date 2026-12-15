@@ -385,7 +385,11 @@ The monitor's Disk tab SHALL list per-worktree usage from the existing disk
 scanner cache — total size, build-artifact (`target/`) share, and measurement
 age — sorted by size, offering the existing clean action per row; opening the
 tab MUST NOT trigger a filesystem walk, and a stale measurement SHALL show its
-age rather than block on a rescan. The tab SHALL show a time-to-full
+age rather than block on a rescan. Displayed byte sizes SHALL use binary units
+and promote to the next unit when one-decimal rounding would display 1024 of
+the current unit. Aggregate worktree totals SHALL count nested in-repo checkouts
+once while retaining each registered checkout's reclaimable `target/` bytes.
+The tab SHALL show a time-to-full
 projection for the worktrees filesystem derived from recorded free-space
 history, shown only when the trend is downward and the history span supports
 it. An optional `disk_eta` alert rule (off by default) SHALL fire through the
@@ -397,6 +401,19 @@ its configured hours.
 - **WHEN** the user opens the Disk tab
 - **THEN** worktrees are listed with cached sizes and `target/` share, and no
   `du` walk starts as a consequence of opening it
+
+#### Scenario: Nested registered worktrees contribute their target bytes
+
+- **WHEN** a workspace root contains a registered in-repo worktree and the
+  nested checkout has reclaimable `target/` output
+- **THEN** aggregate usage counts the shared physical bytes once and includes
+  the nested checkout's target bytes in the reclaimable total
+
+#### Scenario: Human-readable byte sizes roll over after rounding
+
+- **WHEN** a size is just below a binary unit boundary and would round to 1024
+  of its current unit
+- **THEN** it is displayed as 1 of the next unit
 
 #### Scenario: Projection is honest about thin history
 

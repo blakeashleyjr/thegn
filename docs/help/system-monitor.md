@@ -220,7 +220,11 @@ and requests no collector.
 
 `disk.worktrees` lists each cached worktree's total size, reclaimable `target/`
 size, and measurement age; its title gives the total reclaimable amount. It
-does not show a time-to-full projection. The optional `[stats.alerts] disk_eta`
+does not show a time-to-full projection. Aggregate worktree bytes count nested
+in-repo checkouts once, and reclaimable bytes include each registered
+checkout's own `target/` directory. Sizes use binary units and roll into the
+next unit instead of displaying 1024 of the current unit. The optional
+`[stats.alerts] disk_eta`
 rule (off by default) still uses recorded free-space history and fires when its
 runway drops below the configured number of hours. An empty cache says “no
 cached sizes yet”.
