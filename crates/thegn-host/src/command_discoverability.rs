@@ -24,6 +24,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("issue", "THE-2525"),
     ("dispatch", "THE-2525"),
     ("stop", "THE-2975"),
+    ("scrub", "THE-2976"),
     ("supervise", "THE-2525"),
     ("kaneo", "THE-2525"),
     ("ci", "THE-2525"),

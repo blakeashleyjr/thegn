@@ -450,8 +450,8 @@ mod tests {
         let order = [
             KeepReason::PrimaryCheckout,
             KeepReason::TargetBranch,
-            KeepReason::Locked,
             KeepReason::ProviderSandbox,
+            KeepReason::Locked,
             KeepReason::DetachedHead,
             KeepReason::NotMerged,
             KeepReason::NoWork,

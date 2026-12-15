@@ -591,6 +591,7 @@ fn doctor_json_schema() {
             "detected",
             "devcontainer",
             "env",
+            "execution_placement",
             "harnesses",
             "headless_agent_handoff",
             "host_execution",

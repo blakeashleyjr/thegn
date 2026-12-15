@@ -598,15 +598,16 @@ mod tests {
             ),
             make_read("short-first", "file-c@rev-1", "line"),
             make_read("short-repeat", "file-c@rev-1", "line"),
+            // Longer than REPEATED_READ_MARKER, so the collapse saves space.
             make_read(
                 "same-source-first",
                 "file-d@rev-1",
-                "long unchanged content that saves bytes",
+                "long unchanged content that saves bytes once the repeat marker replaces it",
             ),
             make_read(
                 "same-source-repeat",
                 "file-d@rev-1",
-                "long unchanged content that saves bytes",
+                "long unchanged content that saves bytes once the repeat marker replaces it",
             ),
         ];
         let transformed = transform_context(&segments, true, 1024);

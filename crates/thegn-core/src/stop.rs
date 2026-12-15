@@ -318,7 +318,11 @@ mod tests {
             &[process(12, 1, 12), process(41, 2, 41)],
             41,
             &[12],
-            &[],
+            // Project membership comes from registered worktrees, not path prefixes.
+            &[ProjectWorktree {
+                project_root: PathBuf::from("/projects/alpha"),
+                worktree: PathBuf::from("/projects/alpha/wt-a"),
+            }],
         );
 
         assert!(result.entries.is_empty());

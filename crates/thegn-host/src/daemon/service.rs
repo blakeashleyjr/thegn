@@ -2410,7 +2410,9 @@ impl DaemonService {
                         // then release the mutex before config, Git and sandbox
                         // resolution can block.
                         let db = {
-                            let db = shared_db.lock().expect("daemon db lock");
+                            let db = shared_db
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("daemon db lock poisoned"))?;
                             db.open_peer()?
                         };
                         // Per-request config: a `[[agents]]` entry added or

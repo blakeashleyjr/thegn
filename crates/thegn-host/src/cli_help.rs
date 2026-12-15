@@ -28,6 +28,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "release",
             "search",
             "scrub",
+            "stop",
         ],
     ),
     (

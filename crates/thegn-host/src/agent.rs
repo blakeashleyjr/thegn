@@ -1169,11 +1169,6 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             if remote_plan.is_some() && thegn_core::util::which_path("git").is_none() {
                 return Err(missing_git_sync_halt(&env_name, &placement_label, ask).into());
             }
-            // Validate the fully composed spec after Ready-host/remote fixups,
-            // before VPN attachment or any ensure/secret-file/container effect.
-            // A malformed named-volume source is terminal for this launch, not
-            // an ordinary backend miss that may fall through to host execution.
-            admit_final_sandbox_spec(&spec)?;
             // Compose cannot enforce several requested sandbox restrictions.
             // Refuse that launch before candidate admission can turn it into a
             // generic miss and before any host or container entry path.
@@ -1193,6 +1188,25 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 compose_miss = Some(m);
                 continue;
             }
+            // Validate the fully composed spec after Ready-host/remote fixups,
+            // before VPN attachment or any ensure/secret-file/container effect.
+            // A malformed named-volume source is terminal for this launch, not
+            // an ordinary backend miss that may fall through to host execution.
+            // It runs after the Compose refusal so that refusal keeps its
+            // SandboxHalt shape, and an unrepresentable hidden path is reported
+            // as the same pane halt the later gate gives it.
+            if let Err(refusal) = thegn_core::sandbox::validate_hidden_paths(&spec) {
+                return Err(SandboxHalt {
+                    env_name: env_name.clone(),
+                    placement: placement_label.clone(),
+                    reason: thegn_core::sandbox::refusal_context(&anyhow::Error::new(refusal)),
+                    ask,
+                    dormant: None,
+                    sealed_home: false,
+                }
+                .into());
+            }
+            admit_final_sandbox_spec(&spec)?;
             // Isolation floor: compare the HONEST class of what this launch would
             // enter (after the runtime degrade `finalize_*` just applied) against
             // the demanded floor. A fail-closed miss must abort BEFORE anything

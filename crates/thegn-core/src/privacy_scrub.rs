@@ -225,10 +225,12 @@ mod tests {
 
     #[test]
     fn usernames_and_hosts_match_only_as_standalone_tokens() {
-        let rules = environment_rules(None, Some("sam"), &["build".into()], &[]);
+        // A host named like a word in "the build host" would trip the
+        // replacement-output guard, so the fixture host is `gpu1`.
+        let rules = environment_rules(None, Some("sam"), &["gpu1".into()], &[]);
         assert_eq!(
-            scrub("sam samwise x-build build.", &rules).unwrap(),
-            "<user> samwise x-build the build host."
+            scrub("sam samwise x-gpu1 gpu1.", &rules).unwrap(),
+            "<user> samwise x-gpu1 the build host."
         );
     }
 

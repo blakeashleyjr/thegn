@@ -2793,6 +2793,14 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        // Git ignores a failing smudge filter unless the driver is required.
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.required", "true"])
+                .status()
+                .unwrap()
+                .success()
+        );
         std::fs::write(repo.join(".gitattributes"), "fail.txt filter=fail\n").unwrap();
         std::fs::write(repo.join("fail.txt"), "materialization fails\n").unwrap();
         assert!(

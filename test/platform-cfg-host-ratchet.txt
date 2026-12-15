@@ -205,3 +205,12 @@ mcp_proxy/upstream.rs
 # file modes) behind #[cfg(unix)]; move behind platform:: helpers when touched next.
 gate_capture.rs
 handlers/merge_queue.rs
+
+# fint-1 integration pins for new lane code:
+# blast_radius.rs: TEST-ONLY `#[cfg(unix)]` symlink-escape regression (THE-338).
+blast_radius.rs
+# cmd/scrub.rs: guard paths arrive as raw bytes; Unix rebuilds them with
+# OsStringExt, other targets require UTF-8 (THE-2976). Debt: move behind platform::.
+cmd/scrub.rs
+# integrate_gate_tests.rs: TEST-ONLY `#[cfg(unix)]` gate fallback warning test (THE-3092).
+integrate_gate_tests.rs

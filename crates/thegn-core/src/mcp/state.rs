@@ -3384,7 +3384,7 @@ mod tests {
         let router = StateRouter::new(vec!["issues.create"], |cap, args| {
             Ok(json!({ "cap": cap, "args": args }))
         });
-        let result = router.call("issue_create", &args).unwrap().unwrap();
+        let result = router.call("issues_create", &args).unwrap().unwrap();
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["cap"], "issues.create");
@@ -3758,6 +3758,7 @@ mod tests {
             "agent.dispatch",
             "agents.run",
             "issues.update",
+            "issues.create",
             "issues.comment",
             "notifications.ack",
             "automations.put",

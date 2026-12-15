@@ -2017,7 +2017,8 @@ mod tests {
         );
         assert!(!caps.queue);
         assert!(caps.fullscreen);
-        assert!(caps.playlists);
+        // THE-494: playlist activation also requires CanControl on the player.
+        assert!(!caps.playlists);
 
         let caps = caps_from_props(&player, None, false, false, None);
         assert!(!caps.queue);

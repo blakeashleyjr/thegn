@@ -460,13 +460,12 @@ pub fn parse_host_target(
     // A final numeric component is a port for DNS/IPv4 hosts. Unbracketed
     // IPv6 is a valid literal too, so only split it when the prefix parses as
     // an IPv6 address (the ambiguous user@2001:db8::1 stays intact).
-    let authority = t.rsplit_once('@').map_or(t, |(_, host)| host);
     let (rest, port) = match t.rsplit_once(':') {
         Some((r, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
             let before_port = r.rsplit_once('@').map_or(r, |(_, host)| host);
             let is_ipv6_port = before_port.starts_with('[')
                 || before_port.parse::<std::net::Ipv6Addr>().is_ok();
-            if authority.contains(':') && !is_ipv6_port {
+            if before_port.contains(':') && !is_ipv6_port {
                 (t, 22)
             } else {
                 (r, p.parse::<u16>().map_err(|_| format!("bad port {p:?}"))?)

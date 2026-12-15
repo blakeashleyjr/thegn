@@ -15,4 +15,4 @@ Current dispatch and lane rows do not retain a verifiable process start
 identity. The command labels those records as refused and does not signal a
 process. It never selects work by process name, cwd, or command arguments.
 
-See [the CLI contract](../cli.md) for the command syntax and current limits.
+See [the CLI reference](cli.md) for the command syntax and current limits.

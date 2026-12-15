@@ -48,8 +48,8 @@ Do not provision a repository administration PAT or run the legacy token
 installation procedure. The current root broker design keeps long-lived
 registration authority on the host and is blocked pending a dedicated broker
 identity and short-lived registration authority. `NIX_GITHUB_TOKEN` is
-unneeded because the flake inputs are public; CI does not pass it to workflow
-code on hosted runners.
+unneeded because the flake inputs are public. CI does not pass
+`NIX_GITHUB_TOKEN` to workflow code on hosted or self-hosted runners.
 
 Setup refuses an unsafe runner account when it is the operator or root, belongs
 to `sudo`, `wheel`, `admin`, `docker`, `podman`, `libvirt`, `kvm`, or `lxd`, has

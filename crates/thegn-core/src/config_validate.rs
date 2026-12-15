@@ -2556,9 +2556,11 @@ mod tests {
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
         // per-capability consent policy.
+        // 118 -> 119: `[sidebar] harness_worktrees` (HarnessWorktrees) -
+        // placement of detected harness-owned worktrees in the sidebar.
         assert_eq!(
             defs.len(),
-            118,
+            119,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

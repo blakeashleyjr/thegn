@@ -3254,6 +3254,7 @@ mod ssh_create_tests {
     #[test]
     fn create_ssh_explicit_default_port_replaces_saved_port_and_override_wins() {
         let _state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(Config::path().parent().unwrap()).unwrap();
         std::fs::write(
             Config::path(),
             r#"[env.builder]
@@ -3291,7 +3292,8 @@ port = 60022
     #[test]
     fn rejected_provider_ssh_options_do_not_replace_existing_credential() {
         let _state = crate::testenv::IsolatedState::new();
-        crate::secret::store("rejected-provider-options", "old-token").unwrap();
+        // The store falls back to an owner-only file where no keyring runs.
+        let stored = crate::secret::store("rejected-provider-options", "old-token").unwrap();
         let result = create_env(CreateArgs {
             name: "rejected-provider-options".into(),
             provider: "fly".into(),
@@ -3301,7 +3303,7 @@ port = 60022
         });
         assert!(result.is_err());
         assert_eq!(
-            crate::secret::resolve("keyring:rejected-provider-options").as_deref(),
+            crate::secret::resolve(&stored).as_deref(),
             Some("old-token")
         );
     }

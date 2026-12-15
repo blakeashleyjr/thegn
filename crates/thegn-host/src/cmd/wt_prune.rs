@@ -460,7 +460,9 @@ fn facts_for_classified(
         path: path.to_string(),
         is_primary: Path::new(path) == root,
         is_target_branch: branch == target,
-        locked: !thegn_core::worktree::removal_refusal(root, dir).is_none(),
+        // removal_refusal also refuses the primary checkout; only a Git lock counts here.
+        locked: Path::new(path) != root
+            && thegn_core::worktree::removal_refusal(root, dir).is_some(),
         branch: branch_opt,
         ancestor_of_target,
         merged_into_any: false,
@@ -2440,7 +2442,8 @@ mod tests {
             ApplyOptions {
                 cherry_enabled: false,
                 contained_enabled: false,
-                ignore_thegn_metadata: false,
+                // THE-2972 made ignoring untracked .thegn/ metadata opt-in.
+                ignore_thegn_metadata: true,
                 wip_enabled: true,
                 stale_wip: &stale_wip,
                 delete_branch_enabled: true,

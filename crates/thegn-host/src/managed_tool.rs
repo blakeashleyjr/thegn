@@ -2407,7 +2407,8 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/home")
         );
-        assert_eq!(argv.iter().filter(|arg| *arg == "--tmpfs").count(), 1);
+        // The empty root tmpfs plus the single /tmp scratch mount.
+        assert_eq!(argv.iter().filter(|arg| *arg == "--tmpfs").count(), 2);
     }
 
     #[test]
@@ -3100,6 +3101,7 @@ mod tests {
         std::fs::write(managed.join("bin/old"), b"previous").unwrap();
         std::fs::create_dir_all(staging.path().join("bin")).unwrap();
         std::fs::write(staging.path().join("bin/x"), b"new").unwrap();
+        make_executable(&staging.path().join("bin/x")).unwrap();
         let mut rename_calls = 0;
 
         let result = promote_staging_with_rename(
@@ -3148,6 +3150,7 @@ mod tests {
         std::fs::write(managed.join("bin/old"), b"previous").unwrap();
         std::fs::create_dir_all(staging.path().join("bin")).unwrap();
         std::fs::write(staging.path().join("bin/x"), b"new").unwrap();
+        make_executable(&staging.path().join("bin/x")).unwrap();
         promote_staging(staging.path(), &managed, Path::new("bin/x")).unwrap();
         assert_eq!(std::fs::read(managed.join("bin/x")).unwrap(), b"new");
         assert!(!managed.join("bin/old").exists());
@@ -3587,6 +3590,7 @@ mod tests {
         std::fs::create_dir_all(staging.path().join("node_modules/pkg")).unwrap();
         std::fs::create_dir_all(staging.path().join("node_modules/.bin")).unwrap();
         std::fs::write(staging.path().join("node_modules/pkg/cli.js"), b"#!cli").unwrap();
+        make_executable(&staging.path().join("node_modules/pkg/cli.js")).unwrap();
         let link = staging.path().join("node_modules/.bin/x");
         match thegn_core::fsperm::create_symlink(Path::new("../pkg/cli.js"), &link, false) {
             Ok(()) => {}
@@ -3641,6 +3645,7 @@ mod tests {
             .unwrap();
         std::fs::create_dir_all(staging.path().join("bin")).unwrap();
         std::fs::write(staging.path().join("bin/x"), b"new").unwrap();
+        make_executable(&staging.path().join("bin/x")).unwrap();
         std::fs::write(staging.path().join(".crates2.json"), b"{}").unwrap();
         let tool = ManagedTool::npm("x", "pkg", "x", "1.2.3");
         let bin_rel = Path::new("bin/x");
@@ -3725,6 +3730,7 @@ mod tests {
             .unwrap();
         std::fs::create_dir_all(staging.path().join("bin")).unwrap();
         std::fs::write(staging.path().join("bin/x"), b"verified binary").unwrap();
+        make_executable(&staging.path().join("bin/x")).unwrap();
         let tool = ManagedTool::cargo("x", "pkg", "x", "1.2.3");
         let bin_rel = PathBuf::from("bin/x");
         let staged = verify_staged_binary(staging.path(), &bin_rel).unwrap();

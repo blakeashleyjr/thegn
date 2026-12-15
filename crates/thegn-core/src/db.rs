@@ -1075,6 +1075,9 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
+    /// can reach it (SQLite reports an empty filename for memory databases).
+    memory_uri: Option<String>,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
@@ -1160,6 +1163,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                     conn,
                     schema_mismatch: None,
                     _slot: None,
+            memory_uri: None,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1209,21 +1213,24 @@ impl Db {
     /// Named in-memory databases stay alive while the original handle is held,
     /// which lets daemon workers release the service mutex before resolution.
     pub fn open_peer(&self) -> Result<Db> {
-        let path = self
-            .conn
-            .path()
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
-        if path.to_string_lossy().starts_with("file:thegn-memory-") {
+        if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
-                &path,
+                uri,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                     | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                     | rusqlite::OpenFlags::SQLITE_OPEN_URI
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            Self::init(conn)
+            let mut peer = Self::init(conn)?;
+            peer.memory_uri = Some(uri.clone());
+            Ok(peer)
         } else {
+            let path = self
+                .conn
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
         }
@@ -1261,6 +1268,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1813,7 +1821,9 @@ impl Db {
                 | rusqlite::OpenFlags::SQLITE_OPEN_URI
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        Self::init(conn)
+        let mut db = Self::init(conn)?;
+        db.memory_uri = Some(uri);
+        Ok(db)
     }
 
     /// Open at an explicit path: exercises the real file-backed `open()` path
@@ -1906,6 +1916,7 @@ impl Db {
                 conn,
                 schema_mismatch: None,
                 _slot: None,
+            memory_uri: None,
             },
             operation,
             _schema_lease: lease,
@@ -1936,6 +1947,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1969,6 +1981,7 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -2195,6 +2208,7 @@ impl Db {
                 conn,
                 schema_mismatch: Some(ver),
                 _slot: None,
+            memory_uri: None,
             });
         }
 
@@ -2305,6 +2319,7 @@ impl Db {
                 conn,
                 schema_mismatch: None,
                 _slot: None,
+                memory_uri: None,
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
@@ -3190,6 +3205,7 @@ impl Db {
             conn,
             schema_mismatch,
             _slot: None,
+            memory_uri: None,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.
