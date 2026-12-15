@@ -103,7 +103,10 @@ unknown.
 thegn SHALL probe each running remote worktree sandbox about once every five
 minutes while a client is attached, store the latest and previous reading in
 the state DB, and MUST NOT probe a sandbox the provider reports cold, warm,
-stopped or of unknown state. A probe that fails or times out MUST store no
+stopped, failed, aborted or of unknown state. Failed and aborted sessions are
+terminal states, not evidence of idle sleep; when a later running session has
+a new boot id, the restart cause SHALL remain unknown unless other evidence
+identifies it. A probe that fails or times out MUST store no
 sample and back that sandbox off for 5 minutes. Restart and OOM events, and a
 lifetime under one hour, SHALL each raise one notification and one
 `remote_events` journal row
@@ -116,6 +119,13 @@ sandbox cold between samples, lifetime expiry when it is past
 
 - **WHEN** the provider reports a sandbox cold
 - **THEN** the sampler runs no exec in it and stores no sample
+
+#### Scenario: A terminal Vercel session is skipped without an idle clue
+
+- **WHEN** a Vercel sandbox reports `failed` or `aborted` between health
+  samples
+- **THEN** the sampler runs no probe for that session, does not mark it as
+  idle, and reports a later new boot id with unknown cause absent other evidence
 
 #### Scenario: An event is raised once
 

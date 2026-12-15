@@ -1029,7 +1029,7 @@ pub(crate) fn age(created_ms: Option<i64>, now_ms: i64) -> String {
     let Some(created) = created_ms else {
         return "?".into();
     };
-    let mins = (now_ms - created).max(0) / 60_000;
+    let mins = (i128::from(now_ms) - i128::from(created)).max(0) / 60_000;
     let (days, hours, minutes) = (mins / 1440, (mins % 1440) / 60, mins % 60);
     if days > 0 {
         format!("{days}d{hours}h")
@@ -2460,5 +2460,6 @@ mod tests {
         assert_eq!(age(Some(0), NOW), "2h5m");
         assert_eq!(age(Some(0), 3 * 86_400_000 + 4 * 3_600_000), "3d4h");
         assert_eq!(age(Some(10), 0), "0m");
+        assert!(age(Some(i64::MIN), 0).ends_with('h'));
     }
 }

@@ -151,7 +151,10 @@ pub fn accrue_cost(rate_hourly: f64, last_ms: i64, now_ms: i64) -> f64 {
     if now_ms <= last_ms || !rate_hourly.is_finite() || rate_hourly <= 0.0 {
         return 0.0;
     }
-    rate_hourly * ((now_ms - last_ms) as f64 / 3_600_000.0)
+    // Widen before subtracting: a provider-reported creation time far in the
+    // past would overflow `i64` (a debug panic, a negative cost in release).
+    let elapsed_ms = (i128::from(now_ms) - i128::from(last_ms)) as f64;
+    rate_hourly * (elapsed_ms / 3_600_000.0)
 }
 
 impl Db {

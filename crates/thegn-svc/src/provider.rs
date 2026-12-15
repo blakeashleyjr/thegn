@@ -5415,7 +5415,7 @@ pub(crate) fn inventory_time_ms(obj: &serde_json::Value, keys: &[&str]) -> Optio
     // 1e11 seconds is ~year 5138; any real epoch above it is milliseconds.
     const SECONDS_CEILING: i64 = 100_000_000_000;
     let epoch = |n: i64| {
-        if n.abs() >= SECONDS_CEILING {
+        if n.unsigned_abs() >= SECONDS_CEILING as u64 {
             Some(n)
         } else {
             n.checked_mul(1000)
@@ -12132,6 +12132,7 @@ mod tests {
             ),
             (serde_json::json!("1700000000"), Some(1_700_000_000_000)),
             (serde_json::json!(1_700_000_000.9), Some(1_700_000_000_000)),
+            (serde_json::json!(i64::MIN), Some(i64::MIN)),
             (serde_json::json!("not a time"), None),
             (serde_json::json!(true), None),
             (serde_json::json!({"seconds": 1}), None),
