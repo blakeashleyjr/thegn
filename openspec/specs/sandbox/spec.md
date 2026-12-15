@@ -909,29 +909,17 @@ name `thegn env set <name> --worktree <path>` as the fix.
 
 ### Requirement: VPS instances are leak-safe by construction
 
-thegn SHALL write an intent record, including a unique create request identity,
-to the local instance ledger **before** the create API call and finalize it
-(instance id, IP) only after verifying the same reservation and object. A lost
-create response SHALL be reconciled only when authenticated vendor evidence
-binds exactly one object to that request and policy; failed inventory or
-ambiguous candidates SHALL retain the intent and quarantine candidates. Every
-destroy SHALL retry transient vendor errors and clear the record only after
-proving exact-ID absence and confirming the ledger generation is unchanged. A
-provider-list reaper SHALL treat labels as candidate locators only. It SHALL
-destroy a resource only when a readable local ledger record exists and its
-provider kind and immutable object id match the listed resource.
+thegn SHALL write an intent record to the local instance ledger **before**
+the create API call and finalize it (instance id, IP) after; every destroy
+SHALL retry transient vendor errors and clear the record. A provider-list
+reaper SHALL treat labels as candidate locators only. It SHALL destroy a
+resource only when a readable local ledger record exists and its provider kind
+and immutable object id match the listed resource.
 Missing or unreadable records, and legacy instances carrying only `tg-host`,
 SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
 env's `max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
-`max_instances` cap (default 5). Lookup, attach, stop, snapshot, and destroy
-SHALL require the authenticated provider account, controller and object
-generation, immutable provider object id, and worktree policy recorded locally.
-Provider labels and names SHALL only locate candidates. The generation and
-policy SHALL be revalidated after waits and immediately before every mutation,
-using provider preconditions where available. A failed inventory or object
-read, ambiguous candidate, or changed object SHALL fail closed; destroy SHALL
-never retarget a same-name successor.
+`max_instances` cap (default 5).
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -964,20 +952,6 @@ never retarget a same-name successor.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
-
-#### Scenario: Lost create outcomes require exact reconciliation proof
-
-- **WHEN** a create response is lost and vendor inventory is unavailable or
-  produces multiple matching candidates
-- **THEN** the durable intent remains, every candidate is quarantined, and no
-  second create or destructive mutation is issued
-
-#### Scenario: A same-name successor is not deleted
-
-- **WHEN** the provider replaces an instance after the local record was
-  written, and the replacement reuses its name or labels
-- **THEN** lifecycle operations retain the record and refuse to mutate the
-  replacement
 
 ### Requirement: Vercel capacity refusals identify their holders
 
