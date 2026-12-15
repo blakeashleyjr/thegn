@@ -15,12 +15,12 @@ was created, and no runtime output was captured.
 
 Exact local preflight commands and outcomes:
 
-| Command | Exit status | Raw output / observation |
-| --- | --- | --- |
-| `readlink -f "$HOME/.local/bin/smolvm"` | 0 | `/home/blake/.smolvm/smolvm` |
-| `test -e /dev/kvm` | 1 | No output; `/dev/kvm` is absent. |
-| `test -r /dev/kvm -a -w /dev/kvm` | 1 | No output; `/dev/kvm` is not both readable and writable. |
-| `"$HOME/.local/bin/smolvm" --version` | 126 | `/run/current-system/sw/bin/bash: /home/blake/.local/bin/smolvm: /bin/bash: bad interpreter: No such file or directory` |
+| Command                                 | Exit status | Raw output / observation                                                                                          |
+| --------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| `readlink -f "$HOME/.local/bin/smolvm"` | 0           | `$HOME/.smolvm/smolvm`                                                                                            |
+| `test -e /dev/kvm`                      | 1           | No output; `/dev/kvm` is absent.                                                                                  |
+| `test -r /dev/kvm -a -w /dev/kvm`       | 1           | No output; `/dev/kvm` is not both readable and writable.                                                          |
+| `"$HOME/.local/bin/smolvm" --version`   | 126         | `/run/current-system/sw/bin/bash: $HOME/.local/bin/smolvm: /bin/bash: bad interpreter: No such file or directory` |
 
 These results show only that the worktree environment could not run the
 existing launcher and lacked KVM. They do not answer THE-141's fallback for its
@@ -34,10 +34,10 @@ start, there are no spike machines to delete. No VMM process was launched.
 
 ## Host and version
 
-| Host ID | Platform facts | smolvm version | Install method | Checksum |
-| --- | --- | --- | --- | --- |
-| Worktree environment (not the named Linux dev box) | NixOS 27.05; kernel `7.3.8 #1-NixOS x86_64`; AMD Ryzen AI 9 HX 370 w/ Radeon 890M; `/dev/kvm` absent | unavailable: launcher cannot execute (exit 126) | Existing launcher resolves to `/home/blake/.smolvm/smolvm`; no fresh install attempted because this environment lacks KVM and is not the intended host | unavailable |
-| Owner-Mac | Not available in this session | unavailable | Not run | unavailable |
+| Host ID                                            | Platform facts                                                                                       | smolvm version                                  | Install method                                                                                                                                   | Checksum    |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------- |
+| Worktree environment (not the named Linux dev box) | NixOS 27.05; kernel `7.3.8 #1-NixOS x86_64`; AMD Ryzen AI 9 HX 370 w/ Radeon 890M; `/dev/kvm` absent | unavailable: launcher cannot execute (exit 126) | Existing launcher resolves to `$HOME/.smolvm/smolvm`; no fresh install attempted because this environment lacks KVM and is not the intended host | unavailable |
+| Owner-Mac                                          | Not available in this session                                                                        | unavailable                                     | Not run                                                                                                                                          | unavailable |
 
 ## Check results
 
@@ -46,24 +46,24 @@ Mac rows use host ID `Owner-Mac` and version `unavailable`. No raw runtime-check
 output from smolvm exists because the executable could not start; local
 preflight output and statuses are recorded above.
 
-| Check | Linux result | Mac result | Evidence / decision |
-| --- | --- | --- | --- |
-| 1. Lifecycle, exec modes, exit codes and missing-machine errors | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No verb, flag, exit-code, or stderr conclusion. |
-| 2. `machine ls --json` shape and label round-trip | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No JSON shape or label conclusion. |
-| 3. Absent, stopped, and running `machine status --json` | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No status text or exit-code conclusion. |
-| 4. Path-preserving directory volume | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Load-bearing check remains unresolved; do not ship smolvm or start WS07-P2-03. |
-| 5. Host ownership and mode of guest writes | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `-u uid:gid` requirement remains unresolved. |
-| 6. `-w` for exec and create | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Workdir behavior remains unresolved. |
-| 7. Network disabled by default | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Egress claim remains unverified. |
-| 8. `--net --block-private` isolation | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Private, loopback, gateway, and LAN reachability remain unverified. |
-| 9. `--allow-host` pinning | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Hostname reachability and resolution timing remain unverified. |
-| 10. `--secret-env` persistence and argv exposure | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Secret support remains unverified. |
-| 11. Explicit `--name` versus `SMOLVM_MACHINE_NAME` | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Wrapper environment-clearing requirement remains unresolved. |
-| 12. Branch, mounts, pause/resume, and identity | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Fork identity and repeated mount behavior remain unresolved. |
-| 13. Guest process after exec client closes | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `kill_tree` behavior remains unverified. |
-| 14. Default image and size | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Default image remains unknown. |
-| 15. Read-only/discard rootfs and write persistence | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `read_only_root` remains unknown; sealed admission must retain the conservative refusal. |
-| 16. Resident process count and RSS | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No measured count or RSS; process inventory and soak limits remain unverified. |
+| Check                                                           | Linux result                                         | Mac result                       | Evidence / decision                                                                      |
+| --------------------------------------------------------------- | ---------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------- |
+| 1. Lifecycle, exec modes, exit codes and missing-machine errors | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No verb, flag, exit-code, or stderr conclusion.                                          |
+| 2. `machine ls --json` shape and label round-trip               | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No JSON shape or label conclusion.                                                       |
+| 3. Absent, stopped, and running `machine status --json`         | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No status text or exit-code conclusion.                                                  |
+| 4. Path-preserving directory volume                             | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Load-bearing check remains unresolved; do not ship smolvm or start WS07-P2-03.           |
+| 5. Host ownership and mode of guest writes                      | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `-u uid:gid` requirement remains unresolved.                                             |
+| 6. `-w` for exec and create                                     | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Workdir behavior remains unresolved.                                                     |
+| 7. Network disabled by default                                  | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Egress claim remains unverified.                                                         |
+| 8. `--net --block-private` isolation                            | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Private, loopback, gateway, and LAN reachability remain unverified.                      |
+| 9. `--allow-host` pinning                                       | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Hostname reachability and resolution timing remain unverified.                           |
+| 10. `--secret-env` persistence and argv exposure                | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Secret support remains unverified.                                                       |
+| 11. Explicit `--name` versus `SMOLVM_MACHINE_NAME`              | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Wrapper environment-clearing requirement remains unresolved.                             |
+| 12. Branch, mounts, pause/resume, and identity                  | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Fork identity and repeated mount behavior remain unresolved.                             |
+| 13. Guest process after exec client closes                      | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `kill_tree` behavior remains unverified.                                                 |
+| 14. Default image and size                                      | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | Default image remains unknown.                                                           |
+| 15. Read-only/discard rootfs and write persistence              | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | `read_only_root` remains unknown; sealed admission must retain the conservative refusal. |
+| 16. Resident process count and RSS                              | not run: no `/dev/kvm`; launcher interpreter missing | not run: owner's Mac unavailable | No measured count or RSS; process inventory and soak limits remain unverified.           |
 
 ## Decision-rule outcomes
 

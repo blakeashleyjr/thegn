@@ -257,8 +257,8 @@ fn the_doctor_line_names_reachability_the_repo_and_the_disk() {
     let ok = CheckReport::parse("WRITABLE\nGIT\nCARGO\nFREE_KB 419430400\n");
     assert!(ok.healthy());
     assert_eq!(
-        ok.line("mac", "blakea@ws-mac-1", 1),
-        "ssh runner mac (blakea@ws-mac-1): reachable, bare repo writable, 400.0 GiB free, max_heavy 1"
+        ok.line("mac", "builder@build-mac", 1),
+        "ssh runner mac (builder@build-mac): reachable, bare repo writable, 400.0 GiB free, max_heavy 1"
     );
     let ro = CheckReport::parse("READONLY\nNOGIT\nNOCARGO\n");
     assert!(!ro.healthy());
@@ -702,7 +702,10 @@ fn a_changed_worktree_or_foreign_alias_is_refused() {
         matches!(refusal, RunnerRefusal::SourceMismatch { .. }),
         "{refusal:?}"
     );
-    assert!(!rig.ssh_log.exists(), "source mismatch is refused before SSH");
+    assert!(
+        !rig.ssh_log.exists(),
+        "source mismatch is refused before SSH"
+    );
     let refusal = runner
         .submit(
             "other",

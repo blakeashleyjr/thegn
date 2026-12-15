@@ -23,7 +23,7 @@ record the process argv while the secret-bearing exec is active; a post-exit
 The worktree environment observed for this record is NixOS 27.05, kernel
 `7.3.8 #1-NixOS x86_64`, CPU AMD Ryzen AI 9 HX 370 w/ Radeon 890M. It is not
 the named Linux KVM dev box from the issue. Its existing launcher resolves to
-`/home/blake/.smolvm/smolvm` and fails with `bad interpreter: No such file or
+`$HOME/.smolvm/smolvm` and fails with `bad interpreter: No such file or
 directory` for `/bin/bash`; `/dev/kvm` does not exist. No fresh install was
 attempted. This local preflight does not answer the intended host's
 installability fallback; see `verification.md` for exact commands and outputs.
