@@ -57,6 +57,9 @@ db_tests.rs
 # TEST-ONLY cfg: Seatbelt's profile-rendering fixtures are Unix-specific, while
 # the profile parser and renderer stay platform-neutral.
 seatbelt_sbpl.rs
+# TEST-ONLY cfg: the bounded FIFO-open regression uses POSIX mkfifo and a
+# nonblocking writer for cleanup; production layout discovery stays portable.
+layout_import.rs
 # devcontainer_overlay.rs: TEST-ONLY cfg(unix) (THE-2144): one engine-socket symlink test via
 # std::os::unix::fs::symlink; the production socket-reach check is platform-neutral.
 devcontainer_overlay.rs

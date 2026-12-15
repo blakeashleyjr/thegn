@@ -170,7 +170,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File>
 }
 
 /// Open a regular file while following a final-component symlink.
-fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_file(path, false)
 }
 
