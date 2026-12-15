@@ -67,6 +67,8 @@ Chrome layout and truncation SHALL measure text by display width (wide glyphs co
 
 The host MAY query the outer terminal (Device Attributes + XTVERSION) before the input reader takes the tty, and SHALL fold a confirmed-modern reply into the env baseline by only upgrading `auto` fields; the probe MUST be tty-gated and time-bounded so a non-responding terminal never stalls launch, and MUST never feed response bytes into the event loop. CLI probes MUST write their query bytes to stderr so machine-readable stdout remains valid JSON when run interactively.
 
+A Primary DA response MUST include a numeric device type. Only a complete XTVERSION response with its DCS introducer and BEL or ST terminator SHALL identify a terminal, and the reported name SHALL be sanitized before display.
+
 #### Scenario: Modern terminal over ssh is upgraded
 
 - **WHEN** `$TERM` is generic but the XTVERSION reply names a modern emulator and config is `auto`
