@@ -42,6 +42,19 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keep stalled token lookups from filling the shared Tokio blocking pool.
 const MAX_CONCURRENT_TOKEN_VERIFIERS: usize = 2;
 
+/// Cap on connections that are mid-handshake (accepted but not yet
+/// authenticated) at once. `HANDSHAKE_TIMEOUT` bounds how long each one may
+/// stall, but without a count cap any holder of the home EndpointId could open
+/// many silent connections, each pinning a task + Connection for the full
+/// timeout. Incoming connections beyond the cap are refused before the QUIC
+/// handshake completes. Legitimate sandboxes send their Hello immediately, so
+/// the cap is only ever reached under abuse.
+const MAX_PENDING_HANDSHAKES: usize = 32;
+
+/// QUIC application close code sent to a registered connection that a newer
+/// registration for the same sandbox replaced.
+const CLOSE_SUPERSEDED: u32 = 3;
+
 /// Authorizes an incoming sandbox connection. Returns the sandbox id the caller
 /// is authorized to serve (the registry key), or `None` to reject the connection.
 /// The production impl checks the minted-token store; tests use a stub.
@@ -100,16 +113,22 @@ impl IrohHome {
         endpoint: iroh::Endpoint,
         verifier: Arc<dyn TokenVerifier>,
     ) -> (Self, mpsc::UnboundedReceiver<String>) {
-        Self::serve_with_handshake_timeout(endpoint, verifier, HANDSHAKE_TIMEOUT)
+        Self::serve_with_limits(
+            endpoint,
+            verifier,
+            HANDSHAKE_TIMEOUT,
+            MAX_PENDING_HANDSHAKES,
+        )
     }
 
-    /// [`serve`](Self::serve) with an explicit pre-auth handshake timeout. Only
-    /// the default is used in production; tests inject a short timeout to prove
-    /// the timeout path without a multi-second wait.
-    fn serve_with_handshake_timeout(
+    /// [`serve`](Self::serve) with an explicit pre-auth handshake timeout and
+    /// pending-handshake cap. Only the defaults are used in production; tests
+    /// inject small values to prove those paths without long waits.
+    fn serve_with_limits(
         endpoint: iroh::Endpoint,
         verifier: Arc<dyn TokenVerifier>,
         handshake_timeout: Duration,
+        max_pending: usize,
     ) -> (Self, mpsc::UnboundedReceiver<String>) {
         let conns: Registry = Arc::new(Mutex::new(HashMap::new()));
         let (registered_tx, registered_rx) = mpsc::unbounded_channel();
@@ -122,6 +141,7 @@ impl IrohHome {
             conns.clone(),
             registered_tx.clone(),
             handshake_timeout,
+            max_pending,
         ));
 
         (
@@ -221,8 +241,19 @@ async fn accept_loop(
     conns: Registry,
     registered_tx: mpsc::UnboundedSender<String>,
     handshake_timeout: Duration,
+    max_pending: usize,
 ) {
+    let pending = Arc::new(tokio::sync::Semaphore::new(max_pending));
     while let Some(incoming) = endpoint.accept().await {
+        // Admission control for the pre-auth phase: each in-flight handshake
+        // holds a permit until it authenticates or is rejected. With every
+        // permit taken, refuse the new connection outright rather than
+        // spawning another task for it.
+        let Ok(permit) = pending.clone().try_acquire_owned() else {
+            tracing::debug!("home: too many pending handshakes; refusing incoming connection");
+            incoming.refuse();
+            continue;
+        };
         let verifier = verifier.clone();
         let conns = conns.clone();
         let registered_tx = registered_tx.clone();
@@ -284,11 +315,29 @@ async fn accept_loop(
                 tracing::warn!("home: token verifier failed: {e}");
                 None
             });
+            // Pre-auth phase is over either way; free the slot.
+            drop(permit);
             match verdict {
                 Some(sandbox) => {
                     tracing::info!("home: sandbox '{sandbox}' registered over iroh");
-                    if let Ok(mut m) = conns.lock() {
-                        m.insert(sandbox.clone(), conn.clone());
+                    let replaced = conns
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.insert(sandbox.clone(), conn.clone()));
+                    // A re-register (agent reconnected while its old connection
+                    // is still alive at the QUIC level) supersedes the old one.
+                    // Close it so it and its watcher don't linger until the idle
+                    // timeout; exec streams on it belong to the agent instance
+                    // that just redialed, and the pane relay reconnects onto the
+                    // new connection. The old watcher's identity guard keeps it
+                    // from evicting the replacement.
+                    if let Some(old) = replaced
+                        && old.stable_id() != conn.stable_id()
+                    {
+                        tracing::debug!(
+                            "home: sandbox '{sandbox}' re-registered; closing superseded connection"
+                        );
+                        old.close(CLOSE_SUPERSEDED.into(), b"superseded");
                     }
                     let _ = registered_tx.send(sandbox.clone()); // best-effort: waiter may be gone
                     // Evict the registry entry when the connection dies (agent
@@ -448,6 +497,121 @@ mod tests {
         f()
     }
 
+    /// Dial `home` and send a `Hello` for `sandbox`, returning the connection.
+    async fn dial_and_hello(
+        dialer: &iroh::Endpoint,
+        home: iroh::EndpointAddr,
+        sandbox: &str,
+    ) -> Connection {
+        let conn = dialer.connect(home, ALPN).await.expect("dial home");
+        let (mut send, _recv) = conn.open_bi().await.expect("open bi");
+        send.write_all(&encode(&Wire::Hello(Hello {
+            token: "tok".into(),
+            sandbox: sandbox.into(),
+        })))
+        .await
+        .expect("send hello");
+        send.finish().expect("finish hello");
+        conn
+    }
+
+    /// Regression (THE-3438): a sandbox that re-registers while its old
+    /// connection is still alive must not leave the superseded connection (and
+    /// its watcher) open until the idle timeout. The home closes the old one
+    /// with the "superseded" code and keeps the new one registered.
+    #[tokio::test]
+    async fn reregister_closes_superseded_connection() {
+        let verifier: Arc<dyn TokenVerifier> =
+            Arc::new(FnVerifier(|h: &Hello| Some(h.sandbox.clone())));
+        let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
+
+        let dialer_old = local_endpoint().await;
+        let old = dial_and_hello(&dialer_old, home.addr(), "wt-re").await;
+        let first = tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("first registration timed out");
+        assert_eq!(first.as_deref(), Some("wt-re"));
+
+        // Same sandbox dials again (agent restart) while `old` is still alive.
+        let dialer_new = local_endpoint().await;
+        let new = dial_and_hello(&dialer_new, home.addr(), "wt-re").await;
+        let second = tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("second registration timed out");
+        assert_eq!(second.as_deref(), Some("wt-re"));
+
+        // The superseded connection is closed by the home, promptly.
+        let reason = tokio::time::timeout(Duration::from_secs(5), old.closed())
+            .await
+            .expect("superseded connection was left open");
+        match reason {
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, CLOSE_SUPERSEDED.into());
+            }
+            other => panic!("unexpected close reason: {other:?}"),
+        }
+
+        // The replacement stays registered and open: the old watcher's
+        // identity guard must not evict it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(home.is_connected("wt-re"));
+        assert!(new.close_reason().is_none(), "replacement must stay open");
+    }
+
+    /// Regression (THE-3438): pre-auth connections are capped. With every
+    /// pending-handshake slot held by a silent peer, a further incoming
+    /// connection is refused instead of pinning another task + Connection; once
+    /// the silent peer authenticates its slot frees and new dials succeed.
+    #[tokio::test]
+    async fn pending_handshake_cap_refuses_excess_connections() {
+        let verifier: Arc<dyn TokenVerifier> =
+            Arc::new(FnVerifier(|h: &Hello| Some(h.sandbox.clone())));
+        // Long timeout so only authentication (not expiry) frees the slot.
+        let (home, mut registered) = IrohHome::serve_with_limits(
+            local_endpoint().await,
+            verifier,
+            Duration::from_secs(60),
+            1,
+        );
+
+        // Occupy the single slot: complete the QUIC handshake, send nothing.
+        let dialer_a = local_endpoint().await;
+        let a = dialer_a.connect(home.addr(), ALPN).await.expect("dial a");
+        let (mut a_send, _a_recv) = a.open_bi().await.expect("open bi a");
+
+        // A second pre-auth connection is refused while the slot is held.
+        let dialer_b = local_endpoint().await;
+        let b =
+            tokio::time::timeout(Duration::from_secs(5), dialer_b.connect(home.addr(), ALPN)).await;
+        assert!(
+            matches!(b, Ok(Err(_))),
+            "an excess connection must be refused before the deadline, got {b:?}"
+        );
+
+        // `a` authenticates; its slot frees.
+        a_send
+            .write_all(&encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: "wt-a".into(),
+            })))
+            .await
+            .expect("send hello a");
+        a_send.finish().expect("finish hello a");
+        let reg = tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("registration a timed out");
+        assert_eq!(reg.as_deref(), Some("wt-a"));
+
+        // Now a fresh dial is admitted and can register.
+        let dialer_c = local_endpoint().await;
+        let _c = dial_and_hello(&dialer_c, home.addr(), "wt-c").await;
+        let reg = tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("registration c timed out");
+        assert_eq!(reg.as_deref(), Some("wt-c"));
+        assert!(home.is_connected("wt-a"));
+    }
+
     /// Regression: a peer that completes the QUIC handshake but never sends its
     /// `Hello` must NOT pin the accept task + connection forever. With a short
     /// injected handshake timeout the home closes the pre-auth connection, which
@@ -457,10 +621,11 @@ mod tests {
         // Verifier would accept, but the dialer never gets far enough to be checked.
         let verifier: Arc<dyn TokenVerifier> =
             Arc::new(FnVerifier(|_h: &Hello| Some("wt-stall".to_string())));
-        let (home, mut registered) = IrohHome::serve_with_handshake_timeout(
+        let (home, mut registered) = IrohHome::serve_with_limits(
             local_endpoint().await,
             verifier,
             Duration::from_millis(300),
+            MAX_PENDING_HANDSHAKES,
         );
         let home_addr = home.addr();
 

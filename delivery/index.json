@@ -1997,6 +1997,19 @@
       "summary": "Harden Git branch and revision operands, filter-process cleanup and pathname validation, and cherry-pick documentation; centralized Rust verification remains."
     },
     {
+      "change": "fix-github-worktree-host",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3438",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Align GitHub worktree host resolution with gh remote selection and bound iroh call-home registration resources.",
+      "delivered_at": "2026-12-13"
+    },
+    {
       "change": "fix-host-daemon-hunt-followups",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
