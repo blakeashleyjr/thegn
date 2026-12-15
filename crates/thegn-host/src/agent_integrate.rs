@@ -85,7 +85,14 @@ fn without_thegn_settings(
     container: &[&str],
     body: &str,
 ) -> Result<Option<String>, String> {
-    let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true)?;
+    let (text, outcomes) = wire::apply_all(format, body, container, "", &[], true).map_err(|error| {
+        if format == WireFormat::Toml {
+            // toml_edit includes the offending source line in its diagnostic.
+            "settings are not valid TOML".to_string()
+        } else {
+            error
+        }
+    })?;
     let changed = outcomes
         .iter()
         .any(|(_, outcome)| matches!(outcome, wire::WireOutcome::Removed));
@@ -109,8 +116,9 @@ fn merged_hooks(kind: HookKind, body: &str) -> Result<Option<String>, String> {
             )
         }
         HookKind::CodexNotify => {
-            let mut doc: toml_edit::DocumentMut =
-                body.parse().map_err(|e| format!("not valid TOML: {e}"))?;
+            let mut doc: toml_edit::DocumentMut = body
+                .parse()
+                .map_err(|_| "settings are not valid TOML".to_string())?;
             let o = wire::apply_sandbox_codex_notify(&mut doc, false)?;
             (doc.to_string(), o)
         }
@@ -161,8 +169,17 @@ fn read_if_exists(provider: &Provider, id: &str, path: &str) -> anyhow::Result<O
     })?))
 }
 
+/// The directory to create before writing `path`; `None` when there is nothing
+/// to create (no directory part, or the parent is the filesystem root, which
+/// `rsplit_once` reports as the empty string).
+fn parent_dir(path: &str) -> Option<&str> {
+    path.rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty())
+}
+
 fn mkdir_parent(provider: &Provider, id: &str, path: &str) -> anyhow::Result<()> {
-    let Some((dir, _)) = path.rsplit_once('/') else {
+    let Some(dir) = parent_dir(path) else {
         return Ok(());
     };
     let argv = ["/bin/sh", "-c", "mkdir -p \"$1\"", "sh", dir].map(String::from);
@@ -447,6 +464,20 @@ mod tests {
     }
 
     #[test]
+    fn malformed_codex_settings_errors_do_not_include_source_text() {
+        let secret = "synthetic-secret-7f31";
+        let malformed = format!("token = \"{secret}\"\ninvalid = [\n");
+
+        let cleanup_error = without_thegn_settings(WireFormat::Toml, &["mcp_servers"], &malformed)
+            .expect_err("malformed settings must be rejected");
+        assert!(!cleanup_error.contains(secret));
+
+        let hooks_error = merged_hooks(HookKind::CodexNotify, &malformed)
+            .expect_err("malformed settings must be rejected");
+        assert!(!hooks_error.contains(secret));
+    }
+
+    #[test]
     fn sandbox_hooks_are_idempotent_rewrite_host_paths_and_spare_user_notify() {
         let first = merged_hooks(HookKind::ClaudeJson, "").unwrap().unwrap();
         assert!(first.contains("x-thegn-managed") && !first.contains("/home/"));
@@ -464,6 +495,14 @@ mod tests {
         assert_eq!(merged_hooks(HookKind::CodexNotify, &toml), Ok(None));
         assert!(merged_hooks(HookKind::CodexNotify, "notify = [\"mine\"]\n").is_err());
         assert!(layout("pi").unwrap().hooks.is_none());
+    }
+
+    #[test]
+    fn parent_dir_of_a_root_level_file_is_nothing_to_create() {
+        // `$HOME=/` yields `/.claude.json`; `mkdir -p ""` would fail the write.
+        assert_eq!(parent_dir("/.claude.json"), None);
+        assert_eq!(parent_dir("bare"), None);
+        assert_eq!(parent_dir("/home/u/.claude.json"), Some("/home/u"));
     }
 
     #[test]
