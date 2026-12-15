@@ -226,10 +226,10 @@ impl ContainersModel {
                 continue;
             }
             if let Some(slot) = self.slots.iter_mut().find(|slot| !slot.matched) {
-                slot.cpu_history.clear();
-                slot.memory_history.clear();
-                slot.read_history.clear();
-                slot.write_history.clear();
+                // Wipe the previous occupant's readings too: a newcomer whose
+                // first row is a gap keeps none of its own, and must not show
+                // (or sort by) another container's numbers.
+                slot.clear_readings();
                 slot.id = Some(Arc::clone(&row.id));
                 fill_slot(slot, row);
                 slot.matched = true;
@@ -238,16 +238,7 @@ impl ContainersModel {
         for slot in &mut self.slots {
             if !slot.matched {
                 slot.id = None;
-                slot.cpu = None;
-                slot.memory = None;
-                slot.peak = None;
-                slot.pids = None;
-                slot.read = None;
-                slot.write = None;
-                slot.cpu_history.clear();
-                slot.memory_history.clear();
-                slot.read_history.clear();
-                slot.write_history.clear();
+                slot.clear_readings();
             }
         }
         self.order.clear();
@@ -354,6 +345,22 @@ fn fill_slot(slot: &mut Slot, row: &ContainerStatsRow) {
         .push(slot.memory.map_or(f32::NAN, |v| v as f32));
     slot.read_history.push(history_value(slot.read));
     slot.write_history.push(history_value(slot.write));
+}
+
+impl Slot {
+    /// Forget every reading and history ring, keeping the id and match flag.
+    fn clear_readings(&mut self) {
+        self.cpu = None;
+        self.memory = None;
+        self.peak = None;
+        self.pids = None;
+        self.read = None;
+        self.write = None;
+        self.cpu_history.clear();
+        self.memory_history.clear();
+        self.read_history.clear();
+        self.write_history.clear();
+    }
 }
 
 pub(in crate::monitor) struct ContainersView<'a> {
@@ -744,7 +751,7 @@ impl ContainersView<'_> {
             graphs::paint_minicore_row(
                 short,
                 &history[..len],
-                slot.cpu.unwrap_or(0.0),
+                slot.cpu.map_or(f64::NAN, f64::from),
                 RampId::Util,
                 Rect {
                     y: top + row,
@@ -912,10 +919,12 @@ impl ContainersView<'_> {
         header.put_str(TABLE_MEM, 0, "memory", Default::default());
         header.put_str(TABLE_MEM_SPARK, 0, "mem/peak", Default::default());
         header.put_str(TABLE_PIDS, 0, "pids", Default::default());
-        header.put_str(TABLE_IO, 0, "rd/wr B/s", Default::default());
+        const IO_HEADER: &str = "rd/wr B/s";
+        header.put_str(TABLE_IO, 0, IO_HEADER, Default::default());
         if self.model.untracked > 0 {
+            // One space past the I/O heading, so the count never overwrites it.
             header.put_str(
-                TABLE_IO + 8,
+                TABLE_IO + IO_HEADER.len() + 1,
                 0,
                 &format!("+{} untracked", self.model.untracked),
                 Default::default(),

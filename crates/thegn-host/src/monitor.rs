@@ -478,9 +478,10 @@ pub struct MonitorOverlay {
     /// drained via [`Self::take_action`]. ONE slot for both families — a key
     /// raises at most one action, and the loop drains after every keystroke.
     pending_action: Option<MonitorAction>,
-    /// The container name armed for removal (first `x`); a second `x` on the
-    /// same row confirms. Any other key disarms it.
-    remove_armed: Option<String>,
+    /// The container row armed for removal (first `x`); a second `x` on the
+    /// same row — same name, backend and running state as the prompt showed —
+    /// confirms. Any other key disarms it.
+    remove_armed: Option<ContainerRowMeta>,
     /// A transient one-keystroke footer notice — the remove confirm prompt, or
     /// an action outcome the loop pushed via [`Self::set_notice`].
     notice: Option<String>,
@@ -1199,28 +1200,25 @@ impl MonitorOverlay {
         // (a) The one-keystroke footer notice clears FIRST. Any key dismisses
         //     it, in every mode — a notice is pure display, so clearing it can
         //     never change what the key then means.
-        // (b) The two sub-modes own every key while active, so a `/` filter or
-        //     a y/n confirmation is never half-swallowed by the global handlers
-        //     below. They return before (c).
-        // (c) The remove-arm disarm stays in the NORMAL flow, after the
-        //     early-returns: a sub-mode keystroke therefore cannot disarm a
-        //     pending remove. That is safe because filtering/confirm live on the
-        //     Processes and Disk tabs while remove-arming lives on Containers —
-        //     they cannot be active at the same time in practice. (And a stale
-        //     arm is harmless: `container_key` re-checks the armed NAME against
-        //     the selected row, so it can only ever confirm the same container.)
+        // (b) A pending remove arm is consumed before the two sub-modes see
+        //     input, so every event except a plain Containers-tab x ends it.
+        // (c) The two sub-modes own every key while active, so a `/` filter or
+        //     a y/n confirmation is never half-swallowed by global handlers.
         self.notice = None;
+        // Only an unmodified x on the Containers tab can complete a pending
+        // remove confirmation. Consume the arm for every other event, including
+        // modified x keys and keys handled by a filter/confirmation sub-mode.
+        if self.tab != MonitorTab::Containers
+            || mods != Modifiers::NONE
+            || !matches!(key, KeyCode::Char('x'))
+        {
+            self.remove_armed = None;
+        }
         if self.filtering {
             return self.filter_key(key);
         }
         if self.confirm.is_some() {
             return self.confirm_key(key);
-        }
-        // (c) A pending remove stays armed only across a repeated `x`; any other
-        // key disarms it, so a stray keypress can never become a confirmed
-        // removal.
-        if !matches!(key, KeyCode::Char('x')) {
-            self.remove_armed = None;
         }
         // Alt/Super chords belong to the compositor, not to us — and that means
         // HANDING THEM BACK, not swallowing them. Checked before CTRL so a

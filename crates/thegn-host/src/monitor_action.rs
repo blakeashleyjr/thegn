@@ -101,11 +101,7 @@ pub fn dispatch(
 
     match req.kind {
         ContainerReqKind::Stop | ContainerReqKind::Restart | ContainerReqKind::Remove => {
-            let op = match req.kind {
-                ContainerReqKind::Stop => ControlOp::Stop,
-                ContainerReqKind::Restart => ControlOp::Restart,
-                _ => ControlOp::Remove,
-            };
+            let op = lifecycle_op(&req);
             let Some(sub) = mgmt_control_argv(backend, op, &owned) else {
                 return notice(format!("{} does not support {}", req.backend, op.label()));
             };
@@ -147,6 +143,49 @@ pub fn dispatch(
                 notice: format!("shell: {}", owned.name()),
                 opened_pane: true,
             }
+        }
+    }
+}
+
+fn lifecycle_op(req: &ContainerRequest) -> ControlOp {
+    match req.kind {
+        ContainerReqKind::Stop => ControlOp::Stop,
+        ContainerReqKind::Restart => ControlOp::Restart,
+        ContainerReqKind::Remove if req.running => ControlOp::RemoveForce,
+        ContainerReqKind::Remove => ControlOp::Remove,
+        ContainerReqKind::Logs | ContainerReqKind::Shell => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lifecycle_op;
+    use crate::monitor::{ContainerReqKind, ContainerRequest};
+    use thegn_core::sandbox::Backend;
+    use thegn_core::sandbox_manage::{ControlOp, OwnedContainer, mgmt_control_argv};
+
+    #[test]
+    fn remove_request_running_state_selects_nonforcing_or_force_argv() {
+        let owned = OwnedContainer::claim("thegn-test").unwrap();
+        for (running, op, expected) in [
+            (false, ControlOp::Remove, vec!["rm", "thegn-test"]),
+            (
+                true,
+                ControlOp::RemoveForce,
+                vec!["rm", "-f", "thegn-test"],
+            ),
+        ] {
+            let req = ContainerRequest {
+                kind: ContainerReqKind::Remove,
+                name: "thegn-test".into(),
+                backend: "podman".into(),
+                running,
+            };
+            assert_eq!(lifecycle_op(&req), op);
+            assert_eq!(
+                mgmt_control_argv(Backend::Podman, lifecycle_op(&req), &owned).unwrap(),
+                expected
+            );
         }
     }
 }

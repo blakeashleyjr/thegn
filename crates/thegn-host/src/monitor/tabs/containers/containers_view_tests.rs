@@ -648,3 +648,57 @@ fn containers_view_source_has_no_colour_literals() {
     assert!(!src.contains("Color::"), "no raw colour tokens");
     assert!(!src.contains("RgbColor"), "no raw colour tokens");
 }
+
+#[test]
+fn a_reused_slot_does_not_inherit_the_previous_occupants_readings_on_a_gap() {
+    let mut model = ContainersModel::default();
+    model.absorb_frame(&frame(3, &["old"]));
+    assert!(model.slots.iter().any(|slot| slot.cpu.is_some()));
+
+    // `old` leaves and `new` arrives in the same frame with a gap row (it was
+    // tracked by the collector but untracked here, e.g. past the slot cap).
+    let mut next = frame(4, &["new"]);
+    next.parts.containers_stats.rows[0].gap = true;
+    model.absorb_frame(&next);
+
+    let slot = model
+        .slots
+        .iter()
+        .find(|slot| slot.id.as_deref() == Some("new"))
+        .expect("new id is resident");
+    assert_eq!(slot.cpu, None);
+    assert_eq!(slot.memory, None);
+    assert_eq!(slot.peak, None);
+    assert_eq!(slot.pids, None);
+    assert_eq!(slot.read, None);
+    assert_eq!(slot.write, None);
+
+    let rendered = paint_text(&model, 240, 80);
+    let new_rows: Vec<&str> = rendered.lines().filter(|line| line.contains("new")).collect();
+    assert!(new_rows.len() >= 2, "table and minicore rows should render: {rendered}");
+    assert!(
+        new_rows.iter().all(|line| !line.contains("0%")),
+        "a missing first CPU sample must not render as zero: {rendered}"
+    );
+    assert!(
+        new_rows.iter().any(|line| line.contains('—')),
+        "the reused slot should render an unavailable CPU mark: {rendered}"
+    );
+}
+
+#[test]
+fn untracked_count_does_not_overwrite_the_io_heading() {
+    let ids: Vec<String> = (0..super::SLOT_CAP + 1)
+        .map(|i| format!("ctr-{i:02}"))
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut model = ContainersModel::default();
+    model.absorb_frame(&frame(1, &ids));
+    assert_eq!(model.untracked, 1);
+    let text = paint_text(&model, 240, 60);
+    let io_header = text.lines().find(|line| line.contains("rd/wr B/s"));
+    assert!(
+        io_header.is_some_and(|line| line.contains("+1 untracked")),
+        "I/O header and untracked count should share a table header line: {text}"
+    );
+}
