@@ -49,3 +49,38 @@ and package predicate SHALL be scoped to that shell's Android SDK composition.
 - **WHEN** `.#mobile` is evaluated on aarch64-linux, where Google does not
   provide the NDK host build
 - **THEN** the shell remains evaluable without exporting Android SDK or NDK paths
+
+
+### Requirement: Smoke and just recipes use the active Cargo binary
+
+The smoke script and just recipes that build and run `thegn` SHALL resolve the
+binary from `CARGO_TARGET_DIR` when it is set, including when smoke is invoked
+without an explicit binary argument. Smoke SHALL refuse to run a binary whose
+embedded commit differs from the checkout's `HEAD`, and SHALL refuse a failed
+or unrecognized revision probe. A recognized SHA-less package build remains
+permitted.
+
+#### Scenario: Smoke uses the selected target directory
+
+- **WHEN** `just smoke` runs with `CARGO_TARGET_DIR` set
+- **THEN** it runs the binary built at `$CARGO_TARGET_DIR/debug/thegn`
+
+#### Scenario: Direct smoke uses the selected target directory
+
+- **WHEN** `test/smoke.sh` runs without a binary argument and `CARGO_TARGET_DIR` is set
+- **THEN** it selects `$CARGO_TARGET_DIR/debug/thegn`
+
+#### Scenario: Smoke refuses a stale binary
+
+- **WHEN** the binary's embedded commit differs from the checkout's `HEAD`
+- **THEN** smoke refuses to run its checks
+
+#### Scenario: Smoke refuses an unreadable revision
+
+- **WHEN** the binary's revision command fails or does not return the recognized revision format
+- **THEN** smoke refuses to run its checks with a probe diagnostic
+
+#### Scenario: Smoke permits a recognized SHA-less package build
+
+- **WHEN** the binary reports the recognized unavailable revision marker
+- **THEN** smoke permits its checks without comparing a commit to `HEAD`
