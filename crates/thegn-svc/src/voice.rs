@@ -243,11 +243,9 @@ impl CommandVoiceProvider {
         let wav = wav.to_vec();
         let write_thread = thegn_core::thread_name::spawn_named("thegn-stt-wav", move || {
             let result = match stdin {
-                Some(mut stdin) if !file_input => stdin.write_all(&wav).map_err(|e| {
-                    WriteFailure {
-                        reason: format!("write WAV: {e}"),
-                        broken_pipe: e.kind() == std::io::ErrorKind::BrokenPipe,
-                    }
+                Some(mut stdin) if !file_input => stdin.write_all(&wav).map_err(|e| WriteFailure {
+                    reason: format!("write WAV: {e}"),
+                    broken_pipe: e.kind() == std::io::ErrorKind::BrokenPipe,
                 }),
                 _ => Ok(()),
             };
@@ -371,6 +369,9 @@ struct WriteFailure {
     broken_pipe: bool,
 }
 
+/// Joined child output: stdout, stderr, and the stdin writer's result.
+type JoinedOutput = (Vec<u8>, Vec<u8>, Result<(), WriteFailure>);
+
 impl TranscriberWorkers {
     fn discard(
         self,
@@ -386,7 +387,7 @@ impl TranscriberWorkers {
         written: Option<Result<(), WriteFailure>>,
         output: Option<Result<Vec<u8>, String>>,
         error: Option<Result<Vec<u8>, String>>,
-    ) -> Result<(Vec<u8>, Vec<u8>, Result<(), WriteFailure>), VoiceError> {
+    ) -> Result<JoinedOutput, VoiceError> {
         let Self {
             write,
             out,
@@ -665,11 +666,8 @@ mod tests {
 
     #[test]
     fn successful_transcriber_that_closes_stdin_does_not_hide_incomplete_wav() {
-        let provider = CommandVoiceProvider::new(cfg(&[
-            "sh",
-            "-c",
-            "exec 0<&-; printf transcript",
-        ]));
+        let provider =
+            CommandVoiceProvider::new(cfg(&["sh", "-c", "exec 0<&-; printf transcript"]));
         let mut wav = b"RIFF0000WAVE".to_vec();
         wav.resize(1024 * 1024, 0);
         let err = provider.transcribe_push_to_talk(&wav).unwrap_err();

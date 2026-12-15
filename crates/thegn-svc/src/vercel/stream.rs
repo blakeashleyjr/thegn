@@ -247,10 +247,10 @@ async fn terminate<O: StreamOps>(
         false
     })
     .await;
-    if !matches!(exited, Ok(true)) {
-        if let Err(e) = ops.kill(SIGKILL).await {
-            tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
-        }
+    if !matches!(exited, Ok(true))
+        && let Err(e) = ops.kill(SIGKILL).await
+    {
+        tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
     }
 }
 
@@ -495,7 +495,11 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(fake.calls(), vec![Call::Kill(15)], "SIGTERM before log loss");
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(15)],
+            "SIGTERM before log loss"
+        );
         log_tx
             .send(LogLine::Error {
                 code: "thegn_stream".into(),

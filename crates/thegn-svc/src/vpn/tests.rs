@@ -845,13 +845,17 @@ fn custom_down_targets_only_the_recorded_sidecar_runtime() {
         ..VpnConfig::default()
     };
     vpn_config.ephemeral = false;
-    let provider = for_provider(&spec(vpn_config));
+    let vpn_spec = spec(vpn_config);
+    let provider = for_provider(&vpn_spec);
 
     provider.down(&other, "thegn-repo-feat-tgvpn").unwrap();
     provider.down(&owned, "thegn-repo-feat-tgvpn").unwrap();
 
     assert_eq!(std::fs::read_to_string(owned_log).unwrap(), "hook\n");
-    assert!(!other_log.exists(), "same-named unrelated runtime was contacted");
+    assert!(
+        !other_log.exists(),
+        "same-named unrelated runtime was contacted"
+    );
 }
 
 /// Ephemeral de-registration of a managed provider stays gated on `ephemeral`.
@@ -902,7 +906,10 @@ fn config_path_expansion_keeps_repeated_separator_under_home() {
         ..VpnConfig::default()
     };
     let plan = for_provider(&spec(cfg)).sidecar_plan("c-tgvpn").unwrap();
-    assert_eq!(Path::new(&plan.mounts[0].0), state.root().join("vpn/dev.conf"));
+    assert_eq!(
+        Path::new(&plan.mounts[0].0),
+        state.root().join("vpn/dev.conf")
+    );
 }
 
 #[cfg(unix)]

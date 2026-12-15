@@ -272,7 +272,7 @@ fn weather_fetch_does_not_follow_redirects() {
     let result = crate::bg_runtime::block_on(backend.fetch()).expect("shared runtime");
     server_thread.join().unwrap();
     assert!(
-        matches!(result, Err(WeatherError::Api(message)) if message.contains("HTTP 302")),
+        matches!(&result, Err(WeatherError::Api(message)) if message.contains("HTTP 302")),
         "redirect response should be rejected instead of followed: {result:?}"
     );
 }

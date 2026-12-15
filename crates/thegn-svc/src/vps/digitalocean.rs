@@ -130,10 +130,10 @@ pub fn labels_from_tags(tags: &[String]) -> BTreeMap<String, String> {
             if scope(&mut labels, HOST_KEY, host) {
                 labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
             }
-        } else if let Some(controller) = t.strip_prefix(CONTROLLER_TAG_PREFIX) {
-            if scope(&mut labels, CONTROLLER_KEY, controller) {
-                labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
-            }
+        } else if let Some(controller) = t.strip_prefix(CONTROLLER_TAG_PREFIX)
+            && scope(&mut labels, CONTROLLER_KEY, controller)
+        {
+            labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
         }
     }
     labels

@@ -1688,6 +1688,7 @@ async fn retired_calendar_ingest_route_returns_control_not_found() {
     );
 }
 
+#[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn assembled_control_router_keeps_tonic_fallback() {
     let r = rig(false);

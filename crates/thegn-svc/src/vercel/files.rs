@@ -155,19 +155,20 @@ pub(crate) fn parse_list_output(out: &str) -> Result<Vec<FileEntry>> {
             .trim()
             .parse::<u64>()
             .map_err(|_| anyhow!("vercel: malformed directory entry size"))?;
-        entries.push(FileEntry {
-            name,
-            is_dir,
-            size,
-        });
+        entries.push(FileEntry { name, is_dir, size });
     }
     Ok(entries)
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>> {
-    ensure!(hex.len() % 2 == 0, "vercel: malformed directory entry name");
+    ensure!(
+        hex.len().is_multiple_of(2),
+        "vercel: malformed directory entry name"
+    );
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |byte: u8| match byte {
                 b'0'..=b'9' => Some(byte - b'0'),
@@ -175,10 +176,10 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>> {
                 b'A'..=b'F' => Some(byte - b'A' + 10),
                 _ => None,
             };
-            let high = digit(pair[0])
-                .ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
-            let low = digit(pair[1])
-                .ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
+            let high =
+                digit(pair[0]).ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
+            let low =
+                digit(pair[1]).ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
             Ok((high << 4) | low)
         })
         .collect()
@@ -391,8 +392,8 @@ mod tests {
 
     #[test]
     fn write_private_archive_has_owner_only_mode() {
-        let targz = single_file_targz("settings.toml", b"token = 'secret'\n", MODE_PRIVATE)
-            .expect("targz");
+        let targz =
+            single_file_targz("settings.toml", b"token = 'secret'\n", MODE_PRIVATE).expect("targz");
         let (name, mode, data) = decode_single(&targz);
         assert_eq!(name, "settings.toml");
         assert_eq!(mode & 0o7777, 0o600);
@@ -427,9 +428,11 @@ mod tests {
         assert_eq!(entries[1].size, 12);
         assert!(!entries[1].is_dir);
         assert_eq!(entries[2].size, 7);
-        assert!(parse_list_output("THEGN-LIST-BEGIN\nTHEGN-LIST-END\n")
-            .expect("empty")
-            .is_empty());
+        assert!(
+            parse_list_output("THEGN-LIST-BEGIN\nTHEGN-LIST-END\n")
+                .expect("empty")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -454,10 +457,9 @@ mod tests {
 
     #[test]
     fn list_output_preserves_literal_replacement_character() {
-        let entries = parse_list_output(
-            "THEGN-LIST-BEGIN\nf\t1\t626164efbfbd6e616d65\0THEGN-LIST-END\n",
-        )
-        .expect("literal replacement character is valid UTF-8");
+        let entries =
+            parse_list_output("THEGN-LIST-BEGIN\nf\t1\t626164efbfbd6e616d65\0THEGN-LIST-END\n")
+                .expect("literal replacement character is valid UTF-8");
         assert_eq!(entries[0].name, "bad�name");
     }
 
@@ -465,8 +467,6 @@ mod tests {
     fn list_output_rejects_missing_framing_after_tail_truncation() {
         let suffix = "f\t1\t6c617465722d66696c65\0THEGN-LIST-END\n";
         assert!(parse_list_output(suffix).is_err());
-        assert!(
-            parse_list_output("THEGN-LIST-BEGIN\nf\t1\t6c617465722d66696c65\0").is_err()
-        );
+        assert!(parse_list_output("THEGN-LIST-BEGIN\nf\t1\t6c617465722d66696c65\0").is_err());
     }
 }

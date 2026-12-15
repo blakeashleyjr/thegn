@@ -43,22 +43,6 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
     })
 }
 
-fn bounded_content(message: &str) -> String {
-    let truncated = truncate_chars(message, DISCORD_MESSAGE_LIMIT, "…");
-    if message.chars().count() <= DISCORD_MESSAGE_LIMIT {
-        return truncated;
-    }
-    let mut prefix = truncated
-        .strip_suffix('…')
-        .unwrap_or(&truncated)
-        .to_string();
-    let trailing_backslashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
-    if trailing_backslashes % 2 == 1 {
-        prefix.pop();
-    }
-    format!("{prefix}…")
-}
-
 pub fn priority_color(priority: Priority) -> u32 {
     match priority {
         Priority::Info => 0x6B7280,
