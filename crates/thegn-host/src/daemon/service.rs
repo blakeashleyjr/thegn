@@ -4155,7 +4155,6 @@ impl ControlApi for DaemonService {
                     self.config.ci.ttl_secs,
                 )
                 && thegn_core::ci::cache_context_matches(&cache.context, context.as_deref())
-                && crate::ci_refresh::run_cache_covers(&cache, requested)
             {
                 let before = cache.runs.len();
                 cache
@@ -4166,9 +4165,6 @@ impl ControlApi for DaemonService {
                 return Ok(thegn_svc::control::CiRunsReply {
                     worktree: path_string.clone(),
                     runs: serde_json::to_value(cache.runs).unwrap_or_default(),
-                    scope_branch: branch.clone(),
-                    requested_limit: requested,
-                    complete: true,
                     discarded_rows: cache.discarded_rows,
                     source: "cache".into(),
                     fetched_at,
@@ -4177,12 +4173,12 @@ impl ControlApi for DaemonService {
             }
 
             let last_good = cached.and_then(|(cache, cached_branch, fetched_at)| {
-                (crate::ci_refresh::daemon_ci_cache_last_good(
+                crate::ci_refresh::daemon_ci_cache_last_good(
                     &cached_branch,
                     branch.as_deref(),
                     &cache.context,
                     context.as_deref(),
-                ) && crate::ci_refresh::run_cache_covers(&cache, requested))
+                )
                 .then_some(crate::ci_refresh::LastGoodRuns { cache, fetched_at })
             });
 
@@ -4229,7 +4225,6 @@ impl ControlApi for DaemonService {
                     runs: reply.runs.clone(),
                     discarded_rows: reply.discarded_rows,
                     context: provider_context.clone().unwrap_or_default(),
-                    requested_limit: requested,
                 })
             {
                 let path_for_write = path.clone();
@@ -4258,9 +4253,6 @@ impl ControlApi for DaemonService {
             Ok(thegn_svc::control::CiRunsReply {
                 worktree: path_string,
                 runs: serde_json::to_value(runs).unwrap_or_default(),
-                scope_branch: branch,
-                requested_limit: requested,
-                complete: reply.write_cache || reply.source == "stale-cache",
                 discarded_rows: reply.discarded_rows,
                 source: reply.source.into(),
                 fetched_at: reply.fetched_at,
@@ -4327,46 +4319,30 @@ impl ControlApi for DaemonService {
             } else {
                 None
             };
-            let (context, current_detail) = if cached.is_some() {
+            let context = if cached.is_some() {
                 let context_path = path.clone();
                 let context_config = self.config.ci.clone();
-                let detail_run = run_id_owned.clone();
-                let (context, detail) = tokio::task::spawn_blocking(move || {
-                    let loc = thegn_core::remote::GitLoc::for_worktree(&context_path);
-                    let current = thegn_svc::ci::provider_and_context_for(&loc, &context_config);
-                    match current {
-                        Some((client, context)) => {
-                            let detail = client
-                                .run_detail(&loc, &detail_run)
-                                .map_err(|error| error.to_string());
-                            (context, Some(detail))
-                        }
-                        None => (None, None),
-                    }
-                })
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let loc = thegn_core::remote::GitLoc::for_worktree(&context_path);
+                        thegn_svc::ci::cache_context(&loc, &context_config)
+                    })
                     .await
                     .map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}"))
-                    })?;
-                (context, detail)
+                    })?,
+                )
             } else {
-                (None, None)
-            };
+                None
+            }
+            .flatten();
             let cached = cached.filter(|entry| {
                 crate::ci_refresh::served_log_cache_hit(
                     entry,
                     &run_id_owned,
                     &job_id_owned,
                     context.as_deref(),
-                ) && current_detail.as_ref().is_some_and(|detail| {
-                    crate::ci_refresh::cached_log_matches_detail(
-                        entry,
-                        detail,
-                        &run_id_owned,
-                        &job_id_owned,
-                        context.as_deref(),
-                    )
-                })
+                )
             });
             if let Some(mut entry) = cached {
                 let (text, truncated) = thegn_core::ci_log::served_window(
@@ -4449,7 +4425,6 @@ impl ControlApi for DaemonService {
                 );
                 entry.truncated |= raw_truncated;
                 entry.head_sha = identity.head_sha;
-                entry.attempt = identity.attempt;
                 entry.context = context.unwrap_or_default();
                 let warnings = identity
                     .warnings
@@ -4463,10 +4438,7 @@ impl ControlApi for DaemonService {
             .map_err(ControlError::Internal)?
             .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
 
-            if self.config.ci.log_cache_runs > 0
-                && thegn_core::ci_log::cacheable_log_entry(&entry)
-                && entry.attempt.is_some()
-                && !entry.context.is_empty()
+            if self.config.ci.log_cache_runs > 0 && thegn_core::ci_log::cacheable_log_entry(&entry)
             {
                 let entry_for_write = entry.clone();
                 let _ = self
@@ -5423,7 +5395,7 @@ impl ControlApi for DaemonService {
                             });
                         cfg2.repo_issues(root.as_deref())
                     })
-                .await
+                    .await
                     .map_err(|e| {
                         ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
                     })?;
@@ -8848,7 +8820,6 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
-        write_fake_gh_run_detail(gh_bin.path());
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -8882,7 +8853,6 @@ mod tests {
         );
         changed.head_sha = "known-head".into();
         changed.context = TEST_CI_CONTEXT.into();
-        changed.attempt = Some(1);
         let mut unchanged = thegn_core::ci_log::CiLogEntry::new(
             cache_key.clone(),
             "1",
@@ -8895,7 +8865,6 @@ mod tests {
         );
         unchanged.head_sha = "known-head".into();
         unchanged.context = TEST_CI_CONTEXT.into();
-        unchanged.attempt = Some(1);
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -8933,7 +8902,6 @@ mod tests {
         );
         legacy.head_sha = "known-head".into();
         legacy.context = TEST_CI_CONTEXT.into();
-        legacy.attempt = Some(1);
         legacy.redaction_changed = None;
         service
             .with_db(move |db| {
@@ -8957,11 +8925,9 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
-        write_fake_gh_run_detail(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
-                log_max_bytes: 24,
                 ..Default::default()
             },
             ..Default::default()
@@ -8994,7 +8960,6 @@ mod tests {
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
         entry.context = TEST_CI_CONTEXT.into();
-        entry.attempt = Some(1);
         service
             .with_db(move |db| {
                 use thegn_core::store::CacheStore;
@@ -9004,7 +8969,7 @@ mod tests {
             .unwrap();
 
         let reply = service
-            .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+            .ci_logs(worktree.path().to_str().unwrap(), "1", "2", Some(20))
             .await
             .unwrap();
         assert_eq!(reply.source, "cache");
@@ -9013,9 +8978,8 @@ mod tests {
 
         assert!(
             served.lines().count() <= 3,
-            "a cache hit must honor the configured line limit without a tail override"
+            "a cache hit must honor log_tail_lines even when tail_lines requests more"
         );
-        assert!(served.len() <= 24, "a cache hit must honor log_max_bytes");
     }
 
     #[tokio::test]
@@ -9194,7 +9158,6 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
-        write_fake_gh_run_detail(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -9237,7 +9200,6 @@ mod tests {
             thegn_core::ci_log::CiLogEntry::new(cache_key, "1", "2", "job", &text, 8, 4096, 10);
         entry.head_sha = "known-head".into();
         entry.context = TEST_CI_CONTEXT.into();
-        entry.attempt = Some(1);
         let call = service.ci_logs(worktree.path().to_str().unwrap(), "1", "2", Some(20));
         tokio::pin!(call);
         assert!(
@@ -9482,16 +9444,6 @@ mod tests {
             5,
             "ci.runs limit=1 must not shrink the shared cache row"
         );
-    }
-
-    fn write_fake_gh_run_detail(bin_dir: &std::path::Path) {
-        let response = r#"{"databaseId":1,"status":"COMPLETED","conclusion":"FAILURE","workflowName":"tests","headBranch":"feature","headSha":"known-head","attempt":1,"jobs":[{"databaseId":2,"name":"job","status":"COMPLETED","conclusion":"FAILURE","steps":[]},{"databaseId":3,"name":"job","status":"COMPLETED","conclusion":"FAILURE","steps":[]}]}
-"#;
-        let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '41\\n' ;; *\" run view \"*) printf '%s' '{}' ;; *) printf '[]\\n' ;; esac\n",
-            response
-        );
-        std::fs::write(bin_dir.join("gh"), script).unwrap();
     }
 
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can

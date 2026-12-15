@@ -393,9 +393,8 @@ Sidebar attention follows the same provider-context rule: a cached CI
 failure from another context does not mark a worktree for attention, while an
 unknown current context does not count a cached failure as current.
 It also skips runs cached for another branch, or with no recorded branch, in
-the sidebar and **attention**. When the current branch is unknown or detached,
-cached runs are withheld as current and the panel reports that branch identity
-is unavailable.
+the sidebar and **attention**; when the current branch is unknown, cached runs
+still count.
 Background log ingestion reuses a cached job log as evidence only when it
 was fetched for the worktree's current provider context
 (`<system>:<host>/<project>`). CI autofix records that context with each claim,

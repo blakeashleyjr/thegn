@@ -724,14 +724,6 @@ pub struct PrStatusRow {
 pub struct CiRunsReply {
     pub worktree: String,
     pub runs: serde_json::Value,
-    /// Branch requested from the provider; absent when the branch is unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_branch: Option<String>,
-    /// Maximum number of runs requested for this result.
-    pub requested_limit: usize,
-    /// Whether the provider returned a complete list (cached stale lists are
-    /// complete for their recorded requested limit).
-    pub complete: bool,
     /// Malformed rows discarded from provider output or cached values.
     #[serde(default)]
     pub discarded_rows: usize,

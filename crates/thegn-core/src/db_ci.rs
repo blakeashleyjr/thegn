@@ -129,38 +129,20 @@ impl Db {
         };
         let (text, hard_truncated) =
             crate::ci_log::bounded_tail(&redacted, HARD_MAX_LOG_LINES, HARD_MAX_LOG_BYTES);
-        let active_context = self
-            .conn()
-            .query_row(
-                "SELECT json FROM ci_runs_cache WHERE worktree=?1",
-                params![entry.worktree],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|json| crate::ci::decode_run_cache(&json).map(|cache| cache.context));
-        if active_context
-            .as_deref()
-            .is_some_and(|context| !context.is_empty() && context != entry.context.as_str())
-        {
-            return Ok(());
-        }
         self.conn().execute(
             "INSERT INTO ci_log_cache
              (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at, context, attempt, redaction_changed)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(worktree, run_id, job_id) DO UPDATE SET
                job_name=?4, head_sha=?5, text=?6, truncated=?7, redacted=?8, fetched_at=?9, context=?10, attempt=?11, redaction_changed=?12
-             WHERE (ci_log_cache.job_name IS NOT excluded.job_name
+             WHERE ci_log_cache.job_name IS NOT excluded.job_name
                 OR ci_log_cache.head_sha IS NOT excluded.head_sha
                 OR ci_log_cache.text IS NOT excluded.text
                 OR ci_log_cache.truncated IS NOT excluded.truncated
                 OR ci_log_cache.redacted IS NOT excluded.redacted
                 OR ci_log_cache.context IS NOT excluded.context
                 OR ci_log_cache.attempt IS NOT excluded.attempt
-                OR ci_log_cache.redaction_changed IS NOT excluded.redaction_changed)
-             AND (ci_log_cache.context IS NOT excluded.context
-                  OR (excluded.attempt IS NOT NULL
-                      AND excluded.attempt >= COALESCE(ci_log_cache.attempt, -1)))",
+                OR ci_log_cache.redaction_changed IS NOT excluded.redaction_changed",
             params![
                 entry.worktree,
                 entry.run_id,
@@ -589,52 +571,6 @@ mod tests {
                 .attempt,
             None
         );
-    }
-
-    #[test]
-    fn late_old_attempt_and_provider_context_writes_cannot_replace_current_log() {
-        use crate::store::CacheStore;
-
-        let db = Db::open_memory().unwrap();
-        let cache = crate::ci::CiRunCache {
-            context: "github:github.com/o/current".into(),
-            ..Default::default()
-        };
-        db.put_ci_cache("/wt/current", "main", &serde_json::to_string(&cache).unwrap())
-            .unwrap();
-        let mut latest = CiLogEntry::new(
-            "/wt/current",
-            "run",
-            "job",
-            "tests",
-            "attempt two output\n",
-            10,
-            1024,
-            2,
-        );
-        latest.head_sha = "same-sha".into();
-        latest.context = "github:github.com/o/current".into();
-        latest.attempt = Some(2);
-        db.put_ci_log(&latest).unwrap();
-
-        let mut late_old = latest.clone();
-        late_old.text = "late attempt one output\n".into();
-        late_old.attempt = Some(1);
-        db.put_ci_log(&late_old).unwrap();
-
-        let mut foreign = latest.clone();
-        foreign.text = "previous account output\n".into();
-        foreign.context = "github:github.com/o/previous".into();
-        foreign.attempt = Some(3);
-        db.put_ci_log(&foreign).unwrap();
-
-        let stored = db
-            .get_ci_log("/wt/current", "run", "job")
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.attempt, Some(2));
-        assert_eq!(stored.context, "github:github.com/o/current");
-        assert_eq!(stored.text, "attempt two output\n");
     }
 
     #[test]

@@ -4147,15 +4147,6 @@ fn build_panel_with_loc(
 
     let merge_unknown = merge_info.is_err();
 
-    // The header intentionally retains its last-known branch after a failed
-    // live read. CI identity must use the live result so old runs are never
-    // presented as current while the actual checkout is unknown.
-    let live_ci_branch = branch
-        .as_ref()
-        .ok()
-        .filter(|branch| !branch.is_empty() && *branch != "HEAD")
-        .cloned();
-
     // Retain last-known-good header on transient git-read failure (never "—").
     // Keyed by the HOST worktree path, not `loc.path()` — the in-sandbox path
     // is `/workspace` for every provider worktree of an env, so keying by it
@@ -4217,28 +4208,19 @@ fn build_panel_with_loc(
     // its fetch age (the summary's "Ns ago" stamp) and any fetch-health note.
     let mut discarded_cached_ci_rows = 0;
     let mut foreign_ci_note = None;
-    let cached_ci_entry = live_ci_branch
-        .as_deref()
-        .and_then(|branch| crate::ci_refresh::get_ci_cache_entry_for_branch(db, cwd, branch));
-    let ci_note_key = if let Some(branch) = live_ci_branch.as_deref() {
+    let cached_ci_entry = crate::ci_refresh::get_ci_cache_entry_for_branch(db, cwd, &panel.branch);
+    let ci_note_key = if !panel.branch.is_empty() && panel.branch != "HEAD" {
         let repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
-        crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch)
+        crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, &panel.branch)
     } else {
         cache_key.clone()
     };
     if let Some((json, cached_branch, fetched_at)) = cached_ci_entry {
-        foreign_ci_note = if let Some(branch) = live_ci_branch.as_deref() {
-            thegn_core::ci::foreign_cache_note(&cached_branch, branch)
-        } else {
-            Some("current CI branch is unavailable; cached state is not current".into())
-        };
+        foreign_ci_note = thegn_core::ci::foreign_cache_note(&cached_branch, &panel.branch);
         if foreign_ci_note.is_none() {
             let current_ci_context = crate::ci_refresh::reader_cache_context(loc, &app_cfg.ci);
             match crate::ci_refresh::cached_runs_for_reader(&json, current_ci_context.as_deref()) {
                 Ok(Some(mut cache)) => {
-                    let cache_covers =
-                        crate::ci_refresh::run_cache_covers(&cache, app_cfg.ci.max_runs);
-                    let requested_limit = cache.requested_limit;
                     cache.runs.retain(|run| {
                         let valid = thegn_svc::ci::validate_ci_id(&run.id).is_ok();
                         if !valid {
@@ -4249,29 +4231,11 @@ fn build_panel_with_loc(
                     discarded_cached_ci_rows += cache.discarded_rows;
                     panel.ci_runs = cache.runs;
                     panel.ci_fetched_at = Some(fetched_at);
-                    if !cache_covers {
-                        foreign_ci_note = Some(format!(
-                            "CI run cache covers {} run(s), fewer than the configured {}; refresh pending (g)",
-                            requested_limit, app_cfg.ci.max_runs
-                        ));
-                    }
-                    if !crate::ci_refresh::ci_cache_is_fresh(
-                        Some(fetched_at),
-                        thegn_core::util::now(),
-                        app_cfg.ci.ttl_secs,
-                    ) {
-                        foreign_ci_note = Some("CI run cache is stale; refresh pending (g)".into());
-                    }
                 }
                 Err(note) => foreign_ci_note = Some(note),
                 Ok(None) => {}
             }
         }
-    }
-    if live_ci_branch.is_none() {
-        foreign_ci_note = Some(
-            "current CI branch is unavailable; cached state is not current".into(),
-        );
     }
     panel.ci_note = crate::ci_refresh::note_for(&ci_note_key)
         .or_else(|| {
@@ -7131,16 +7095,21 @@ fn across_from_rows(
             w.branch.clone()
         };
         let current_branch = observed.get(&w.worktree).and_then(|branch| branch.branch());
-        if let Some(current_branch) =
-            current_branch.filter(|branch| !branch.is_empty() && *branch != "HEAD")
-            && let Some((json, cached_branch, _)) =
+        if let Some((json, cached_branch, _)) = current_branch
+            .and_then(|branch| {
                 crate::ci_refresh::get_ci_cache_entry_for_branch(
                     db,
                     std::path::Path::new(&w.worktree),
-                    current_branch,
+                    branch,
                 )
-                .or_else(|| db.get_ci_cache_entry(&w.worktree).ok().flatten())
-            && thegn_core::ci::foreign_cache_note(&cached_branch, current_branch).is_none()
+            })
+            .or_else(|| db.get_ci_cache_entry(&w.worktree).ok().flatten())
+            && !observed
+                .get(&w.worktree)
+                .and_then(|branch| branch.branch())
+                .is_some_and(|current| {
+                    thegn_core::ci::foreign_cache_note(&cached_branch, current).is_some()
+                })
         {
             let loc = locations.loc(std::path::Path::new(&w.worktree));
             let current_context = crate::ci_refresh::reader_cache_context(&loc, ci);
