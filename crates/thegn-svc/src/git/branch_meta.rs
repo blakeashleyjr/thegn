@@ -54,7 +54,9 @@ impl CommitMeta {
     }
 }
 
-type MetaKey = (PathBuf, String, String);
+/// (worktree, HEAD id, base id, detached): ahead/behind are withheld while
+/// detached, so the same commit memoises differently attached vs detached.
+type MetaKey = (PathBuf, String, String, bool);
 type MetaMemo = Mutex<HashMap<MetaKey, CommitMeta>>;
 static META_MEMO: LazyLock<MetaMemo> = LazyLock::new(|| Mutex::new(HashMap::new()));
 impl BranchMeta {
@@ -218,7 +220,8 @@ pub(crate) fn gix(loc: &GitLoc, base: Option<&str>) -> Result<BranchMeta> {
     let head_hex = head.to_string();
     let base_hex = base.as_ref().map(ToString::to_string).unwrap_or_default();
     let detached = repo.head_name().context("gix head_name")?.is_none();
-    let commit_meta = memoized((PathBuf::from(loc.path()), head_hex, base_hex), || {
+    let key = (PathBuf::from(loc.path()), head_hex, base_hex, detached);
+    let commit_meta = memoized(key, || {
         let commit = repo
             .find_commit(head.detach())
             .context("gix find HEAD commit")?;
@@ -300,6 +303,7 @@ pub(crate) fn cli(loc: &GitLoc, base: Option<&str>, detached: bool) -> Result<Br
         PathBuf::from(loc.path()),
         head.to_string(),
         base_id.unwrap_or_default().to_string(),
+        detached,
     );
     let commit_meta = memoized(key, || {
         let ahead_behind = if detached {
@@ -544,6 +548,38 @@ mod tests {
         let h = r.rev_parse_single("feature").unwrap().detach();
         let m = r.rev_parse_single("main").unwrap().detach();
         assert_eq!(count_excluding(&r, h, m, 2).unwrap(), 2);
+    }
+
+    /// A rebase finishes with the branch at the commit HEAD was detached on;
+    /// the detached (no ahead/behind) memo entry must not answer for the
+    /// re-attached branch, nor the reverse.
+    #[test]
+    fn memo_separates_detached_and_attached_head_at_the_same_commit() {
+        let fixture = |tag| {
+            let repo = super::super::testutil::TestRepo::new(tag);
+            repo.commit_file("main-1", "1", "main 1");
+            super::super::testutil::git_in(&repo.dir, &["checkout", "-q", "-b", "feature"]);
+            repo.commit_file("feature-1", "1", "feature 1");
+            repo
+        };
+
+        let gix_repo = fixture("branch-meta-gix-detached-memo");
+        let gix_loc = gix_repo.loc();
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, None);
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "feature"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, Some(1));
+        super::super::testutil::git_in(&gix_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(gix(&gix_loc, Some("main")).unwrap().ahead_base, None);
+
+        let cli_repo = fixture("branch-meta-cli-detached-memo");
+        let cli_loc = cli_repo.loc();
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "feature"]);
+        assert_eq!(cli(&cli_loc, Some("main"), false).unwrap().ahead_base, Some(1));
+        super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
     }
 
     #[test]

@@ -103,6 +103,13 @@ Git operations SHALL go through the `GitBackend` trait; the read engine SHALL be
 - **WHEN** `[git] backend = "cli"` is configured
 - **THEN** every read, including the glyph scan, runs through the git CLI and doctor reports `git: cli`
 
+#### Scenario: HEAD reattaches at the same commit
+
+- **WHEN** ahead/behind metadata is read with HEAD detached and then checked
+  out on a branch pointing to the same commit
+- **THEN** the attached read computes and returns the branch's ahead/behind
+  counts instead of reusing the detached result
+
 #### Scenario: Host constructs the engine directly
 
 - **WHEN** host code calls `GixGit::new()` instead of `git_handle::get()`
@@ -178,6 +185,19 @@ remote-tracking and tag rows.
 - **WHEN** a remote-tracking ref or tag is selected
 - **THEN** local branch write actions such as checkout, delete, push, and
   fast-forward are not dispatched
+
+#### Scenario: Branch and tag names collide
+
+- **WHEN** a local branch and tag share a name during push, or a remote tag
+  name can be mistaken for a deleted branch ref
+- **THEN** the operation selects the intended namespace exactly or refuses
+  before mutation, and never updates or deletes the other ref
+
+#### Scenario: Configured push destination is present
+
+- **WHEN** a branch is pushed with `remote.<name>.push` configured
+- **THEN** Git's configured destination mapping is preserved and the reported
+  upstream names that mapped destination
 
 ### Requirement: Tracked-file hydration parses NUL-framed paths strictly
 
