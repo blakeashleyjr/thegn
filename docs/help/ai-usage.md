@@ -217,8 +217,8 @@ locally available usage sources and does not send saved credentials to
 provider endpoints. Providers whose usage is only available from a live
 endpoint are reported as unavailable.
 
-`--tokens` appends the host-wide token totals, with `(floor: N transcripts
-skipped)` when the transcript cap was hit and the totals are a lower bound.
+`--tokens` appends the host-wide token totals, with `(floor: N incomplete
+transcripts)` when transcript data was omitted and the totals are a lower bound.
 `--json` emits one document with `generated_ms`, `enabled`, `accounts[]`
 (`provider`, `account`, `plan`, `state`, `note`, `email`, `org`, `home`,
 `windows[]` of `label` / `used_pct` / `resets_at`) and `tokens`. With
