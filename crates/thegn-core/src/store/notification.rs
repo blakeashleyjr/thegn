@@ -129,6 +129,17 @@ pub trait NotificationStore {
         limit: usize,
     ) -> Result<Vec<crate::notification::Notification>>;
 
+    /// List matching notifications newest first and count every unread row
+    /// from the same database snapshot. The count is independent of filters.
+    fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        since: Option<i64>,
+        worktree: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::notification::Notification>, usize)>;
+
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.
     fn get_inbox_notifications(

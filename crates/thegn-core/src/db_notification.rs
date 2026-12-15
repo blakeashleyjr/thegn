@@ -333,6 +333,59 @@ impl NotificationStore for Db {
         )
     }
 
+    fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        since: Option<i64>,
+        worktree: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::notification::Notification>, usize)> {
+        let tx = self.conn().unchecked_transaction()?;
+        let unread_total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE read=0",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications \
+             WHERE (?1 IS NULL OR kind=?1) \
+               AND (?2=0 OR read=0) \
+               AND (?3 IS NULL OR created_at_ms>=?3) \
+               AND (?4 IS NULL OR worktree_path=?4) \
+             ORDER BY created_at_ms DESC, id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                kind,
+                unread_only,
+                since,
+                worktree,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok(crate::notification::Notification {
+                    id: row.get(0)?,
+                    kind: serde_json::from_str(&format!("\"{}\"", row.get::<_, String>(1)?))
+                        .unwrap_or(crate::notification::NotificationKind::StatusChanged),
+                    source_ref: row.get(2)?,
+                    message: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                    read: row.get::<_, i64>(5)? != 0,
+                    worktree_path: row.get(6)?,
+                })
+            },
+        )?;
+        let notifications = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.commit()?;
+        Ok((
+            notifications,
+            usize::try_from(unread_total).unwrap_or(usize::MAX),
+        ))
+    }
+
     /// Inbox ordering keeps every unread row ahead of read history.
     fn get_inbox_notifications(
         &self,

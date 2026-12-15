@@ -573,6 +573,11 @@ references across both legacy push fields and named sinks. A public topic MAY
 remain configured for ordinary notifications, while `thegn doctor` warns that
 it cannot carry phone approvals.
 
+For a lane approval request, the full requested commit SHALL match the exact
+`HEAD` of at least one readable dispatch checkout for that issue and stage; a
+missing or otherwise unreadable checkout SHALL not veto a match at another
+readable checkout.
+
 #### Scenario: Lead requests approval
 
 - **WHEN** the Lead calls `approvals.request`
