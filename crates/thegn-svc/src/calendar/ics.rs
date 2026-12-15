@@ -73,7 +73,7 @@ impl IcsBackend {
         out: &mut Vec<CalEvent>,
         remaining_bytes: usize,
         deadline: Instant,
-    ) -> Result<(usize, PageDiagnostics, bool), ReadFailure> {
+    ) -> Result<(usize, PageDiagnostics, bool, Vec<String>), ReadFailure> {
         check_deadline(deadline).map_err(ReadFailure::Io)?;
         let file = thegn_core::fsperm::open_regular_file_nofollow(path).map_err(ReadFailure::Io)?;
         let declared =
@@ -142,6 +142,7 @@ impl IcsBackend {
                                 count,
                                 PageDiagnostics::from_report(&report),
                                 !report.cancelled_uids().is_empty(),
+                                report.cancelled_uids().to_vec(),
                             ))
                         }
                     }
@@ -171,9 +172,16 @@ impl IcsBackend {
                 MAX_AGGREGATE_SOURCE_BYTES,
                 deadline,
             ) {
-                Ok((_, diagnostics, saw_series_tombstone)) => {
+                Ok((_, diagnostics, saw_series_tombstone, cancelled)) => {
                     let mode = snapshot_mode(out.is_empty(), saw_series_tombstone);
-                    return EventPage::from_meter(meter, mode, out, Vec::new(), String::new())
+                    return EventPage::from_meter_with_cancellations(
+                        meter,
+                        mode,
+                        out,
+                        Vec::new(),
+                        cancelled,
+                        String::new(),
+                    )
                         .map(|page| page.with_diagnostics(diagnostics));
                 }
                 Err(ReadFailure::Io(e)) => {
@@ -235,6 +243,7 @@ impl IcsBackend {
         let mut diagnostics = PageDiagnostics::default();
         let mut diag_budget = super::DiagnosticsBudget::default();
         let mut saw_series_tombstone = false;
+        let mut cancelled = Vec::new();
         for path in candidates {
             check_deadline(deadline)
                 .map_err(|e| CalendarError::Io(format!("{}: {e}", self.path)))?;
@@ -248,10 +257,11 @@ impl IcsBackend {
                 remaining,
                 deadline,
             ) {
-                Ok((n, file_diagnostics, file_has_series_tombstone)) => {
+                Ok((n, file_diagnostics, file_has_series_tombstone, file_cancelled)) => {
                     total_bytes += n;
                     diagnostics.absorb_within(file_diagnostics, &mut diag_budget);
                     saw_series_tombstone |= file_has_series_tombstone;
+                    cancelled.extend(file_cancelled);
                 }
                 Err(ReadFailure::Io(e)) => {
                     return Err(CalendarError::Io(format!("{}: {e}", path.display())));
@@ -265,8 +275,16 @@ impl IcsBackend {
                 }
             }
         }
+        out.retain(|event| !cancelled.iter().any(|uid| uid == &event.uid));
         let mode = snapshot_mode(out.is_empty(), saw_series_tombstone);
-        EventPage::from_meter(meter, mode, out, Vec::new(), String::new())
+        EventPage::from_meter_with_cancellations(
+            meter,
+            mode,
+            out,
+            Vec::new(),
+            cancelled,
+            String::new(),
+        )
             .map(|page| page.with_diagnostics(diagnostics))
     }
 }

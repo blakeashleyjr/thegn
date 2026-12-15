@@ -248,11 +248,12 @@ impl CalendarBackend for IcsUrlBackend {
                 super::ics::snapshot_mode(events.is_empty(), !report.cancelled_uids().is_empty());
             let diagnostics = PageDiagnostics::from_report(&report);
             drop(body);
-            EventPage::from_meter(
+            EventPage::from_meter_with_cancellations(
                 meter,
                 mode,
                 events,
                 Vec::new(),
+                report.cancelled_uids().to_vec(),
                 stored_cursor(self.zone.name(), &etag),
             )
             .map(|page| page.with_diagnostics(diagnostics))
@@ -357,6 +358,7 @@ mod tombstone_tests {
 
         assert_eq!(page.mode(), PageMode::Reset);
         assert!(page.events().is_empty());
+        assert_eq!(page.cancelled(), ["gone"]);
     }
 
     /// Positive control: an empty feed without effective tombstones stays guarded.

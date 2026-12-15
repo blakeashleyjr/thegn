@@ -974,6 +974,8 @@ fn apply_page_with_generation(
         .zip(page.deleted())
         .map(|(href, uid)| (href.clone(), uid.clone()))
         .collect();
+    let mut uid_tombstones = page.deleted().to_vec();
+    uid_tombstones.extend(page.cancelled().iter().cloned());
     let write = match page.mode() {
         PageMode::Unchanged => CalendarPageWrite::Unchanged,
         PageMode::Snapshot => CalendarPageWrite::Replace {
@@ -989,9 +991,14 @@ fn apply_page_with_generation(
         PageMode::Delta => CalendarPageWrite::Delta {
             rows: &rows,
             tombstones: if page.deleted_hrefs().is_empty() {
-                CalendarTombstones::Uids(page.deleted())
-            } else {
+                CalendarTombstones::Uids(&uid_tombstones)
+            } else if page.cancelled().is_empty() {
                 CalendarTombstones::Resources(&resources)
+            } else {
+                CalendarTombstones::Mixed {
+                    uids: page.cancelled(),
+                    resources: &resources,
+                }
             },
         },
     };

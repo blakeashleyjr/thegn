@@ -236,6 +236,7 @@ fn page_from_multistatus(
     debug_assert!(matches!(mode, PageMode::Snapshot | PageMode::Delta));
     let mut events = Vec::new();
     let mut deleted = Vec::new();
+    let mut cancelled = Vec::new();
     let mut event_hrefs = Vec::new();
     let mut event_etags = Vec::new();
     let mut deleted_hrefs = Vec::new();
@@ -323,16 +324,10 @@ fn page_from_multistatus(
             ));
         }
         diagnostics.absorb_within(PageDiagnostics::from_report(&report), &mut diag_budget);
-        let has_tombstone = events.len() == before && !report.cancelled_uids().is_empty();
-        if mode == PageMode::Snapshot && has_tombstone {
+        let has_tombstone = !report.cancelled_uids().is_empty();
+        cancelled.extend(report.cancelled_uids().iter().cloned());
+        if mode == PageMode::Snapshot && event_count == 0 && has_tombstone {
             saw_series_tombstone = true;
-        }
-        if mode == PageMode::Delta && has_tombstone {
-            let id = uid_from_href(&href);
-            meter.admit_deletion(id.len())?;
-            meter.charge_retained(href.len())?;
-            deleted.push(id);
-            deleted_hrefs.push(href);
         }
         Ok(())
     })?;
@@ -350,6 +345,7 @@ fn page_from_multistatus(
         mode,
         events,
         deleted,
+        cancelled,
         event_hrefs,
         deleted_hrefs,
         token,
@@ -939,7 +935,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
     }
 
     #[test]
-    fn cancel_only_resource_in_a_delta_deletes_its_href() {
+    fn cancel_only_resource_in_a_delta_carries_its_event_uid() {
         let data =
             "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR";
         let xml = format!(
@@ -948,8 +944,29 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         );
         let page = page_from_multistatus(&xml, "UTC", &[], PageMode::Delta, test_meter()).unwrap();
         assert!(page.events.is_empty());
-        assert_eq!(page.deleted_hrefs, ["/cal/x.ics"]);
-        assert_eq!(page.deleted, [uid_from_href("/cal/x.ics")]);
+        assert!(page.deleted_hrefs.is_empty());
+        assert!(page.deleted.is_empty());
+        assert_eq!(page.cancelled, ["x"]);
+    }
+
+    #[test]
+    fn cancellation_and_neighbor_in_one_delta_resource_keep_distinct_scope() {
+        let data = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:gone\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VEVENT\nUID:keep\nDTSTART:20260814T090000Z\nDTEND:20260814T100000Z\nEND:VEVENT\nEND:VCALENDAR";
+        let xml = format!(
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{}<d:sync-token>t</d:sync-token></d:multistatus>",
+            resource("/cal/shared.ics", data)
+        );
+        let page = page_from_multistatus(&xml, "UTC", &[], PageMode::Delta, test_meter()).unwrap();
+        assert_eq!(page.cancelled, ["gone"]);
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.uid.as_str())
+                .collect::<Vec<_>>(),
+            ["keep"]
+        );
+        assert_eq!(page.event_hrefs, ["/cal/shared.ics"]);
+        assert!(page.deleted_hrefs.is_empty());
     }
 
     #[test]
@@ -1010,6 +1027,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         assert_eq!(page.events.len(), 1);
         assert!(page.deleted_hrefs.is_empty());
         assert!(page.deleted.is_empty());
+        assert!(page.cancelled.is_empty());
         assert_eq!(page.diagnostics.quarantined_events, 0);
     }
 

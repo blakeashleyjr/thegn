@@ -647,6 +647,10 @@ fn apply_calendar_cancellation(
              AND COALESCE(revision, 0) <= COALESCE(?5, 0)",
             params![account, resource_key, cancellation.uid, cancellation.recurrence_key, cancellation.revision],
         )?;
+        CalendarTombstones::Mixed { uids, resources } => {
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Uids(uids))?;
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources))?;
+        }
     }
     Ok(())
 }

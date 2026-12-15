@@ -120,6 +120,11 @@ pub enum CalendarTombstones<'a> {
         resources: &'a [(String, String)],
         cancellations: &'a [CalendarCancellation],
     },
+    /// UID cancellations from iCalendar plus explicit DAV resource removals.
+    Mixed {
+        uids: &'a [String],
+        resources: &'a [(String, String)],
+    },
 }
 
 impl CalendarTombstones<'_> {
@@ -133,6 +138,7 @@ impl CalendarTombstones<'_> {
                 resources,
                 cancellations,
             } => resources.is_empty() && cancellations.is_empty(),
+            Self::Mixed { uids, resources } => uids.is_empty() && resources.is_empty(),
         }
     }
 }
