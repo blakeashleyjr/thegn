@@ -230,6 +230,7 @@ fn ledger_owner_env(id: &str) -> Option<String> {
 pub(crate) struct UploadPlan {
     pub agents: Vec<String>,
     pub user_domains: Vec<String>,
+    pub user_blocks: Vec<String>,
     pub install_agents: bool,
     /// `[env.<n>.provider] login_homes`: dedicated login dirs read instead of
     /// the live host login.
@@ -250,10 +251,16 @@ fn upload_plan(cfg: &Config, envc: &EnvConfig) -> Option<UploadPlan> {
         .network_allow
         .clone()
         .unwrap_or_else(|| cfg.sandbox.network_allow.clone());
+    let user_blocks = envc
+        .sandbox
+        .network_block
+        .clone()
+        .unwrap_or_else(|| cfg.sandbox.network_block.clone());
     Some(UploadPlan {
         install_agents: false, // the TTY open never installs; provisioning sets its own policy
         agents,
         user_domains,
+        user_blocks,
         login_homes: envc.provider.login_homes.clone(),
     })
 }
@@ -282,7 +289,13 @@ async fn upload_login(
     }
     provider.resume_interactive(id).await?;
     provider
-        .ensure_login(id, &payloads, &plan.user_domains, plan.install_agents)
+        .ensure_login(
+            id,
+            &payloads,
+            &plan.user_domains,
+            &plan.user_blocks,
+            plan.install_agents,
+        )
         .await
 }
 

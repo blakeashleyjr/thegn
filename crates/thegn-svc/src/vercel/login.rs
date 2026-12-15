@@ -122,7 +122,12 @@ trait LoginOps: Send + Sync {
     /// Ok only when the sandbox is running now (never resumes).
     fn running<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Apply the sandbox-level allow-list egress policy.
-    fn apply_policy<'a>(&'a self, name: &'a str, allow: &'a [String]) -> BoxFuture<'a, Result<()>>;
+    fn apply_policy<'a>(
+        &'a self,
+        name: &'a str,
+        allow: &'a [String],
+        block: &'a [String],
+    ) -> BoxFuture<'a, Result<()>>;
     /// A one-shot command with no env (never resumes).
     fn exec<'a>(&'a self, name: &'a str, argv: Vec<String>)
     -> BoxFuture<'a, Result<(i32, String)>>;
@@ -140,8 +145,13 @@ impl LoginOps for VercelProvider {
         Box::pin(async move { self.session_for(name, Wake::Never).await.map(drop) })
     }
 
-    fn apply_policy<'a>(&'a self, name: &'a str, allow: &'a [String]) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move { self.set_network_policy(name, allow, &[]).await })
+    fn apply_policy<'a>(
+        &'a self,
+        name: &'a str,
+        allow: &'a [String],
+        block: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.set_network_policy(name, allow, block).await })
     }
 
     fn exec<'a>(
@@ -335,6 +345,7 @@ async fn ensure_login_with(
     name: &str,
     payloads: &[LoginPayload],
     egress_user_domains: &[String],
+    egress_user_blocks: &[String],
     install_agents: bool,
     nonce: String,
 ) -> Result<LoginHandle> {
@@ -353,7 +364,7 @@ async fn ensure_login_with(
     // 2. Narrow egress before the first credential byte leaves the host.
     let agents: Vec<String> = payloads.iter().map(|p| p.agent.clone()).collect();
     let allow = creds::narrowed_egress(&agents, egress_user_domains, install_agents);
-    ops.apply_policy(name, &allow)
+    ops.apply_policy(name, &allow, egress_user_blocks)
         .await
         .context("vercel: narrowing egress before the login upload failed; nothing uploaded")?;
 
@@ -451,6 +462,7 @@ impl VercelProvider {
         name: &str,
         payloads: &[LoginPayload],
         egress_user_domains: &[String],
+        egress_user_blocks: &[String],
         install_agents: bool,
     ) -> Result<LoginHandle> {
         ensure!(
@@ -464,6 +476,7 @@ impl VercelProvider {
             name,
             payloads,
             egress_user_domains,
+            egress_user_blocks,
             install_agents,
             nonce,
         )
@@ -533,9 +546,11 @@ mod tests {
             &'a self,
             _name: &'a str,
             allow: &'a [String],
+            block: &'a [String],
         ) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move {
-                self.record(format!("policy {}", allow.join(",")));
+                self.record(format!("policy {} / {}", allow.join(","), block.join(",")));
+                super::super::vercel_policy_domains(allow, block)?;
                 if self.policy_fails {
                     bail!("fake: policy refused (400)");
                 }
@@ -601,6 +616,7 @@ mod tests {
             "tg-test",
             &[codex_payload()],
             &[],
+            &[],
             false,
             NONCE.into(),
         )
@@ -627,6 +643,7 @@ mod tests {
             "tg-a",
             &[codex_payload()],
             &["example.com".into(), "*".into()],
+            &[],
             false,
             NONCE.into(),
         )
@@ -723,6 +740,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_block_inside_expanded_allow_refuses_before_login_write() {
+        let ops = FakeOps::with_execs(vec![]);
+        let error = ensure_login_with(
+            &ops,
+            thegn_core::config::ModelCredentials::Upload,
+            "tg-a",
+            &[codex_payload()],
+            &["example.com".into()],
+            &["blocked.example.com".into()],
+            false,
+            NONCE.into(),
+        )
+        .await
+        .expect_err("the wildcard allow cannot express the blocked subdomain");
+
+        assert!(format!("{error:#}").contains("narrowing egress"), "{error:#}");
+        assert_eq!(ops.ops(), ["running", "policy"], "{:?}", ops.calls());
+        assert!(ops.written.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_stopped_sandbox_is_an_error_before_the_policy() {
         let ops = FakeOps {
             stopped: true,
@@ -786,6 +824,7 @@ mod tests {
             thegn_core::config::ModelCredentials::Upload,
             "tg-a",
             &[payload],
+            &[],
             &[],
             false,
             NONCE.into(),

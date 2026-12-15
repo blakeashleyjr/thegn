@@ -198,9 +198,14 @@ there).
   actions. Never in capture mode, the reaper, provisioning, doctor, fleet or
   any read.
 - Before the first byte is written, the sandbox egress policy is narrowed to
-  the model hosts plus the env's own `[sandbox.network]` allow domains (plus
-  `registry.npmjs.org` when agents are installed). If the policy cannot be
-  applied, nothing is uploaded. An allow-all policy is replaced in upload mode.
+  the model hosts plus `[env.<name>.sandbox] network_allow` domains, falling
+  back to `[sandbox] network_allow` (plus
+  `registry.npmjs.org` when agents are installed). Allow entries are read in
+  the [[sandbox-network]] host-pattern grammar (`x.com` is the apex and its
+  subdomains, `=x.com` that host only); `*` and entries with a port suffix are
+  left out. An explicit block covered by a widened allow cannot be represented
+  by Vercel and prevents upload. If the policy cannot be applied, nothing is
+  uploaded. An allow-all policy is replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise
   upload is skipped with one warning (mode `none` behaviour).
@@ -235,7 +240,9 @@ cannot. Changes take effect on the next create or resume.
 
 ### Egress policy
 
-The model-login narrowing below is a separate, tighter step. An allow list from `[sandbox.network]` is sent to Vercel as a custom policy;
+The model-login narrowing below is a separate, tighter step. An allow list from
+`[env.<name>.sandbox] network_allow`, falling back to `[sandbox] network_allow`,
+is sent to Vercel as a custom policy;
 `*` means allow everything. An egress change is applied to the sandbox and to
 its running or starting session, and a failed session update is an error.
 
