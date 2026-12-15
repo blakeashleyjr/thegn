@@ -60,10 +60,37 @@ replaced, live or other-daemon identities SHALL resolve as not found. These
 operations SHALL reuse the existing graveyard limits and SHALL NOT add
 persisted history.
 
+For worktree-scoped CLI search, the scope SHALL resolve to the Git root
+containing the caller's current directory, including when invoked from a
+subdirectory. A distinct nested Git checkout SHALL take precedence over an
+ancestor `$THEGN_WORKTREE`; failure to read the current directory SHALL be
+reported instead of issuing an empty relative scope. Human-readable search
+output SHALL escape terminal control and Unicode format characters in hit
+fields; JSON output SHALL remain valid terminal-safe JSON and preserve values.
+
 #### Scenario: Worktree search excludes other sessions
 
 - **WHEN** a search is scoped to one worktree
 - **THEN** sessions associated with other worktrees are not searched
+
+#### Scenario: Worktree search from a nested checkout stays in that checkout
+
+- **WHEN** `THEGN_WORKTREE` names an enclosing checkout and the caller runs
+  worktree-scoped search inside a distinct nested Git checkout
+- **THEN** the nested checkout's root is sent as the scope and enclosing
+  checkout sessions are excluded
+
+#### Scenario: Worktree search reports an unavailable current directory
+
+- **WHEN** worktree-scoped search cannot read the caller's current directory
+  and no usable worktree environment value is available
+- **THEN** the command returns an I/O error instead of a successful empty result
+
+#### Scenario: Human output is terminal safe
+
+- **WHEN** a matching history line contains terminal control or Unicode format
+  characters
+- **THEN** human-readable output escapes them before writing to the terminal
 
 #### Scenario: Search output is bounded
 

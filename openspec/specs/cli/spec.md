@@ -428,6 +428,13 @@ the write request and applied by the issue handler.
   path and reason, without echoing binding values or unvalidated placeholder
   text, instead of panicking
 
+#### Scenario: Dispatch-only flags require an issue
+
+- **WHEN** `thegn session open` uses `--parent`, `--parent-artifact` or
+  `--chunk` without `--issue`
+- **THEN** the command refuses before connecting because a plain open cannot
+  record those dispatch fields or enforce chunk scope
+
 #### Scenario: The roster is scriptable
 
 - **WHEN** `thegn dispatch list --json` runs

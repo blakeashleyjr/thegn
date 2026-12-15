@@ -471,6 +471,10 @@ over the agent — see [[configuration]]. The daemon composes the same
 sandbox, credentials, model flag and env overlay an interactive pane gets.
 `--permissions Read,Bash` narrows the configured grants for this launch;
 `--widen-permissions` permits a wider set and is only valid on plain opens.
+`--parent`, `--parent-artifact` and `--chunk` belong to a stage dispatch
+(`--stage --issue`); without `--issue` they are refused rather than ignored.
+`session search --scope worktree` searches the worktree you are in, even from
+one of its subdirectories.
 
 `session open --track <issue>` is the ad-hoc worker form: it requires
 `--worktree`, refuses a duplicate issue before the session opens, then records

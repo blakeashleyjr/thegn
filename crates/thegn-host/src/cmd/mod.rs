@@ -166,7 +166,7 @@ fn serialize_terminal_json<T: serde::Serialize>(value: &T) -> anyhow::Result<Str
 }
 
 /// Resolve the worktree a command targets: explicit arg; else the cwd's git
-/// toplevel when it is a different repo than `$THEGN_WORKTREE`; else
+/// toplevel when it is a different Git root than `$THEGN_WORKTREE`; else
 /// `$THEGN_WORKTREE`; else the cwd toplevel; else the cwd.
 ///
 /// `$THEGN_WORKTREE` is the **host-canonical** path the parent thegn injects. In
@@ -193,12 +193,12 @@ fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path
     let env_wt = env_wt.map(PathBuf::from).filter(|p| p.exists());
     let top = thegn_core::repo::toplevel(cwd);
     match (top, env_wt) {
-        // An inherited `$THEGN_WORKTREE` from a *different* repo must not beat
-        // the repo the user `cd`'d into (it names the pane's own checkout).
+        // An inherited `$THEGN_WORKTREE` for a distinct Git root must not beat
+        // the checkout the user `cd`'d into (including a nested checkout).
         (Some(top), Some(env)) => {
             let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             let (top_c, env_c) = (canon(&top), canon(&env));
-            if top_c.starts_with(&env_c) || env_c.starts_with(&top_c) {
+            if top_c == env_c {
                 env
             } else {
                 top
