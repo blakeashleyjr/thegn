@@ -66,9 +66,10 @@ impl MediaRemote {
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
-            Err(MediaError::Backend(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ))
+            Err(MediaError::Backend(helper::backend_failure_message(
+                &out.stderr,
+                format!("mediaremote adapter exited with {}", out.status),
+            )))
         }
     }
 
@@ -259,5 +260,24 @@ mod tests {
         let state = backend.snapshot().await.unwrap().unwrap();
         assert!(!state.can_go_next);
         assert!(!state.can_go_previous);
+    }
+
+    #[tokio::test]
+    async fn failed_get_with_empty_stderr_reports_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("mediaremote-adapter");
+        std::fs::write(&helper, "#!/bin/sh\nexit 7\n").unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+        assert!(matches!(
+            backend.run(&["get"]).await,
+            Err(crate::MediaError::Backend(message))
+                if message == "mediaremote adapter exited with exit status: 7"
+        ));
     }
 }
