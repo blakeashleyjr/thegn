@@ -1489,6 +1489,27 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_head_note_is_stored_with_blocked_ci_status() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = true;
+        handoff.config.pr_queue.agent_command = [
+            "git -c user.name=Agent -c user.email=agent@example.invalid -c commit.gpgsign=false",
+            "commit --allow-empty -m agent && printf broken > .git/HEAD",
+        ]
+        .join(" ");
+
+        consider(&handoff, false);
+
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.status, PrqStatus::BlockedCi.as_str());
+        let detail = row.detail.as_deref().unwrap();
+        assert!(detail.contains("CI autofix finished (exit ok)"));
+        assert!(detail.contains("the completed attempt is recorded and the next refresh re-evaluates the row"));
+        assert!(!detail.contains("the row is held for a human"));
+    }
+
+    #[test]
     fn foreign_push_head_note_reaches_finish_detail() {
         let fixture = Fixture::new();
         let admitted = fixture.pr.head_ref_oid.clone();
