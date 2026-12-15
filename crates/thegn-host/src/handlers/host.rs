@@ -407,8 +407,8 @@ pub(crate) fn intercept_menu_choice(
             let name = arg.strip_prefix("host:").unwrap_or(arg);
             Some(format!("host {name}: install grant recorded"))
         }
-        // The panel's rm-cache confirm: drop the row + inventory + events; the
-        // next use re-probes and re-provisions from scratch.
+        // The panel's rm-cache confirm: reset provisioning state and retain the
+        // stored host definition; the next use re-probes and re-provisions.
         MenuChoice::Confirm {
             tag: "host-rm",
             arg,
@@ -417,7 +417,7 @@ pub(crate) fn intercept_menu_choice(
                 let Some(id) = thegn_core::host::HostId::parse(host) else {
                     return;
                 };
-                if let Err(e) = db.host_delete(&id) {
+                if let Err(e) = db.host_forget_state(&id, unix_now()) {
                     thegn_core::msg::warn(&format!("host rm-cache failed: {e}"));
                 }
             });

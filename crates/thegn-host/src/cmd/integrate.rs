@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::outln;
+use thegn_core::util::sh_quote;
 
 pub(crate) fn gate_error_context(
     phase: Option<integrate::GatePhase>,
@@ -54,6 +55,23 @@ fn dropped_branch_tip(
         Ok(_) | Err(thegn_core::git_run::GitOutcome::Exit { code: Some(1), .. }) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The `Resume:` line for an ordered fold that deferred `from`. `--into` is
+/// repeated only when the run itself used it: adding it to a plain ordered
+/// fold would turn the resumed landing on the configured target into a stack
+/// fold with `on_landed` lifecycle handling switched off.
+fn resume_hint(order: &str, used_into: bool, push_mode: bool, target: &str, from: &str) -> String {
+    let into = if used_into && !push_mode {
+        format!(" --into {}", sh_quote(target))
+    } else {
+        String::new()
+    };
+    format!(
+        "Resume: thegn integrate --order {}{into} --from {}",
+        sh_quote(order),
+        sh_quote(from)
+    )
 }
 
 pub(crate) fn integration_outcome(
@@ -351,19 +369,20 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
             .map(|branch| branch.name.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let into = if !push_mode {
-            format!(" --into {target}")
-        } else {
-            Default::default()
-        };
         let order = if order.is_empty() {
             ordered
         } else {
             order.join(",")
         };
         outln!(
-            "Resume: thegn integrate --order {order}{into} --from {}",
-            deferred.branch
+            "{}",
+            resume_hint(
+                &order,
+                args.into.is_some(),
+                push_mode,
+                &target,
+                &deferred.branch
+            )
         );
     }
     match &report.gate {
@@ -639,6 +658,27 @@ mod truth_surface_tests {
         let error = cas_report.request_result().unwrap_err().to_string();
         assert!(error.contains("CAS retry budget exhausted"));
         assert!(!error.contains('('), "{error}");
+    }
+
+    #[test]
+    fn resume_hint_repeats_into_only_when_the_run_used_it() {
+        assert_eq!(
+            resume_hint("a,b", false, false, "main", "b"),
+            "Resume: thegn integrate --order a,b --from b",
+            "a plain ordered fold must resume as a landing on the configured target"
+        );
+        assert_eq!(
+            resume_hint("a,b", true, false, "stack", "b"),
+            "Resume: thegn integrate --order a,b --into stack --from b"
+        );
+        assert_eq!(
+            resume_hint("a,b", true, true, "main", "b"),
+            "Resume: thegn integrate --order a,b --from b"
+        );
+        assert_eq!(
+            resume_hint("a, b", true, false, "stack; echo unsafe", "feature branch"),
+            "Resume: thegn integrate --order 'a, b' --into 'stack; echo unsafe' --from 'feature branch'"
+        );
     }
 
     #[test]

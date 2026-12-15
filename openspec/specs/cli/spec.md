@@ -440,6 +440,19 @@ the write request and applied by the issue handler.
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
 
+#### Scenario: An invalid explicit issue status is refused
+
+- **WHEN** `thegn issue list --status in-progress` runs with a configured
+  tracker
+- **THEN** the command exits non-zero and reports that the status is unknown
+  together with the supported status names
+
+#### Scenario: A blank explicit issue status is refused
+
+- **WHEN** `thegn issue list --status ', ,'` runs with a configured tracker
+- **THEN** the command exits non-zero and asks for at least one supported status
+  instead of listing every issue
+
 #### Scenario: A duplicate tracked open is refused before any session exists
 
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
