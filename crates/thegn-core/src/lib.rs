@@ -156,8 +156,8 @@ pub mod db_pr_agent_outcome;
 pub mod db_producer_lease;
 mod db_projects;
 pub mod db_remote_health;
-pub mod db_sandbox_backend_hint;
 mod db_review_tasks;
+pub mod db_sandbox_backend_hint;
 mod db_semantic;
 mod db_session_migration;
 mod db_trust;
@@ -434,8 +434,8 @@ pub mod secret_audit;
 pub mod secret_scan;
 // The SecretStore provider seam (keyring/file/env impl, exec reserved).
 pub mod search_replace;
-pub mod secret_store;
 pub mod seatbelt_probe;
+pub mod secret_store;
 // The typed secret-reference vocabulary (keyring/env/file/literal), parsed once
 // at config load; redacted Debug, no Display/Serialize of a literal value.
 #[cfg(test)]
@@ -501,8 +501,6 @@ pub mod work;
 pub mod worker;
 pub mod worker_api;
 pub mod worker_untrusted;
-pub mod worker;
-pub mod worker;
 pub mod workspace_mode;
 pub mod workspace_overlay;
 pub mod worktree;

@@ -879,7 +879,7 @@ pub fn apply_all_pi(
     remove: bool,
 ) -> Result<WiredBody, String> {
     if !remove {
-        let mut settings: Value = if body.trim().is_empty() {
+        let settings: Value = if body.trim().is_empty() {
             Value::Object(Map::new())
         } else {
             serde_json::from_str(body).map_err(|e| format!("not valid JSON: {e}"))?
@@ -902,14 +902,7 @@ pub fn apply_all_pi(
             }
         }
     }
-    apply_all(
-        WireFormat::Json,
-        body,
-        container,
-        command,
-        prefix,
-        remove,
-    )
+    apply_all(WireFormat::Json, body, container, command, prefix, remove)
 }
 
 /// The command a wired entry runs inside a sandbox / remote environment. The

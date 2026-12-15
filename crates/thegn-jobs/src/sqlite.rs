@@ -416,7 +416,7 @@ impl Queue {
 }
 
 #[cfg(test)]
-mod tests {
+mod publish_tests {
     use super::*;
 
     #[test]

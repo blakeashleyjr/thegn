@@ -73,10 +73,11 @@ impl WifiTransport for FakeTransport {
 
     fn station(&mut self, family: u16, ifindex: u32) -> io::Result<Option<Station>> {
         assert_eq!(family, 37);
-        assert!(self
-            .interfaces
-            .iter()
-            .any(|interface| interface.ifindex == Some(ifindex)));
+        assert!(
+            self.interfaces
+                .iter()
+                .any(|interface| interface.ifindex == Some(ifindex))
+        );
         self.station_count.fetch_add(1, Ordering::SeqCst);
         if self.station_enoent_once {
             self.station_enoent_once = false;
@@ -119,7 +120,7 @@ fn vanished_interface_does_not_discard_another_station_reading() {
         false,
     );
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
-    station_errno.store(libc::ENODEV, Ordering::SeqCst);
+    station_errno.store((7_u64 << 32) | libc::ENODEV as u32 as u64, Ordering::SeqCst);
     let mut frame = MonitorFrame::default();
 
     collector.sample(&TickCtx::default(), &mut frame).unwrap();

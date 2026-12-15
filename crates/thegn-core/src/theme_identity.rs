@@ -7,6 +7,13 @@ use unicode_normalization::UnicodeNormalization;
 #[serde(transparent)]
 pub struct ThemeId(String);
 
+impl Default for ThemeId {
+    /// A fresh independent identity, as [`ThemeId::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ThemeId {
     /// Derive the migration ID for a legacy theme from its exact NFC name.
     pub fn for_name(name: &str) -> Self {

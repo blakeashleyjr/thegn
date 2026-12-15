@@ -455,7 +455,9 @@ fn proc_read(path: &Path) -> io::Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
     let rest = stat.rsplit(|byte| *byte == b')').next()?;
-    let mut fields = rest.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
+    let mut fields = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
     let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
     let pgrp = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
@@ -610,7 +612,9 @@ fn proc_stat_live_in_session_group(
     session: libc::pid_t,
 ) -> Option<bool> {
     let rest = stat.rsplit(|byte| *byte == b')').next()?;
-    let mut fields = rest.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
+    let mut fields = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
     let state = *fields.next()?.first()?;
     let _ppid = fields.next()?;
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
@@ -876,11 +880,7 @@ fn own_group_live(
 }
 
 #[cfg(target_os = "linux")]
-fn reaped_group_live(
-    proc_root: &Path,
-    pid: libc::pid_t,
-    liveness: &mut LivenessScan,
-) -> bool {
+fn reaped_group_live(proc_root: &Path, pid: libc::pid_t, liveness: &mut LivenessScan) -> bool {
     // A failed reap can leave the leader pinned as a zombie; the scan handles
     // that case and ignores zombie-only group membership too.
     group_live_with_scan(proc_root, pid, liveness)
@@ -1457,9 +1457,8 @@ fn run_inner(
         }
         // The nap wakes for whichever bound comes first; the timeout check
         // above still runs first.
-        let remaining = idle_deadline.map_or(deadline.remaining(), |idle| {
-            deadline.remaining().min(idle)
-        });
+        let remaining =
+            idle_deadline.map_or(deadline.remaining(), |idle| deadline.remaining().min(idle));
         if let Err(_error) = nap(&mut pipes, backoff.min(remaining)) {}
         backoff = crate::next_backoff(backoff, remaining);
     };
@@ -1734,10 +1733,7 @@ mod tests {
         );
 
         PROC_READS.with(|reads| reads.set(0));
-        assert!(!group_has_live_members_in(
-            root.path(),
-            libc::pid_t::MAX
-        ));
+        assert!(!group_has_live_members_in(root.path(), libc::pid_t::MAX));
         PROC_READS.with(|reads| assert_eq!(reads.get(), 0));
     }
 
@@ -1890,6 +1886,7 @@ mod tests {
             pid: child.id() as libc::pid_t,
             active: true,
             reaped: None,
+            generation_bound: false,
         };
         let started = Instant::now();
         let leader = reap_after(&mut child, &mut guard, Duration::from_millis(100), true);
@@ -3501,7 +3498,10 @@ mod tests {
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             // SAFETY: both descriptors are live and F_SETFD takes an integer
             // descriptor flag value.
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
         }
         set_nonblocking(&read).unwrap();
         (read, write)

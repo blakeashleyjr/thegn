@@ -245,7 +245,7 @@ fn ratio_exceeded(total: u64, archive_bytes: u64, max_expansion: u64) -> bool {
         return total != 0;
     }
     let whole = total / archive_bytes;
-    whole > max_expansion || (whole == max_expansion && total % archive_bytes != 0)
+    whole > max_expansion || (whole == max_expansion && !total.is_multiple_of(archive_bytes))
 }
 
 fn is_hex_sha256(s: &str) -> bool {
@@ -278,10 +278,9 @@ pub fn validate_export(
             let parent_key = path_key(&parent);
             if let Some(previous) =
                 siblings.insert((parent_key.clone(), component_key.clone()), part.clone())
+                && previous.as_str() != part.as_str()
             {
-                if previous.as_str() != part.as_str() {
-                    return Err(Rejection::Alias(previous, e.path.clone()));
-                }
+                return Err(Rejection::Alias(previous, e.path.clone()));
             }
             parent.push(part.clone());
             let key = path_key(&parent);
