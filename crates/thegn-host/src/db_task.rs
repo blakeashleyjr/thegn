@@ -445,27 +445,50 @@ fn drain_retained(
     retained: &mut VecDeque<QueuedJob>,
     state: &QueueState,
 ) {
-    if db.is_none() && !retained.is_empty() {
-        match open() {
-            Ok(d) => {
-                *db = Some(d);
-                *warned = false;
-            }
-            Err(e) => {
-                if !*warned {
-                    tracing::warn!("db-writer: open failed, retaining writes for retry: {e}");
-                    *warned = true;
+    loop {
+        if db.is_none() && !retained.is_empty() {
+            match open() {
+                Ok(d) => {
+                    *db = Some(d);
+                    *warned = false;
                 }
-                return;
+                Err(e) => {
+                    if !*warned {
+                        tracing::warn!("db-writer: open failed, retaining writes for retry: {e}");
+                        *warned = true;
+                    }
+                    return;
+                }
             }
         }
-    }
-    if let Some(d) = db {
+        let Some(d) = db.as_ref() else { return };
+        let mut panicked = false;
         while let Some(job) = retained.pop_front() {
             let _in_flight = InFlightGuard::new(state);
             dequeue(state);
-            (job.job)(d);
+            // A panicking job must not unwind out of `run`: that would end the
+            // writer thread, silently lose every retained (even critical)
+            // write, and turn every later persist into a reported drop for
+            // the rest of the session. The panic hook already logs it.
+            let QueuedJob { job, critical } = job;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(d))).is_err() {
+                tracing::error!(target: "thegn::db", "db-writer job panicked; continuing");
+                if critical {
+                    state.critical_lost.fetch_add(1, Ordering::Relaxed);
+                    notify_drop_target("A required database write was lost");
+                } else {
+                    note_drop(state);
+                }
+                panicked = true;
+                break;
+            }
         }
+        if !panicked {
+            return;
+        }
+        // The job may have left the connection mid-transaction; reopen lazily
+        // before running the rest of the queue.
+        *db = None;
     }
 }
 
@@ -924,6 +947,55 @@ mod tests {
 
         release_tx.send(()).unwrap();
         barrier(&writer);
+    }
+
+    #[test]
+    fn panicking_job_does_not_stop_the_writer() {
+        let (writer, path, _dir) = temp_writer();
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        // Hold the writer so the panicking job and the critical write are
+        // both queued behind it.
+        assert!(enqueue(&writer, move |_db| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(persist_critical_for(&writer, |_db| {
+            panic!("injected critical db job panic before write")
+        }));
+        assert!(persist_critical_for(&writer, |db| {
+            db.set_ui_state("t", "after-panic", "queued").unwrap();
+        }));
+        drop(release_tx);
+        barrier(&writer);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.pending, 0);
+        assert_eq!(shutdown.dropped, 0);
+        assert_eq!(shutdown.critical_lost, 1);
+        assert!(shutdown_notice(&shutdown)
+            .unwrap()
+            .contains("1 required write(s) lost"));
+        // A later write still reaches a live writer.
+        assert!(enqueue(&writer, |db| {
+            db.set_ui_state("t", "later", "yes").unwrap();
+        }));
+        barrier(&writer);
+
+        let db = Db::open_at(&path).unwrap();
+        assert_eq!(
+            db.get_ui_state("t", "after-panic").unwrap().as_deref(),
+            Some("queued")
+        );
+        assert_eq!(
+            db.get_ui_state("t", "later").unwrap().as_deref(),
+            Some("yes")
+        );
+        assert_eq!(writer.state.depth.load(Ordering::Acquire), 0);
+        assert_eq!(writer.state.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
     }
 
     #[test]
