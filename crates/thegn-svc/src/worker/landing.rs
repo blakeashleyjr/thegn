@@ -428,10 +428,8 @@ fn reject_with_ref(worktree: &Path, fetched_ref: &str, reason: RejectionReason) 
     let id = fetched_ref.rsplit('/').next().unwrap_or_default();
     let rejected_ref = format!("refs/thegn/workers-rejected/{id}");
     let moved = git_checked(worktree, &["update-ref", &rejected_ref, fetched_ref]).is_ok();
-    if moved {
-        if let Err(error) = git_checked(worktree, &["update-ref", "-d", fetched_ref]) {
-            tracing::warn!(target: "thegn::worker", %error, ref_name = %fetched_ref, "could not remove rejected worker ref");
-        }
+    if moved && let Err(error) = git_checked(worktree, &["update-ref", "-d", fetched_ref]) {
+        tracing::warn!(target: "thegn::worker", %error, ref_name = %fetched_ref, "could not remove rejected worker ref");
     }
     rejected(reason, moved.then_some(rejected_ref))
 }

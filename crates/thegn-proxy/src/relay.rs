@@ -643,10 +643,10 @@ mod tests {
             let output = self.inner.process(line);
             if !output.is_empty() {
                 self.output_lines += 1;
-                if self.output_lines == 64 {
-                    if let Some(signal) = self.reached_blocking_send.take() {
-                        assert!(signal.send(()).is_ok());
-                    }
+                if self.output_lines == 64
+                    && let Some(signal) = self.reached_blocking_send.take()
+                {
+                    assert!(signal.send(()).is_ok());
                 }
             }
             output

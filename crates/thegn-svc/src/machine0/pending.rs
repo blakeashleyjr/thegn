@@ -25,7 +25,7 @@ pub(super) struct PendingCreate {
 fn next_ids() -> Result<(String, u64)> {
     let mut bytes = [0_u8; 24];
     getrandom::fill(&mut bytes).context("machine0: generate pending create identifiers")?;
-    let generation = thegn_core::util::hex_lower(&bytes);
+    let generation = thegn_core::util::hex_lower(bytes);
     let request_id = u64::from_be_bytes(
         bytes[16..24]
             .try_into()
@@ -173,6 +173,7 @@ pub(super) fn reconcile_legacy_at(registry: &Path, name: &str) -> Result<()> {
     };
     directory
         .remove_file(&format!("{name}.json"))
+        .map(|_| ())
         .context("machine0: reconcile legacy pending create record")
 }
 

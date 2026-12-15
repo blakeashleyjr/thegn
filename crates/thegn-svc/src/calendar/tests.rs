@@ -1148,8 +1148,8 @@ async fn caldav_delta_without_sync_token_falls_back_to_one_full_fetch() {
 
 #[tokio::test]
 async fn caldav_cursor_from_old_collection_matcher_forces_full_query() {
-    let snapshot =
-        "<multistatus xmlns=\"DAV:\"><sync-token>fresh-token</sync-token></multistatus>".to_string();
+    let snapshot = "<multistatus xmlns=\"DAV:\"><sync-token>fresh-token</sync-token></multistatus>"
+        .to_string();
     let (address, requests, server) =
         serve_caldav_delta_then_snapshot(snapshot.clone(), snapshot).await;
     let account = CalendarAccount {
@@ -3453,14 +3453,13 @@ async fn webcal_urls_are_fetched_over_https() {
     assert_eq!(b.provider_id(), "ics_url");
     let (from, to) = window();
     let fetch = b.list_events(from, to, "");
-    let (first_byte, result) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        async { tokio::join!(server, fetch) },
-    )
+    let (first_byte, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(server, fetch)
+    })
     .await
     .expect("webcal fetch and server exchange must finish promptly");
     // 0x16 is a TLS handshake record; a plaintext request would start "GET".
-    assert_eq!(first_byte.unwrap(), 0x16, "webcal must be fetched over TLS");
+    assert_eq!(first_byte, 0x16, "webcal must be fetched over TLS");
     assert!(result.is_err(), "a failed handshake is not a page");
 }
 

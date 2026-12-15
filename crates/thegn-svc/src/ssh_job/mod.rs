@@ -37,8 +37,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use thegn_core::remote::SshTarget;
 use thegn_core::config::EnvBuilderConfig;
+use thegn_core::remote::SshTarget;
 use thegn_core::util::sh_join;
 use thegn_job_spec::MAX_SELECTED_LOG_BYTES;
 
@@ -320,29 +320,34 @@ impl SshSelectedRunner {
     }
 
     /// Use other `ssh` and `git` executables (tests point these at scripts).
+    #[must_use]
     pub fn with_programs(mut self, ssh: impl Into<String>, git: impl Into<String>) -> Self {
         self.ssh_program = ssh.into();
         self.git_program = git.into();
         self
     }
 
+    #[must_use]
     pub fn with_stage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.stage_dir = dir.into();
         self
     }
 
+    #[must_use]
     pub fn with_timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
         self
     }
 
     /// Set the builder's resource floors, checked once a job is admitted.
+    #[must_use]
     pub fn with_limits(mut self, limits: BuilderLimits) -> Self {
         self.limits = limits;
         self
     }
 
     /// Apply the checked-in SSH builder resource policy.
+    #[must_use]
     pub fn with_builder_config(mut self, config: EnvBuilderConfig) -> Self {
         self.builder_config = Some(config);
         self
@@ -558,19 +563,14 @@ impl SshSelectedRunner {
             return Err(not_started(format!("the builder refused the job: {why}")));
         }
         if let Some(config) = &self.builder_config {
-            let load1_milli = reading
-                .load1
-                .map(|load| (load * 1000.0).round() as u32);
+            let load1_milli = reading.load1.map(|load| (load * 1000.0).round() as u32);
             let sample = thegn_core::host_probe::Headroom {
                 cpus: 1,
                 mem_total_kb: reading.free_ram_kib.unwrap_or(0),
                 mem_available_kb: reading.free_ram_kib.unwrap_or(0),
                 load1_milli: load1_milli.unwrap_or(0),
                 load1_available: load1_milli.is_some(),
-                disk_free_bytes: reading
-                    .free_disk_kib
-                    .unwrap_or(0)
-                    .saturating_mul(1024),
+                disk_free_bytes: reading.free_disk_kib.unwrap_or(0).saturating_mul(1024),
                 containers_running: 0,
             };
             if let Some(why) = config.refusal(&sample) {
@@ -889,9 +889,7 @@ impl SelectedRunner for SshSelectedRunner {
         }
         if self.limits.is_active()
             || self.builder_config.as_ref().is_some_and(|config| {
-                config.min_free_ram_mib > 0
-                    || config.min_free_disk_mib > 0
-                    || config.max_load > 0.0
+                config.min_free_ram_mib > 0 || config.min_free_disk_mib > 0 || config.max_load > 0.0
             })
         {
             self.check_resources()?;

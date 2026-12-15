@@ -294,10 +294,12 @@ fn migrate_legacy_home(
 
     let anchor = util::xdg_state_home();
     let provider_rel = Path::new("thegn/accounts").join(provider_id);
-    let provider_dir = crate::fsperm::ensure_private_dir_beneath(&anchor, &provider_rel)
-        .map_err(|error| AccountHomeError::UnsafePath {
-            path: anchor.join(&provider_rel),
-            error: error.to_string(),
+    let provider_dir =
+        crate::fsperm::ensure_private_dir_beneath(&anchor, &provider_rel).map_err(|error| {
+            AccountHomeError::UnsafePath {
+                path: anchor.join(&provider_rel),
+                error: error.to_string(),
+            }
         })?;
     let legacy = match provider_dir
         .open_child_nofollow(&legacy_component)
@@ -985,7 +987,11 @@ fn raw_owner_entries(
     provider_id: &str,
 ) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
     let mut entries = Vec::new();
-    for account in cfg.accounts.iter().filter(|account| account.provider == provider_id) {
+    for account in cfg
+        .accounts
+        .iter()
+        .filter(|account| account.provider == provider_id)
+    {
         let dir = match &account.dir {
             Some(dir) => PathBuf::from(util::expand_tilde(dir)),
             None => managed_dir(provider_id, &account.name),
@@ -1006,9 +1012,7 @@ fn managed_home_check(
     stored: &Path,
 ) -> Result<(), AccountHomeError> {
     let expected = managed_dir(provider_id, name);
-    let legacy = managed_root()
-        .join(provider_id)
-        .join(util::slugify(name));
+    let legacy = managed_root().join(provider_id).join(util::slugify(name));
     if stored == expected || (!util::slugify(name).is_empty() && stored == legacy) {
         Ok(())
     } else {
@@ -1418,7 +1422,7 @@ mod tests {
                 dir: Some(absolute.to_string_lossy().into_owned()),
             },
         ]);
-        let entries = resolved_entries(&cfg, &db, "codex");
+        let entries = resolved_entries(&cfg, &db, "codex").unwrap();
         let dir_of = |n: &str| entries.iter().find(|(e, _, _)| e == n).unwrap().1.clone();
         let rel = dir_of("rel");
         assert!(

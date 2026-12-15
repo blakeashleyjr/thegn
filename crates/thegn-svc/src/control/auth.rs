@@ -476,6 +476,20 @@ mod tests {
     struct NoScanStore(Db);
 
     impl ControlStore for NoScanStore {
+        fn put_route_credential_rotation(
+            &self,
+            row: &thegn_core::store::RouteCredentialRotation,
+        ) -> anyhow::Result<()> {
+            self.0.put_route_credential_rotation(row)
+        }
+        fn route_credential_rotations(
+            &self,
+        ) -> anyhow::Result<Vec<thegn_core::store::RouteCredentialRotation>> {
+            self.0.route_credential_rotations()
+        }
+        fn delete_route_credential_rotation(&self, operation_id: &str) -> anyhow::Result<()> {
+            self.0.delete_route_credential_rotation(operation_id)
+        }
         fn put_daemon(&self, row: &thegn_core::store::DaemonRow) -> anyhow::Result<()> {
             self.0.put_daemon(row)
         }

@@ -1355,11 +1355,9 @@ mod tests {
                 if tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
                     .await
                     .is_ok()
+                    && let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await
                 {
-                    if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await
-                    {
-                        tracing::debug!(%error, "fixture response write failed");
-                    }
+                    tracing::debug!(%error, "fixture response write failed");
                 }
             }
         });
@@ -1625,7 +1623,11 @@ mod tests {
             .unwrap()
             .model_proxy_requests_since(0, 10)
             .unwrap();
-        assert_eq!(rows.len(), 1, "one audit row per successful streaming request");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one audit row per successful streaming request"
+        );
         assert_eq!(rows[0].outcome, "ok");
         assert_eq!(rows[0].backend, "openai-good");
     }
@@ -2082,19 +2084,15 @@ mod tests {
         let mut large = lane("large", "", None);
         large.base_url = large_url;
         large.context_limit = 20;
-        let route = route_with(vec![small.clone(), large.clone()], RoutingStrategy::Sequential);
+        let route = route_with(
+            vec![small.clone(), large.clone()],
+            RoutingStrategy::Sequential,
+        );
         let state = proxy_state(crate::relay::RelayConfig::default());
         let body = br#"{"model":"m","messages":[{"content":"long enough request"}]}"#;
 
-        let result = route_nonstreaming(
-            &state,
-            &Identity::global(),
-            "openai",
-            &route,
-            body,
-            false,
-        )
-        .await;
+        let result =
+            route_nonstreaming(&state, &Identity::global(), "openai", &route, body, false).await;
 
         assert_eq!(result.served_by, large.identity());
         assert_eq!(small_calls.load(Ordering::SeqCst), 0);

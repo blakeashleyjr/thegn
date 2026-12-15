@@ -4070,7 +4070,10 @@ exec_command = ["sh", "-lc", "echo unsafe"]
 "#;
     assert!(crate::config_validate::validate_str(source).is_empty());
     let mut dev: Config = toml::from_str(source).expect("claude-cloud TOML parses");
-    assert_eq!(dev.env["cloud"].placement, crate::config::PlacementMode::Local);
+    assert_eq!(
+        dev.env["cloud"].placement,
+        crate::config::PlacementMode::Local
+    );
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
     let wt = Path::new("/worktrees/build-host-1/repo/dev");
     let loc = GitLoc::Local(wt.to_path_buf());
@@ -4246,7 +4249,7 @@ fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     assert!(Feature::Remote.allowed_in(Channel::Stable));
     assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
-    let stable_kinds = EnvProviderKind::ALL
+    let stable_kinds = <EnvProviderKind as crate::seam::Kind>::ALL
         .iter()
         .copied()
         .filter(|kind| kind.stable_channel())

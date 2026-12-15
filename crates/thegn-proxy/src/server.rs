@@ -416,6 +416,7 @@ async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::Builder;
@@ -426,7 +427,6 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::proxy::attribution::{self, AttributionScope};
     use thegn_core::store::ModelProxyStore;
-    use rusqlite::Connection;
 
     const SCOPE: &str = "worktree:/test/worktree";
     const WORKSPACE: &str = "workspace:/test";
@@ -452,12 +452,15 @@ mod tests {
             crate::shared::now_ms(),
         );
         let backend = "provider\"quoted\\name\nnext";
-        let gauge_ident = format!("{backend}:model");
         let now = crate::shared::now_ms();
         state.metrics.inc_backend_attempt(backend, "network_error");
-        state
-            .health
-            .mark_exhausted(backend, "model", "auth", Some(now.saturating_add(60_000)), now);
+        state.health.mark_exhausted(
+            backend,
+            "model",
+            "auth",
+            Some(now.saturating_add(60_000)),
+            now,
+        );
 
         let response = metrics(State(state)).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -500,7 +503,10 @@ mod tests {
 
     #[tokio::test]
     async fn stats_reports_accounting_query_failure_with_healthy_db_lock() {
-        let dir = Builder::new().prefix("thegn-proxy-stats-").tempdir().unwrap();
+        let dir = Builder::new()
+            .prefix("thegn-proxy-stats-")
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("stats.db");
         let db = Db::open_at(&path).unwrap();
         Connection::open(&path)
@@ -512,11 +518,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let state = crate::state::AppState::new(
-            config,
-            Arc::new(Mutex::new(db)),
-            crate::shared::now_ms(),
-        );
+        let state =
+            crate::state::AppState::new(config, Arc::new(Mutex::new(db)), crate::shared::now_ms());
 
         let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
 

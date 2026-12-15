@@ -241,10 +241,10 @@ fn input_reader() {
 
 fn notify_reader_stopped(input: &mut InputRouter) {
     input.reader_stopped();
-    if let Some(sink) = &input.sink
-        && let Err(_error) = sink.send(Wake::ReaderStopped)
-    {
-        // The run receiver may already be gone while the reader exits.
+    if let Some(sink) = &input.sink {
+        if let Err(_error) = sink.send(Wake::ReaderStopped) {
+            // The run receiver may already be gone while the reader exits.
+        }
     }
 }
 

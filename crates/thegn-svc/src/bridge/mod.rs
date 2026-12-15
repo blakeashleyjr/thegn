@@ -962,7 +962,10 @@ impl BridgeClient {
     /// `fs.event` notifications; they arrive on the returned watch until it is
     /// dropped or the client (and thus the connection) drops.
     pub fn watch(&self, path: &str) -> Result<FsWatch> {
-        let _gate = self.watch_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let _gate = self
+            .watch_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.release_dropped_watches();
         let (tx, rx) = channel();
         let watch_id = self.next_watch.fetch_add(1, Ordering::SeqCst);
@@ -987,7 +990,11 @@ impl BridgeClient {
     /// `fs.unwatch` keeps the watcher until the connection ends, as before.
     fn release_dropped_watches(&self) {
         let dropped = std::mem::take(
-            &mut *self.dropped_watches.0.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut *self
+                .dropped_watches
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         );
         for watch_id in dropped {
             self.write_unwatch(watch_id);
@@ -1190,9 +1197,7 @@ fn watch_release_loop(
             return;
         }
         let _gate = gate.lock().unwrap_or_else(PoisonError::into_inner);
-        let ids = std::mem::take(
-            &mut *queue.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        let ids = std::mem::take(&mut *queue.lock().unwrap_or_else(PoisonError::into_inner));
         for watch_id in ids {
             write_unwatch_frame(&writer, &next_id, watch_id);
         }
@@ -2302,8 +2307,8 @@ fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Insta
 /// envelope, so batches that fit retain their display output. The client rebuilds
 /// `stdout` from `stdout_b64` if the display copy must be shed.
 fn shrink_batch_for_frame(response: &mut Response) {
-    let exceeds_frame = serde_json::to_string(response)
-        .map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
+    let exceeds_frame =
+        serde_json::to_string(response).map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
     if exceeds_frame && let Some(serde_json::Value::Array(results)) = response.ok.as_mut() {
         for result in results {
             if let Some(field) = result
@@ -2602,7 +2607,11 @@ fn do_exec_within(
     do_exec_until(p, cancel, Instant::now() + deadline)
 }
 
-fn do_exec_until(p: &ExecParams, cancel: &Arc<AtomicBool>, deadline: Instant) -> Result<ExecResult> {
+fn do_exec_until(
+    p: &ExecParams,
+    cancel: &Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<ExecResult> {
     check_command_shape(&p.argv, &p.env)?;
     if Instant::now() >= deadline {
         bail!("bridge exec deadline elapsed before launch");
@@ -2664,11 +2673,7 @@ fn check_command_shape(argv: &[String], env: &[(String, String)]) -> Result<()> 
 /// deadlocks) and killing the child if it outlives `deadline`. Mirrors the host's
 /// `git::output_bounded`. A killed child yields `exit = -1`.
 #[cfg(test)]
-fn output_bounded(
-    c: Command,
-    deadline: Duration,
-    cancel: &Arc<AtomicBool>,
-) -> Result<ExecResult> {
+fn output_bounded(c: Command, deadline: Duration, cancel: &Arc<AtomicBool>) -> Result<ExecResult> {
     output_bounded_until(c, Instant::now() + deadline, cancel)
 }
 
@@ -3813,19 +3818,24 @@ mod tests {
         let (done_tx, done_rx) = channel();
         limiter
             .submit(Arc::new(AtomicBool::new(false)), move || {
-                let response = exec_batch_response(
-                    &req,
-                    &Arc::new(AtomicBool::new(false)),
-                    deadline,
-                );
+                let response =
+                    exec_batch_response(&req, &Arc::new(AtomicBool::new(false)), deadline);
                 let _ = done_tx.send(response);
             })
             .unwrap();
         std::thread::sleep(Duration::from_millis(80));
         drop(release_tx);
         let response = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(response.err.as_deref().is_some_and(|e| e.contains("deadline")));
-        assert!(!marker.exists(), "queued command launched after its deadline");
+        assert!(
+            response
+                .err
+                .as_deref()
+                .is_some_and(|e| e.contains("deadline"))
+        );
+        assert!(
+            !marker.exists(),
+            "queued command launched after its deadline"
+        );
     }
 
     #[test]
@@ -3864,7 +3874,11 @@ mod tests {
             method: "exec.batch".into(),
             params: serde_json::json!({"cmds": vec![cmd; 3], "env": []}),
         };
-        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)));
+        let response = exec_batch_response(
+            &req,
+            &Arc::new(AtomicBool::new(false)),
+            batch_deadline(&req),
+        );
         assert!(response.err.is_none(), "{:?}", response.err);
         let wire = serde_json::to_string(&response).unwrap();
         assert!(wire.len() > framing::MAX_FRAME_LEN / 2);

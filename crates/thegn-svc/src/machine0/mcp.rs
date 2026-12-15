@@ -376,12 +376,12 @@ impl Mcp0Client {
                             .with_context(|| format!("machine0 mcp {name}: read response"))?;
                     let rpc = parse_rpc_body(&ctype, &text, request_id)
                         .with_context(|| format!("machine0 mcp {name}: decode response"))?;
-                    if let Some(expected_id) = persisted_request_id {
-                        if rpc.id != json!(expected_id) {
-                            return Err(anyhow!(
-                                "machine0 mcp {name}: response id did not match persisted request id"
-                            ));
-                        }
+                    if let Some(expected_id) = persisted_request_id
+                        && rpc.id != json!(expected_id)
+                    {
+                        return Err(anyhow!(
+                            "machine0 mcp {name}: response id did not match persisted request id"
+                        ));
                     }
                     if let Some(err) = rpc.error {
                         return Err(anyhow!(
@@ -828,13 +828,13 @@ mod tests {
         .await;
         let client = std::sync::Arc::new(Mcp0Client::new(&endpoint, "test-api-key"));
         let first_client = client.clone();
-        let first = tokio::spawn(async move {
-            first_client.call_tool("vm_list", json!({"call":1})).await
-        });
+        let first =
+            tokio::spawn(async move { first_client.call_tool("vm_list", json!({"call":1})).await });
         let second_client = client.clone();
-        let second = tokio::spawn(async move {
-            second_client.call_tool("vm_list", json!({"call":2})).await
-        });
+        let second =
+            tokio::spawn(
+                async move { second_client.call_tool("vm_list", json!({"call":2})).await },
+            );
         assert_eq!(first.await.unwrap().unwrap(), json!({"ok": true}));
         assert_eq!(second.await.unwrap().unwrap(), json!({"ok": true}));
         assert!(server.await.unwrap() >= 6);
