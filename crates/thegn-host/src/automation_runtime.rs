@@ -1,6 +1,7 @@
 //! Bounded off-loop automation evaluator and executor.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use tokio::sync::mpsc;
 
 static SENDER: OnceLock<Mutex<Option<mpsc::Sender<AutomationEvent>>>> = OnceLock::new();
 static PENDING: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+static RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_ADMISSION: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 /// Serialises the budget check with admission across concurrently processed
 /// events (see `process_event`).
 static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
@@ -104,11 +107,13 @@ pub fn install(cfg: &Config) {
         effective.rules.len() + 1,
         crate::lead::enabled(cfg),
     ) {
+        RUNTIME_GENERATION.fetch_add(1, Ordering::SeqCst);
         *slot.lock().expect("automation sender lock") = None;
         return;
     }
     let Ok(rules) = effective.compiled_rules() else {
         tracing::warn!(target: "thegn::automation", "invalid automation config; runtime disabled");
+        RUNTIME_GENERATION.fetch_add(1, Ordering::SeqCst);
         *slot.lock().expect("automation sender lock") = None;
         return;
     };
@@ -124,12 +129,16 @@ pub fn install(cfg: &Config) {
         tracing::error!(target: "thegn::automation", "failed to build automation runtime");
         return;
     };
+    let generation = RUNTIME_GENERATION.load(Ordering::SeqCst).saturating_add(1);
     let spawn = thegn_core::thread_name::try_spawn_named("thegn-automate", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        rt.block_on(run(rx, cfg, rules, thread_cfg));
+        rt.block_on(run(rx, cfg, rules, thread_cfg, generation));
     });
     match spawn {
-        Ok(_) => *slot.lock().expect("automation sender lock") = Some(tx),
+        Ok(_) => {
+            RUNTIME_GENERATION.store(generation, Ordering::SeqCst);
+            *slot.lock().expect("automation sender lock") = Some(tx);
+        }
         Err(error) => tracing::error!(
             target: "thegn::automation",
             %error,
@@ -255,23 +264,97 @@ async fn run(
     cfg: Arc<Config>,
     rules: Vec<thegn_core::automation::AutomationRule>,
     settings: thegn_core::config_automations::AutomationsConfig,
+    generation: u64,
 ) {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent));
+    let max_concurrent = settings.max_concurrent;
+    run_bounded(&mut rx, max_concurrent, generation, move |event| {
+        let cfg = Arc::clone(&cfg);
+        let rules = rules.clone();
+        let settings = settings.clone();
+        async move {
+            if let Err(error) = process_event(cfg, rules, settings, event).await {
+                tracing::warn!(target: "thegn::automation", error = %error, outcome = "failed", "automation event processing failed");
+            }
+        }
+    })
+    .await;
+}
+
+/// Process events with at most `max_concurrent` in flight, and return only
+/// once every spawned event has finished. The caller drops the runtime when
+/// this returns (a config reload replaces the sender), and dropping a runtime
+/// cancels its tasks: returning early would abandon in-flight actions with
+/// their audit rows left `started` and the `drain` count never settled.
+async fn run_bounded<F, Fut>(
+    rx: &mut mpsc::Receiver<AutomationEvent>,
+    max_concurrent: usize,
+    generation: u64,
+    handle: F,
+) where
+    F: Fn(AutomationEvent) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some(_generation_permit) = Arc::clone(
+        RUNTIME_ADMISSION.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))),
+    )
+    .acquire_owned()
+    .await
+    .ok()
+    else {
+        return;
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     while let Some(event) = rx.recv().await {
         let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
             break;
         };
-        let cfg = Arc::clone(&cfg);
-        let rules = rules.clone();
-        let settings = settings.clone();
+        if RUNTIME_GENERATION.load(Ordering::SeqCst) != generation {
+            drop(permit);
+            let result = match tokio::task::spawn_blocking(move || audit_superseded(event)).await {
+                Ok(result) => result,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    target: "thegn::automation",
+                    %error,
+                    "failed to audit superseded automation event"
+                );
+            }
+            pending_done();
+            continue;
+        }
+        let work = handle(event);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = process_event(cfg, rules, settings, event).await {
-                tracing::warn!(target: "thegn::automation", error = %error, outcome = "failed", "automation event processing failed");
-            }
+            work.await;
             pending_done();
         });
     }
+    if let Ok(all) = u32::try_from(max_concurrent) {
+        let _ = semaphore.acquire_many(all).await;
+    }
+}
+
+/// Retire a buffered event from an older ruleset without dispatching it.
+/// These events never acquired an execution slot, so a single event-level
+/// audit row records their terminal outcome.
+fn audit_superseded(event: AutomationEvent) -> anyhow::Result<()> {
+    let db = thegn_core::db::Db::open()?;
+    let now = thegn_core::util::now();
+    let run_id = db.start_automation_run(&NewAutomationRun {
+        rule_id: "__reload__".into(),
+        event_id: event.id,
+        event_key: event.key.0,
+        trigger_kind: event.kind.as_str().into(),
+        event_summary: bounded(event.message.as_deref().unwrap_or_default()),
+        action_cap: String::new(),
+        action_summary: String::new(),
+        started_at: now,
+        autonomy: None,
+    })?;
+    db.finish_automation_run(run_id, "dropped", Some("superseded"), None, now)?;
+    Ok(())
 }
 
 async fn process_event(
@@ -656,10 +739,39 @@ pub(crate) fn refuse_over_budget(
     admit: &BudgetAdmit<'_>,
 ) -> anyhow::Result<Vec<thegn_core::automation::AutomationRule>> {
     use thegn_core::automation_budget::{BudgetUsage, SpawnKind};
+    let mut state = thegn_core::automation::EvaluationState::new();
+    for rule in &rules {
+        if let Some(row) = db.automation_state(&rule.id)? {
+            state.insert(
+                rule.id.clone(),
+                thegn_core::automation::RuleState {
+                    enabled_override: row.enabled_override,
+                    last_fired_at: row.last_fired_at,
+                    recent_fires: row.recent_fires,
+                    action_fires: row.action_fires,
+                    once_keys: row.once_keys,
+                },
+            );
+        }
+    }
+    let eligible: std::collections::BTreeSet<String> =
+        thegn_core::automation::evaluate(&rules, event, &state, now)
+            .into_iter()
+            .filter_map(|decision| match decision {
+                thegn_core::automation::EvaluationDecision::Planned(action) => {
+                    Some(action.rule_id)
+                }
+                thegn_core::automation::EvaluationDecision::Skipped { .. } => None,
+            })
+            .collect();
     let mut pending = BudgetUsage::default();
     let mut refused = Vec::new();
     let mut kept = Vec::new();
     for rule in rules {
+        if !eligible.contains(&rule.id) {
+            kept.push(rule);
+            continue;
+        }
         let Some(kind) = budget_kind(&rule.action.cap, rule.autonomy) else {
             kept.push(rule);
             continue;
@@ -1262,6 +1374,8 @@ mod tests {
 
     static ORIGIN_TEST_LOCK: Mutex<()> = Mutex::new(());
     use thegn_core::store::{AutomationStore, AutopilotStore, NotificationStore, WorkspaceStore};
+
+    static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn autopilot_fixture() -> AutomationEvent {
         serde_json::from_str(include_str!(
@@ -1906,6 +2020,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unmatched_rule_does_not_consume_provisional_spawn_budget() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut unrelated = notify_rule("unrelated");
+        unrelated.event = thegn_core::automation::AutomationEventKind::DiskLow;
+        unrelated.action.cap = "sessions.open".into();
+        let mut matching = notify_rule("matching");
+        matching.action.cap = "sessions.open".into();
+        let event = event_for_dispatch("/wt", None);
+        let admit = |_kind: thegn_core::automation_budget::SpawnKind,
+                     pending: &thegn_core::automation_budget::BudgetUsage|
+         -> Result<(), thegn_core::automation_budget::BudgetRefusal> {
+            if pending.spawns_24h == 0 {
+                Ok(())
+            } else {
+                Err(thegn_core::automation_budget::BudgetRefusal::SpawnsPerDay {
+                    limit: 1,
+                    used: pending.spawns_24h,
+                })
+            }
+        };
+        let kept = refuse_over_budget(
+            &db,
+            vec![unrelated.clone(), matching.clone()],
+            &event,
+            100,
+            &admit,
+        )
+        .unwrap();
+        assert_eq!(kept, [unrelated, matching]);
+        assert!(db.automation_runs(None, 10).unwrap().is_empty());
+    }
+
+    #[test]
     fn many_budgeted_rules_on_one_event_cannot_spawn_past_the_limit() {
         use thegn_core::automation_budget::{BudgetUsage, Budgets, SpawnKind, check};
         let db = thegn_core::db::Db::open_memory().unwrap();
@@ -2298,6 +2445,192 @@ mod tests {
             }),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn a_closed_queue_waits_for_in_flight_events_before_the_runtime_drops() {
+        let _serial = RUNTIME_TEST_LOCK.lock().unwrap();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(4);
+        pending_add();
+        tx.try_send(AutomationEvent::bare(
+            thegn_core::automation::AutomationEventKind::DiskLow,
+            "in-flight",
+            1,
+        ))
+        .unwrap();
+        // A config reload replaces the sender: the queue closes while the
+        // event is still being processed.
+        drop(tx);
+        let flag = Arc::clone(&finished);
+        rt.block_on(run_bounded(
+            &mut rx,
+            2,
+            RUNTIME_GENERATION.load(Ordering::SeqCst),
+            move |_event| {
+                let flag = Arc::clone(&flag);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    flag.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
+        // `install`'s thread drops its runtime right after `run` returns.
+        drop(rt);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "an in-flight automation event was cancelled by the runtime drop"
+        );
+    }
+
+    #[test]
+    fn reload_waits_for_the_old_runtime_before_admitting_new_work() {
+        let _serial = RUNTIME_TEST_LOCK.lock().unwrap();
+        use tokio::sync::Notify;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let generation = RUNTIME_GENERATION.load(Ordering::SeqCst);
+        let old_started = Arc::new(Notify::new());
+        let release_old = Arc::new(Notify::new());
+        let new_started = Arc::new(Notify::new());
+        rt.block_on(async {
+            let (old_tx, old_rx) = mpsc::channel(2);
+            pending_add();
+            old_tx
+                .try_send(AutomationEvent::bare(
+                    thegn_core::automation::AutomationEventKind::DiskLow,
+                    "old-action",
+                    1,
+                ))
+                .unwrap();
+            drop(old_tx);
+            let old_rx = Arc::new(tokio::sync::Mutex::new(old_rx));
+            let old_task_rx = Arc::clone(&old_rx);
+            let old_start = Arc::clone(&old_started);
+            let old_release = Arc::clone(&release_old);
+            let old = tokio::spawn(async move {
+                let mut rx = old_task_rx.lock().await;
+                run_bounded(&mut rx, 1, generation, move |_| {
+                    let start = Arc::clone(&old_start);
+                    let release = Arc::clone(&old_release);
+                    async move {
+                        start.notify_one();
+                        release.notified().await;
+                    }
+                })
+                .await;
+            });
+            old_started.notified().await;
+            let new_generation = RUNTIME_GENERATION
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+
+            let (new_tx, new_rx) = mpsc::channel(2);
+            pending_add();
+            new_tx
+                .try_send(AutomationEvent::bare(
+                    thegn_core::automation::AutomationEventKind::DiskLow,
+                    "new-action",
+                    2,
+                ))
+                .unwrap();
+            let new_rx = Arc::new(tokio::sync::Mutex::new(new_rx));
+            let new_task_rx = Arc::clone(&new_rx);
+            let new_start = Arc::clone(&new_started);
+            let new = tokio::spawn(async move {
+                let mut rx = new_task_rx.lock().await;
+                run_bounded(&mut rx, 1, new_generation, move |_| {
+                    let start = Arc::clone(&new_start);
+                    async move { start.notify_one() }
+                })
+                .await;
+            });
+            assert!(tokio::time::timeout(
+                Duration::from_millis(20),
+                new_started.notified()
+            )
+            .await
+            .is_err());
+            release_old.notify_one();
+            tokio::time::timeout(Duration::from_secs(1), new_started.notified())
+                .await
+                .unwrap();
+            drop(new_tx);
+            old.await.unwrap();
+            new.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn reload_retires_events_waiting_for_an_old_runtime_permit() {
+        let _serial = RUNTIME_TEST_LOCK.lock().unwrap();
+        let _state = crate::testenv::IsolatedState::new();
+        use tokio::sync::Notify;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let generation = RUNTIME_GENERATION.load(Ordering::SeqCst);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        rt.block_on(async {
+            let (tx, rx) = mpsc::channel(3);
+            for (id, at) in [("active", 1), ("queued", 2)] {
+                pending_add();
+                tx.try_send(AutomationEvent::bare(
+                    thegn_core::automation::AutomationEventKind::DiskLow,
+                    id,
+                    at,
+                ))
+                .unwrap();
+            }
+            drop(tx);
+            let rx = Arc::new(tokio::sync::Mutex::new(rx));
+            let task_rx = Arc::clone(&rx);
+            let worker_started = Arc::clone(&started);
+            let worker_release = Arc::clone(&release);
+            let worker_executions = Arc::clone(&executions);
+            let task = tokio::spawn(async move {
+                let mut rx = task_rx.lock().await;
+                run_bounded(&mut rx, 1, generation, move |_| {
+                    let worker_started = Arc::clone(&worker_started);
+                    let worker_release = Arc::clone(&worker_release);
+                    let worker_executions = Arc::clone(&worker_executions);
+                    async move {
+                        let count = worker_executions.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            worker_started.notify_one();
+                            worker_release.notified().await;
+                        }
+                    }
+                })
+                .await;
+            });
+            started.notified().await;
+            tokio::task::yield_now().await;
+            RUNTIME_GENERATION.fetch_add(1, Ordering::SeqCst);
+            release.notify_one();
+            task.await.unwrap();
+        });
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        let rows = thegn_core::db::Db::open()
+            .unwrap()
+            .automation_runs(Some("__reload__"), 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "dropped");
+        assert_eq!(rows[0].skip_reason.as_deref(), Some("superseded"));
     }
 
     #[test]
