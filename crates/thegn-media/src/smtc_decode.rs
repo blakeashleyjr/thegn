@@ -953,7 +953,8 @@ mod tests {
 
         let events = RefCell::new(Vec::new());
         let mut binding = BindState::<i32>::default();
-        let (generation, _) = binding.begin().unwrap();
+        let generation = 1;
+        binding.begin(generation).unwrap();
         binding.install(generation, 1).unwrap();
         let result = register_before_initialize(
             || Ok::<_, &'static str>(9_i64),
@@ -973,6 +974,6 @@ mod tests {
             Err(MediaError::Backend(message)) if message == "initial bind failed"
         ));
         assert_eq!(*events.borrow(), ["session closed", "manager removed"]);
-        assert!(binding.begin().is_none());
+        assert!(binding.begin(generation + 1).is_none());
     }
 }

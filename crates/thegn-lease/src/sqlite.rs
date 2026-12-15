@@ -316,8 +316,6 @@ impl CommandQueue {
             tx.commit()?;
             return Ok(false);
         }
-        let now = (self.clock)();
-        let now_sql = sqlite_integer(now)?;
         let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND q.deadline_ms>?3 AND a.worker_id=?4 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now_sql,attempt.worker_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);

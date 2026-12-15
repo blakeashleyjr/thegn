@@ -471,7 +471,7 @@ fn scoped_capacity_race_sibling_controllers_share_account_cap() {
         &child_env,
     );
 
-    assert_outcomes(&results, 2, 4);
+    assert_outcomes("Hetzner", &results, 2, 4);
     assert_eq!(
         fs::read_dir(directory.join(registry::SCOPED_RECORDS_DIR))
             .expect("scoped records directory")

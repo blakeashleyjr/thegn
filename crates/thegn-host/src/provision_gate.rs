@@ -2287,6 +2287,7 @@ mod tests {
             repo_path: "/repo/old".into(),
             env_name: "sprites".into(),
             state: "ready".into(),
+            quarantine_reason: None,
             checkpoint_id: Some("cp-old".into()),
             lock_hash: Some("lock-old".into()),
             created_at: 10,
