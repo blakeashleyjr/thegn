@@ -305,3 +305,28 @@ secret-value read operation.
 - **WHEN** the MCP surface projects the capability catalog
 - **THEN** no `secret.*` capability appears in its tool list, and the pinned
   surface-set test covers the rows
+
+### Requirement: Kaneo logout removes only its recorded device-token reference
+
+Kaneo login and logout mutations for one instance SHALL be serialized across
+processes across both broker and DB updates. Logout SHALL remove the backend
+entry named by the persisted SecretRef, using broker ownership checks, before
+deleting the DB row. A cleanup failure SHALL be returned and SHALL preserve the
+DB reference; an absent DB row SHALL NOT delete a broker entry by account name.
+
+#### Scenario: Logout removes the recorded device token
+
+- **WHEN** a Kaneo instance has a persisted device-token SecretRef and logout
+  succeeds
+- **THEN** the referenced broker entry and DB row are both removed
+
+#### Scenario: Logout preserves a reference after refused cleanup
+
+- **WHEN** the broker refuses to remove a referenced device token
+- **THEN** logout reports the failure and retains the DB row for retry
+
+#### Scenario: Logout without a row leaves an independent broker secret alone
+
+- **WHEN** a Kaneo instance has no DB token row
+- **THEN** logout does not remove any broker secret under the corresponding
+  account name
