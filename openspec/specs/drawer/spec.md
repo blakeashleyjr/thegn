@@ -65,7 +65,12 @@ Worktree occupants SHALL use one pane and state slot per worktree. Global
 occupants SHALL use one process-local local PTY and the fixed global state slot
 across in-process worktree switches. Global panes SHALL not be daemon-owned or
 restored after restart. Legacy `true` state SHALL decode as `files`, and
-`false` SHALL decode as closed.
+`false` SHALL decode as closed. Startup warm-up SHALL skip any persisted state
+file larger than 4096 bytes instead of reading it whole; this budget SHALL
+accommodate valid configured tool IDs with long names. Toggling a closed drawer
+SHALL reopen the most recently closed occupant when it remains available under
+the current drawer policy, falling back to another valid remembered occupant
+or the built-in files occupant.
 
 #### Scenario: Global pane follows an in-process worktree switch
 
@@ -78,12 +83,33 @@ restored after restart. Legacy `true` state SHALL decode as `files`, and
 - **WHEN** a persisted worktree drawer file contains `true`
 - **THEN** the runtime treats it as the built-in `files` occupant
 
+#### Scenario: Toggle reopens a just-closed global occupant
+
+- **WHEN** the user opens `files` in a worktree, selects a global occupant,
+  and toggles the drawer closed and then open again
+- **THEN** the global occupant reopens, not the older worktree choice
+
+#### Scenario: Toggle remembers a worktree occupant restored by reconciliation
+
+- **WHEN** a worktree's open `files` occupant is restored after a global
+  occupant was selected and closed in another worktree, and the user toggles
+  the restored drawer closed and open
+- **THEN** `files` reopens for that worktree
+
+#### Scenario: Removed remembered occupants fall back after config reload
+
+- **WHEN** the most recently remembered global occupant is removed from the
+  drawer policy and a valid worktree occupant remains remembered
+- **THEN** toggling opens the valid worktree occupant
+
 ### Requirement: Occupants are contained and resolved off-loop
 
 Every occupant SHALL use the existing drawer argv conversion, containment,
 and local-spawn seams. Cold resolution, environment expansion, and PATH or
 filesystem checks SHALL happen off the event loop through a channel and waker,
 deduplicated by `(scope-key, occupant-id)`; stale results SHALL be dropped.
+A panic during cold resolution SHALL be reported as an error result so the
+deduplication entry is always cleared.
 
 #### Scenario: Rapid selection deduplicates a cold spawn
 
