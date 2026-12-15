@@ -56,6 +56,42 @@ be one filename, and installed-binary currentness checks MUST use that value.
 - **WHEN** a server's source acquisition is not covered by any declared grant
 - **THEN** thegn refuses the install and names the missing capability
 
+### Requirement: Source-backed MCP server names follow managed installer policy
+
+Config validation SHALL reject a source-backed `[mcp_servers.<name>]` unless
+the name is 1–64 ASCII letters, digits, `.`, `_` or `-`, and starts with an
+ASCII letter or digit. The server name is used as the managed tool name and
+install directory under `~/.thegn/tools`; the installer SHALL enforce the same
+policy before probing install paths. Source-less names are JSON settings keys
+and are not subject to this install-name policy.
+
+#### Scenario: An unsafe source-backed name is refused
+
+- **WHEN** config declares a source-backed `[mcp_servers."-worker"]`
+- **THEN** config validation reports the install name as invalid
+
+#### Scenario: A direct-launch label remains a settings key
+
+- **WHEN** config declares a source-less `[mcp_servers."ops/docs"]` with a
+  launch command
+- **THEN** settings include `ops/docs` as the server key without applying the
+  install-name policy
+
+### Requirement: MCP stdio validates JSON-RPC requests before notification suppression
+
+The docs MCP stdio server SHALL return `-32600 Invalid Request` for invalid
+JSON values, including invalid envelopes without an `id`, and SHALL echo a
+string, number or null `id` when valid. It SHALL suppress valid notifications
+without an `id`. A valid `ping` request SHALL receive a successful response
+with an empty result.
+
+#### Scenario: Invalid request and notification responses
+
+- **WHEN** stdio receives `{}`, a request with `jsonrpc` set to `1.0`, a valid
+  `notifications/initialized` notification, and a valid `ping` request
+- **THEN** it returns `-32600` for both invalid values, emits no notification
+  response, and answers `ping` with `{}`
+
 ### Requirement: Declared servers and grants are inspectable
 
 `thegn mcp list` SHALL list declared servers with their launch spec and grants,

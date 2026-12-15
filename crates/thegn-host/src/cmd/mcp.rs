@@ -400,33 +400,54 @@ fn serve(
     );
 
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
+    let stdout = io::stdout();
+    pump_stdio(stdin.lock(), stdout.lock(), &router)?;
+    Ok(())
+}
+
+fn pump_stdio<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    router: &thegn_core::mcp::docs::DocsRouter<'_>,
+) -> io::Result<()> {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let val: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") } });
-                writeln!(stdout, "{resp}")?;
-                stdout.flush()?;
-                continue;
-            }
-        };
-        // JSON-RPC notifications carry no `id` and get no reply (e.g.
-        // `notifications/initialized` sent right after `initialize`).
-        if val.get("id").is_none() {
-            continue;
+        if let Some(resp) = stdio_response(trimmed, router) {
+            writeln!(writer, "{resp}")?;
+            writer.flush()?;
         }
-        let resp = router.handle(&val);
-        writeln!(stdout, "{resp}")?;
-        stdout.flush()?;
     }
     Ok(())
+}
+
+fn stdio_response(
+    line: &str,
+    router: &thegn_core::mcp::docs::DocsRouter<'_>,
+) -> Option<serde_json::Value> {
+    let val: serde_json::Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {error}") } }));
+        }
+    };
+    // Suppress only valid notifications. Invalid envelopes without an id must
+    // reach the router so it can return Invalid Request with a null id.
+    if val.as_object().is_some_and(|object| {
+        object.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+            && object.get("method").is_some_and(serde_json::Value::is_string)
+            && !object.contains_key("id")
+            && object
+                .get("params")
+                .is_none_or(|params| params.is_object() || params.is_array())
+    }) {
+        return None;
+    }
+    Some(router.handle(&val))
 }
 
 /// Render a config key's layer-resolution trace (effective value + which layer
@@ -2032,6 +2053,43 @@ mod tests {
         .expect("install selection succeeds");
         assert_eq!(tool.name, "git");
         assert_eq!(acquisitions, 0, "already-current binary is reused");
+    }
+
+    #[test]
+    fn stdio_validates_envelopes_before_suppressing_notifications() {
+        let (registry, _) = thegn_core::help::HelpRegistry::build(&[], &[]);
+        let router = thegn_core::mcp::docs::DocsRouter::new(
+            &registry,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            vec![],
+            &crate::fff_backend::fuzzy_rank,
+            |_, _| String::new(),
+        );
+        let input = concat!(
+            "{}\n",
+            r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        super::pump_stdio(std::io::Cursor::new(input), &mut output, &router).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let replies: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["error"]["code"], -32600, "{replies:?}");
+        assert_eq!(replies[0]["id"], serde_json::Value::Null, "{replies:?}");
+        assert_eq!(replies[1]["error"]["code"], -32600, "{replies:?}");
+        assert_eq!(replies[1]["id"], 9, "{replies:?}");
+        assert_eq!(replies[2]["id"], 7, "{replies:?}");
+        assert_eq!(replies[2]["result"], serde_json::json!({}), "{replies:?}");
     }
 
     const READ_CAPS: &[&str] = &[

@@ -1106,6 +1106,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     if let Some(lead) = &cfg.lead {
         batch!(lead.validate(&cfg.agents));
     }
+    batch!(crate::mcp::config::validate_server_names(&cfg.mcp_servers));
     batch!(cfg.mcp_proxy.validate(&cfg.mcp_servers));
     batch!(crate::mcp::config::validate_grants(&cfg.mcp_servers));
     for (name, profile) in &cfg.profiles {

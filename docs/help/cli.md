@@ -923,6 +923,12 @@ The installed binary is assumed to be named `<name>`; when the package ships a
 differently named binary (for example `mcp-server-git` from
 `@modelcontextprotocol/server-git`), set `bin = "mcp-server-git"` in
 `[mcp_servers.<name>.source]`.
+
+For source-backed servers, the name is also the managed tool name and install
+directory under `~/.thegn/tools`; config validation requires 1–64 ASCII
+letters, digits, `.`, `_` or `-`, starting with a letter or digit. Source-less
+servers use their name only as a JSON settings key and are not subject to this
+install-name rule.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories
