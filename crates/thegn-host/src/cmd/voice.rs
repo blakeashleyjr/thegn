@@ -203,11 +203,48 @@ fn set_endpoint(voice: &mut VoiceConfig, endpoint: Option<String>) -> Result<()>
     Ok(())
 }
 
+/// English-only (`.en`) catalogue models ignore the language setting, so
+/// Whisper would transcribe other languages as English.
+fn validate_model_language(model: &str, language: &str) -> Result<()> {
+    anyhow::ensure!(
+        !model.ends_with(".en") || matches!(language, "en" | "english"),
+        "model `{model}` is English-only; use a multilingual model (tiny, base, small) for language `{language}`"
+    );
+    Ok(())
+}
+
+/// The saved `model_path` setting: absolute (the dictation worker does not run
+/// in the setup shell's directory) and exactly the path given (never lossy).
+fn model_path_setting(
+    path: PathBuf,
+    current_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<String> {
+    let path = if path.is_relative() && !path.starts_with("~") {
+        current_dir()?.join(path)
+    } else {
+        path
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("model path must be UTF-8"))
+}
+
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
     models::remove(dir, name)
 }
 
 pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
+    run_with_current_dir(cfg, action, config_path, || {
+        std::env::current_dir().context("current directory unavailable")
+    })
+}
+
+fn run_with_current_dir(
+    cfg: &Config,
+    action: Action,
+    config_path: PathBuf,
+    current_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
     match action {
         Action::Status { json } => {
             let report = status(&cfg.voice);
@@ -306,7 +343,10 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             voice.kind = provider;
             voice.language = language;
             voice.model = selected;
-            voice.model_path = model_path.map(|p| p.to_string_lossy().into_owned());
+            voice.model_path = match model_path {
+                Some(path) => Some(model_path_setting(path, current_dir)?),
+                None => None,
+            };
             voice.live_preview = !final_only;
             set_endpoint(&mut voice, endpoint)?;
             if let Some(reference) = credential {
@@ -321,6 +361,9 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
                     );
                     #[cfg(voice_native)]
                     thegn_voice::whisper::Engine::validate_language(&voice.language)?;
+                    if voice.model_path.is_none() {
+                        validate_model_language(&voice.model, &voice.language)?;
+                    }
                     let path = models::resolve(&voice)?;
                     if voice.model_path.is_some() {
                         anyhow::ensure!(path.is_file(), "local model path does not exist");
@@ -446,6 +489,157 @@ mod tests {
         assert!(validate_credential_reference("literal-token").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
+    }
+
+    #[test]
+    fn setup_rejects_english_only_models_for_other_languages() {
+        assert!(validate_model_language("base.en", "en").is_ok());
+        assert!(validate_model_language("base.en", "english").is_ok());
+        assert!(validate_model_language("base", "fr").is_ok());
+        assert!(validate_model_language("small", "auto").is_ok());
+        assert!(validate_model_language("base.en", "fr").is_err());
+        assert!(validate_model_language("tiny.en", "auto").is_err());
+    }
+
+    #[test]
+    fn setup_saves_an_absolute_model_path() {
+        let cwd = std::env::temp_dir().join("work");
+        let expected = cwd.join("models").join("ggml.bin");
+        assert_eq!(
+            model_path_setting(PathBuf::from("models").join("ggml.bin"), || Ok(cwd.clone()))
+                .unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(expected.clone(), || {
+                Err(anyhow::anyhow!("working directory unavailable"))
+            })
+            .unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(PathBuf::from("~/ggml.bin"), || {
+                Err(anyhow::anyhow!("working directory unavailable"))
+            })
+            .unwrap(),
+            "~/ggml.bin"
+        );
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_rejects_non_english_catalogue_model_before_acquisition_or_write() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("fr".into()),
+                model: Some("tiny.en".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: false,
+                yes: false,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        );
+
+        assert!(result.unwrap_err().to_string().contains("English-only"));
+        assert!(!config_path.exists());
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_persists_relative_local_model_path_as_absolute() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let cwd = state.root().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("model.bin"), b"local model").unwrap();
+        let config_path = state.root().join("config.toml");
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("base".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: Some(PathBuf::from("model.bin")),
+                final_only: false,
+                yes: true,
+            },
+            config_path.clone(),
+            || Ok(cwd.clone()),
+        );
+
+        result.unwrap();
+        let saved = std::fs::read_to_string(config_path).unwrap();
+        assert!(saved.contains(&cwd.join("model.bin").display().to_string()));
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_absolute_and_home_paths_do_not_require_current_directory() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let absolute_model = state.root().join("absolute-model.bin");
+        let home_model = state.root().join("home-model.bin");
+        std::fs::write(&absolute_model, b"local model").unwrap();
+        std::fs::write(&home_model, b"local model").unwrap();
+
+        for (path, config_name) in [
+            (absolute_model, "absolute-config.toml"),
+            (PathBuf::from("~/home-model.bin"), "home-config.toml"),
+        ] {
+            let result = run_with_current_dir(
+                &Config::default(),
+                Action::Setup {
+                    language: Some("en".into()),
+                    model: Some("base".into()),
+                    kind: "embedded".into(),
+                    endpoint: None,
+                    credential: None,
+                    model_path: Some(path),
+                    final_only: false,
+                    yes: true,
+                },
+                state.root().join(config_name),
+                || Err(anyhow::anyhow!("working directory unavailable")),
+            );
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_rejects_non_utf8_model_path() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let invalid = crate::platform::config_file_capture::invalid_native_string();
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("base".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: Some(PathBuf::from(invalid)),
+                final_only: false,
+                yes: true,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        );
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("model path must be UTF-8")
+        );
+        assert!(!config_path.exists());
     }
 
     #[test]
