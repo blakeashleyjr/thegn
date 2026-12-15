@@ -13,12 +13,29 @@ Configuration SHALL be resolved from built-in defaults, then
 not the TOML parser), then the active named profile's overlay
 `profiles/<name>/config.toml` (absent for the default profile), then
 `THEGN_<SECTION>_<KEY>` environment value overrides, then `--set key=value`.
+A `--set` value SHALL be coerced to the destination field's type: booleans and
+numbers retain typed input for typed fields, while string fields (including
+unset optional strings) retain unquoted numeric- or boolean-looking text as a
+string. A rejected override SHALL leave the preceding configuration intact,
+so a later valid override can still apply in tolerant loading.
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
 detection/refusal table. A malformed trusted file or profile MUST refuse
 admission; a malformed repo overlay remains trust-clamped according to its
 own policy.
+
+#### Scenario: Numeric-looking optional string override
+
+- **WHEN** `default_folder` is unset and `--set default_folder=1.5` is supplied
+- **THEN** admission accepts the value as the string `"1.5"`
+
+#### Scenario: Rejected override does not poison tolerant loading
+
+- **WHEN** tolerant loading receives `--set strip.ratio=1e100` followed by
+  `--set base_branch=release`
+- **THEN** it ignores the unrepresentable ratio override and applies
+  `base_branch = "release"`
 
 #### Scenario: Env beats file
 
@@ -66,6 +83,9 @@ accepted, including when the final line is unterminated. Whitespace-only
 configuration. Calendar account capability grants SHALL be validated using the
 calendar plugin capability parser; malformed grants SHALL be rejected with an
 indexed, value-free diagnostic.
+The tolerant display loader SHALL report an existing unreadable profile
+overlay with its path and reason rather than silently treating the profile as
+absent.
 
 #### Scenario: Malformed sandbox policy
 
@@ -261,12 +281,15 @@ type, and `config set` MUST retain its atomic rollback behavior.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, the first readable
-regular file within the source size limit wins. Existing candidates that
-cannot be read, including oversized files, MUST remain visible to config
-validation and health reporting. When more than one readable `.thegn.*`
-candidate exists in a repo root, the load MUST warn once, naming the file used
-and the file(s) ignored, by path only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json` in that precedence order. The first existing
+readable regular file wins; absent paths, symlinks, special files, and other
+unreadable candidates are skipped and reported as unreadable. A selected
+regular file wins even when its syntax is invalid; it MUST NOT fall through to
+a lower-precedence file. When more than one readable candidate exists, the
+load MUST warn once, naming the file used and the readable file(s) ignored, by
+path only (never echoing file contents). A candidate over the source size
+limit is unreadable, and existing unreadable candidates MUST remain visible to
+config validation and health reporting.
 
 #### Scenario: A shadowed overlay is named
 

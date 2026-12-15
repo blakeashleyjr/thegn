@@ -5202,3 +5202,77 @@ fn network_allowlist_parses_with_aliases_and_fails_closed() {
         Network::None
     );
 }
+
+/// HUNT-core-14: `--set` on a float field (`metrics.interval_secs`) used to
+/// coerce `2.5` to the string `"2.5"` and fail with a type error, and a
+/// string field given a numeric/boolean-looking value (`base_branch=2024`)
+/// was coerced to a number/bool and rejected the same way.
+#[test]
+fn apply_override_str_coerces_floats_and_keeps_string_fields_strings() {
+    let mut cfg = Config::default();
+    Config::apply_override_str(&mut cfg, "metrics.interval_secs", "2.5").unwrap();
+    assert_eq!(cfg.metrics.interval_secs, 2.5);
+
+    Config::apply_override_str(&mut cfg, "base_branch", "2024").unwrap();
+    assert_eq!(cfg.base_branch, "2024");
+    Config::apply_override_str(&mut cfg, "branch_prefix", "true").unwrap();
+    assert_eq!(cfg.branch_prefix, "true");
+    Config::apply_override_str(&mut cfg, "default_folder", "1.5").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    Config::apply_override_str(&mut cfg, "default_folder", "-1").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("-1"));
+
+    // Typed fields keep their established inference and rejection.
+    Config::apply_override_str(&mut cfg, "repo_scan_depth", "7").unwrap();
+    assert_eq!(cfg.repo_scan_depth, 7);
+    assert!(Config::apply_override_str(&mut cfg, "repo_scan_depth", "1.5").is_err());
+    assert!(Config::apply_override_str(&mut cfg, "metrics.interval_secs", "nan").is_err());
+}
+
+#[test]
+fn tolerant_loader_keeps_optional_string_override_and_continues_after_float_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("config.toml");
+    std::fs::write(&base, "").unwrap();
+    let env = map_env(&[]);
+    let overrides = vec![
+        "default_folder=1.5".to_string(),
+        "strip.ratio=1e100".to_string(),
+        "base_branch=release".to_string(),
+    ];
+    let (cfg, _, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&env, &overrides, Some(base))
+    });
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    assert_eq!(cfg.base_branch, "release");
+    assert_eq!(cfg.strip.ratio, Config::default().strip.ratio);
+}
+
+/// HUNT-core-14: an existing but unreadable profile overlay (here a
+/// directory at the profile's `config.toml` path) was silently skipped by the
+/// legacy loader, so the launch ran without the profile and with no signal.
+#[test]
+fn unreadable_profile_overlay_warns_instead_of_vanishing() {
+    let _state = crate::testenv::IsolatedState::new();
+    let env = map_env(&[("THEGN_PROFILE", "work")]);
+    let profile = Config::profile_overlay_path(&env).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("config.toml");
+    std::fs::write(&base, "").unwrap();
+
+    let (_cfg, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&env, &[], Some(base))
+    });
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("profile config") && w.contains("not a regular file")),
+        "{warnings:?}"
+    );
+}
+
+/// HUNT-core-14: automation detection read `.thegn.*` with a plain
+/// `read_to_string`, so an untrusted repo whose `.thegn.toml` is a FIFO hung
+/// the caller forever (and a symlink could read outside the checkout). It now
+/// uses the shared discovery, which refuses non-regular candidates.

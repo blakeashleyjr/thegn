@@ -180,7 +180,9 @@ fn read_capped_overlay(path: &Path) -> Result<String, String> {
     use std::io::Read;
 
     let limit = crate::config_budget::MAX_SOURCE_BYTES;
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    // No-follow regular-file open: a candidate swapped for a symlink or FIFO
+    // after discovery's lstat is refused instead of followed or blocked on.
+    let file = crate::fsperm::open_regular_file_nofollow(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
@@ -233,7 +235,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             continue;
         }
         if selected {
-            match std::fs::File::open(&path) {
+            match crate::fsperm::open_regular_file_nofollow(&path) {
                 Ok(_) => candidates.push(RepoOverlayCandidate {
                     path,
                     format,
@@ -261,6 +263,10 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
         candidates,
         unreadable,
     }
+}
+
+fn read_overlay_candidate(path: &Path) -> std::io::Result<String> {
+    read_capped_overlay(path).map_err(std::io::Error::other)
 }
 
 /// Parse a repo overlay into the format-neutral JSON value used by the schema
@@ -829,6 +835,91 @@ mod tests {
             unreadable.error.contains("read limit"),
             "{}",
             unreadable.error
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_open_rejects_candidate_replaced_with_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join(".thegn.toml");
+        std::fs::write(&candidate, "sandbox: {}\n").unwrap();
+        // Model replacement after the lstat-style discovery check and before
+        // the checked open that supplies the candidate body.
+        assert!(std::fs::symlink_metadata(&candidate)
+            .unwrap()
+            .file_type()
+            .is_file());
+        let outside = dir.path().join("outside.toml");
+        std::fs::write(&outside, "automations: true\n").unwrap();
+        std::fs::remove_file(&candidate).unwrap();
+        std::os::unix::fs::symlink(&outside, &candidate).unwrap();
+
+        assert!(read_overlay_candidate(&candidate).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_open_rejects_candidate_replaced_with_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join(".thegn.toml");
+        std::fs::write(&candidate, "sandbox: {}\n").unwrap();
+        assert!(std::fs::symlink_metadata(&candidate)
+            .unwrap()
+            .file_type()
+            .is_file());
+        std::fs::remove_file(&candidate).unwrap();
+        nix::unistd::mkfifo(
+            &candidate,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+
+        assert!(read_overlay_candidate(&candidate).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_automation_warnings_refuse_fifo_overlays_and_select_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        nix::unistd::mkfifo(
+            &dir.path().join(".thegn.toml"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.yaml"),
+            "automations:\n  enabled: true\n",
+        )
+        .unwrap();
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(
+                tx.send(crate::config::Config::default().repo_automation_warnings(&root))
+                    .is_ok()
+            );
+        });
+        let warnings = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO .thegn.toml must not block automation detection");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(".thegn.yaml"), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_automation_warnings_refuse_symlink_overlays() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("elsewhere.toml");
+        std::fs::write(&target, "[automations]\nenabled = true\n").unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&target, linked.path().join(".thegn.toml")).unwrap();
+        assert!(
+            crate::config::Config::default()
+                .repo_automation_warnings(linked.path())
+                .is_empty(),
+            "a symlinked overlay is never selected, matching load_repo_overlay"
         );
     }
 
