@@ -2604,7 +2604,11 @@ fn harness_report(cfg: &Config) {
         outln!("  headless agent handoff: supported");
     }
     for row in capability.task_kinds {
-        let support = if row.supported { "supported" } else { "unsupported" };
+        let support = if row.supported {
+            "supported"
+        } else {
+            "unsupported"
+        };
         let reason = row
             .reason
             .as_deref()
@@ -5004,10 +5008,7 @@ fn builder_status_row(
 }
 
 fn escape_terminal_controls(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(char::escape_default)
-        .collect()
+    value.chars().flat_map(char::escape_default).collect()
 }
 
 fn probe_word(p: RuntimeProbe) -> &'static str {
@@ -5446,23 +5447,32 @@ fn signer_line(
         InstallKeyStatus::Present { name } => {
             format!(
                 "signer: {name} · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
-                report.admission_state, report.selected_store, report.closure_scope,
-                report.sharing_scope, report.verification
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Missing => {
             format!(
                 "signer: none · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
-                report.admission_state, report.selected_store, report.closure_scope,
-                report.sharing_scope, report.verification
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Invalid(reason) => {
             let reason = reason.chars().take(16).collect::<String>();
             format!(
                 "signer: INVALID ({reason}); admission: {}\n               store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
-                report.admission_state, report.selected_store, report.closure_scope,
-                report.sharing_scope, report.verification
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
     }
@@ -5912,11 +5922,7 @@ fn provider_cache_json_with(
         let kind = EnvProviderKind::of(p.provider.trim());
         let report = crate::nix_signing::cache_signing_report(
             signer.unwrap_or(&missing),
-            crate::nix_signing::host_cache_plan_facts(
-                p.host_cache,
-                bridge_present,
-                !is_vercel(p),
-            ),
+            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present, !is_vercel(p)),
         );
         let mut vercel = serde_json::Value::Null;
         if is_vercel(p) {
@@ -7778,10 +7784,7 @@ fn floor_report(cfg: &Config) {
     }
     outln!(
         "{}",
-        containment_line(
-            containment_summary(cfg.sandbox.enabled, actual),
-            crate::agent::ProviderTrust::Unverified,
-        )
+        containment_line(containment_summary(cfg.sandbox.enabled, actual))
     );
     for line in crate::sandbox_admission::route_lines() {
         outln!("{line}");
@@ -7977,10 +7980,7 @@ fn effective_first_ready_with(
 }
 
 /// The human-readable containment state, kept pure for direct formatter tests.
-fn containment_line(
-    containment: thegn_core::sandbox_floor::Containment,
-    provider_trust: crate::agent::ProviderTrust,
-) -> String {
+fn containment_line(containment: thegn_core::sandbox_floor::Containment) -> String {
     use thegn_core::sandbox_floor::Containment;
     match containment {
         Containment::Uncontained => format!(
@@ -7994,7 +7994,7 @@ fn containment_line(
             format!("  containment   contained at `{}`", class.as_str())
         }
         Containment::ProviderManaged => {
-            format!("  containment   {} by thegn", provider_trust.label())
+            "  containment   provider-managed (unverified by thegn)".to_string()
         }
     }
 }
@@ -9167,13 +9167,18 @@ mod tests {
             Some(&saved),
             100,
         );
-        assert!(unavailable_load["headroom"]
-            .as_str()
-            .unwrap()
-            .contains("load unavailable"));
+        assert!(
+            unavailable_load["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load unavailable")
+        );
         assert_eq!(unavailable_load["headroom_age_secs"], 5);
 
-        row.headroom.as_mut().expect("sample exists").load1_available = true;
+        row.headroom
+            .as_mut()
+            .expect("sample exists")
+            .load1_available = true;
         saved = row;
         let measured_zero = builder_status_row(
             "build-host-1",
@@ -9183,15 +9188,20 @@ mod tests {
             Some(&saved),
             100,
         );
-        assert!(measured_zero["headroom"]
-            .as_str()
-            .unwrap()
-            .contains("load 0.0"));
+        assert!(
+            measured_zero["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load 0.0")
+        );
     }
 
     #[test]
     fn doctor_image_text_escapes_terminal_control_characters() {
-        assert_eq!(escape_terminal_controls("image\u{1b}[31m"), "image\\u{1b}[31m");
+        assert_eq!(
+            escape_terminal_controls("image\u{1b}[31m"),
+            "image\\u{1b}[31m"
+        );
     }
 
     #[test]
@@ -9856,9 +9866,11 @@ mod tests {
 
         let value = model_proxy_json(&cfg);
         assert!(value["reachable"].is_null());
-        assert!(value["reachability_error"]
-            .as_str()
-            .is_some_and(|error| error.contains("invalid [model_proxy] listen address")));
+        assert!(
+            value["reachability_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid [model_proxy] listen address"))
+        );
     }
 
     #[test]
@@ -11332,8 +11344,20 @@ args = ["--verbose"]
             }
         );
         assert_eq!(json["sprites"]["host_cache_effective"], bridge);
-        assert_eq!(json["sprites"]["host_cache_admission_state"], if bridge { "configured and admitted" } else { "unavailable" });
-        assert!(json["sprites"]["selected_store"].as_str().unwrap().contains("/nix/store"));
+        assert_eq!(
+            json["sprites"]["host_cache_admission_state"],
+            if bridge {
+                "configured and admitted"
+            } else {
+                "unavailable"
+            }
+        );
+        assert!(
+            json["sprites"]["selected_store"]
+                .as_str()
+                .unwrap()
+                .contains("/nix/store")
+        );
         assert_eq!(json["vercel"]["host_cache_effective"], false);
         assert_eq!(json["vercel"]["host_cache_admission_state"], "unavailable");
         let rendered = json.to_string();
@@ -11789,27 +11813,16 @@ args = ["--verbose"]
     #[test]
     fn containment_line_for_each_case() {
         use thegn_core::sandbox_floor::Containment;
-        let trust = crate::agent::ProviderTrust::Unverified;
-        assert!(containment_line(Containment::Disabled, trust).contains("enabled = false"));
-        let uncontained = containment_line(Containment::Uncontained, trust);
+        assert!(containment_line(Containment::Disabled).contains("enabled = false"));
+        let uncontained = containment_line(Containment::Uncontained);
         assert!(uncontained.contains("NOT CONTAINED"));
         assert!(uncontained.contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER));
         assert!(uncontained.contains("run on host"));
         assert_eq!(
-            containment_line(Containment::Contained(IsolationClass::SharedKernel), trust),
+            containment_line(Containment::Contained(IsolationClass::SharedKernel)),
             "  containment   contained at `shared-kernel`"
         );
-        assert_eq!(
-            containment_line(Containment::ProviderManaged, trust),
-            "  containment   provider-managed (unverified) by thegn"
-        );
-        assert_eq!(
-            containment_line(
-                Containment::ProviderManaged,
-                crate::agent::ProviderTrust::Verified,
-            ),
-            "  containment   provider-managed (verified) by thegn"
-        );
+        assert!(containment_line(Containment::ProviderManaged).contains("provider-managed"));
     }
 
     #[test]
@@ -12076,7 +12089,10 @@ args = ["--verbose"]
             )
         );
         let kinds = unsupported["task_kinds"].as_array().unwrap();
-        assert_eq!(kinds.len(), thegn_core::agent_task::HEADLESS_TASK_KINDS.len());
+        assert_eq!(
+            kinds.len(),
+            thegn_core::agent_task::HEADLESS_TASK_KINDS.len()
+        );
         for (row, expected_id) in kinds.iter().zip([
             "merge_conflict",
             "gate_failure",

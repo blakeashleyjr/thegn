@@ -165,7 +165,9 @@ pub(crate) fn reconcile_drawer_runtime(
         drawer_runtime.reconcile_with_identity(
             cfg,
             &dir,
-            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            session
+                .active_group()
+                .and_then(|group| group.git_identity.as_ref()),
             panes,
             center,
         );
@@ -2103,8 +2105,7 @@ fn prev_section_in_order(
 
 /// A worktree group's working directory, falling back to the process cwd.
 pub(crate) fn group_cwd(g: &crate::session::WorktreeGroup) -> Option<std::path::PathBuf> {
-    (!g.path.is_empty())
-        .then(|| std::path::PathBuf::from(&g.path))
+    (!g.path.is_empty()).then(|| std::path::PathBuf::from(&g.path))
 }
 
 /// The active worktree's working directory.
@@ -3818,9 +3819,9 @@ fn spawn_commit_page_fetch(
                     .ok()
                     .and_then(|status| parse_commit_checkout(&status));
                 anyhow::ensure!(
-                    checkout.as_ref().is_some_and(|(head, branch)| {
-                        head == &tip && branch == &selection
-                    }),
+                    checkout
+                        .as_ref()
+                        .is_some_and(|(head, branch)| { head == &tip && branch == &selection }),
                     "ref changed while loading"
                 );
                 Ok(page)
@@ -4719,8 +4720,7 @@ fn handle_git_msg(
                 let tip = model.panel.commits.first().map(|row| row.sha.clone());
                 let selection = model.panel.branch.clone();
                 if panel_ui.git.commit_page_tip.as_ref() != tip.as_ref()
-                    || panel_ui.git.commit_page_selection.as_deref()
-                        != Some(selection.as_str())
+                    || panel_ui.git.commit_page_selection.as_deref() != Some(selection.as_str())
                 {
                     panel_ui.git.commit_page_tip = tip.clone();
                     panel_ui.git.commit_page_selection = Some(selection.clone());
@@ -5670,11 +5670,7 @@ fn handle_git_msg(
                         },
                     );
                 } else {
-                    enqueue(
-                        panel_ui,
-                        model,
-                        GitOp::RebaseBranch { branch: b.full_ref },
-                    );
+                    enqueue(panel_ui, model, GitOp::RebaseBranch { branch: b.full_ref });
                 }
             }
         }
@@ -6841,10 +6837,7 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(
-    db: &thegn_core::db::Db,
-    worktree: &str,
-) -> anyhow::Result<Option<String>> {
+fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> anyhow::Result<Option<String>> {
     let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -6955,7 +6948,6 @@ pub(crate) fn spawn_clean_shell_pane(
                 n.sandbox_id,
                 open,
                 "sh".to_string(),
-                n.provider_trust,
                 center,
             );
         }
@@ -8099,10 +8091,8 @@ async fn event_loop<T: Terminal>(
         keymap.config().ui.sidebar_wide_ratio,
     );
     layout::set_window_cols(cols);
-    panel_ui.docs.cfg_keys = crate::keyhint::cheatsheet_groups_with_layers(
-        keymap.config(),
-        keymap.keybind_layers(),
-    );
+    panel_ui.docs.cfg_keys =
+        crate::keyhint::cheatsheet_groups_with_layers(keymap.config(), keymap.keybind_layers());
     // Resolve `[calendar]` once: the zone lookups and `auto` week-start/clock
     // resolution are the only environment reads the popup needs, and doing them
     // here keeps opening the popup allocation-cheap.
@@ -8803,7 +8793,9 @@ async fn event_loop<T: Terminal>(
         drawer_runtime.reconcile_with_identity(
             keymap.config(),
             &dir,
-            session.active_group().and_then(|group| group.git_identity.as_ref()),
+            session
+                .active_group()
+                .and_then(|group| group.git_identity.as_ref()),
             &mut panes,
             chrome.center,
         );
@@ -9666,7 +9658,9 @@ async fn event_loop<T: Terminal>(
                             drawer_runtime.reconcile_with_identity(
                                 keymap.config(),
                                 &dir,
-                                session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                session
+                                    .active_group()
+                                    .and_then(|group| group.git_identity.as_ref()),
                                 &mut panes,
                                 chrome.center,
                             );
@@ -10085,7 +10079,9 @@ async fn event_loop<T: Terminal>(
                     keymap.config(),
                     thegn_core::config::DrawerScope::Worktree,
                     &dir,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -10480,7 +10476,9 @@ async fn event_loop<T: Terminal>(
                 drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &dir,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -11260,7 +11258,9 @@ async fn event_loop<T: Terminal>(
                 drawer_runtime.prewarm_files_with_identity(
                     keymap.config(),
                     &current_worktree,
-                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                    session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     &mut panes,
                     chrome.center,
                 );
@@ -13332,7 +13332,9 @@ async fn event_loop<T: Terminal>(
                                 thegn_core::reflog::UndoPlan::HardResetTo { undoing, .. } => {
                                     undoing.clone()
                                 }
-                                thegn_core::reflog::UndoPlan::Checkout { branch, undoing, .. } => {
+                                thegn_core::reflog::UndoPlan::Checkout {
+                                    branch, undoing, ..
+                                } => {
                                     format!("{undoing} (back to {branch})")
                                 }
                                 thegn_core::reflog::UndoPlan::Nothing => unreachable!(),
@@ -13569,10 +13571,8 @@ async fn event_loop<T: Terminal>(
                     match result {
                         Ok(page) => {
                             let mut commits = model.panel.commits.clone();
-                            let mut known: std::collections::HashSet<String> = commits
-                                .iter()
-                                .map(|row| row.sha.clone())
-                                .collect();
+                            let mut known: std::collections::HashSet<String> =
+                                commits.iter().map(|row| row.sha.clone()).collect();
                             let count = page.len();
                             commits.extend(
                                 page.into_iter().filter(|row| known.insert(row.sha.clone())),
@@ -14123,13 +14123,12 @@ async fn event_loop<T: Terminal>(
             // hydration must not replace it with its empty default.
             let notification_delivery = model.notification_delivery.clone();
             let notification_delivery_configured = model.notification_delivery_configured;
-            let preview_matches_hydration =
-                sb.create_preview.as_ref().is_some_and(|(_, entry)| {
-                    next_model
-                        .sidebar_workspaces
-                        .iter()
-                        .any(|workspace| workspace == entry)
-                });
+            let preview_matches_hydration = sb.create_preview.as_ref().is_some_and(|(_, entry)| {
+                next_model
+                    .sidebar_workspaces
+                    .iter()
+                    .any(|workspace| workspace == entry)
+            });
             next_model.carry_monitor_state_from(&mut model);
             model = next_model;
             model.ctrl_digits_reportable = ctrl_digits_reportable;
@@ -15421,11 +15420,7 @@ async fn event_loop<T: Terminal>(
                                             keymap.config(),
                                             &preset,
                                         );
-                                    (
-                                        preset.layout.clone(),
-                                        preset.commands.clone(),
-                                        preset_agent,
-                                    )
+                                    (preset.layout.clone(), preset.commands.clone(), preset_agent)
                                 }
                                 None => {
                                     let message = format!(
@@ -15463,7 +15458,8 @@ async fn event_loop<T: Terminal>(
                             );
                         } else {
                             if !eff_commands.is_empty() {
-                                let spec = crate::layout_spec::LayoutSpec::even_split(&eff_commands);
+                                let spec =
+                                    crate::layout_spec::LayoutSpec::even_split(&eff_commands);
                                 apply_layout_to_active_tab(
                                     &spec,
                                     &mut session,
@@ -15974,12 +15970,8 @@ async fn event_loop<T: Terminal>(
                         let require_containment = new_cfg.lsp.require_containment;
                         let lsp = lsp_supervisor.handle();
                         tokio::task::spawn_blocking(move || {
-                            let released = lsp.reconfigure(
-                                epoch,
-                                enabled,
-                                require_containment,
-                                &servers,
-                            );
+                            let released =
+                                lsp.reconfigure(epoch, enabled, require_containment, &servers);
                             if released > 0 {
                                 tracing::debug!(
                                     target: "thegn::lsp",
@@ -17397,11 +17389,7 @@ async fn event_loop<T: Terminal>(
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
             .iter()
             .filter_map(|id| {
-                crate::keymap::chord_hint_for_mode_with_layers(
-                    id,
-                    mode,
-                    keymap.keybind_layers(),
-                )
+                crate::keymap::chord_hint_for_mode_with_layers(id, mode, keymap.keybind_layers())
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
@@ -18458,7 +18446,11 @@ async fn event_loop<T: Terminal>(
                     .table
                     .get(&id)
                     .map(|p| {
-                        let name = p.display_name();
+                        let name = p
+                            .emulator()
+                            .title()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| p.program().to_string());
                         // A pane near its memory cap carries a persistent badge.
                         let name = match crate::mem_watch::badge(id) {
                             Some(percent) => format!("{name} \u{26a0} mem {percent}%"),
@@ -19846,9 +19838,8 @@ async fn event_loop<T: Terminal>(
                         } else {
                             crate::dragdrop::pane_at(&frames, mx, my)
                         };
-                        let editor_path = hit.and_then(|pane_id| {
-                            panes.editor_file(pane_id).map(str::to_owned)
-                        });
+                        let editor_path =
+                            hit.and_then(|pane_id| panes.editor_file(pane_id).map(str::to_owned));
                         let editor_document = editor_path.as_deref().map(|path| {
                             let editor_path = std::path::Path::new(path);
                             session
@@ -21000,9 +20991,7 @@ async fn event_loop<T: Terminal>(
                             Some(crate::panel::PanelHit::Row(sec, i)) => {
                                 // Resolve hit identity before retargeting a Git
                                 // drill changes the renderer and its index space.
-                                let (source_i, row_i) = if sec
-                                    == crate::panel::Section::Changes
-                                {
+                                let (source_i, row_i) = if sec == crate::panel::Section::Changes {
                                     crate::handlers::panel_changes::resolve_change_hit(
                                         &panel_ui,
                                         &model,
@@ -23766,11 +23755,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     targets,
                                 );
@@ -23932,11 +23923,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     &name,
                                     &refresh_tx,
@@ -23971,11 +23964,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     targets,
                                     keep_files,
@@ -24748,7 +24743,9 @@ async fn event_loop<T: Terminal>(
                                         thegn_core::config::DrawerScope::Worktree,
                                         &id,
                                         &dir,
-                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                        session
+                                            .active_group()
+                                            .and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     ) {
@@ -24883,13 +24880,12 @@ async fn event_loop<T: Terminal>(
                                     let registry =
                                         crate::help::pages::registry_logged(&current_config);
                                     if registry.page(page).is_some() {
-                                        let badge =
-                                            crate::keymap::chord_hint_for_mode_with_layers(
-                                                "help",
-                                                mode,
-                                                keymap.keybind_layers(),
-                                            )
-                                                .unwrap_or_else(|| "help".to_string());
+                                        let badge = crate::keymap::chord_hint_for_mode_with_layers(
+                                            "help",
+                                            mode,
+                                            keymap.keybind_layers(),
+                                        )
+                                        .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
                                             std::sync::Arc::new(registry),
                                             page.to_string(),
@@ -25157,7 +25153,9 @@ async fn event_loop<T: Terminal>(
                                                 let queued = if let Some(focused_pane) =
                                                     panes.table.get_mut(&focused)
                                                 {
-                                                    focused_pane.write_input(line.as_bytes()).is_ok()
+                                                    focused_pane
+                                                        .write_input(line.as_bytes())
+                                                        .is_ok()
                                                 } else {
                                                     false
                                                 };
@@ -26836,7 +26834,10 @@ async fn event_loop<T: Terminal>(
                                                     model.preview.as_ref(),
                                                     session
                                                         .active_group()
-                                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                                        .filter(|group| {
+                                                            group.kind
+                                                                == crate::session::GroupKind::Branch
+                                                        })
                                                         .map(|group| group.path.as_str()),
                                                     !model.panel_pending,
                                                     model.active_placement_kind.as_deref(),
@@ -26865,9 +26866,9 @@ async fn event_loop<T: Terminal>(
                                                     }
                                                 }
                                                 if let Some(url) = match &remote_gate {
-                                                    crate::preview_forward::RemoteGate::Url(url) => {
-                                                        Some(url.clone())
-                                                    }
+                                                    crate::preview_forward::RemoteGate::Url(
+                                                        url,
+                                                    ) => Some(url.clone()),
                                                     _ => forward_url_at(&model, panel_ui.cursor)
                                                         .map(str::to_owned),
                                                 } {
@@ -27667,7 +27668,9 @@ async fn event_loop<T: Terminal>(
                                     thegn_core::config::DrawerScope::Worktree,
                                     thegn_core::config_drawer::FILES_OCCUPANT_ID,
                                     &cwd,
-                                    session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                    session
+                                        .active_group()
+                                        .and_then(|group| group.git_identity.as_ref()),
                                     &mut panes,
                                     chrome.center,
                                 );
@@ -27885,7 +27888,9 @@ async fn event_loop<T: Terminal>(
                                     model.preview.as_ref(),
                                     session
                                         .active_group()
-                                        .filter(|group| group.kind == crate::session::GroupKind::Branch)
+                                        .filter(|group| {
+                                            group.kind == crate::session::GroupKind::Branch
+                                        })
                                         .map(|group| group.path.as_str()),
                                     !model.panel_pending,
                                     model.active_placement_kind.as_deref(),
@@ -29750,7 +29755,9 @@ async fn event_loop<T: Terminal>(
                                         keymap.config(),
                                         thegn_core::config::DrawerScope::Worktree,
                                         &dir,
-                                        session.active_group().and_then(|group| group.git_identity.as_ref()),
+                                        session
+                                            .active_group()
+                                            .and_then(|group| group.git_identity.as_ref()),
                                         &mut panes,
                                         chrome.center,
                                     );
@@ -31872,7 +31879,8 @@ async fn event_loop<T: Terminal>(
                                             &mut crate::handlers::tab_keys::GroupIndexedState {
                                                 respawn_crash_count: &mut respawn_crash_count,
                                                 shell_watchdog_fired: &mut shell_watchdog_fired,
-                                                shell_watchdog_extended: &mut shell_watchdog_extended,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
                                             },
                                         );
                                     if !model.status.contains("failed to start") {
@@ -32247,11 +32255,13 @@ async fn event_loop<T: Terminal>(
                                         cfg: keymap.config(),
                                         center: chrome.center,
                                         confirm_delete: current_config.confirm_delete,
-                                        group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
-                                            respawn_crash_count: &mut respawn_crash_count,
-                                            shell_watchdog_fired: &mut shell_watchdog_fired,
-                                            shell_watchdog_extended: &mut shell_watchdog_extended,
-                                        },
+                                        group_indexed_state:
+                                            crate::handlers::tab_keys::GroupIndexedState {
+                                                respawn_crash_count: &mut respawn_crash_count,
+                                                shell_watchdog_fired: &mut shell_watchdog_fired,
+                                                shell_watchdog_extended:
+                                                    &mut shell_watchdog_extended,
+                                            },
                                     },
                                     req,
                                 );
@@ -33676,7 +33686,10 @@ mod plugin_action_preemption_tests {
     #[test]
     fn bar_and_panel_filters_leave_plugin_actions_for_dispatch() {
         let source = include_str!("run.rs");
-        assert!(source.contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())"));
+        assert!(
+            source
+                .contains("if bar_handler_may_consume_key(&focus, forced_palette_action.as_ref())")
+        );
         assert!(source.contains(
             "if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())\n                    && panel_ui.open == crate::panel::Section::Files\n                    && panel_ui.file_preview.is_some()"
         ));
@@ -34006,7 +34019,10 @@ mod bridge_tunnel_reconcile_tests {
             reconciled = true;
         });
 
-        assert!(reconciled, "tunnels reconcile before the connected-bridge return");
+        assert!(
+            reconciled,
+            "tunnels reconcile before the connected-bridge return"
+        );
         assert!(should_return, "the resident bridge stays connected");
     }
 }

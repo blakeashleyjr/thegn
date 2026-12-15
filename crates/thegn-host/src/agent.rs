@@ -1529,11 +1529,8 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // host login shell, regardless of failover mode. A chain-listed host is only
     // a fallback preference; the floor admission below still applies.
     if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
-        let reachable = sandbox::placement_reachable(
-            &exec_placement,
-            explicit_backend,
-            &sb.backend_chain,
-        );
+        let reachable =
+            sandbox::placement_reachable(&exec_placement, explicit_backend, &sb.backend_chain);
         let mut reason = local_runtime_miss
             .clone()
             .unwrap_or_else(|| crate::remote_sync::no_backend_reason(reachable, &warnings));
@@ -2197,7 +2194,10 @@ mod native_health {
             let _guard = reg().lock();
             panic!("poison native_health registry");
         });
-        assert!(caught.is_err(), "the closure should panic while holding the registry");
+        assert!(
+            caught.is_err(),
+            "the closure should panic while holding the registry"
+        );
         assert!(reg().is_poisoned());
     }
 
@@ -2283,25 +2283,6 @@ pub(crate) fn native_bridge_provider(
     provider_for(pc)
 }
 
-/// Display-only trust state for a native provider pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderTrust {
-    /// A launch-time provider attestation verified the effective policy.
-    Verified,
-    /// No launch-time provider attestation verified the effective policy.
-    Unverified,
-}
-
-impl ProviderTrust {
-    /// The display vocabulary shared with doctor and isolation reporting.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Verified => "provider-managed (verified)",
-            Self::Unverified => thegn_core::sandbox_floor::PROVIDER_UNVERIFIED,
-        }
-    }
-}
-
 /// A resolved native-exec plan for a worktree's interactive shell: the built
 /// provider, the sandbox id, the inner login-shell command to run inside it, the
 /// in-sandbox working dir, and the pane env. Consumed by the host spawner to open
@@ -2316,8 +2297,6 @@ pub struct NativeShell {
     /// The worktree's path inside the sandbox (the provider `workdir`).
     pub workdir: String,
     pub env: Vec<(String, String)>,
-    /// Display-only trust state; it does not change the provider command.
-    pub provider_trust: ProviderTrust,
 }
 
 impl NativeShell {
@@ -3289,63 +3268,18 @@ fn native_exec_for(
             env.push(("CLAUDE_CONFIG_DIR".to_string(), remote));
         }
     }
-    let launch_policy = native_exec_policy(&environment.sandbox);
-    let attestation = provider.native_exec_attestation(&sandbox_id);
-    let native_shell = native_shell_after_attestation(
+    // Resolve the pane cwd against the sandbox's cached `$HOME` (the workspace lives
+    // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
+    // in the repo and not a nonexistent `/workspace`.
+    let workdir = crate::provider_workdir::resolve(pc, &sandbox_id);
+    PaneNativeExec::Ready(Box::new(NativeShell {
         provider,
-        pc.provider.clone(),
-        sandbox_id.clone(),
-        inner,
-        crate::provider_workdir::resolve(pc, &sandbox_id),
-        env,
-        launch_policy,
-        attestation,
-    );
-    let Some(native_shell) = native_shell else {
-        tracing::warn!(
-            target: "thegn::sandbox",
-            env = %environment.name,
-            "provider pane refused: requested network, home or floor policy is unsupported, stale, or mismatched"
-        );
-        return PaneNativeExec::Unavailable;
-    };
-    PaneNativeExec::Ready(Box::new(native_shell))
-}
-
-fn native_shell_after_attestation(
-    provider: thegn_svc::provider::Provider,
-    provider_name: String,
-    sandbox_id: String,
-    inner: String,
-    workdir: String,
-    env: Vec<(String, String)>,
-    policy: thegn_svc::provider::NativeExecPolicy,
-    attestation: Option<thegn_svc::provider::NativeExecAttestation>,
-) -> Option<NativeShell> {
-    let provider_trust = native_exec_admission_trust(policy, attestation)?;
-    Some(NativeShell {
-        provider,
-        provider_name,
+        provider_name: pc.provider.clone(),
         sandbox_id,
         inner,
         workdir,
         env,
-        provider_trust,
-    })
-}
-
-fn native_exec_admission_trust(
-    policy: thegn_svc::provider::NativeExecPolicy,
-    attestation: Option<thegn_svc::provider::NativeExecAttestation>,
-) -> Option<ProviderTrust> {
-    let requires_attestation =
-        policy.network_none || policy.home_hidden || policy.required_floor.is_some();
-    if !requires_attestation {
-        return Some(ProviderTrust::Unverified);
-    }
-    attestation
-        .is_some_and(|report| report.satisfies(policy))
-        .then_some(ProviderTrust::Verified)
+    }))
 }
 
 /// Whether `worktree`'s provider env still needs its one-time provisioning: a
@@ -5700,15 +5634,15 @@ fn push_home_closure_with(
         thegn_proc::End::Spawn(error) => Err(HomeClosurePushError::Spawn(error)),
         thegn_proc::End::LeaderExited => match run.leader {
             thegn_proc::Leader::Reaped(status) if status.success() => Ok(()),
-            thegn_proc::Leader::Reaped(status) => {
-                Err(HomeClosurePushError::CopyFailed(status.code().unwrap_or(-1)))
-            }
+            thegn_proc::Leader::Reaped(status) => Err(HomeClosurePushError::CopyFailed(
+                status.code().unwrap_or(-1),
+            )),
             thegn_proc::Leader::ReapFailed(error) => {
                 Err(HomeClosurePushError::Supervise(error.to_string()))
             }
-            thegn_proc::Leader::Detached | thegn_proc::Leader::NotSpawned => {
-                Err(HomeClosurePushError::Supervise("could not reap nix copy".into()))
-            }
+            thegn_proc::Leader::Detached | thegn_proc::Leader::NotSpawned => Err(
+                HomeClosurePushError::Supervise("could not reap nix copy".into()),
+            ),
         },
         thegn_proc::End::Supervise(error) => {
             Err(HomeClosurePushError::Supervise(error.to_string()))
@@ -5735,9 +5669,8 @@ impl std::fmt::Display for HomeClosurePushError {
                 formatter,
                 "nix copy timed out after {HOME_CLOSURE_PUSH_TIMEOUT_SECS}s"
             ),
-            Self::NixMissing => formatter.write_str(
-                "nix is missing; install Nix to enable host-parity cache pushes",
-            ),
+            Self::NixMissing => formatter
+                .write_str("nix is missing; install Nix to enable host-parity cache pushes"),
             Self::Spawn(error) => write!(formatter, "could not start nix copy: {error}"),
             Self::CopyFailed(code) => write!(formatter, "nix copy exited with status {code}"),
             Self::Supervise(message) => {
@@ -5952,7 +5885,7 @@ mod shell_path_probe_tests {
             assert!(err.to_string().contains("ssh key"), "{err}");
         }
         let err = nix_copy_p2p_sshopts(proxy, &opts, Path::new("/keys/state%p/id"))
-        .expect_err("OpenSSH token in key path must be refused");
+            .expect_err("OpenSSH token in key path must be refused");
         assert!(err.to_string().contains("ssh key"), "{err}");
 
         let err = nix_copy_p2p_sshopts(
@@ -8062,9 +7995,7 @@ pub fn compose_spec(
 
 /// A confirmed built-in provider VM target. Configured exec bridges do not
 /// provide evidence about the isolation boundary they reach.
-fn provider_sandbox_vm_target(
-    placement: Option<&thegn_core::placement::Placement>,
-) -> bool {
+fn provider_sandbox_vm_target(placement: Option<&thegn_core::placement::Placement>) -> bool {
     let Some(thegn_core::placement::Placement::Provider(provider)) = placement else {
         return false;
     };

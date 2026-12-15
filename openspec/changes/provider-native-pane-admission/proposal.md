@@ -13,12 +13,10 @@ configuration without being enforced by the sandbox attached to the pane.
   forwarding.
 - Keep provider-native pane use available when no unsupported explicit network
   or isolation promise is configured.
-- Keep doctor and isolation-floor reporting explicit about provider trust.
-  Doctor defaults to `provider-managed (unverified)` without launch evidence;
-  the visible native pane label shows verified or unverified trust from the
-  launch admission result. Provider capability reporting remains open. Native
-  pane credential forwarding is separately granted by trusted provider account
-  and category.
+- Keep doctor and isolation-floor reporting explicit that provider placement is
+  unverified. A visible pane label, provider capability reporting, and immutable
+  effective-policy identity remain open. Native pane credential forwarding is
+  separately granted by trusted provider account and category.
 
 ## Scope
 

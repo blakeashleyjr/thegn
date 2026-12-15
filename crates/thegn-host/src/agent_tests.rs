@@ -692,8 +692,8 @@ fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback
     cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
     let worktree = "/wt/non-utf8-home";
     let key = crate::sandbox_fallback_memo::Key::new("dev", "local", worktree);
-    let generation = crate::config_startup::display()
-        .map_or(0, |admitted| admitted.revision().generation);
+    let generation =
+        crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
     crate::sandbox_fallback_memo::remember_failure(
         generation,
         key,
@@ -2687,7 +2687,6 @@ fn native_open_spec_does_not_exec_prefix_the_probe_chain() {
         inner: shell_inner(true),
         workdir: "/workspace".into(),
         env: vec![],
-        provider_trust: crate::agent::ProviderTrust::Unverified,
     };
     let spec = n.open_spec(80, 24);
     let script = spec.argv.last().cloned().unwrap_or_default();
@@ -3384,8 +3383,7 @@ fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
         permissions: vec![],
         route_via_proxy: false,
     };
-    eff.env
-        .insert("CODEX_HOME".into(), "~/.codex-work".into());
+    eff.env.insert("CODEX_HOME".into(), "~/.codex-work".into());
 
     let expanded = thegn_core::util::expand_tilde("~/.codex-work");
     assert_eq!(
@@ -3432,8 +3430,12 @@ fn provider_home_creation_plan_and_agent_export_share_the_expanded_path() {
     let argv = thegn_core::sandbox::enter_argv(&spec, "codex").unwrap();
     let command = argv.join(" ");
     let export = format!("export CODEX_HOME='{value}'");
-    let export_at = command.find(&export).expect("provider home export in OCI command");
-    let agent_at = command.find("exec codex").expect("agent exec in OCI command");
+    let export_at = command
+        .find(&export)
+        .expect("provider home export in OCI command");
+    let agent_at = command
+        .find("exec codex")
+        .expect("agent exec in OCI command");
     assert!(
         export_at < agent_at,
         "the container shell exports the provider home before executing the agent"
@@ -4476,59 +4478,6 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
-fn native_shell_spawn_result_carries_attested_or_unverified_provider_trust() {
-    use thegn_svc::provider::{NativeExecAttestation, NativeExecPolicy};
-
-    let provider = || {
-        thegn_svc::provider::Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
-            "", "t", "s",
-        ))
-    };
-    let unverified_policy = NativeExecPolicy {
-        policy_id: [1; 32],
-        network_none: false,
-        home_hidden: false,
-        required_floor: None,
-    };
-    let unverified = native_shell_after_attestation(
-        provider(),
-        "sprites".into(),
-        "sandbox-unverified".into(),
-        "exec sh -l".into(),
-        "/workspace".into(),
-        Vec::new(),
-        unverified_policy,
-        None,
-    )
-    .expect("policy with no attestation requirements is admitted");
-    assert_eq!(unverified.provider_trust, ProviderTrust::Unverified);
-
-    let verified_policy = NativeExecPolicy {
-        policy_id: [2; 32],
-        network_none: true,
-        home_hidden: false,
-        required_floor: None,
-    };
-    let verified = native_shell_after_attestation(
-        provider(),
-        "sprites".into(),
-        "sandbox-verified".into(),
-        "exec sh -l".into(),
-        "/workspace".into(),
-        Vec::new(),
-        verified_policy,
-        Some(NativeExecAttestation {
-            policy_id: [2; 32],
-            network_none: true,
-            home_hidden: false,
-            floor: None,
-        }),
-    )
-    .expect("matching sufficient attestation is admitted");
-    assert_eq!(verified.provider_trust, ProviderTrust::Verified);
-}
-
-#[test]
 fn provider_pane_loc_in_matches_provider_pane_loc() {
     use thegn_core::store::WorkspaceStore;
 
@@ -4806,16 +4755,15 @@ fn provider_spec_with_transport() -> thegn_core::sandbox::SandboxSpec {
         "build-host-1".into(),
         "--".into(),
     ];
-    spec.placement = thegn_core::placement::Placement::Provider(
-        thegn_core::placement::ProviderPlacement {
+    spec.placement =
+        thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
             provider: "sprites".into(),
             id: "build-host-1".into(),
             interactive_prefix: bridge.clone(),
             control_prefix: bridge,
             up_command: Vec::new(),
             down_command: Vec::new(),
-        },
-    );
+        });
     spec
 }
 
@@ -4891,9 +4839,7 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
         environment: "agent-only".into(),
     };
     let agent_only = outcome_for(Some(agent_only_spec), true, None);
-    assert!(
-        compose_spec(&cfg, "/wt/x", None, "codex", &loc, &agent_only, explicit).is_err()
-    );
+    assert!(compose_spec(&cfg, "/wt/x", None, "codex", &loc, &agent_only, explicit).is_err());
 
     let mut fallback = outcome_for(None, false, None);
     fallback.degraded_from_provider = true;

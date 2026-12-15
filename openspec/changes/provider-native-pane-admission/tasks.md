@@ -12,4 +12,4 @@
       per-provider-account trusted grants for the native pane purpose; resolve
       before setup execs/uploads and cover default denial, account mismatch,
       model-policy refusal, untrusted overlays and revocation.
-- [x] 1.6 Show `provider-managed (unverified)` in the visible native pane label.
+- [ ] 1.6 Show `provider-managed (unverified)` in the visible native pane label.

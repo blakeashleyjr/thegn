@@ -596,7 +596,7 @@ provider edge cases remain called out below where they have not been exercised.
   reaper, and that it counts toward `max_instances`. On a tty you type the
   sprite name back; with no tty you need `--yes`. It writes a `ready` record
   with `created_at` set to now, so lifetime counts from adoption (`fleet
-  inspect --probe` counts lifetime left the same way). It refuses a record
+inspect --probe` counts lifetime left the same way). It refuses a record
   owned by another controller, account or provider before asking you to type
   the name, refuses when
   `max_instances` is reached, and says "already recorded" if the sprite is
@@ -1073,8 +1073,7 @@ reconciliation. The destination is not marked synced until staging is complete.
 On provider placements, an explicit isolation request thegn cannot enforce is
 refused before provisioning, credential access or upload. Without such a
 request, the placement runs as `provider-managed (unverified)`; `thegn doctor`
-shows that floor. Native provider pane borders append the same status while
-keeping the shell or agent program name visible.
+shows that floor.
 
 A thegn-derived VPS or Fly sandbox name is bound to the worktree that created
 it. Another worktree resolving to the same name is refused before a provider
