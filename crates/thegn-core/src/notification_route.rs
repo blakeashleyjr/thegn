@@ -405,22 +405,37 @@ fn message_regex(pattern: &str) -> Option<std::sync::Arc<regex::Regex>> {
 
 /// Minimal glob: `*` matches any run (incl. empty), `?` any single char, other
 /// chars literal. Enough for worktree-path matching (`*/app`, `/home/*/repo`).
+///
+/// Runs in `O(pattern × text)`: only the most recent `*` is ever retried, so a
+/// many-star pattern cannot backtrack exponentially on the routing path.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_rec(&p, &t)
-}
-
-fn glob_rec(p: &[char], t: &[char]) -> bool {
-    match p.first() {
-        None => t.is_empty(),
-        Some('*') => {
-            // Match zero chars here, or consume one text char and retry `*`.
-            glob_rec(&p[1..], t) || (!t.is_empty() && glob_rec(p, &t[1..]))
+    let (mut pi, mut ti) = (0, 0);
+    // Pattern index just past the last `*`, and the text index it resumes at.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi + 1, ti));
+                pi += 1;
+            }
+            Some(&c) if c == '?' || c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                // Let the last `*` swallow one more text char and retry.
+                Some((sp, st)) => {
+                    pi = sp;
+                    ti = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
         }
-        Some('?') => !t.is_empty() && glob_rec(&p[1..], &t[1..]),
-        Some(c) => t.first() == Some(c) && glob_rec(&p[1..], &t[1..]),
     }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 // ---------------------------------------------------------------------------
@@ -484,19 +499,21 @@ pub fn parse_window(s: &str) -> Option<Window> {
         None => (Vec::new(), s),
     };
     let (a, b) = range.split_once('-')?;
-    let start = parse_hhmm(a.trim())?;
-    let end = parse_hhmm(b.trim())?;
+    let start = parse_hhmm(a.trim(), false)?;
+    let end = parse_hhmm(b.trim(), true)?;
     Some(Window { days, start, end })
 }
 
-fn parse_hhmm(s: &str) -> Option<u32> {
+fn parse_hhmm(s: &str, allow_end_of_day: bool) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     let h: u32 = h.trim().parse().ok()?;
     let m: u32 = m.trim().parse().ok()?;
-    if h > 24 || m > 59 {
+    // `24:00` is the end-of-day sentinel; any later time (`24:30`) is invalid
+    // rather than silently clamped to midnight.
+    if h > 24 || m > 59 || (h == 24 && (m > 0 || !allow_end_of_day)) {
         return None;
     }
-    Some((h * 60 + m).min(1440))
+    Some(h * 60 + m)
 }
 
 /// Parse a weekday token: a single day, a `mon-fri` range, or a `sat,sun` list.
@@ -568,6 +585,36 @@ mod tests {
         assert!(!glob_match("a?c", "ac"));
         assert!(!glob_match("*/app", "/home/x/apps"));
         assert!(glob_match("*app*", "/x/app/y"));
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("**", "ab"));
+        assert!(glob_match("a*", "a"));
+        assert!(!glob_match("?*", ""));
+        assert!(glob_match("*/wt/*b", "/home/wt/ab/b"));
+        assert!(!glob_match("*/wt/*b", "/home/wt/ab/c"));
+        assert!(glob_match("/é/*", "/é/ü"));
+    }
+
+    #[test]
+    fn glob_many_stars_does_not_backtrack_exponentially() {
+        // Bound the old recursive matcher: it retried every `*` split and
+        // could take an impractical time on this near-miss input.
+        let pattern = format!("{}b", "*a".repeat(20));
+        let text = "a".repeat(40);
+        let positive_pattern = pattern.clone();
+        let positive_text = format!("{text}b");
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = glob_match(&pattern, &text);
+            send.send(result).unwrap_or(());
+        });
+        assert_eq!(
+            receive.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(false),
+            "glob matcher must reject the near-miss within two seconds"
+        );
+        assert!(glob_match(&positive_pattern, &positive_text));
     }
 
     // --- base pass-through ---
@@ -1263,6 +1310,14 @@ mod tests {
         assert_eq!(sat.days, vec![Weekday::Sat, Weekday::Sun]);
         assert!(parse_window("garbage").is_none());
         assert!(parse_window("99:99-00:00").is_none());
+        // `24:00` is end of day; anything past it is rejected, not clamped.
+        assert_eq!(parse_window("00:00-24:00").map(|w| w.end), Some(1440));
+        assert!(parse_window("22:00-24:30").is_none());
+        assert!(parse_window("24:15-08:00").is_none());
+        assert!(parse_window("24:00-08:00").is_none());
+        let monday = parse_window("mon 00:00-24:00").unwrap();
+        assert!(window_active(&monday, dt(2026, 12, 7, 23, 59)));
+        assert!(!window_active(&monday, dt(2026, 12, 8, 0, 0)));
     }
 
     #[test]

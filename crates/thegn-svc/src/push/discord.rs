@@ -43,6 +43,22 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
     })
 }
 
+fn bounded_content(message: &str) -> String {
+    let truncated = truncate_chars(message, DISCORD_MESSAGE_LIMIT, "…");
+    if message.chars().count() <= DISCORD_MESSAGE_LIMIT {
+        return truncated;
+    }
+    let mut prefix = truncated
+        .strip_suffix('…')
+        .unwrap_or(&truncated)
+        .to_string();
+    let trailing_backslashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
+    if trailing_backslashes % 2 == 1 {
+        prefix.pop();
+    }
+    format!("{prefix}…")
+}
+
 pub fn priority_color(priority: Priority) -> u32 {
     match priority {
         Priority::Info => 0x6B7280,
@@ -216,6 +232,27 @@ mod tests {
         };
         let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Discord));
         assert_eq!(value["content"], "thegn");
+    }
+
+    #[test]
+    fn payload_truncation_keeps_discord_escape_pairs_intact() {
+        use thegn_core::notification_render::render;
+
+        let body = format!("{}[example]", "a".repeat(1_991));
+        let rendered = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            &body,
+            "source",
+            "worktree",
+            7,
+            MarkdownFlavor::Discord,
+        );
+        let value = payload(&rendered);
+        let content = value["content"].as_str().unwrap();
+        assert_eq!(content, format!("Inbox: {}…", "a".repeat(1_991)));
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(!content.ends_with("\\…"));
     }
 
     #[test]

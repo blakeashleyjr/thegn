@@ -300,8 +300,12 @@ pub fn escape_text(value: &str, flavor: MarkdownFlavor) -> String {
 fn escape(value: &str, flavor: MarkdownFlavor) -> String {
     match flavor {
         MarkdownFlavor::Plain => value.to_string(),
-        MarkdownFlavor::CommonMark => escape_chars(value, r"\\*_[]()#~`>"),
-        MarkdownFlavor::Discord => escape_chars(value, "\\*_~|>`"),
+        // `<` and `&` open raw HTML and entity references in CommonMark, so
+        // untrusted text could otherwise inject markup into a renderer.
+        MarkdownFlavor::CommonMark => escape_chars(value, r"\\*_[]()#~`<>&"),
+        // Discord renders `[label](url)` as a masked link in webhook content;
+        // escaping the brackets keeps untrusted text from disguising a URL.
+        MarkdownFlavor::Discord => escape_chars(value, "\\*_~|>`[]"),
         // Slack's mrkdwn treats ampersand and angle brackets as control
         // syntax, so encode them while leaving its emphasis markers usable.
         MarkdownFlavor::Slack => value
@@ -416,6 +420,31 @@ mod tests {
             MarkdownFlavor::Plain,
         );
         assert!(plain.message.contains("a*b") && !plain.message.contains('\0'));
+    }
+
+    #[test]
+    fn untrusted_markup_cannot_become_html_or_masked_links() {
+        let html = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            "<img src=x onerror=alert(1)> &amp;",
+            "s",
+            "w",
+            1,
+            MarkdownFlavor::CommonMark,
+        );
+        assert!(html.message.contains(r"\<img"), "{}", html.message);
+        assert!(html.message.contains(r"\&amp;"), "{}", html.message);
+        let link = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            "[Approve](https://evil.example)",
+            "s",
+            "w",
+            1,
+            MarkdownFlavor::Discord,
+        );
+        assert!(link.message.contains(r"\[Approve\]"), "{}", link.message);
     }
 
     #[test]
