@@ -144,6 +144,21 @@ recovery.
 - **WHEN** thegn runs on a platform without a load average
 - **THEN** the load widget does not render and the load alert rule stays inert
 
+### Requirement: Resource alert latches follow live threshold configuration
+
+A standing alert whose fired level is disabled by a live configuration reload
+SHALL be invalidated even when that metric has no reading in the current sample.
+An absent reading for a still-enabled level SHALL remain no observation and
+MUST NOT fire or report recovery. Re-enabling a disabled level SHALL begin a
+fresh sustain interval.
+
+#### Scenario: Disk ETA is disabled while its reading is absent
+
+- **WHEN** a disk ETA alert is standing, both ETA thresholds are disabled, and
+  the host omits ETA readings before the thresholds are re-enabled
+- **THEN** the old latch and repeat schedule are cleared, and a renewed breach
+  must satisfy a fresh sustain interval
+
 #### Scenario: A metric disappears while displayed
 
 - **WHEN** the hardware behind a monitor tab goes away (battery unplugged,

@@ -2983,3 +2983,24 @@ When `[lead] macos_keychain = false`, it SHALL deny Mach lookup of
 
 - **WHEN** the Lead launches on macOS with `[lead] macos_keychain = false`
 - **THEN** its Seatbelt profile denies both keychain services and the login Keychains directory
+
+### Requirement: Reverse-forward targets have explicit host and port syntax
+
+Reverse-forward specs SHALL accept a nonzero sandbox port with either an
+implicit loopback target port or an explicit `host:port` target. Explicit hosts
+SHALL be syntactically valid DNS names, IPv4 literals, or bracketed IPv6
+literals; target ports SHALL be nonzero `u16` values. Extra separators and
+malformed or unbracketed IPv6 host forms MUST be rejected before registering a
+listener, without performing DNS resolution during parsing.
+
+#### Scenario: Malformed explicit host is rejected
+
+- **WHEN** a reverse-forward target contains an extra separator or malformed
+  address brackets
+- **THEN** parsing rejects it and no listener is registered
+
+#### Scenario: Bracketed IPv6 target is accepted
+
+- **WHEN** an explicit reverse-forward target uses a valid bracketed IPv6
+  literal and nonzero port
+- **THEN** parsing preserves the host and port for the dialer

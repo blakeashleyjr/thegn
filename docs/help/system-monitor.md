@@ -499,6 +499,9 @@ threshold — see `[stats.alerts]` in the config reference. A reading has to sta
 past the line for `sustain_secs` before anything fires, a standing alert repeats
 at most every `repeat_secs`, and clearing needs the value to retreat past the
 threshold by `clear_margin` and stay there for `sustain_secs`, so nothing flaps.
+If a live configuration reload disables the alert's fired level, its latch is
+cleared even when that metric has no current reading; re-enabling it starts a
+fresh sustain interval.
 Set `toast = true` to pop a toast and `notify = true` to record the alert to the
 notification inbox; both are off by default.
 
