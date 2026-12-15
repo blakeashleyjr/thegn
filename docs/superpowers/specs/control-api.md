@@ -84,6 +84,9 @@ diagnostics `thegn doctor` reports.
   With `[serve] require_approval` the token parks (`approved: false`) until
   `thegn pair approve <id>` / an in-app approval.
 - Revoke: `DELETE /v1/pairings/{id}` (admin) or `thegn pair revoke <id>`.
+- Approve/revoke answer `404` for an unknown id and `409` when the pairing
+  exists but cannot move (approve: already approved, revoked, expired, or a
+  code row; revoke: already revoked). Neither publishes a `Pairing` frame then.
 
 ## Routes
 

@@ -966,6 +966,24 @@ fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
         )
 }
 
+/// Error for an approve/revoke whose UPDATE matched no row: 404 when the id
+/// does not exist at all, 409 when it exists but is not in a state the verb
+/// can move (`why` says which). No lifecycle frame is published either way.
+fn unchanged_pairing_error(state: &ControlState, pairing_id: &str, why: &str) -> ControlError {
+    let exists = {
+        let store = state.store.lock().expect("control store lock");
+        match store.pairings() {
+            Ok(rows) => rows.into_iter().any(|p| p.pairing_id == pairing_id),
+            Err(e) => return ControlError::Internal(e),
+        }
+    };
+    if exists {
+        ControlError::Conflict(format!("pairing {pairing_id} {why}"))
+    } else {
+        ControlError::NotFound(format!("no pairing with id {pairing_id}"))
+    }
+}
+
 pub(super) async fn revoke_pairing(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -979,10 +997,11 @@ pub(super) async fn revoke_pairing(
         store.revoke_pairing(&id, now_ms())
     };
     match res {
-        Ok(()) => {
+        Ok(true) => {
             publish_pairing_state(&state, &id, PairingState::Revoked);
             axum::Json(json!({ "revoked": id })).into_response()
         }
+        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }
@@ -1025,10 +1044,16 @@ pub(super) async fn approve_pairing(
         store.approve_pairing(&id, now_ms())
     };
     match res {
-        Ok(()) => {
+        Ok(true) => {
             publish_pairing_state(&state, &id, PairingState::Approved);
             axum::Json(json!({ "approved": id })).into_response()
         }
+        Ok(false) => unchanged_pairing_error(
+            &state,
+            &id,
+            "is not an approvable pending token (already approved, revoked, expired, or a pairing code)",
+        )
+        .into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }

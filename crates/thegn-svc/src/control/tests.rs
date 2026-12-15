@@ -3638,6 +3638,79 @@ async fn cancelled_pair_request_still_publishes_requested_after_redemption() {
     .expect("cancelled pair request lost the Requested event");
 }
 
+/// THE-3454: approve/revoke of a missing, revoked, already-approved, expired
+/// or code pairing must not answer 200 nor publish a lifecycle frame — the
+/// approval overlay would otherwise show a token approved that cannot auth.
+#[tokio::test]
+async fn approve_and_revoke_refuse_unmatched_pairings_without_publishing() {
+    use thegn_core::store::ControlStore;
+    let r = rig(true); // local_admin: no bearer needed
+
+    // Missing ids: 404.
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/bogus/approve", None).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&r, "DELETE", "/v1/pairings/bogus", None).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let parked = |id: &str, kind: &str, expires_at: Option<i64>| thegn_core::store::PairingRow {
+        pairing_id: id.into(),
+        kind: kind.into(),
+        token_hash: "h".into(),
+        scope: "read".into(),
+        label: "phone".into(),
+        parent_id: None,
+        created_at: 1_000,
+        expires_at,
+        redeemed_at: None,
+        approved_at: None,
+        revoked_at: None,
+    };
+    {
+        let db = r.db.lock().unwrap();
+        db.put_pairing(&parked("tok-ok", "token", None)).unwrap();
+        db.put_pairing(&parked("tok-rev", "token", None)).unwrap();
+        db.put_pairing(&parked("tok-exp", "token", Some(2_000)))
+            .unwrap();
+        db.put_pairing(&parked("code-1", "code", None)).unwrap();
+        assert!(db.revoke_pairing("tok-rev", 1_500).unwrap());
+    }
+
+    // Existing but not approvable: 409.
+    for id in ["tok-rev", "tok-exp", "code-1"] {
+        assert_eq!(
+            call(&r, "POST", &format!("/v1/pairings/{id}/approve"), None).await,
+            StatusCode::CONFLICT,
+            "{id}"
+        );
+    }
+    // First approve succeeds; a second is a conflict.
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/tok-ok/approve", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings/tok-ok/approve", None).await,
+        StatusCode::CONFLICT
+    );
+    // Revoking an already-revoked pairing is a conflict.
+    assert_eq!(
+        call(&r, "DELETE", "/v1/pairings/tok-rev", None).await,
+        StatusCode::CONFLICT
+    );
+
+    let published: Vec<String> = r
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("publish_pairing:"))
+        .collect();
+    assert_eq!(published, vec!["publish_pairing:Approved".to_string()]);
+}
+
 /// The two client-API verbs that used to be SURFACE_GAPS excuses: the PR
 /// status projection answers reads, and a pushed note reaches the API with
 /// the parsed body and returns the stored row id.

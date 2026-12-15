@@ -269,7 +269,10 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             if row.approved_at.is_some() {
                 anyhow::bail!("pairing {id} is already approved");
             }
-            db.approve_pairing(&id, now_ms())?;
+            anyhow::ensure!(
+                db.approve_pairing(&id, now_ms())?,
+                "pairing {id} is expired or cannot be approved"
+            );
             outln!("approved {id}");
         }
         #[cfg(feature = "iroh")]
