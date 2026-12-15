@@ -269,8 +269,8 @@ impl HelpRegistry {
 }
 
 /// Arrange pages into a forest by `parent`, ordered by (`order`, title).
-/// Dangling parents and cycle members are reported and promoted to roots so
-/// every page stays reachable.
+/// Dangling parents are promoted to roots; for each parent cycle, one member
+/// is promoted while every cycle member is reported, keeping every page reachable.
 fn build_toc(
     pages: &[HelpPage],
     by_id: &HashMap<String, usize>,
@@ -333,14 +333,44 @@ fn build_toc(
         .map(|&r| node(r, pages, &children, &mut visited))
         .collect();
 
-    // Anything unreachable from a root sits on a parent cycle.
+    // Anything unreachable from a root sits on, or hangs below, a parent
+    // cycle. Walk up from it to a page on the cycle, report every cycle
+    // member (not a descendant that merely hangs off one), and promote one
+    // cycle member so its whole subtree stays reachable.
+    let mut seen_on_walk = vec![usize::MAX; pages.len()];
     for i in 0..pages.len() {
-        if !visited[i] {
-            errors.push(ValidationError::ParentCycle {
-                page: pages[i].meta.id.clone(),
-            });
-            toc.push(node(i, pages, &children, &mut visited));
+        if visited[i] {
+            continue;
         }
+        let parent_of = |p: usize| {
+            pages[p]
+                .meta
+                .parent
+                .as_ref()
+                .and_then(|id| by_id.get(id).copied())
+        };
+        let mut cur = i;
+        while seen_on_walk[cur] != i {
+            seen_on_walk[cur] = i;
+            match parent_of(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        // `cur` is now a cycle member (an unvisited page's parent chain
+        // cannot reach a root, so it must loop).
+        let entry = cur;
+        let mut member = entry;
+        loop {
+            errors.push(ValidationError::ParentCycle {
+                page: pages[member].meta.id.clone(),
+            });
+            match parent_of(member) {
+                Some(p) if p != entry => member = p,
+                _ => break,
+            }
+        }
+        toc.push(node(entry, pages, &children, &mut visited));
     }
     toc
 }
@@ -433,6 +463,35 @@ mod tests {
             }]
         );
         assert_eq!(reg.toc().len(), 2, "orphan is still reachable");
+    }
+
+    #[test]
+    fn cycle_errors_name_every_member_and_no_descendant() {
+        // `kid` hangs off the aa<->bb cycle and is registered first. Before
+        // the fix it was reported as the cycle (it is not on one) while the
+        // real members went unreported.
+        let index = page("index", "", "");
+        let kid = page("kid", "parent: aa\n", "");
+        let a = page("aa", "parent: bb\n", "");
+        let b = page("bb", "parent: aa\n", "");
+        let other_kid = page("other-kid", "parent: cc\n", "");
+        let c = page("cc", "parent: dd\n", "");
+        let d = page("dd", "parent: cc\n", "");
+        let (reg, errors) =
+            HelpRegistry::build(&[&index, &kid, &a, &b, &other_kid, &c, &d], CONTEXTS);
+        let mut cyclic: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::ParentCycle { page } => Some(page.as_str()),
+                _ => None,
+            })
+            .collect();
+        cyclic.sort_unstable();
+        assert_eq!(cyclic, vec!["aa", "bb", "cc", "dd"], "{errors:?}");
+        fn count(nodes: &[TocNode]) -> usize {
+            nodes.iter().map(|n| 1 + count(&n.children)).sum()
+        }
+        assert_eq!(count(reg.toc()), 7, "every page stays reachable");
     }
 
     #[test]

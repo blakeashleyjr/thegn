@@ -15,6 +15,30 @@ Every `docs/help/*.md` page SHALL be embedded via `help::pages::SOURCES` and eve
 - **WHEN** a page is added to `docs/help/` without an `include_str!` in `SOURCES`
 - **THEN** `every_help_page_is_registered` fails
 
+### Requirement: Help metadata and navigation recover safely
+
+Folded `actions:` and `contexts:` metadata lists MUST close before the closing
+frontmatter fence; a list that reaches the fence unclosed MUST be rejected
+without consuming page-body text. TOC recovery MUST report every member of a
+parent cycle and promote one member per cycle so that its descendants remain
+reachable. The generated config reference MUST render mentions of table
+headers literally, without turning them into internal page links.
+
+#### Scenario: Folded metadata reaches the fence
+
+- **WHEN** a folded metadata list has no closing bracket before the closing `---`
+- **THEN** parsing reports an unterminated list and leaves the page body intact
+
+#### Scenario: Disconnected parent cycles
+
+- **WHEN** the help registry contains multiple disconnected parent cycles with descendants
+- **THEN** it reports each cycle member and keeps every descendant reachable in the TOC
+
+#### Scenario: Table header mention in generated prose
+
+- **WHEN** generated config prose mentions a table header such as `[[actions]]`
+- **THEN** the reference renders it literally and the parser creates no page link for it
+
 ### Requirement: Help pages render within common terminal widths
 
 Every registered help page, including generated pages, SHALL render at 60 and
