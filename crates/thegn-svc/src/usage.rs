@@ -116,32 +116,13 @@ fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accoun
     for home in &claude_homes {
         rows.push(claude_usage(cfg, client, home));
     }
-    for chunk in net_homes.chunks(FETCH_CONCURRENCY) {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|home| {
-                    s.spawn(move || match home.provider.as_str() {
-                        "claude" => claude_usage(cfg, client, home),
-                        "antigravity" => antigravity_usage(cfg, client, home, now),
-                        other => AccountUsage::unavailable(other, other, "unknown provider"),
-                    })
-                })
-                .collect();
-            for h in handles {
-                // A panicking fetch must not poison the whole gather; the
-                // account it was for simply reports unreadable.
-                match h.join() {
-                    Ok(row) => rows.push(row),
-                    Err(_) => rows.push(AccountUsage::unavailable(
-                        "claude",
-                        "Claude",
-                        "gather panicked",
-                    )),
-                }
-            }
-        });
-    }
+    rows.extend(fetch_concurrently(&net_homes, |home| {
+        match home.provider.as_str() {
+            "claude" => claude_usage(cfg, client, home),
+            "antigravity" => antigravity_usage(cfg, client, home, now),
+            other => AccountUsage::unavailable(other, other, "unknown provider"),
+        }
+    }));
     // Rows come back grouped by local-vs-network above, so restore the
     // provider order the user configured before handing them to the UI.
     rows.sort_by_key(|r| {
@@ -160,6 +141,33 @@ fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accoun
     let rows = usage::dedupe_by_identity(rows);
     for row in &rows {
         log_gathered_row(row);
+    }
+    rows
+}
+
+/// Run `fetch` for each home, at most `FETCH_CONCURRENCY` at a time, keeping
+/// the input order. A panicking fetch must not poison the whole gather: the
+/// account it was for reports unreadable under its own provider and home.
+fn fetch_concurrently(
+    homes: &[UsageHome],
+    fetch: impl Fn(&UsageHome) -> AccountUsage + Sync,
+) -> Vec<AccountUsage> {
+    let fetch = &fetch;
+    let mut rows = Vec::with_capacity(homes.len());
+    for chunk in homes.chunks(FETCH_CONCURRENCY) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|home| (home, s.spawn(move || fetch(home))))
+                .collect();
+            for (home, h) in handles {
+                rows.push(h.join().unwrap_or_else(|_| {
+                    let label = home.fallback_label(&format!(".{}", home.provider));
+                    AccountUsage::unavailable(&home.provider, &label, "gather panicked")
+                        .with_home(&home.dir)
+                }));
+            }
+        });
     }
     rows
 }
@@ -383,6 +391,7 @@ pub fn discovery_roots(cfg: &UsageConfig) -> Vec<PathBuf> {
         .iter()
         .map(|root| PathBuf::from(thegn_core::util::expand_tilde(root)))
         .collect();
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
     for provider_id in &cfg.providers {
         let Some(spec) = account::provider(provider_id) else {
             continue;
@@ -390,17 +399,46 @@ pub fn discovery_roots(cfg: &UsageConfig) -> Vec<PathBuf> {
         let Some(home) = account::effective_config_dir(spec).map(PathBuf::from) else {
             continue;
         };
-        if home
-            .file_name()
-            .is_some_and(|name| name == spec.default_dir)
-            && let Some(root) = home.parent().and_then(Path::parent)
-            && root.parent().is_some()
-            && !roots.contains(&root.to_path_buf())
+        if let Some(root) = derived_profile_root(&home, spec.default_dir, user_home.as_deref())
+            && !roots.contains(&root)
         {
-            roots.push(root.to_path_buf());
+            roots.push(root);
         }
     }
     roots
+}
+
+/// The profile root implied by an active credential home shaped like
+/// `<root>/<profile>/<default_dir>` (a fake `$HOME` under a profile root).
+///
+/// The ambient `$HOME/<default_dir>` has the same shape, but its "profile" is
+/// the user's real home and its "root" is the directory holding every user's
+/// home (`/home`). Scanning that would read other accounts' credential homes,
+/// which `profile_roots` never asked for, so it implies no root.
+fn derived_profile_root(
+    home: &Path,
+    default_dir: &str,
+    user_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if home.file_name().is_none_or(|name| name != default_dir) {
+        return None;
+    }
+    let profile = home.parent()?;
+    if let Some(user_home) = user_home {
+        let same_identity = match (
+            thegn_core::util::file_identity(user_home),
+            thegn_core::util::file_identity(profile),
+        ) {
+            (Some(user_home_id), Some(profile_id)) => user_home_id == profile_id,
+            _ => false,
+        };
+        if same_identity || user_home == profile {
+            return None;
+        }
+    }
+    let root = profile.parent()?;
+    root.parent()?;
+    Some(root.to_path_buf())
 }
 
 /// Whether the current config admits a discovered account under `root`.
@@ -2025,6 +2063,97 @@ mod tests {
                 .iter()
                 .any(|candidate| { candidate.provider == "codex" && candidate.dir == codex_home })
         );
+    }
+
+    #[test]
+    fn ambient_default_home_does_not_make_the_users_parent_dir_a_profile_root() {
+        // `$HOME/.claude` has the `<root>/<profile>/.claude` shape, but its
+        // "root" is the directory holding every user's home. It used to be
+        // admitted as a profile root, scanning other users' credential homes.
+        let temp = tempfile::tempdir().unwrap();
+        let user_home = temp.path().join("users/me");
+        let neighbour = temp.path().join("users/someone-else/.claude");
+        std::fs::create_dir_all(user_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&neighbour).unwrap();
+        let marker = account::provider("claude").unwrap().auth_marker;
+        std::fs::write(user_home.join(".claude").join(marker), b"{} ").unwrap();
+        std::fs::write(neighbour.join(marker), b"{} ").unwrap();
+        let aliased_home = user_home.join("../me");
+        let mut env = thegn_core::testenv::state_env_all(&user_home);
+        env.push(("CLAUDE_CONFIG_DIR", aliased_home.join(".claude")));
+        let env: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (*key, value.to_str().unwrap()))
+            .collect();
+        let _env = thegn_core::testenv::EnvGuard::set(&env);
+        let cfg = UsageConfig {
+            discover_profiles: true,
+            profile_roots: Vec::new(),
+            providers: vec!["claude".into()],
+            ..Default::default()
+        };
+
+        assert!(
+            discovery_roots(&cfg).is_empty(),
+            "{:?}",
+            discovery_roots(&cfg)
+        );
+        assert!(
+            !candidate_homes(&cfg, &[])
+                .iter()
+                .any(|candidate| candidate.dir == neighbour),
+            "another user's home must not be discovered"
+        );
+    }
+
+    #[test]
+    fn derived_profile_root_only_comes_from_a_profile_home() {
+        let user_home = Path::new("/home/me");
+        assert_eq!(
+            derived_profile_root(
+                Path::new("/home/me/.claude-profiles/work/.claude"),
+                ".claude",
+                Some(user_home)
+            ),
+            Some(PathBuf::from("/home/me/.claude-profiles"))
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/home/me/.claude"), ".claude", Some(user_home)),
+            None
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/home/me/elsewhere"), ".claude", Some(user_home)),
+            None
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/p/.claude"), ".claude", None),
+            None
+        );
+    }
+
+    #[test]
+    fn panicked_fetch_reports_its_own_provider_and_home() {
+        let home = UsageHome {
+            provider: "antigravity".into(),
+            dir: PathBuf::from("/fixture/antigravity-cli"),
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        let ok = UsageHome {
+            provider: "antigravity".into(),
+            dir: PathBuf::from("/fixture/other"),
+            origin: HomeOrigin::Configured,
+            label: Some("other".into()),
+        };
+        let rows = fetch_concurrently(&[home.clone(), ok], |h| {
+            assert!(h.label.is_some(), "fixture fetch panics");
+            AccountUsage::unavailable("antigravity", "other", "fixture")
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].provider, "antigravity");
+        assert_eq!(rows[0].home.as_deref(), Some(home.dir.as_path()));
+        assert_eq!(rows[0].note.as_deref(), Some("gather panicked"));
+        assert_eq!(rows[1].note.as_deref(), Some("fixture"));
     }
 
     #[test]
