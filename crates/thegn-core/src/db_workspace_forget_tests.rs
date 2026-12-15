@@ -393,3 +393,54 @@ fn nested_transaction_joins_the_outer_one() {
     assert!(result.is_err());
     assert!(db.workspaces().unwrap().is_empty());
 }
+
+#[test]
+fn an_expired_claim_on_a_landed_merge_row_does_not_block_the_forget() {
+    // The removal path reaps a landed row's expired claim before deleting it,
+    // so a stopped instance's stale landed claim must not refuse the forget.
+    let db = Db::open_memory().unwrap();
+    let (wt, _) = seed(&db, "/r/app", "app");
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', claim_owner='dead-drain',
+               claim_lease_until_ms=?2 WHERE worktree=?1",
+            params![wt, crate::util::now_ms() - 60_000],
+        )
+        .unwrap();
+    let counts = db
+        .forget_workspace_offline(&target("/r/app", "app"))
+        .expect("an expired landed claim is reaped, not refused");
+    assert_eq!(counts.merge_queue, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM merge_queue WHERE worktree=?1",
+            &wt
+        ),
+        0
+    );
+    assert!(db.workspace_tombstoned("/r/app").unwrap());
+}
+
+#[test]
+fn a_live_claim_on_a_landed_merge_row_still_refuses_the_forget() {
+    let db = Db::open_memory().unwrap();
+    let (wt, _) = seed(&db, "/r/app", "app");
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', claim_owner='drain',
+               claim_lease_until_ms=?2 WHERE worktree=?1",
+            params![wt, crate::util::now_ms() + 600_000],
+        )
+        .unwrap();
+    let error = db
+        .forget_workspace_offline(&target("/r/app", "app"))
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::store::MergeClaimActive>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(!db.workspace_tombstoned("/r/app").unwrap());
+}
