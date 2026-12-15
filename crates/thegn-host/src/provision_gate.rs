@@ -149,6 +149,9 @@ pub(crate) fn mint_spare_name(repo: &str) -> anyhow::Result<String> {
         .map(thegn_core::util::slugify)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "tg".to_string());
+    // Persisted VPS/provider names use DNS labels (63 bytes maximum). Keep
+    // room for the stable separator and 12-byte random suffix.
+    let slug: String = slug.chars().take(45).collect();
     let mut random = [0_u8; 6];
     getrandom::fill(&mut random)
         .map_err(|_| anyhow::anyhow!("warm pool: cannot mint a spare name: no OS randomness"))?;
@@ -795,6 +798,15 @@ pub fn claim_spare(
         worktree,
         crate::close_teardown::warn_visible,
     )?;
+    if let Err(error) = crate::provider_factory::validate_persisted_provider_sandbox(&name) {
+        quarantine_claim_failure(
+            &db,
+            &name,
+            worktree,
+            &format!("invalid persisted provider sandbox name: {error:#}"),
+        );
+        return None;
+    }
     let _spare_lease = {
         let mut retries = 0;
         loop {
