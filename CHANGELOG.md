@@ -7,6 +7,17 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.168] — 2026-12-15
+
+Ships everything listed under 0.1.0-alpha.167. That tag was created but its
+release build failed, so 0.1.0-alpha.167 was never published.
+
+### Fixed
+
+- The first-run release smoke recognises the full-size welcome header, not
+  only the small-window fallback, so release builds no longer fail when the
+  first frame is drawn at full size.
+
 ## [0.1.0-alpha.167] — 2026-12-15
 
 Lands 183 more reviewed lanes in two large integration batches.
