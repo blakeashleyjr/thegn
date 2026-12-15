@@ -2232,6 +2232,271 @@ fn running_share_accepts_post_startup_identical_announcements() {
 
 #[cfg(unix)]
 #[test]
+fn stop_barrier_closes_endpoint_and_output_updates() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "printf 'public: first.example:4123\\n'; exec sleep 30".into(),
+        ],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::AfterMarker {
+            marker: "public: ".into(),
+            scheme: "https".into(),
+        },
+    };
+    let running = start(&plan, state.path(), Duration::from_secs(2)).expect("start share");
+    let tracker = running.endpoint_tracker.clone();
+    let accepted_before = tracker.accepted.get().cloned();
+    let (read_started_tx, read_started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_read_tx, release_read_rx) = std::sync::mpsc::sync_channel(1);
+    let late_tracker = tracker.clone();
+    let late_reader = std::thread::spawn(move || {
+        struct PausedRead {
+            started: Option<std::sync::mpsc::SyncSender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+            bytes: Vec<u8>,
+            offset: usize,
+        }
+        impl std::io::Read for PausedRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started
+                        .send(())
+                        .map_err(|_| std::io::Error::other("read-start receiver closed"))?;
+                    self.release
+                        .recv()
+                        .map_err(|_| std::io::Error::other("read release sender closed"))?;
+                }
+                if self.offset == self.bytes.len() {
+                    return Ok(0);
+                }
+                let count = buffer.len().min(self.bytes.len() - self.offset);
+                buffer[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (url_tx, _url_rx) = std::sync::mpsc::sync_channel(1);
+        let mut late_input = b"public: after-stop.example:4123\n".to_vec();
+        late_input.extend(vec![b'x'; super::MAX_PROVIDER_LINE + 1]);
+        super::drain_reader(
+            PausedRead {
+                started: Some(read_started_tx),
+                release: release_read_rx,
+                bytes: late_input,
+                offset: 0,
+            },
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "public: ".into(),
+                scheme: "https".into(),
+            },
+            late_tracker,
+        );
+    });
+
+    read_started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("reader entered its in-flight read");
+    let report = running.stop_verified();
+    let retained_bytes = tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    release_read_tx.send(()).expect("release in-flight read");
+    late_reader.join().expect("late reader exits");
+
+    assert!(!tracker.conflict.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(tracker.accepted.get().cloned(), accepted_before);
+    assert_eq!(
+        tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        retained_bytes
+    );
+    assert_eq!(report.leaked_readers, 0);
+    assert_eq!(
+        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        report.truncated_lines
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_keeps_conflict_updates_live_until_child_exit() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let script = "printf 'public: first.example:4123\\n'; sleep 0.2; \
+                  printf 'public: second.example:4123\\n'; sleep 0.2";
+    let plan = SharePlan {
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        env: Vec::new(),
+        files: Vec::new(),
+        url_rule: UrlRule::AfterMarker {
+            marker: "public: ".into(),
+            scheme: "https".into(),
+        },
+    };
+    let running = start(&plan, state.path(), Duration::from_secs(2)).expect("start share");
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    running.on_endpoint_conflict(Box::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let waiter = std::thread::spawn(move || running.wait());
+    waiter.join().expect("wait completes");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn teardown_cancels_an_observed_conflict_pending_delivery() {
+    let tracker = super::EndpointTracker::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    *tracker.conflict_hook.lock().expect("hook lock") = Some(Box::new(move || {
+        hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    tracker.conflict.store(true, std::sync::atomic::Ordering::Release);
+    tracker.update_gate.0.lock().expect("update gate").conflict_pending = true;
+    let delivery_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let paused_delivery = delivery_barrier.clone();
+    let delayed_tracker = tracker.clone();
+    let delayed = std::thread::spawn(move || {
+        paused_delivery.wait();
+        paused_delivery.wait();
+        delayed_tracker.deliver_conflict();
+    });
+    delivery_barrier.wait();
+    tracker.close_updates();
+    delivery_barrier.wait();
+    delayed.join().expect("delayed conflict delivery exits");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
+    let (written_tx, written_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let tracker = super::EndpointTracker::default();
+    let reader_tracker = tracker.clone();
+    let reader = std::thread::spawn(move || {
+        struct OpenWriter {
+            remaining: usize,
+            written: Option<std::sync::mpsc::SyncSender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::io::Read for OpenWriter {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining > 0 {
+                    let count = buffer.len().min(self.remaining);
+                    buffer[..count].fill(b'x');
+                    self.remaining -= count;
+                    return Ok(count);
+                }
+                if let Some(written) = self.written.take() {
+                    written
+                        .send(())
+                        .map_err(|_| std::io::Error::other("write observer closed"))?;
+                }
+                self.release
+                    .recv()
+                    .map_err(|_| std::io::Error::other("writer release sender closed"))?;
+                Ok(0)
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (url_tx, _url_rx) = std::sync::mpsc::sync_channel(1);
+        super::drain_reader(
+            OpenWriter {
+                remaining: super::MAX_PROVIDER_LINE + 1,
+                written: Some(written_tx),
+                release: release_rx,
+            },
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            reader_tracker,
+        );
+    });
+    written_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("writer remains open after oversized frame");
+    assert_eq!(
+        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(
+        !reader.is_finished(),
+        "reader waits while writer keeps the line open"
+    );
+    release_tx.send(()).expect("close writer");
+    reader.join().expect("reader exits after EOF");
+    assert_eq!(
+        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn shared_stream_flood_coalesces_diagnostics_and_keeps_late_url() {
+    let tracker = super::EndpointTracker::default();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (url_tx, url_rx) = std::sync::mpsc::sync_channel(2);
+    let stdout_tracker = tracker.clone();
+    let stdout_tx = tx.clone();
+    let stdout_url_tx = url_tx.clone();
+    let stdout = std::thread::spawn(move || {
+        let mut input = Vec::with_capacity(4 * 1024 * 1024);
+        for _ in 0..2 * 1024 * 1024 {
+            input.extend_from_slice(b"x\n");
+        }
+        super::drain_reader(
+            std::io::Cursor::new(input),
+            stdout_tx,
+            stdout_url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            stdout_tracker,
+        );
+    });
+    let stderr_tracker = tracker.clone();
+    let stderr = std::thread::spawn(move || {
+        super::drain_reader(
+            std::io::Cursor::new(b"listening at late.example:4123\n".to_vec()),
+            tx,
+            url_tx,
+            UrlRule::AfterMarker {
+                marker: "listening at ".into(),
+                scheme: "http".into(),
+            },
+            stderr_tracker,
+        );
+    });
+    stdout.join().expect("stdout reader");
+    stderr.join().expect("stderr reader");
+    assert_eq!(
+        url_rx.recv().expect("late URL signal").canonical(),
+        "http://late.example:4123"
+    );
+    let pending = rx.try_iter().collect::<Vec<_>>();
+    assert!(pending.len() <= 1, "coalesced diagnostic queue exceeded one item");
+    assert!(pending.iter().map(String::len).sum::<usize>() <= super::MAX_PROVIDER_LINE);
+    assert!(tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    let budget = tracker
+        .diagnostic_budget
+        .lock()
+        .expect("diagnostic budget lock");
+    assert!(budget.lines <= super::DIAGNOSTIC_LINES_PER_SECOND);
+}
+
+#[cfg(unix)]
+#[test]
 fn endpoint_conflict_hook_fires_once_for_post_startup_changes() {
     // Acceptance: a mutating announcement invokes the conflict hook exactly
     // once even if later output changes again.
@@ -2297,6 +2562,12 @@ fn endpoint_conflict_hook_fires_when_installed_after_conflict() {
     running.on_endpoint_conflict(Box::new(move || {
         hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while calls.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     running.stop();
 }
@@ -2610,6 +2881,38 @@ fn bounded_reader_caps_forwarded_diagnostic_bytes() {
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0
     );
+}
+
+#[test]
+fn oversized_unterminated_line_is_bounded_and_does_not_hide_late_url() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let (url_tx, url_rx) = std::sync::mpsc::sync_channel(1);
+    let tracker = super::EndpointTracker::default();
+    let mut input = vec![b'x'; 8 * super::MAX_PROVIDER_LINE];
+    input.extend_from_slice(b"\nlistening at after-line.example:4123\n");
+
+    super::drain_reader(
+        std::io::Cursor::new(input),
+        tx,
+        url_tx,
+        UrlRule::AfterMarker {
+            marker: "listening at ".into(),
+            scheme: "http".into(),
+        },
+        tracker.clone(),
+    );
+
+    assert_eq!(
+        url_rx.recv().expect("late URL after unterminated line").canonical(),
+        "http://after-line.example:4123"
+    );
+    assert_eq!(
+        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let retained = rx.into_iter().map(|line| line.len()).sum::<usize>();
+    assert!(retained <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    assert!(retained <= 8 * super::MAX_PROVIDER_LINE);
 }
 
 #[test]

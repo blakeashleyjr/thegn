@@ -352,7 +352,6 @@ crates/thegn-svc/src/machine0/mcp.rs
 crates/thegn-svc/src/provider.rs
 crates/thegn-svc/src/revtunnel/mod.rs
 crates/thegn-svc/src/sessions.rs
-crates/thegn-svc/src/share/mod.rs
 crates/thegn-svc/src/share/tests.rs
 crates/thegn-svc/src/usage.rs
 crates/thegn-svc/src/vpn/mod.rs
