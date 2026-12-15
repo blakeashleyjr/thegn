@@ -3,7 +3,12 @@ mod editor;
 mod paint;
 pub use editor::{Editor, FIELD_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use tg_kit::ratatui::{buffer::Buffer, layout::Rect};
+use tg_kit::ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
 use tg_kit::{InputEvent, InputResult, Key, Modifiers, Theme};
 use thegn_core::plugin_app::{
     Action, AppEvent, AppEventResult, AppView, Field, FieldKind, FormEdit, FormIdentity,
@@ -497,6 +502,23 @@ impl UiEngine {
         let mut intents = Vec::new();
         let mut next = BTreeMap::new();
         for w in &widgets {
+            if let Widget::Text { id, text, .. } = w {
+                if let Some(viewport) = self.layout.get(id).copied() {
+                    let viewport = inner(viewport);
+                    if viewport.width > 0 && viewport.height > 0 {
+                        let lines = text
+                            .lines()
+                            .map(|line| Line::raw(line.to_string()))
+                            .collect::<Vec<_>>();
+                        let line_count = Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .line_count(viewport.width);
+                        let max_scroll = line_count.saturating_sub(viewport.height as usize);
+                        let scroll = self.scroll.entry(id.clone()).or_default();
+                        *scroll = (*scroll as usize).min(max_scroll) as u16;
+                    }
+                }
+            }
             if let Widget::Grid { id, .. } = w {
                 let rect = self.layout.get(id).copied().unwrap_or_default();
                 let size = (rect.width, rect.height);
@@ -937,11 +959,15 @@ impl UiEngine {
                 } else if let Widget::Table { columns, .. } = &w
                     && !columns.is_empty()
                 {
-                    state.column = if key == Key::Right {
+                    let column = if key == Key::Right {
                         (state.column + 1) % columns.len()
                     } else {
                         (state.column + columns.len() - 1) % columns.len()
                     };
+                    if column != state.column {
+                        state.column = column;
+                        state.descending = false;
+                    }
                 }
             }
             Key::Char('s') => {

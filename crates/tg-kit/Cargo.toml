@@ -18,6 +18,7 @@ workspace = true
 ratatui = { version = "0.30", default-features = false, features = [
   "std",
   "macros",
+  "unstable-rendered-line-info",
 ] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"

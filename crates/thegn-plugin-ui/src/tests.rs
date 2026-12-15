@@ -24,6 +24,119 @@ fn value(ui: &UiEngine, scope: &str, instance: &str) -> String {
 }
 
 #[test]
+fn text_scroll_is_clamped_to_wrapped_content_and_can_return_to_top() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":"abcdefghijklmnopqrstuvwxyz123456"}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    for _ in 0..100 {
+        ui.input(InputEvent::key(Key::Down));
+    }
+    assert_eq!(ui.scroll.get("text"), Some(&1));
+    ui.input(InputEvent::key(Key::Up));
+    assert_eq!(ui.scroll.get("text"), Some(&0));
+}
+
+#[test]
+fn text_scroll_uses_renderer_wrapping_and_never_paints_a_blank_tail() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":"abcd efgh"}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    for _ in 0..20 {
+        ui.input(InputEvent::key(Key::Down));
+    }
+    ui.prepare(Rect::new(0, 0, 6, 3));
+    assert_eq!(ui.scroll.get("text"), Some(&1));
+
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("efgh"));
+}
+
+#[test]
+fn text_scroll_survives_a_collapsed_split_hiding_the_widget() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"split","id":"root","children":[
+                {"kind":"text","id":"text","title":"Text","text":"line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9"},
+                {"kind":"list","id":"other","title":"Other","items":[]}
+            ]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    ui.input(InputEvent::key(Key::PageDown));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    assert_eq!(ui.scroll.get("text"), Some(&5));
+
+    ui.input(InputEvent::key(Key::Tab));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+    assert_eq!(ui.scroll.get("text"), Some(&5));
+    ui.input(InputEvent::key(Key::Tab));
+    ui.prepare(Rect::new(0, 0, 40, 7));
+
+    let mut buffer = Buffer::empty(ui.area);
+    ui.paint(&mut buffer);
+    let rendered = buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("line 5"));
+}
+
+#[test]
+fn table_sort_direction_resets_after_changing_columns() {
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{
+            "kind":"table","id":"table","title":"Table",
+            "columns":[
+                {"id":"first","label":"First","sortable":true},
+                {"id":"second","label":"Second","sortable":true}
+            ],
+            "rows":[{"id":"row","cells":["a","b"]}]
+        }
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 30, 8));
+    let first_sort = ui.input(InputEvent::key(Key::Char('s')));
+    assert!(first_sort.intents.iter().any(|event| matches!(
+        event,
+        AppEvent::Sort { column, descending: true, .. } if column == "first"
+    )));
+    ui.input(InputEvent::key(Key::Right));
+    let second_sort = ui.input(InputEvent::key(Key::Char('s')));
+    assert!(second_sort.intents.iter().any(|event| matches!(
+        event,
+        AppEvent::Sort { column, descending: true, .. } if column == "second"
+    )));
+}
+
+#[test]
 fn f2_is_not_interpreted_by_the_engine() {
     let mut ui = ui(form("a", "1", "base"));
     ui.input(InputEvent::key(Key::Function(2)));

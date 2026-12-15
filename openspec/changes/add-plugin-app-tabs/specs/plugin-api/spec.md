@@ -89,3 +89,13 @@ storage (8 records, 8 MiB).
 - **WHEN** the new view omits the form or changes its editing identity
 - **THEN** the old edit remains recoverable and is excluded from the new
   submission
+
+#### Scenario: Text scrolling stops at the end of wrapped content
+
+- **WHEN** the user scrolls past the visible end of a text widget
+- **THEN** its scroll offset stays at the last viewport that contains content
+
+#### Scenario: Table sort direction resets when changing columns
+
+- **WHEN** the user changes the selected table column
+- **THEN** sorting that column starts from its default direction
