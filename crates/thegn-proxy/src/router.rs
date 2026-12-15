@@ -740,6 +740,7 @@ async fn try_stream_chain(
             Surface::OpenAi => match relay::peek(resp, OpenAiSink::default(), peek_cfg).await {
                 Peek::Commit {
                     prefix_out,
+                    partial_line,
                     rest,
                     sink,
                 } => {
@@ -755,6 +756,7 @@ async fn try_stream_chain(
                     );
                     Some(relay::spawn_relay(
                         prefix_out,
+                        partial_line,
                         rest,
                         sink,
                         cfg,
@@ -776,6 +778,7 @@ async fn try_stream_chain(
                 match relay::peek(resp, sink, peek_cfg).await {
                     Peek::Commit {
                         prefix_out,
+                        partial_line,
                         rest,
                         sink,
                     } => {
@@ -791,6 +794,7 @@ async fn try_stream_chain(
                         );
                         Some(relay::spawn_relay(
                             prefix_out,
+                            partial_line,
                             rest,
                             sink,
                             cfg,
