@@ -201,6 +201,8 @@ struct SpritesUsage {
     account: Option<SpritesAccountUsage>,
     /// The earlier env whose account row covers this one.
     account_shared_with: Option<String>,
+    #[serde(skip)]
+    has_configured_price: bool,
     rows: Vec<SpritesUsageRow>,
 }
 
@@ -257,9 +259,8 @@ fn usage_is_pending(recent: bool, reported: bool, cpu_hours: f64, gb_hours: f64)
 }
 
 pub(crate) fn sanitize_text(value: &str, max_chars: usize) -> String {
-    value
+    thegn_core::terminal_text::display_text(value)
         .chars()
-        .filter(|c| !c.is_control())
         .take(max_chars)
         .collect()
 }
@@ -301,6 +302,7 @@ fn sprites_usage(cfg: &Config) -> Option<Vec<SpritesUsage>> {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: price.is_some(),
             rows: Vec::new(),
         };
         match crate::provider_factory::provider_for_named(&envc.provider, "") {
@@ -454,8 +456,15 @@ fn sprites_row(
 fn render_sprites(usage: &[SpritesUsage]) -> String {
     let mut out = Vec::new();
     for env in usage {
+        // "unpriced" only when no row carries a price: with a `sprites`
+        // entry in `[placement.price]` the USD column is filled.
+        let pricing = if env.has_configured_price {
+            "priced from [placement.price]"
+        } else {
+            "unpriced"
+        };
         out.push(format!(
-            "sprites (usage from the Sprites API; unpriced): {}",
+            "sprites (usage from the Sprites API; {pricing}): {}",
             env.env
         ));
         if let Some(shared_with) = &env.account_shared_with {
@@ -665,7 +674,7 @@ fn render_vercel(usage: &[VercelUsage]) -> String {
             account.envs.join(", ")
         ));
         if let Some(error) = &account.error {
-            out.push(format!("  unavailable: {error}"));
+            out.push(format!("  unavailable: {}", sanitize_text(error, 256)));
             continue;
         }
         if account.rows.is_empty() {
@@ -1021,8 +1030,18 @@ pub(crate) fn age(created_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
-/// Left-aligned columns, two spaces apart, trailing spaces trimmed.
+/// Left-aligned columns, two spaces apart, trailing spaces trimmed. Terminal
+/// terminal-sensitive characters are neutralized in every cell before widths
+/// are measured: cells carry provider API strings that must not drive the terminal.
 pub(crate) fn table(rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| sanitize_text(cell, usize::MAX))
+                .collect()
+        })
+        .collect();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|c| {
@@ -1074,7 +1093,11 @@ fn partial_section(view: &FleetView, out: &mut Vec<String>) {
     out.push(String::new());
     out.push("Incomplete envs:".into());
     for env in &view.partial {
-        out.push(format!("  {}: {}", env.env, env.reason));
+        out.push(format!(
+            "  {}: {}",
+            sanitize_text(&env.env, 128),
+            sanitize_text(&env.reason, 512)
+        ));
     }
 }
 
@@ -1615,6 +1638,44 @@ mod tests {
     }
 
     #[test]
+    fn human_fleet_output_strips_terminal_controls_from_provider_strings() {
+        let mut view = view();
+        view.rows[0].state = Some("started\u{1b}]52;c;aGk=\u{7}".into());
+        view.rows[0].region = Some("iad\u{1b}[2J".into());
+        view.partial[0].reason = "unavailable: 500 \u{1b}[31mboom\r\n".into();
+        let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}') && !text.contains('\r'), "{text:?}");
+        assert!(text.contains("do: unavailable: 500 \u{fffd}[31mboom\u{fffd}"), "{text}");
+
+        let mut usage = vercel_fixture();
+        usage[0].rows[0].name = "tg-run\u{1b}[8m".into();
+        usage[1].error = Some("HTTP 502: \u{1b}]0;owned\u{7}".into());
+        let text = render_vercel(&usage);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn sprites_block_says_unpriced_only_without_a_price() {
+        let mut usage = sprites_fixture();
+        usage[0].has_configured_price = false;
+        for row in &mut usage[0].rows {
+            row.usd = None;
+        }
+        let text = render_sprites(&usage);
+        assert!(
+            text.starts_with("sprites (usage from the Sprites API; unpriced): sp"),
+            "{text}"
+        );
+        let text = render_sprites(&sprites_fixture());
+        assert!(!text.lines().next().unwrap().contains("unpriced"), "{text}");
+    }
+
+    #[test]
     fn no_vercel_env_keeps_the_report_byte_identical() {
         let cfg = Config::default();
         assert!(vercel_usage(&cfg).is_none());
@@ -1657,6 +1718,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![
                 sprites_row(
                     "tg-a",
@@ -1697,7 +1759,7 @@ mod tests {
         let text = render_sprites(&sprites_fixture());
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            lines[0], "sprites (usage from the Sprites API; unpriced): sp",
+            lines[0], "sprites (usage from the Sprites API; priced from [placement.price]): sp",
             "{text}"
         );
         assert!(lines[1].starts_with("  NAME"), "{text}");
@@ -1723,6 +1785,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1749,6 +1812,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1769,6 +1833,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1814,9 +1879,17 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![row],
         }];
         let text = render_sprites(&usage);
+        assert!(
+            text.starts_with(concat!(
+                "sprites (usage from the Sprites API; ",
+                "priced from [placement.price]): sp"
+            )),
+            "configured pricing is shown while fresh usage is pending: {text}"
+        );
         assert!(
             text.lines()
                 .any(|line| line.contains("tg-new") && line.contains("yes")),
@@ -1842,6 +1915,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![row],
         }];
         let text = render_sprites(&usage);
@@ -1860,6 +1934,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![SpritesUsageRow {
                 name: "tg-late".into(),
                 status: "ready".into(),
@@ -1903,6 +1978,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![
                 SpritesUsageRow {
                     name: "tg-good".into(),

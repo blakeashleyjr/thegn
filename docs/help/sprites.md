@@ -84,6 +84,9 @@ thegn env sync-retry
 
 The command retries each failed pull-back once and never destroys a sandbox.
 Use `thegn env sync-retry --json` for machine-readable output.
+JSON rows preserve the full journal identifiers. Human output neutralizes
+terminal-sensitive path characters; teardown hints quote paths with spaces,
+and direct paths containing terminal-sensitive characters to the JSON output.
 The Environments panel also has **Retry failed pull-backs**. Check the result
 in its summary; failures remain available for another retry.
 

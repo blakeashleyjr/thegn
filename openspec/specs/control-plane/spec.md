@@ -836,7 +836,10 @@ SHALL remain projections of that same taxonomy.
 `thegn events tail` SHALL stream the observer feed with kind and session
 filters, use the CLI's standard emitter for human or NDJSON output, and fail
 clearly when no daemon is reachable. It MUST wait on stream readiness rather
-than poll.
+than poll. Human frame strings MUST neutralize terminal controls and bidi or
+invisible formatting characters, including opaque activity and notice payloads.
+NDJSON MUST escape terminal-sensitive characters while decoding to the same
+frame values received from the daemon.
 
 #### Scenario: Tail activity as NDJSON
 

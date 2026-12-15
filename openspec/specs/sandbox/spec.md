@@ -2542,3 +2542,15 @@ default ports.
 
 - **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
 - **THEN** the name-only clamp match does not admit the repo entry
+
+### Requirement: Retry output preserves journal identifiers safely
+
+`thegn env sync-retry --json` SHALL preserve full journal worktree, environment
+and sandbox identifiers. Human output MUST neutralize terminal-sensitive
+characters; teardown hints MUST quote displayable paths for shell use and omit
+the command form when the path contains terminal-sensitive characters.
+
+#### Scenario: Retry path needs terminal-safe display
+
+- **WHEN** a retained pull-back has a path containing spaces or terminal-sensitive characters
+- **THEN** JSON retains the exact path, human output is terminal-safe, and its hint is safely quoted or directs the operator to the JSON value
