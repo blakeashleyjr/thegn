@@ -8,8 +8,9 @@
 //! fresh DB tables, a TOML-native provider registry received from the host, and
 //! SecretRef-only key custody resolved inside this process.
 //!
-//! What stays dead: ACP/bouncer/tool interception (the sealed-egress bridge),
-//! token compression, remote-sandbox tunnels, the managed-agent dialer.
+//! Not yet wired into the daemon: exact response reuse and context compression.
+//! ACP/bouncer/tool interception (the sealed-egress bridge), remote-sandbox
+//! tunnels, and the managed-agent dialer stay out of this crate.
 
 pub mod anthropic_stream;
 pub mod budget;

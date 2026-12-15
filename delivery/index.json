@@ -4334,6 +4334,18 @@
         }
       ],
       "summary": "Pending central compile and test gate for confirmed gone-worktree probes, registry-only deletion, and sidebar/list consistency."
+    },
+    {
+      "change": "gate-proxy-fidelity-policy",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2293",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Gate response reuse and context compression on verified scope, provider fidelity, and invalidation-aware derived storage; runtime integration remains outstanding."
     }
   ]
 }
