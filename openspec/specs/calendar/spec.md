@@ -300,6 +300,15 @@ present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
 expansion, the expander MUST return a typed refusal until it can select from
 the resulting candidate set.
 
+YEARLY rules SHALL support BYDAY across the whole year when BYMONTH is absent,
+and BYMONTHDAY across every month when BYMONTH is absent. BYYEARDAY SHALL
+generate its ordinal dates and apply BYMONTH, BYMONTHDAY and BYDAY as limits;
+numeric BYDAY limits BYYEARDAY by ordinal within the year, or within the month
+when BYMONTH is present. BYWEEKNO SHALL generate dates from the selected week
+numbers, with BYDAY selecting weekdays and BYMONTH and BYMONTHDAY limiting the
+result; when BYMONTHDAY is present without BYDAY, all weekdays are considered
+before applying the month-day limit.
+
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
 
@@ -326,6 +335,12 @@ no more than one with an end.
 
 - **WHEN** an hourly rule limited to some hours selects set position 2
 - **THEN** no occurrence is produced, because each hour holds one candidate
+
+#### Scenario: Additional dates without a rule
+
+- **WHEN** an event has additional dates but no recurrence rule
+- **THEN** its own start is an occurrence alongside every additional date,
+  except where an EXDATE removes an occurrence
 
 #### Scenario: A rule with no end date
 
@@ -480,6 +495,10 @@ delivery can leave only some channels notified. A committed claim is not
 retried, even when routing suppresses inbox recording. Claim, inbox insertion,
 automation submission, and transient channel delivery are not yet one
 recoverable transaction; adding a durable outbox is a follow-up requirement.
+
+The displayed whole-minute distance to an occurrence SHALL round up while the
+occurrence is pending and round down once it has started. This keeps a reminder
+whose trigger was reached between clock ticks from appearing one minute late.
 
 The due check MUST NOT require its own timer and MUST NOT run at all when no
 account is configured or reminders are disabled.
