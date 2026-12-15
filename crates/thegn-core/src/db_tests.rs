@@ -1216,8 +1216,9 @@ fn share_delete_is_fenced_on_generation() {
             [],
         )
         .unwrap();
-    assert!(db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    // THE-341: a stale generation cannot delete the legacy (generation 0) row.
     assert!(!db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    assert!(db.delete_share_generation("/wt/legacy", 3000, 0).unwrap());
 
     assert!(!db.rebind_share_generation("/wt/a", 3000, 7, 11).unwrap());
     assert_eq!(

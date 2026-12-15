@@ -2936,7 +2936,9 @@ mod tests {
 
     #[test]
     fn plan_gc_removes_labelled_compose_replica_of_dead_worktree() {
-        let all = vec!["thegn-dead-db-1".to_string()];
+        // THE-513 keeps legacy (non-v2) locators for explicit migration, so the
+        // removable replica uses the v2 locator form.
+        let all = vec!["thegn-v2-dead-db-1".to_string()];
         let mine = all.clone();
         let owned = crate::sandbox_manage::plan_gc(&[], &all, Some(&mine), None);
         assert_eq!(owned.remove, all);

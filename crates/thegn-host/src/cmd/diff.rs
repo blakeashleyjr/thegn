@@ -590,7 +590,8 @@ mod tests {
         git(&upstream, &["tag", "main"]);
         std::fs::write(upstream.join("fixture"), "current default\n")
             .expect("advance default branch");
-        git(&upstream, &["commit", "-q", "-am", "current default"]);
+        git(&upstream, &["add", "fixture"]);
+        git(&upstream, &["commit", "-q", "-m", "current default"]);
         git(
             scratch.path(),
             &[
@@ -621,7 +622,8 @@ mod tests {
         assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
 
         std::fs::write(upstream.join("fixture"), "second\n").expect("advance upstream");
-        git(&upstream, &["commit", "-q", "-am", "second"]);
+        git(&upstream, &["add", "fixture"]);
+        git(&upstream, &["commit", "-q", "-m", "second"]);
         git(&clone, &["fetch", "-q", "origin"]);
         // Local main is now strictly behind origin/main: a stale branch point.
         assert_eq!(default_branch_checked(&loc).unwrap(), "refs/remotes/origin/main");

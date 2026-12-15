@@ -159,8 +159,9 @@ Pull requests run the lean CI jobs; heavy jobs also run nightly and by manual
 dispatch. CI does not run on push events. Start a manual run explicitly with
 `gh workflow run ci.yml --ref <branch>`. The optional
 `e2e`, `macos`, `windows`, and `windows-artifact-smoke` jobs require
-`-f extras=true`; they are disabled by default. Check `.github/workflows/ci.yml`
-for the current job list and gates.
+`-f extras=true`; they are disabled by default. The `perf-flood` input-latency
+budget runs nightly and on a manual run with `-f extras=true`. Check
+`.github/workflows/ci.yml` for the current job list and gates.
 
 ## Runner selection
 
