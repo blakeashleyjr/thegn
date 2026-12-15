@@ -1,8 +1,8 @@
 //! Automatic backup of the state database before a forward schema migration.
 //!
 //! The migrator is forward-only: once `user_version` is stamped higher, an older
-//! build refuses the file. A timestamped `VACUUM INTO` copy next to the database
-//! makes a bad migration (or a rollback to the previous release) recoverable.
+//! build refuses the file. A timestamped SQLite online backup next to the
+//! database makes a bad migration (or a rollback to the previous release) recoverable.
 //! Automatic rotation retains the just-published copy plus the two newest
 //! remaining copies by stamp. Restore steps live in
 //! `docs/help/upgrading-and-uninstalling.md`.
@@ -86,10 +86,7 @@ pub fn backup_before_migration(
         from_version,
         now,
         |conn, temporary| {
-            let temporary_text = temporary.to_str().ok_or_else(|| {
-                anyhow::anyhow!("backup path {} is not UTF-8", temporary.display())
-            })?;
-            conn.execute("VACUUM INTO ?1", [temporary_text])
+            conn.backup("main", temporary, rusqlite::backup::NO_PROGRESS)
                 .with_context(|| format!("write backup {}", temporary.display()))?;
             Ok(())
         },
@@ -273,6 +270,45 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!((x, version), (7, 41));
+    }
+
+    #[test]
+    fn backup_preserves_path_for_utf16le_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("thegn.db");
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "PRAGMA encoding = 'UTF-16le';
+             CREATE TABLE t(x);
+             INSERT INTO t VALUES (53);
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        let encoding: String = conn
+            .query_row("PRAGMA encoding", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(encoding, "UTF-16le");
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+
+        let backup = backup_before_migration(&conn, &db_file, 7, now).unwrap();
+
+        assert_eq!(
+            backup,
+            dir.path().join(backup_file_name("20261101T000000Z", 7))
+        );
+        assert!(backup.is_file());
+        let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            53
+        );
+        assert_eq!(
+            copy.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
     }
 
     #[test]

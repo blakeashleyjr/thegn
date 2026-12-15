@@ -142,6 +142,19 @@ removes a queue row, even though the worktree registry is also removed.
 - **THEN** the queue row is removed and its forget audit event remains in
   merge-queue history
 
+### Requirement: Re-enqueue atomically reaps expired landed claims
+
+When an enqueue reaps an expired claim from a landed row before inserting or
+updating that row, the reap and enqueue SHALL run in one write transaction when
+the caller does not already own a transaction. If enqueue fails, the claim
+release SHALL roll back with it.
+
+#### Scenario: Failed re-enqueue preserves the expired landed claim
+
+- **WHEN** enqueue reaps an expired landed claim and its upsert fails
+- **THEN** the row remains landed with its claim intact, and no transaction is
+  left open
+
 ### Requirement: The queue drains branches one at a time and auto-lands the clean ones
 
 thegn SHALL drain the queue serially, one branch at a time, oldest-queued
