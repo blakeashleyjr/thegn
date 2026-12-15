@@ -2574,9 +2574,11 @@ mod tests {
         // categories — trusted, per-provider-account grants for the native pane.
         // 118 -> 119: `[sidebar] harness_worktrees` (HarnessWorktrees) -
         // placement of detected harness-owned worktrees in the sidebar.
+        // 119 -> 120 (fint-2 merge of trial-f1): both slices pinned 119; the
+        // union carries HarnessWorktrees and NativePaneCredentialCategory.
         assert_eq!(
             defs.len(),
-            119,
+            120,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
