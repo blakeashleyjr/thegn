@@ -11,10 +11,10 @@
 //! Quit-mid-drain: the fixing agent runs in its own process group with a
 //! plain-thread watchdog, so if thegn exits the agent is orphaned (it keeps
 //! running, unsupervised) and the queue row is left at a transient status
-//! (`folding`/`agent_running`). That is accepted: re-adding or retrying the
-//! row resets it to `queued` (the enqueue upsert), and hydration never
-//! auto-resets transient rows because a concurrent CLI `merge drain`
-//! legitimately owns them.
+//! (`folding`/`agent_running`). That is accepted: re-adding resets it to
+//! `queued` (the enqueue upsert), and panel retry rearms only the held row it
+//! actually displayed. Hydration never auto-resets transient rows because a
+//! concurrent CLI `merge drain` legitimately owns them.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -1115,34 +1115,43 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             });
         }
         MqAction::Retry => {
-            let Some((wt, branch, target, location)) = row.map(|r| {
-                (
-                    r.worktree.clone(),
-                    r.branch.clone(),
-                    r.target_branch.clone(),
-                    r.location.clone(),
-                )
-            }) else {
+            let Some(saved_row) = row.cloned() else {
                 return true;
             };
-            // Optimistic: back to queued (the enqueue upsert does exactly this).
+            // Optimistic: back to queued while the worker compares and rearms
+            // this exact saved row in one database transaction.
             apply_step(
                 &mut ctx.model.panel,
-                &wt,
-                &branch,
+                &saved_row.worktree,
+                &saved_row.branch,
                 "queued",
                 &MergeStatusFields::default(),
             );
             tokio::task::spawn_blocking(move || {
                 note.send(
                     match Db::open().and_then(|db| {
-                        if location.trim().is_empty() || location.trim() == "local" {
-                            crate::merge_ops::enqueue_bound_local(&db, &wt, &branch, &target)
-                        } else {
-                            db.enqueue_merge(&wt, &branch, &target)
+                        match db.retry_held_merge_entry_if_matches(&saved_row)? {
+                            thegn_core::store::MergeRetryOutcome::Rearmed => {
+                                Ok(format!("Requeued {}", saved_row.branch))
+                            }
+                            thegn_core::store::MergeRetryOutcome::NotQueued => Err(
+                                anyhow::anyhow!("row is still loading or was removed; refresh the queue"),
+                            ),
+                            thegn_core::store::MergeRetryOutcome::Stale => Err(anyhow::anyhow!(
+                                "row changed since it was displayed; refresh the queue and retry"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::MissingTarget => Err(anyhow::anyhow!(
+                                "saved row has no target branch; repair or remove it with `merge rm` before retrying"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::Claimed => Err(anyhow::anyhow!(
+                                "row is being worked by a drain; retry after the drain finishes"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::NotRetryable { status } => Err(
+                                anyhow::anyhow!("row is now {status}; refresh the queue")
+                            ),
                         }
                     }) {
-                        Ok(()) => format!("Requeued {branch}"),
+                        Ok(message) => message,
                         Err(e) => format!("Retry failed: {e}"),
                     },
                 );
@@ -1479,39 +1488,90 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         Ok(d) => d,
         Err(e) => return format!("Add failed: {e}"),
     };
-    let mut queued = 0usize;
-    let mut pipeline_refusals = Vec::new();
-    for (branch, wt) in &cands.worktrees {
-        match crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target) {
-            Ok(()) => {
-                crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
-                queued += 1;
-            }
+    let tally = enqueue_candidates(&cands.worktrees, |branch, wt| {
+        crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target)?;
+        crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
+        Ok(())
+    });
+    add_all_message(&tally, cands.skipped_dirty.len())
+}
+
+/// Per-branch results of an add-all pass.
+#[derive(Debug, Default)]
+struct EnqueueTally {
+    queued: usize,
+    /// `branch: reason` for pipeline-gate refusals.
+    pipeline_refusals: Vec<String>,
+    /// `branch: error` for every other enqueue failure (DB, git, claimed row).
+    failures: Vec<String>,
+}
+
+/// Enqueue each `(branch, worktree)` candidate, classifying every failure so
+/// none is silently dropped from the summary (the CLI `merge add --all`
+/// propagates non-refusal errors; the panel reports them).
+fn enqueue_candidates<'a>(
+    candidates: impl IntoIterator<Item = (&'a String, &'a String)>,
+    mut enqueue: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> EnqueueTally {
+    let mut tally = EnqueueTally::default();
+    for (branch, wt) in candidates {
+        match enqueue(branch, wt) {
+            Ok(()) => tally.queued += 1,
             Err(error) => {
                 if let Some(refusal) = error
                     .downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>(
                 ) {
-                    pipeline_refusals.push(format!("{branch}: {refusal}"));
+                    tally.pipeline_refusals.push(format!("{branch}: {refusal}"));
+                } else {
+                    tally.failures.push(format!("{branch}: {error:#}"));
                 }
             }
         }
     }
-    let mut message = if cands.skipped_dirty.is_empty() {
-        format!("Queued {queued} branch(es)")
-    } else {
-        format!(
-            "Queued {queued} branch(es); skipped {} dirty (set [merge_queue] snapshot_dirty = true)",
-            cands.skipped_dirty.len()
-        )
-    };
+    tally
+}
+
+fn add_all_message(tally: &EnqueueTally, skipped_dirty: usize) -> String {
+    let EnqueueTally {
+        queued,
+        pipeline_refusals,
+        failures,
+    } = tally;
+    let mut message = format!(
+        "Queued {queued}; {} refused; {} failed; {skipped_dirty} dirty skipped",
+        pipeline_refusals.len(),
+        failures.len()
+    );
+    let mut diagnostics = String::new();
     if !pipeline_refusals.is_empty() {
         write!(
-            message,
-            "; {} refused (pipeline gate): {}",
-            pipeline_refusals.len(),
+            diagnostics,
+            "; pipeline gate: {}",
             pipeline_refusals.join("; ")
         )
         .expect("writing to String cannot fail");
+    }
+    if !failures.is_empty() {
+        write!(diagnostics, "; enqueue errors: {}", failures.join("; "))
+            .expect("writing to String cannot fail");
+    }
+    // One batch can contain thousands of failed branches. Keep the value
+    // passed to the loop's status and toast channels bounded; the leading
+    // counts remain visible after width fitting, followed by as many concrete
+    // per-branch reasons as fit.
+    const MAX_DIAGNOSTIC_BYTES: usize = 768;
+    if !diagnostics.is_empty() {
+        let mut truncated = false;
+        for ch in diagnostics.chars() {
+            if message.len() + ch.len_utf8() > MAX_DIAGNOSTIC_BYTES {
+                truncated = true;
+                break;
+            }
+            message.push(ch);
+        }
+        if truncated && message.len() + '…'.len_utf8() <= MAX_DIAGNOSTIC_BYTES {
+            message.push('…');
+        }
     }
     message
 }
@@ -2263,6 +2323,128 @@ mod tests {
             agent_attempts: 0,
             isolated: false,
         }
+    }
+
+    #[test]
+    fn add_all_reports_non_refusal_enqueue_failures() {
+        let candidates: std::collections::BTreeMap<String, String> = [
+            ("ok".to_string(), "/wt/ok".to_string()),
+            ("gated".to_string(), "/wt/gated".to_string()),
+            ("broken".to_string(), "/wt/broken".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let tally = enqueue_candidates(&candidates, |branch, wt| match branch {
+            "ok" => Ok(()),
+            "gated" => Err(anyhow::Error::new(
+                thegn_core::pipeline_merge_admission::PipelineMergeRefused {
+                    worktree: wt.to_string(),
+                    row: 7,
+                    reason: "dispatch still running".into(),
+                },
+            )),
+            _ => Err(anyhow::anyhow!("database is locked")),
+        });
+        assert_eq!(tally.queued, 1);
+        assert_eq!(tally.pipeline_refusals.len(), 1);
+        assert_eq!(
+            tally.failures,
+            vec!["broken: database is locked".to_string()]
+        );
+
+        let message = add_all_message(&tally, 0);
+        assert!(
+            message.starts_with("Queued 1; 1 refused; 1 failed; 0 dirty skipped"),
+            "{message}"
+        );
+        assert!(message.contains("dispatch still running"), "{message}");
+        assert!(message.contains("broken: database is locked"), "{message}");
+        assert!(
+            message.len() <= 768,
+            "message is unbounded: {} bytes",
+            message.len()
+        );
+
+        let fitted = crate::statusbar_fit::fit(
+            vec![(
+                crate::chrome::BarItemId::Widget("status".into()),
+                vec![crate::seg::seg(
+                    crate::seg::Tok::Slot(crate::chrome::S::Dim),
+                    message.clone(),
+                )],
+            )],
+            80,
+        );
+        let fitted_status = fitted[0]
+            .1
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert!(fitted_status.starts_with("Queued 1; 1 refused; 1 failed"));
+    }
+
+    #[test]
+    fn retry_rearms_only_the_matching_saved_row_and_preserves_its_target() {
+        let db = Db::open_memory().unwrap();
+        db.enqueue_merge("/wt/feature", "feature", "main").unwrap();
+        db.update_merge_status("/wt/feature", "deferred", None, None, Some("gate failed"))
+            .unwrap();
+        let saved = db.list_merge_queue().unwrap().remove(0);
+
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&saved).unwrap(),
+            thegn_core::store::MergeRetryOutcome::Rearmed
+        );
+        let rearmed = db.list_merge_queue().unwrap().remove(0);
+        assert_eq!(rearmed.target_branch, "main");
+        assert_eq!(rearmed.branch, "feature");
+        assert_eq!(rearmed.status, "queued");
+
+        db.update_merge_status("/wt/feature", "deferred", None, None, None)
+            .unwrap();
+        let removed_snapshot = db.list_merge_queue().unwrap().remove(0);
+        db.remove_merge_entry("/wt/feature").unwrap();
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&removed_snapshot)
+                .unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotQueued
+        );
+        assert!(db.list_merge_queue().unwrap().is_empty());
+
+        db.enqueue_merge("/wt/feature", "replacement", "other-target")
+            .unwrap();
+        db.update_merge_status("/wt/feature", "deferred", None, None, None)
+            .unwrap();
+        let stale_snapshot = removed_snapshot;
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&stale_snapshot)
+                .unwrap(),
+            thegn_core::store::MergeRetryOutcome::Stale
+        );
+        let replacement = db.list_merge_queue().unwrap().remove(0);
+        assert_eq!(replacement.branch, "replacement");
+        assert_eq!(replacement.target_branch, "other-target");
+        assert_eq!(replacement.status, "deferred");
+    }
+
+    #[test]
+    fn retry_distinguishes_projected_rows_from_saved_rows_missing_a_target() {
+        let db = Db::open_memory().unwrap();
+        let projected = row("/wt/projected", "deferred");
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&projected).unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotQueued
+        );
+
+        db.enqueue_merge("/wt/saved", "saved", "").unwrap();
+        db.update_merge_status("/wt/saved", "deferred", None, None, None)
+            .unwrap();
+        let saved = db.list_merge_queue().unwrap().remove(0);
+        assert!(saved.target_branch.is_empty());
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&saved).unwrap(),
+            thegn_core::store::MergeRetryOutcome::MissingTarget
+        );
     }
 
     #[test]

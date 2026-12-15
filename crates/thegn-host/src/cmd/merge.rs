@@ -421,6 +421,12 @@ fn retry_message(
         MergeRetryOutcome::Claimed => Err(format!(
             "{wt} is being worked by a drain; retry it after the drain finishes"
         )),
+        MergeRetryOutcome::Stale => Err(format!(
+            "{wt} changed while retry was being requested; refresh the merge queue and try again"
+        )),
+        MergeRetryOutcome::MissingTarget => Err(format!(
+            "{wt} has no saved target branch; repair its merge-queue record before retrying"
+        )),
     }
 }
 
