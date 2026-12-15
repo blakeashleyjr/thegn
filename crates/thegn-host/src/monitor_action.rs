@@ -5,7 +5,8 @@
 //! Lifecycle ops (stop/restart/remove) run on a background thread with a bounded
 //! wait — never on the event loop — and report their outcome through a process
 //! queue the loop drains into the monitor footer (`drain_results`). Shell-in and
-//! logs open a pane via the existing `open_command_pane` path.
+//! logs open a pane from structured argv via `open_argv_pane` (no shell
+//! string), and synchronous spawn or split failures are reported in the footer.
 //!
 //! Ownership is re-checked at the seam: the argv is built only from an
 //! [`OwnedContainer`] witness, so a
@@ -14,7 +15,7 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::actions::open_command_pane;
+use crate::actions::open_argv_pane;
 use crate::compositor::Rect;
 use crate::monitor::{ContainerReqKind, ContainerRequest};
 use crate::panes::Panes;
@@ -111,37 +112,20 @@ pub fn dispatch(
             spawn_control(argv, label.clone(), waker.clone());
             notice(format!("{label}…"))
         }
-        ContainerReqKind::Logs => {
-            // A follow-tail into a pane (the log viewer path). `-f` on top of the
-            // bounded tail so the pane keeps streaming.
-            let mut argv = prefix;
-            argv.extend([
-                "logs".into(),
-                "-f".into(),
-                "--tail".into(),
-                LOG_TAIL.to_string(),
-                owned.name().to_string(),
-            ]);
-            let cmd = argv.join(" ");
-            open_command_pane(session, panes, focused, &cmd, active_cwd(cfg), center);
-            Dispatched {
-                notice: format!("logs: {}", owned.name()),
-                opened_pane: true,
-            }
-        }
-        ContainerReqKind::Shell => {
-            let mut argv = prefix;
-            argv.extend([
-                "exec".into(),
-                "-it".into(),
-                owned.name().to_string(),
-                "/bin/sh".into(),
-            ]);
-            let cmd = argv.join(" ");
-            open_command_pane(session, panes, focused, &cmd, active_cwd(cfg), center);
-            Dispatched {
-                notice: format!("shell: {}", owned.name()),
-                opened_pane: true,
+        ContainerReqKind::Logs | ContainerReqKind::Shell => {
+            let (verb, argv) = pane_argv(req.kind, prefix, &owned);
+            let label = format!("{verb}: {}", owned.name());
+            // Structured argv straight to the PTY as defense in depth. The
+            // normal UI caller also checks exact name/backend ownership; a
+            // synchronous spawn/split failure is reported instead of claiming
+            // the monitor opened a pane that never appeared.
+            if open_argv_pane(session, panes, focused, &argv, active_cwd(cfg), center) {
+                Dispatched {
+                    notice: label,
+                    opened_pane: true,
+                }
+            } else {
+                notice(format!("{label} could not open a pane"))
             }
         }
     }
@@ -158,7 +142,7 @@ fn lifecycle_op(req: &ContainerRequest) -> ControlOp {
 }
 
 #[cfg(test)]
-mod tests {
+mod lifecycle_tests {
     use super::lifecycle_op;
     use crate::monitor::{ContainerReqKind, ContainerRequest};
     use thegn_core::sandbox::Backend;
@@ -187,6 +171,35 @@ mod tests {
                 expected
             );
         }
+    }
+}
+
+/// The argv for a pane-backed row action (`logs` follow-tail or `shell`-in),
+/// with its footer verb. Lifecycle kinds never reach here.
+fn pane_argv(
+    kind: ContainerReqKind,
+    mut argv: Vec<String>,
+    owned: &OwnedContainer,
+) -> (&'static str, Vec<String>) {
+    if matches!(kind, ContainerReqKind::Shell) {
+        argv.extend([
+            "exec".into(),
+            "-it".into(),
+            owned.name().to_string(),
+            "/bin/sh".into(),
+        ]);
+        ("shell", argv)
+    } else {
+        // A follow-tail into a pane (the log viewer path). `-f` on top of the
+        // bounded tail so the pane keeps streaming.
+        argv.extend([
+            "logs".into(),
+            "-f".into(),
+            "--tail".into(),
+            LOG_TAIL.to_string(),
+            owned.name().to_string(),
+        ]);
+        ("logs", argv)
     }
 }
 
@@ -267,6 +280,99 @@ mod tests {
         }
         assert_eq!(backend_of("docker"), Some(Backend::Docker));
         assert_eq!(backend_of("bogus"), None);
+    }
+
+    #[test]
+    fn pane_actions_build_structured_argv_without_a_shell() {
+        let owned = OwnedContainer::claim("thegn-a;touch x").expect("owned prefix");
+        let prefix = vec!["sudo".to_string(), "-n".into(), "podman".into()];
+        let (verb, shell) = pane_argv(ContainerReqKind::Shell, prefix.clone(), &owned);
+        assert_eq!(verb, "shell");
+        assert_eq!(
+            shell,
+            [
+                "sudo",
+                "-n",
+                "podman",
+                "exec",
+                "-it",
+                "thegn-a;touch x",
+                "/bin/sh"
+            ]
+        );
+        let (verb, logs) = pane_argv(ContainerReqKind::Logs, prefix, &owned);
+        assert_eq!(verb, "logs");
+        assert_eq!(
+            logs,
+            [
+                "sudo",
+                "-n",
+                "podman",
+                "logs",
+                "-f",
+                "--tail",
+                "500",
+                "thegn-a;touch x"
+            ]
+        );
+    }
+
+    #[test]
+    fn pane_dispatch_passes_argv_to_spawn_and_cleans_up_on_split_failure() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut session = Session::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut panes = Panes::new(tx);
+        let spawned = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        for (kind, expected) in [
+            (
+                ContainerReqKind::Logs,
+                ["docker", "logs", "-f", "--tail", "500", "thegn-test"].to_vec(),
+            ),
+            (
+                ContainerReqKind::Shell,
+                ["docker", "exec", "-it", "thegn-test", "/bin/sh"].to_vec(),
+            ),
+        ] {
+            let spawned_argv = spawned.clone();
+            panes.set_test_argv_spawn(move |panes, argv, _cwd, _center| {
+                spawned_argv.lock().unwrap().push(argv.to_vec());
+                let id = 7;
+                panes.insert_test_pane(id);
+                Ok(id)
+            });
+            let dispatched = dispatch(
+                ContainerRequest {
+                    kind,
+                    name: "thegn-test".into(),
+                    backend: "docker".into(),
+                    running: true,
+                },
+                &Config::default(),
+                &mut session,
+                &mut panes,
+                0,
+                Rect::full(80, 24),
+                &waker,
+            );
+            assert!(!dispatched.opened_pane, "{kind:?}");
+            assert!(
+                dispatched.notice.contains("could not open"),
+                "{kind:?}: {}",
+                dispatched.notice
+            );
+            let actual = spawned
+                .lock()
+                .unwrap()
+                .last()
+                .map(|argv| argv.iter().map(String::as_str).collect::<Vec<_>>())
+                .expect("pane spawn hook captured argv");
+            assert_eq!(actual, expected, "{kind:?} argv at pane spawn boundary");
+            assert!(panes.table.is_empty(), "split failure removes test pane");
+        }
     }
 
     #[test]

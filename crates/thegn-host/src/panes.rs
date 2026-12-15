@@ -21,6 +21,9 @@ type TestDaemonSpawnRecord = (Vec<String>, Vec<(String, String)>);
 /// forces an account-read refusal for it with `(reason, plain_shell_argv)`.
 #[cfg(test)]
 type TestAccountRefusal = Box<dyn FnMut(u32) -> Option<(String, Vec<String>)>>;
+#[cfg(test)]
+type TestArgvSpawn =
+    Box<dyn FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>>;
 
 /// The shell argv used for new panes. Non-login interactive shells are the
 /// default because login startup files are expensive and can trigger user
@@ -1123,6 +1126,8 @@ pub(crate) struct Panes {
     /// Test-only account-read refusal per leaf (see `TestAccountRefusal`).
     #[cfg(test)]
     test_account_refusal: Option<TestAccountRefusal>,
+    #[cfg(test)]
+    test_argv_spawn: Option<TestArgvSpawn>,
     /// Spawn-progress trackers (THE-213) for panes waiting for their first
     /// shell prompt, keyed by pane id. Created at the materialize fork from
     /// a pending leaf tracker; retired by the drain on the pane's first
@@ -1202,6 +1207,8 @@ impl Panes {
             test_daemon_spawn_log: Vec::new(),
             #[cfg(test)]
             test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1263,6 +1270,8 @@ impl Panes {
             test_daemon_spawn_log: Vec::new(),
             #[cfg(test)]
             test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1333,6 +1342,15 @@ impl Panes {
         refusal: impl FnMut(u32) -> Option<(String, Vec<String>)> + 'static,
     ) {
         self.test_account_refusal = Some(Box::new(refusal));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_argv_spawn(
+        &mut self,
+        effect: impl FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>
+        + 'static,
+    ) {
+        self.test_argv_spawn = Some(Box::new(effect));
     }
 
     /// Attach a fresh recording ring to a just-spawned pane when replay is on.
@@ -1414,6 +1432,13 @@ impl Panes {
                 )
             },
         );
+        #[cfg(test)]
+        if let Some(mut spawn) = self.test_argv_spawn.take() {
+            let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
+            let result = spawn(self, argv, cwd, center);
+            self.test_argv_spawn = Some(spawn);
+            return result;
+        }
         let (argv, env, _admission) = admit_scrubbed_open(argv, env, root)?;
         if self.daemon_cfg.is_some() {
             if let Some(request_id) = self.active_request_id {
