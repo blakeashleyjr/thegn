@@ -267,16 +267,24 @@ async fn narinfo_text(
     key_name: &str,
 ) -> anyhow::Result<Option<String>> {
     let path = path.to_path_buf();
-    let probe_path = path.clone();
+    let mut command = std::process::Command::new("nix");
+    command
+        .args(["--extra-experimental-features", "nix-command"])
+        .arg("path-info")
+        .arg("--json")
+        .arg(&path);
+    narinfo_text_with_command(hash, path, key_name, command).await
+}
+
+async fn narinfo_text_with_command(
+    hash: &str,
+    path: PathBuf,
+    key_name: &str,
+    command: std::process::Command,
+) -> anyhow::Result<String> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(6),
         tokio::task::spawn_blocking(move || {
-            let mut command = std::process::Command::new("nix");
-            command
-                .args(["--extra-experimental-features", "nix-command"])
-                .arg("path-info")
-                .arg("--json")
-                .arg(probe_path);
             crate::bounded_git_probe::capture_capability(
                 command,
                 std::time::Duration::from_secs(5),
@@ -526,6 +534,43 @@ mod tests {
         });
         let array = serde_json::json!([signed_record()]);
         assert_eq!(narinfo(object).unwrap(), narinfo(array).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_capture_admits_signed_path_info_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("path-info-fixture");
+        let json = serde_json::json!({
+            "/nix/store/0123456789abcdef0123456789abcdef-package": signed_record()
+        })
+        .to_string();
+        std::fs::write(&fixture, format!("#!/bin/sh\nprintf '%s' '{}'\n", json)).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixture command for bounded path-info capture"
+        )]
+        fn make_executable(path: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        make_executable(&fixture);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "fixture command for bounded path-info capture"
+        )]
+        let command = std::process::Command::new(&fixture);
+        let text = narinfo_text_with_command(
+            "0123456789abcdef0123456789abcdef",
+            PathBuf::from("/nix/store/0123456789abcdef0123456789abcdef-package"),
+            INSTALL_KEY_NAME,
+            command,
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("Sig: thegn-0123456789abcdef-1:BBBB\n"));
     }
 
     #[test]
