@@ -169,8 +169,10 @@ report build and configuration readiness without opening the microphone.
 `thegn voice model list [--json]`,
 `pull NAME [--yes]`, and `rm NAME` manage pinned artifacts under
 `$XDG_DATA_HOME/thegn/voice/models` (default `~/.local/share/thegn/voice/models`).
-Pull verifies exact size and SHA-256 and installs atomically; Ctrl-C cancels,
-and rerunning retries. An interrupted or corrupt download never replaces an
+Pull verifies exact size and SHA-256 and installs atomically; Ctrl-C cancels
+the download and verification, and rerunning retries. There is no overall
+time limit, so slow links can finish a large model; a connection that sends
+nothing for 60 seconds fails. An interrupted or corrupt download never replaces an
 installed model. Recordings are not retained in the database or on disk; Hex
 uses a private temporary WAV that is removed after transcription.
 Models come from a pinned whisper.cpp revision on Hugging Face; only model pull

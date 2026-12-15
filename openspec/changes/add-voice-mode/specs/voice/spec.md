@@ -62,6 +62,14 @@ setup, status and model list/pull/rm.
 - **THEN** remove its temporary artifact and preserve an existing installed model
 - **AND** allow explicit retry
 
+#### Scenario: Slow link and interrupt scope
+
+- **WHEN** a model download keeps receiving data on a slow link
+- **THEN** it is not failed by a whole-transfer deadline; only an idle
+  connection (no data within the read timeout) fails
+- **AND** Ctrl-C cancels the pull only while the download and verification run,
+  leaving later prompts interruptible as normal
+
 #### Scenario: Readiness verdict
 
 - **WHEN** a user runs voice status or doctor

@@ -1333,11 +1333,11 @@ pub fn restrict_file_owner_only(path: &std::path::Path) {
     }
 }
 
-/// Non-Unix stub: the console delivers Ctrl-C to the child's console already.
-#[cfg(not(unix))]
+/// Stub for targets without Unix signals or a Windows console handler.
+#[cfg(not(any(unix, windows)))]
 pub struct InterruptGuard;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl InterruptGuard {
     pub fn install() -> Self {
         Self

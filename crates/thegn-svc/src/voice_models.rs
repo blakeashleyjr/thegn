@@ -205,15 +205,32 @@ pub fn sweep_temps(dir: &Path) -> Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX)
-            && entry.file_type()?.is_file()
-            && entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age >= STALE_TEMP_AGE)
-        {
-            std::fs::remove_file(entry.path())?;
+        if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            remove_if_stale(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove one abandoned temp. A concurrent pull may persist (rename) its own
+/// fresh temp between `read_dir` and here, so a vanished entry is "already
+/// gone", not an error.
+fn remove_if_stale(path: &Path) -> std::io::Result<()> {
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if gone(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_file()
+        && metadata
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age >= STALE_TEMP_AGE)
+    {
+        match std::fs::remove_file(path) {
+            Err(error) if !gone(&error) => return Err(error),
+            _ => {}
         }
     }
     Ok(())
@@ -270,15 +287,42 @@ fn finish_install(
     {
         bail!("model verification failed; retry voice model pull");
     }
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    persist_verified_temp(temp, path, cancel)?;
     if let Err(error) = write_marker(path, artifact, &std::fs::metadata(path)?) {
         tracing::debug!(%error, "voice model marker not written");
     }
     Ok(path.to_path_buf())
 }
 
+fn persist_verified_temp(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    temp.as_file().sync_all()?;
+    if cancel.load(Ordering::Acquire) {
+        bail!("model verification cancelled");
+    }
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// A peer that sends nothing for this long is treated as stalled. There is
+/// deliberately no whole-transfer deadline: a large model on a slow link keeps
+/// downloading while bytes arrive, and the caller's cancel flag is the stop.
+const DOWNLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn download_client_builder(idle: std::time::Duration) -> reqwest::ClientBuilder {
+    crate::reqwest_client_builder()
+        .read_timeout(idle)
+        .connect_timeout(std::time::Duration::from_secs(15))
+}
+
 /// Async network streaming allows cancellation even while the peer is stalled.
+///
+/// This installs no signal handler: a process-wide SIGINT hook would outlive
+/// the pull. Callers that want Ctrl-C to stop the download set `cancel` from
+/// a handler scoped to the call (the CLI uses an interrupt guard).
 pub fn pull(
     dir: &Path,
     artifact: &Model,
@@ -288,9 +332,7 @@ pub fn pull(
     let mut temp = begin_pull(dir)?;
     crate::voice_runtime::run(async {
         let operation = async {
-            let client = crate::reqwest_client_builder()
-                .timeout(std::time::Duration::from_secs(1800))
-                .connect_timeout(std::time::Duration::from_secs(15))
+            let client = download_client_builder(DOWNLOAD_IDLE_TIMEOUT)
                 .https_only(true)
                 .build()?;
             let url = format!(
@@ -322,10 +364,6 @@ pub fn pull(
             }
             tokio::select! {
                 result = &mut operation => return result,
-                _ = tokio::signal::ctrl_c() => {
-                    cancel.store(true, Ordering::Release);
-                    bail!("model download cancelled")
-                },
                 _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
             }
         }
@@ -354,6 +392,73 @@ mod tests {
         assert!(install(dir.path(), &m, &b"abc"[..], &cancelled, |_, _| {}).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
+    /// Regression (THE-3470): a temp that a concurrent pull renames away
+    /// between `read_dir` and `stat` must not abort the sweep.
+    #[test]
+    fn sweep_treats_a_vanished_temp_as_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join(format!("{TEMP_PREFIX}vanished"));
+        remove_if_stale(&missing).expect("a vanished temp is already gone");
+        let fresh = dir.path().join(format!("{TEMP_PREFIX}fresh"));
+        std::fs::write(&fresh, b"x").unwrap();
+        sweep_temps(dir.path()).unwrap();
+        assert!(fresh.exists(), "a fresh temp belongs to a live pull");
+    }
+
+    /// Serve a response whose body trickles in over longer than `idle`, then
+    /// one that stalls past it.
+    fn trickle_server(chunks: usize, gap: std::time::Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::Builder::new()
+            .name("voice-model-trickle-test".into())
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let read = stream.read(&mut request).unwrap();
+                assert!(read > 0, "client sent a request");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {chunks}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                for _ in 0..chunks {
+                    std::thread::sleep(gap);
+                    if stream.write_all(b"x").is_err() {
+                        return;
+                    }
+                }
+            })
+            .unwrap();
+        format!("http://{addr}/model")
+    }
+
+    fn fetch(url: String, idle: std::time::Duration) -> anyhow::Result<usize> {
+        crate::voice_runtime::run(async move {
+            let client = download_client_builder(idle).build()?;
+            let mut response = client.get(url).send().await?.error_for_status()?;
+            let mut total = 0;
+            while let Some(chunk) = response.chunk().await? {
+                total += chunk.len();
+            }
+            Ok(total)
+        })?
+    }
+
+    /// Regression (THE-3470): the download deadline is an idle timeout, not a
+    /// whole-body one, so a slow but progressing transfer that outlasts the
+    /// window completes, while a stalled peer still fails.
+    #[test]
+    fn download_timeout_is_idle_not_total() {
+        let idle = std::time::Duration::from_millis(400);
+        let slow = trickle_server(10, std::time::Duration::from_millis(100));
+        assert_eq!(
+            fetch(slow, idle).expect("progressing transfer completes"),
+            10
+        );
+        let stalled = trickle_server(2, std::time::Duration::from_millis(1500));
+        assert!(fetch(stalled, idle).is_err(), "a stalled peer times out");
+    }
+
     #[test]
     fn catalog_rejects_path_traversal() {
         assert!(path_in(Path::new("/tmp"), "../model").is_err());
@@ -387,6 +492,23 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&model_path).unwrap(), b"abc");
+    }
+
+    /// Regression (THE-3470): cancellation observed after the verified temp
+    /// is flushed must leave the prior installation in place and discard temp.
+    #[test]
+    fn cancellation_after_verification_flush_does_not_persist_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("ggml-fixture.bin");
+        std::fs::write(&installed, b"previous").unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(temp.path(), b"replacement").unwrap();
+        let temp_path = temp.path().to_path_buf();
+        let cancelled = AtomicBool::new(true);
+
+        assert!(persist_verified_temp(temp, &installed, &cancelled).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"previous");
+        assert!(!temp_path.exists(), "cancelled temp is discarded");
     }
 
     #[test]

@@ -13,7 +13,58 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static INTERRUPT_SEEN: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_COUNT: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn note_console_interrupt(event: u32) -> windows_sys::core::BOOL {
+    if event == windows_sys::Win32::System::Console::CTRL_C_EVENT {
+        INTERRUPT_SEEN.store(true, Ordering::SeqCst);
+        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// While alive, Ctrl-C sets a cancellation flag instead of terminating the
+/// process. Dropping the guard unregisters this temporary console handler.
+pub struct InterruptGuard {
+    registered: bool,
+}
+
+impl InterruptGuard {
+    pub fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        INTERRUPT_SEEN.store(false, Ordering::SeqCst);
+        INTERRUPT_COUNT.store(0, Ordering::SeqCst);
+        let registered = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 1) } != 0;
+        Self { registered }
+    }
+
+    pub fn fired(&self) -> bool {
+        INTERRUPT_SEEN.load(Ordering::SeqCst)
+    }
+
+    pub fn count(&self) -> u32 {
+        INTERRUPT_COUNT.load(Ordering::SeqCst)
+    }
+
+    pub fn flag(&self) -> &'static AtomicBool {
+        &INTERRUPT_SEEN
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            let _ = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 0) };
+        }
+    }
+}
 
 /// Stable account identity for local audit records, read from the process token.
 pub(crate) fn current_actor_identity() -> Option<String> {
