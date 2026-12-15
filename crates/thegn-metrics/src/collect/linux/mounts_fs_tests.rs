@@ -12,6 +12,7 @@ use std::{
 #[derive(Default)]
 struct FakeIo {
     mountinfo: String,
+    raw_mountinfo: Option<Vec<u8>>,
     changed: bool,
     reads: usize,
     opens: usize,
@@ -30,9 +31,12 @@ impl FilesystemIo for FakeIo {
     fn mountinfo_changed(&mut self) -> io::Result<bool> {
         Ok(std::mem::take(&mut self.changed))
     }
-    fn read_mountinfo(&mut self) -> io::Result<String> {
+    fn read_mountinfo(&mut self) -> io::Result<Vec<u8>> {
         self.reads += 1;
-        Ok(self.mountinfo.clone())
+        Ok(self
+            .raw_mountinfo
+            .clone()
+            .unwrap_or_else(|| self.mountinfo.as_bytes().to_vec()))
     }
     fn statvfs(&mut self, mount: &Path) -> io::Result<StatvfsData> {
         self.stat_calls.push(mount.to_path_buf());
@@ -188,6 +192,35 @@ fn added_network_filesystems_are_listed_without_statvfs_calls() {
             .all(|row| { row.kind == FilesystemKind::Network && row.total_bytes.is_none() })
     );
     assert!(collector.io.stat_calls.is_empty());
+}
+
+#[test]
+fn non_utf8_mount_path_is_preserved_for_statvfs() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mount_bytes = b"/mnt/non\xffutf8";
+    let mut raw_mountinfo = b"1 1 8:1 / ".to_vec();
+    raw_mountinfo.extend_from_slice(mount_bytes);
+    raw_mountinfo.extend_from_slice(b" rw - ext4 /dev/example rw\n");
+    let mount_path = PathBuf::from(std::ffi::OsStr::from_bytes(mount_bytes));
+    let io = FakeIo {
+        raw_mountinfo: Some(raw_mountinfo),
+        stats: HashMap::from([(
+            mount_path.clone(),
+            Ok(StatvfsData {
+                blocks: 2,
+                fragment_size: 4096,
+                ..StatvfsData::default()
+            }),
+        )]),
+        ..FakeIo::default()
+    };
+    let mut collector = make_collector(io);
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+    let frame = sample(&mut collector, 40_000);
+
+    assert_eq!(collector.io.stat_calls, vec![mount_path]);
+    assert_eq!(frame.parts.filesystems.rows[0].total_bytes, Some(8192));
 }
 
 #[test]

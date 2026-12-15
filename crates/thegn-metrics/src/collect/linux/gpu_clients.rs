@@ -136,6 +136,13 @@ impl<F: FdFs + Send> Collector for GpuClientsCollector<F> {
                 continue;
             }
             let parsed = fdinfo::parse(&self.fdinfo);
+            if parsed.client_id != Some(client.client_id)
+                || parsed.pdev_len != client.pdev_len
+                || parsed.pdev[..usize::from(parsed.pdev_len)]
+                    != client.pdev[..usize::from(client.pdev_len)]
+            {
+                continue;
+            }
             let baseline_index = self.baselines.iter().position(|old| {
                 old.pid == client.pid
                     && old.start_time == client.start_time
