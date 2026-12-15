@@ -7,6 +7,23 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.169] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.168 and 0.1.0-alpha.167. Both tags
+were created but their release builds failed in the first-run smoke, so
+neither was published.
+
+### Fixed
+
+- The macOS first-run release smoke now actually starts thegn: a missing
+  argument left it running an empty command. Its sandbox also allows the
+  terminal device and resolves `/tmp` to its real path.
+- The first-run smoke flushes its terminal log on every write, so it sees the
+  welcome screen as soon as it is drawn.
+- The Linux smoke-harness self-test runs its fixtures on an executable tmpfs,
+  reads keypresses as raw bytes, and detaches its leaked-process fixture so
+  the leak check is exercised.
+
 ## [0.1.0-alpha.168] — 2026-12-15
 
 Ships everything listed under 0.1.0-alpha.167. That tag was created but its
