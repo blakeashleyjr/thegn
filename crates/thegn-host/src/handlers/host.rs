@@ -210,6 +210,22 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn host_grant_choice(
+    arg: &str,
+    pending: &mut Option<String>,
+    cfg: &thegn_core::config::Config,
+    persist: impl FnOnce(),
+) -> String {
+    if let Some(refusal) = crate::host_ui::grant_refusal(cfg, arg) {
+        return refusal;
+    }
+    resolve_consent(arg, true);
+    *pending = None;
+    persist();
+    let name = arg.strip_prefix("host:").unwrap_or(arg);
+    format!("host {name}: install grant recorded")
+}
+
 /// Off-loop removal of a runtime-added host: drop the placement-capacity index,
 /// the DB row (def + cached state + inventory + events), but only when the host
 /// is DB-added and has no live placement tenants. Config-defined hosts and hosts
@@ -338,7 +354,7 @@ pub(crate) fn section_key(
             }
             true
         }
-        _ => crate::host_ui::panel_key(key, cursor, model, cfg, host_ui, active_menu),
+        _ => crate::host_ui::panel_key(key, cursor, model, cfg, Some(host_ui), active_menu),
     }
 }
 
@@ -354,6 +370,39 @@ pub(crate) fn intercept_menu_choice(
     cfg: &thegn_core::config::Config,
     host_ui: Option<&crate::host_flow::HostUiTx>,
     refresh_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>,
+) -> Option<String> {
+    intercept_menu_choice_with_grant(choice, pending, cfg, host_ui, refresh_tx, |host| {
+        spawn_host_db("grant", host, |db, host| {
+            let Some(id) = thegn_core::host::HostId::parse(host) else {
+                return;
+            };
+            // Seed the row when the host was never provisioned, so the
+            // UPDATE-based grant has something to land on.
+            if !matches!(db.host_get(&id), Ok(Some(_))) {
+                let name = id.config_name().unwrap_or("").to_string();
+                let _ = db.host_checkpoint(
+                    &id,
+                    &name,
+                    "",
+                    &thegn_core::host_machine::HostState::Unknown,
+                    None,
+                    unix_now(),
+                );
+            }
+            if let Err(e) = db.host_set_consent(&id, true, unix_now()) {
+                thegn_core::msg::warn(&format!("host grant failed: {e}"));
+            }
+        });
+    })
+}
+
+fn intercept_menu_choice_with_grant(
+    choice: &MenuChoice,
+    pending: &mut Option<String>,
+    cfg: &thegn_core::config::Config,
+    host_ui: Option<&crate::host_flow::HostUiTx>,
+    refresh_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>,
+    mut persist_grant: impl FnMut(String),
 ) -> Option<String> {
     match choice {
         // Host action-menu provision / re-probe: spawn the same off-loop drive
@@ -391,31 +440,9 @@ pub(crate) fn intercept_menu_choice(
             tag: "host-grant",
             arg,
         } => {
-            resolve_consent(arg, true);
-            spawn_host_db("grant", arg.clone(), |db, host| {
-                let Some(id) = thegn_core::host::HostId::parse(host) else {
-                    return;
-                };
-                // Seed the row when the host was never provisioned, so the
-                // UPDATE-based grant has something to land on.
-                if !matches!(db.host_get(&id), Ok(Some(_))) {
-                    let name = id.config_name().unwrap_or("").to_string();
-                    let _ = db.host_checkpoint(
-                        // best-effort: cache write: seeds the row so the consent grant below lands
-                        &id,
-                        &name,
-                        "",
-                        &thegn_core::host_machine::HostState::Unknown,
-                        None,
-                        unix_now(),
-                    );
-                }
-                if let Err(e) = db.host_set_consent(&id, true, unix_now()) {
-                    thegn_core::msg::warn(&format!("host grant failed: {e}"));
-                }
-            });
-            let name = arg.strip_prefix("host:").unwrap_or(arg);
-            Some(format!("host {name}: install grant recorded"))
+            Some(host_grant_choice(arg, pending, cfg, || {
+                persist_grant(arg.clone());
+            }))
         }
         // The panel's rm-cache confirm: reset provisioning state and retain the
         // stored host definition; the next use re-probes and re-provisions.
@@ -615,6 +642,40 @@ mod tests {
                 None,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn host_grant_menu_refuses_never_without_recording_consent() {
+        use thegn_core::host_config::{HostConfig, InstallConsent};
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.host.insert(
+            "ws".into(),
+            HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut pending = Some("host:ws".to_string());
+        let mut persisted = Vec::new();
+        let status = intercept_menu_choice_with_grant(
+            &MenuChoice::Confirm {
+                tag: "host-grant",
+                arg: "host:ws".into(),
+            },
+            &mut pending,
+            &cfg,
+            None,
+            None,
+            |host| persisted.push(host),
+        )
+        .expect("host-grant choice is consumed");
+        assert!(status.contains("install_runtime = \"never\""), "{status}");
+        assert_eq!(pending.as_deref(), Some("host:ws"));
+        assert!(
+            persisted.is_empty(),
+            "refusal must leave persisted consent untouched"
         );
     }
 

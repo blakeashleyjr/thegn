@@ -101,6 +101,46 @@ fn acquire_container_lease(
     acquire_container_lease_in(&lock_dir, env_name, container)
 }
 
+/// The skip warning when the host's exec channel cannot be opened or probed;
+/// carries the cause so an auth refusal is not reported as a bare "unreachable".
+fn exec_unreachable_warning(error: &thegn_core::transport_error::ClassifiedErr) -> String {
+    format!("host worktree pipeline: host unreachable for exec: {error}")
+}
+
+trait ExecChannelProbe {
+    fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr>;
+    fn probe_exec(
+        &mut self,
+    ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>;
+}
+
+impl<T: HostRunner> ExecChannelProbe for T {
+    fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
+        self.connect()
+    }
+
+    fn probe_exec(
+        &mut self,
+    ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr> {
+        self.probe()
+    }
+}
+
+fn check_exec_channel(
+    runner: &mut impl ExecChannelProbe,
+    mut warn: impl FnMut(String),
+) -> bool {
+    if let Err(error) = runner
+        .connect_exec()
+        .and_then(|()| runner.probe_exec().map(drop))
+    {
+        warn(exec_unreachable_warning(&error));
+        false
+    } else {
+        true
+    }
+}
+
 fn container_home(probe: Result<(bool, String, String), String>) -> Result<String, String> {
     let (ok, out, stderr) =
         probe.map_err(|error| format!("container HOME probe failed: {error}"))?;
@@ -205,8 +245,7 @@ pub(crate) fn provision_worktree_on_host(
             return None;
         }
     };
-    if owned.connect().is_err() || owned.probe().is_err() {
-        thegn_core::msg::warn("host worktree pipeline: host unreachable for exec");
+    if !check_exec_channel(&mut owned, |warning| thegn_core::msg::warn(&warning)) {
         return None;
     }
     let runner: &OciRunner = &owned;
@@ -1153,6 +1192,71 @@ mod tests {
                 ..envplan::PlanOpts::default()
             },
         )
+    }
+
+    #[test]
+    fn exec_channel_failures_emit_cause_and_skip_or_fail_probe() {
+        struct FakeExec {
+            connect: Result<(), thegn_core::transport_error::ClassifiedErr>,
+            probe: Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>,
+            connects: usize,
+            probes: usize,
+        }
+        impl ExecChannelProbe for FakeExec {
+            fn connect_exec(
+                &mut self,
+            ) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
+                self.connects += 1;
+                self.connect
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| error.clone())
+            }
+
+            fn probe_exec(
+                &mut self,
+            ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr> {
+                self.probes += 1;
+                self.probe
+                    .as_ref()
+                    .map(|caps| caps.clone())
+                    .map_err(|error| error.clone())
+            }
+        }
+
+        let failure = || {
+            thegn_core::transport_error::ClassifiedErr::transient(
+                "ssh: Permission denied (publickey)",
+            )
+        };
+        let caps = thegn_core::host::HostCaps::parse_probe("ARCH=x86_64\nOS=linux\n").unwrap();
+        let mut connect_failure = FakeExec {
+            connect: Err(failure()),
+            probe: Ok(caps.clone()),
+            connects: 0,
+            probes: 0,
+        };
+        let mut warnings = Vec::new();
+        assert!(!check_exec_channel(&mut connect_failure, |warning| warnings.push(warning)));
+        assert_eq!((connect_failure.connects, connect_failure.probes), (1, 0));
+        assert!(
+            warnings[0].contains("Permission denied (publickey)"),
+            "{warnings:?}"
+        );
+
+        let mut probe_failure = FakeExec {
+            connect: Ok(()),
+            probe: Err(failure()),
+            connects: 0,
+            probes: 0,
+        };
+        warnings.clear();
+        assert!(!check_exec_channel(&mut probe_failure, |warning| warnings.push(warning)));
+        assert_eq!((probe_failure.connects, probe_failure.probes), (1, 1));
+        assert!(
+            warnings[0].contains("Permission denied (publickey)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
