@@ -60,6 +60,22 @@ Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` �
 - **WHEN** a partial sequence has been typed
 - **THEN** the possible continuations are surfaced as which-key hints
 
+### Requirement: A mismatching key is retried as fresh input
+
+When a key does not continue a pending sequence, the keymap MUST retry that
+key as fresh input after abandoning the pending sequence. A valid continuation
+of the pending sequence MUST still take precedence. The fresh input MAY fire a
+binding or begin another sequence; when it has no fresh match, it MUST fall
+through to the focused pane.
+
+#### Scenario: A mismatch invokes a fresh binding or prefix
+
+- **WHEN** a pending sequence receives a key that does not continue it
+- **THEN** the pending sequence is abandoned and the key is matched from the
+  start of the keymap
+- **AND** a fresh binding fires or a fresh prefix becomes pending
+- **AND** the key falls through to the focused pane if it has no fresh match
+
 ### Requirement: The action registry is complete
 
 Every `Action` variant's `key()` id SHALL have an `ActionSpec` (label, hint, default chords, palette flag, search keywords), `Action::from_key(key())` SHALL return the same action, and every declared default chord SHALL dispatch that action through a fresh default keymap. Parametric families (`summon-*`, `custom-action`) are the only sentinels exempt from the spec requirement.
