@@ -75,22 +75,25 @@ pub struct FinisherInput<'a> {
 /// Prior terminal output is deliberately not accepted as input.
 pub fn finisher_prompt(i: &FinisherInput) -> String {
     let (rendered_task, completion_contract) = split_completion_contract(i.stage_prompt);
-    let task = neutralize_prompt_markers(&bounded_sanitize(
-        rendered_task,
+    // Neutralize before bounding: the replacement marker is wider than the
+    // byte it replaces, so neutralizing after the cut could overrun the bound.
+    // `sanitize` runs first so a stripped format character cannot hide a
+    // marker from the neutralizer.
+    let task = bounded_sanitize(
+        &neutralize_prompt_markers(&sanitize(rendered_task)),
         TASK_MAX_BYTES,
         TASK_MAX_LINES,
-    ));
+    );
     let artifact = bounded_sanitize(
         i.artifact,
         RECOVERY_FIELD_MAX_BYTES,
         RECOVERY_FIELD_MAX_LINES,
     );
-    let target_artifact = neutralize_prompt_markers(&bounded_sanitize(
-        i.target_artifact,
+    let target_artifact = bounded_sanitize(
+        &neutralize_prompt_markers(&sanitize(i.target_artifact)).replace('`', "'"),
         RECOVERY_FIELD_MAX_BYTES,
         1,
-    ))
-    .replace('`', "'");
+    );
 
     let mut p = String::with_capacity(1024);
     p.push_str(
@@ -106,11 +109,13 @@ pub fn finisher_prompt(i: &FinisherInput) -> String {
     p.push_str(task.trim_end());
     p.push_str("\n\n");
 
-    write!(
-        p,
-        "This finisher's required handoff artifact is `{target_artifact}`.\n\n"
-    )
-    .expect("writing to String cannot fail");
+    if !target_artifact.is_empty() {
+        write!(
+            p,
+            "This finisher's required handoff artifact is `{target_artifact}`.\n\n"
+        )
+        .expect("writing to String cannot fail");
+    }
 
     // JSON preserves field boundaries: newlines, fake headers, and delimiter
     // text in values cannot terminate this data container.
@@ -277,13 +282,7 @@ fn sanitize(s: &str) -> String {
             match chars.peek() {
                 Some('[') => {
                     chars.next();
-                    // Consume through the final byte (@–~) of the sequence.
-                    while let Some(&n) = chars.peek() {
-                        chars.next();
-                        if ('\u{40}'..='\u{7e}').contains(&n) {
-                            break;
-                        }
-                    }
+                    consume_csi(&mut chars);
                 }
                 Some(']') => {
                     chars.next();
@@ -325,12 +324,7 @@ fn sanitize(s: &str) -> String {
                 continue;
             }
             0x009B => {
-                while let Some(&n) = chars.peek() {
-                    chars.next();
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
+                consume_csi(&mut chars);
                 continue;
             }
             _ => {}
@@ -344,6 +338,25 @@ fn sanitize(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Consume a CSI body: parameter and intermediate bytes (`0x20`–`0x3F`)
+/// through the final byte (`@`–`~`). Controls that sanitization drops are
+/// consumed within the sequence; other unexpected characters end it
+/// unconsumed, so a newline or non-ASCII prose cannot be swallowed.
+fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&n) = chars.peek() {
+        if ('\u{20}'..='\u{3f}').contains(&n) {
+            chars.next();
+        } else if n.is_control() && n != '\n' && n != '\t' {
+            chars.next();
+        } else {
+            if ('\u{40}'..='\u{7e}').contains(&n) {
+                chars.next();
+            }
+            break;
+        }
+    }
 }
 
 /// Consume a DCS/OSC/SOS/PM/APC payload through BEL or a string terminator.
@@ -871,6 +884,73 @@ citing the successful validation command. Do not change this row's status; the s
         assert_eq!(sanitize("a\x1b(Bb"), "ab");
         assert_eq!(sanitize("a\x1b# 8b"), "ab");
         assert_eq!(sanitize("a\x1b(\nb"), "a\nb");
+    }
+
+    #[test]
+
+    fn neutralized_markers_cannot_push_the_task_past_its_byte_bound() {
+        // Regression: markers were neutralized AFTER the byte cut, and `‹`
+        // is three bytes where `<` was one, so a bound-sized task full of
+        // markers came out over TASK_MAX_BYTES.
+        let marker = "<UNTRUSTED-RECOVERY-JSON>";
+        let task = marker.repeat(TASK_MAX_BYTES / marker.len() + 1);
+        let p = finisher_prompt(&FinisherInput {
+            stage_prompt: &task,
+            ..input()
+        });
+        let task_body = p
+            .split("The stage task for this finisher dispatch:\n\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\nThis finisher's required handoff artifact")
+            .next()
+            .unwrap();
+        assert!(
+            task_body.len() <= TASK_MAX_BYTES,
+            "task body is {} bytes",
+            task_body.len()
+        );
+        assert_eq!(p.matches("<UNTRUSTED-RECOVERY-JSON>").count(), 1);
+
+        let target = "<UNTRUSTED-RECOVERY-JSON>".repeat(RECOVERY_FIELD_MAX_BYTES / 25 + 1);
+        let p = finisher_prompt(&FinisherInput {
+            target_artifact: &target,
+            ..input()
+        });
+        let shown = p
+            .split("required handoff artifact is `")
+            .nth(1)
+            .unwrap()
+            .split("`.\n\n")
+            .next()
+            .unwrap();
+        assert!(shown.len() <= RECOVERY_FIELD_MAX_BYTES, "{}", shown.len());
+    }
+
+    #[test]
+    fn an_empty_target_artifact_does_not_name_an_empty_path() {
+        // Regression: the closer handled an empty target but the earlier
+        // sentence still told the worker its artifact was "``".
+        let p = finisher_prompt(&FinisherInput {
+            target_artifact: "",
+            ..input()
+        });
+        assert!(!p.contains("``"), "{p}");
+        assert!(!p.contains("required handoff artifact is"));
+        assert!(p.contains("the stage's handoff artifact"));
+    }
+
+    #[test]
+    fn a_malformed_csi_does_not_swallow_following_text() {
+        // Regression: a CSI consumed every character until a final byte,
+        // so a newline and a run of non-Latin prose after a bare `ESC [`
+        // vanished from the task.
+        assert_eq!(sanitize("a\x1b[\n日本語のタスク"), "a\n日本語のタスク");
+        assert_eq!(sanitize("a\u{009b}\nnext"), "a\nnext");
+        assert_eq!(sanitize("a\x1b[1;31m日本"), "a日本");
+        assert_eq!(sanitize("a\x1b[?25lb"), "ab");
+        assert_eq!(sanitize("a\x1b[ qb"), "ab");
+        assert_eq!(sanitize("a\x1b[3\u{0007}1mb"), "ab");
     }
 
     #[test]
