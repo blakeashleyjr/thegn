@@ -1844,12 +1844,17 @@ fn reconcile_tab_quarantine(db: &thegn_core::db::Db, contested: &[String], reaso
 pub(crate) const QUARANTINE_AMBIGUOUS_TAB: &str = "legacy tab name is claimed by several worktrees";
 
 /// `(repo_root, tab_name)` pairs claimed by more than one registry row. Pure.
+/// Rows with an empty repo root or tab name carry no legacy tab key, so they
+/// never make a pair ambiguous.
 pub(crate) fn ambiguous_registry_tabs(
     rows: &[thegn_core::models::WorktreeRow],
 ) -> std::collections::HashSet<(String, String)> {
     let mut seen = std::collections::HashSet::new();
     let mut dup = std::collections::HashSet::new();
     for w in rows {
+        if w.repo_root.is_empty() || w.tab_name.is_empty() {
+            continue;
+        }
         let key = (w.repo_root.clone(), w.tab_name.clone());
         if !seen.insert(key.clone()) {
             dup.insert(key);

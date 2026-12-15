@@ -3224,6 +3224,22 @@ fn ambiguous_legacy_tabs_are_quarantined_from_the_registry_list() {
     assert!(ambiguous.contains(&("/r/app".to_string(), "app/feat-a".to_string())));
 }
 
+/// Rows with an empty repo root or tab name carry no legacy tab key: several
+/// of them must not read as an ambiguous claim, or every hydrate pass warns
+/// and rewrites the quarantine stamp.
+#[test]
+fn rows_with_empty_repo_root_or_tab_name_are_never_ambiguous() {
+    use thegn_core::store::WorkspaceStore;
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("", "/r/app", "/wt/one", "one", None, None).unwrap();
+    db.put_worktree("", "/r/app", "/wt/two", "two", None, None).unwrap();
+    db.put_worktree("app/x", "", "/wt/three", "three", None, None).unwrap();
+    db.put_worktree("app/x", "", "/wt/four", "four", None, None).unwrap();
+    let rows = db.worktrees().unwrap();
+    assert_eq!(rows.len(), 4, "fixture rows must all be stored");
+    assert!(super::ambiguous_registry_tabs(&rows).is_empty());
+}
+
 /// THE-516: `db_worktree_list` omits EXACTLY the contested rows (so nothing
 /// routes to an arbitrary claimant), keeps every other row, deletes nothing,
 /// and stamps the contested rows so the startup notice and `thegn doctor` can

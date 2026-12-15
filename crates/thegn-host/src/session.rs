@@ -1236,8 +1236,11 @@ impl Session {
             registry_rows.as_deref(),
             &mut worktrees,
         );
-        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
-        worktrees.split_off(before)
+        // Only the adopted groups leave this function; re-capturing the live
+        // ones would cost a git inspection per existing worktree on the writer.
+        let mut adopted = worktrees.split_off(before);
+        crate::drawer_state::capture_group_identities(db, cfg, &mut adopted);
+        adopted
     }
 
     /// Install prepared registry rows without changing the active index.
