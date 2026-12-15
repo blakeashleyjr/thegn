@@ -19,6 +19,11 @@ release build failed, so 0.1.0-alpha.167 was never published.
   commands per worktree, repeated on every session load, and gave up on
   repositories whose worktree list exceeded 64 KiB. A repository is now
   checked with four Git commands in total, and the listing limit is 64 MiB.
+- The sidebar refresh no longer runs Git once or twice for every registered
+  worktree. Repository roots are read from Git's own files, the default
+  branch is cached per repository, and Git is started by its resolved path.
+- Agent sandboxes start on systemd 255 (Ubuntu 24.04). The CPU-cap scope
+  passed `systemd-run --unsetenv`, which needs systemd 256.
 - Registry rows with no repository or tab name are no longer reported as an
   ambiguous legacy tab every few seconds.
 - The first-run release smoke recognises the full-size welcome header, not
