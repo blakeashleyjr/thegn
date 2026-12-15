@@ -59,8 +59,6 @@ impl PathExpansionContext {
     }
 }
 
-#[cfg(test)]
-pub(crate) use crate::config_repo::lenient_env_selector;
 pub(crate) use crate::config_repo::{RepoConfigFile, reject_overlay_command_collectors};
 pub use crate::hooks::HooksConfig;
 fn is_false(value: &bool) -> bool {
@@ -7041,12 +7039,18 @@ impl Config {
             existing = next;
         }
         if matches!(existing, serde_json::Value::String(_))
-            && matches!(value, serde_json::Value::Bool(_) | serde_json::Value::Number(_))
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
         {
             return serde_json::Value::String(val.to_string());
         }
         if existing.is_null()
-            && matches!(value, serde_json::Value::Bool(_) | serde_json::Value::Number(_))
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
         {
             let mut candidate = tree.clone();
             let mut current = &mut candidate;

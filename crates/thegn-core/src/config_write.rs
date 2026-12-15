@@ -484,7 +484,7 @@ fn key_value_parses_as_config(dotted: &str, candidate: Item) -> bool {
         return false;
     };
     let mut doc = DocumentMut::new();
-    let mut table = doc.as_table_mut();
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for segment in parents {
         table = subtable(table, segment);
     }
@@ -930,20 +930,13 @@ pub fn issue_account_matches_in_file(
         return Ok(false);
     };
     let str_matches = |field: &str, value: &str| {
-        entry
-            .get(field)
-            .and_then(Item::as_str)
-            .unwrap_or_default()
-            == value
+        entry.get(field).and_then(Item::as_str).unwrap_or_default() == value
     };
     let provider = entry
         .get("provider")
         .and_then(Item::as_str)
         .unwrap_or("none");
-    let enabled = entry
-        .get("enabled")
-        .and_then(Item::as_bool)
-        .unwrap_or(true);
+    let enabled = entry.get("enabled").and_then(Item::as_bool).unwrap_or(true);
     let flags: Vec<String> = entry
         .get("extra_flags")
         .and_then(Item::as_array)

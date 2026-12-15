@@ -777,8 +777,7 @@ fn mount_exposure_warnings(
             &workspace.sandbox_mounts,
         );
     }
-    let canonical_runtime = runtime_dir
-        .map(crate::sandbox_runtime_escape::canonical_or_normalized);
+    let canonical_runtime = runtime_dir.map(crate::sandbox_runtime_escape::canonical_or_normalized);
     let canonical_home = crate::sandbox_runtime_escape::canonical_or_normalized(home);
     let parsed: Vec<_> = labelled
         .iter()
@@ -1411,7 +1410,7 @@ pub(crate) fn validate_config_layer_schema_value_for_admission(
             let Some(kind) = provider
                 .as_object_mut()
                 .and_then(|provider| provider.get_mut("kind"))
-                .and_then(serde_json::Value::as_str)
+                .and_then(|kind| kind.as_str())
                 .and_then(crate::config_model_proxy::ModelProviderKind::from_str_any)
             else {
                 continue;
@@ -1853,7 +1852,8 @@ fn walk_union(
             if enum_error.is_none()
                 && value.is_string()
                 && let Some(error) = branch_errs.into_iter().find(|error| {
-                    error.starts_with(enum_prefix.as_str()) || error.contains(" is reserved:")
+                    error.to_string().starts_with(enum_prefix.as_str())
+                        || error.message.contains(" is reserved:")
                 })
             {
                 enum_error = Some(error);
@@ -2160,9 +2160,12 @@ mod tests {
         let misplaced = validate_str(
             "[env.cloud-dev]\nplacement = \"provider\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
         );
-        assert!(misplaced.iter().any(|error| {
-            error.contains("env.cloud-dev.placement") && error.contains("agent-only")
-        }), "{misplaced:#?}");
+        assert!(
+            misplaced.iter().any(|error| {
+                error.contains("env.cloud-dev.placement") && error.contains("agent-only")
+            }),
+            "{misplaced:#?}"
+        );
 
         let valid = validate_str(
             "[env.cloud-dev]\nplacement = \"agent-only\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",

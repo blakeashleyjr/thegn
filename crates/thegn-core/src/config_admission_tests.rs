@@ -1177,14 +1177,16 @@ fn out_of_range_usage_percent_is_admitted_with_a_warning() {
 #[test]
 fn activity_nan_thresholds_are_admitted_with_warnings_and_default_effective_values() {
     let env = TestEnv::default();
+    let host_snapshot = hosts();
     for (key, expected) in [("cpu_percent", 3.0), ("runaway_core_fraction", 0.9)] {
         let body = format!("[activity]\n{key} = nan\n");
-        let admitted = admit_layers(LayerInputs {
+        let admitted = admit(AdmissionInputs {
             defaults: Config::default(),
             base: SourceInput::bytes("base", false, body.as_bytes()),
             profile: None,
             env: &env,
             overrides: &[],
+            hosts: &host_snapshot,
             paths: &path_context(),
         })
         .unwrap_or_else(|error| panic!("activity.{key} = nan must be admitted: {error}"));
@@ -1203,7 +1205,9 @@ fn activity_nan_thresholds_are_admitted_with_warnings_and_default_effective_valu
         assert!(
             admitted.trace().diagnostics().iter().any(|diagnostic| {
                 diagnostic.severity == DiagnosticSeverity::Warning
-                    && diagnostic.message.starts_with(&format!("activity.{key} = NaN"))
+                    && diagnostic
+                        .message
+                        .starts_with(&format!("activity.{key} = NaN"))
             }),
             "activity.{key} should warn: {:?}",
             admitted.trace().diagnostics()

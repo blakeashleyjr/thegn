@@ -445,13 +445,17 @@ pub fn total_offset_secs(zone: Tz, at: DateTime<Utc>) -> i32 {
     (c.base_utc_offset() + c.dst_offset()).num_seconds() as i32
 }
 
+/// A yearly observance rule: month, week ordinal, weekday, and an optional
+/// `UNTIL` bound (local date-time, whether it was UTC).
+type VtzYearlyRule = (u32, i8, Weekday, Option<(NaiveDateTime, bool)>);
+
 /// One bounded STANDARD/DAYLIGHT observance from an embedded VTIMEZONE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VtzObservance {
     onset_local: NaiveDateTime,
     offset_from: i32,
     offset_to: i32,
-    yearly: Option<(u32, i8, Weekday, Option<(NaiveDateTime, bool)>)>,
+    yearly: Option<VtzYearlyRule>,
 }
 
 /// The small, deliberately conservative subset of VTIMEZONE rules we can
@@ -624,9 +628,7 @@ impl VtzRules {
                 earliest_after = Some((instant, onset.offset_from));
             }
         }
-        latest_before
-            .or(earliest_after)
-            .map(|(_, offset)| offset)
+        latest_before.or(earliest_after).map(|(_, offset)| offset)
     }
 }
 
@@ -662,9 +664,7 @@ fn parse_vtz_offset(value: &str) -> Option<i32> {
     Some(sign * (hours * 3600 + minutes * 60))
 }
 
-fn parse_vtz_yearly_rule(
-    value: &str,
-) -> Option<(u32, i8, Weekday, Option<(NaiveDateTime, bool)>)> {
+fn parse_vtz_yearly_rule(value: &str) -> Option<VtzYearlyRule> {
     let mut freq = None;
     let mut month = None;
     let mut byday = None;

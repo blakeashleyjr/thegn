@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn reserved_provider_kind_survives_deserialization() {
+    fn reserved_provider_kind_aliases_survive_deserialization() {
         // A reserved kind must stay reserved so the proxy excludes it, never
         // silently become the `openai` default and route over that protocol.
         let c: ModelProxyConfig = toml::from_str(

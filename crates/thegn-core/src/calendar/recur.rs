@@ -791,21 +791,18 @@ pub(crate) fn expand_local_with_gap(
         if let Some(dt) = local_of(r, zone)
             && dt.date() >= from
             && dt.date() <= to
+            && !out.contains(&dt)
         {
-            if !out.contains(&dt) {
-                budget.expanded_local()?;
-                out.insert(dt);
-            }
+            budget.expanded_local()?;
+            out.insert(dt);
         }
     }
     // Without a rule, DTSTART is itself an instance: a rule-less event is its
     // own single occurrence, and RDATEs add to it rather than replacing it
     // (RFC 5545 §3.8.5.2). With rules, DTSTART comes from the rule walk.
-    if rec.rules.is_empty() && start.date() >= from && start.date() <= to {
-        if !out.contains(&start) {
-            budget.expanded_local()?;
-            out.insert(start);
-        }
+    if rec.rules.is_empty() && start.date() >= from && start.date() <= to && !out.contains(&start) {
+        budget.expanded_local()?;
+        out.insert(start);
     }
     // EXDATE matches the recurrence-id — the LOCAL value — not the instant.
     // A DATE exclusion removes every occurrence on that day; a date-time one
@@ -945,7 +942,10 @@ impl RuleCost {
                 // the resulting vector, so charge even candidates discarded there.
                 let ordinal_filter = if ordinal_form {
                     ordinal_candidates.checked_mul(
-                        r.by_month.len().checked_add(month_day)?.checked_add(by_day)?,
+                        r.by_month
+                            .len()
+                            .checked_add(month_day)?
+                            .checked_add(by_day)?,
                     )?
                 } else {
                     0

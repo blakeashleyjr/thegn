@@ -93,11 +93,12 @@ pub fn backup_before_migration(
                 .with_context(|| format!("write backup {}", temporary.display()))?;
             Ok(())
         },
-        std::fs::remove_dir_all,
-        |dir, keep, spare| rotate_sparing(dir, keep, spare).map(|_| ()),
+        |path: &Path| std::fs::remove_dir_all(path),
+        |dir: &Path, keep: usize, spare: Option<&str>| rotate_sparing(dir, keep, spare).map(|_| ()),
     )
 }
 
+#[cfg(test)]
 fn backup_before_migration_with(
     conn: &Connection,
     db_file: &Path,
@@ -111,8 +112,8 @@ fn backup_before_migration_with(
         from_version,
         now,
         write,
-        std::fs::remove_dir_all,
-        |dir, keep, spare| rotate_sparing(dir, keep, spare).map(|_| ()),
+        |path: &Path| std::fs::remove_dir_all(path),
+        |dir: &Path, keep: usize, spare: Option<&str>| rotate_sparing(dir, keep, spare).map(|_| ()),
     )
 }
 
@@ -398,14 +399,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             present,
-            vec![
-                "20261101T000000Z",
-                "20300102T000000Z",
-                "20300103T000000Z",
-            ]
-            .into_iter()
-            .map(|stamp| backup_file_name(stamp, 4))
-            .collect::<Vec<_>>()
+            vec!["20261101T000000Z", "20300102T000000Z", "20300103T000000Z",]
+                .into_iter()
+                .map(|stamp| backup_file_name(stamp, 4))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -459,7 +456,7 @@ mod tests {
                 conn.execute("VACUUM INTO ?1", [text])?;
                 Ok(())
             },
-            std::fs::remove_dir_all,
+            |path: &Path| std::fs::remove_dir_all(path),
             |_, _, _| anyhow::bail!("injected rotation failure"),
         )
         .unwrap();

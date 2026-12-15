@@ -4107,8 +4107,8 @@ mod tests {
     fn stable_clamp_preserves_explicit_lead_preview() {
         use crate::channel::Channel;
 
-        let mut cfg: Config = toml::from_str("[lead]\npreview = true\n")
-            .expect("Lead preview config parses");
+        let mut cfg: Config =
+            toml::from_str("[lead]\npreview = true\n").expect("Lead preview config parses");
         assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
         assert!(cfg.lead.as_ref().is_some_and(|lead| lead.preview));
     }
@@ -4355,13 +4355,16 @@ mod tests {
         assert_eq!(granted.cpu.as_deref(), Some("0.5"));
         assert_eq!(granted.memory.as_deref(), Some("32"));
 
-        let args = crate::sandbox_cpucap::systemd_cap_args(&granted);
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=50%"));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "-p" && pair[1] == "MemoryMax=32"));
+        let args =
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&granted));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=50%")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "MemoryMax=32")
+        );
     }
 
     #[test]
@@ -4479,14 +4482,18 @@ mod tests {
                 "{key} missing from summary"
             );
         }
-        assert!(denied
-            .pending
-            .iter()
-            .any(|request| request.key == "sandbox.init_script"));
-        assert!(!denied
-            .events
-            .iter()
-            .any(|event| event.key == "sandbox.init_script"));
+        assert!(
+            denied
+                .pending
+                .iter()
+                .any(|request| request.key == "sandbox.init_script")
+        );
+        assert!(
+            !denied
+                .events
+                .iter()
+                .any(|event| event.key == "sandbox.init_script")
+        );
         // Once approved, no deny event is emitted.
         let approvals =
             Approvals::from_canonical(denied.pending.iter().map(GatedRequest::canonical));
@@ -4530,9 +4537,11 @@ mod tests {
         let mut events = Vec::new();
         let kept = clamp_limits(&exponent, &trusted, &mut events, TrustLevel::Repo);
         assert_eq!(kept.memory.as_deref(), Some("4g"));
-        assert!(crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
-            .iter()
-            .any(|arg| arg == "MemoryMax=4G"));
+        assert!(
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
+                .iter()
+                .any(|arg| arg == "MemoryMax=4G")
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].key, "sandbox.limits.memory");
         assert!(events[0].reason.contains("unparseable"));
@@ -4567,7 +4576,12 @@ mod tests {
             ..SandboxLimits::default()
         };
         let mut events = Vec::new();
-        let kept = clamp_limits(&byte_request, &trusted_percent, &mut events, TrustLevel::Repo);
+        let kept = clamp_limits(
+            &byte_request,
+            &trusted_percent,
+            &mut events,
+            TrustLevel::Repo,
+        );
         assert_eq!(kept.memory_total.as_deref(), Some("75%"));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].key, "sandbox.limits.memory_total");

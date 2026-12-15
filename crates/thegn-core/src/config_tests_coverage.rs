@@ -1804,6 +1804,7 @@ fn repo_overlay_parse_error_surfaces_dropped_env_selection() {
 
 #[test]
 fn lenient_env_selector_reads_toml_and_yaml_not_tables() {
+    use crate::config_repo::lenient_env_selector;
     assert_eq!(
         lenient_env_selector("env = \"sprites\"\n", OverlayFormat::Toml),
         "sprites"

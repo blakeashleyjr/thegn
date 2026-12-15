@@ -182,7 +182,8 @@ fn read_capped_overlay(path: &Path) -> Result<String, String> {
     let limit = crate::config_budget::MAX_SOURCE_BYTES;
     // No-follow regular-file open: a candidate swapped for a symlink or FIFO
     // after discovery's lstat is refused instead of followed or blocked on.
-    let file = crate::fsperm::open_regular_file_nofollow(path).map_err(|error| error.to_string())?;
+    let file =
+        crate::fsperm::open_regular_file_nofollow(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
@@ -265,6 +266,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
     }
 }
 
+#[cfg(test)]
 fn read_overlay_candidate(path: &Path) -> std::io::Result<String> {
     read_capped_overlay(path).map_err(std::io::Error::other)
 }
@@ -498,8 +500,8 @@ pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseErro
     // remain tolerant. Admission must not do that for a size-rejected winner:
     // its sandbox policy may be the one the queued agent is required to honor.
     if let Some(rejected) = discovery.unreadable_candidates().iter().find(|unreadable| {
-        unreadable.error.contains("repo overlay exceeds the")
-            && discovery.selected().map_or(true, |selected| {
+        unreadable.error.contains("-byte read limit")
+            && discovery.selected().is_none_or(|selected| {
                 overlay_precedence(&unreadable.path) < overlay_precedence(&selected.path)
             })
     }) {
@@ -814,8 +816,14 @@ mod tests {
 
         assert!(loaded.is_none());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("syntax error at line 2"), "{warnings:?}");
-        assert!(!warnings[0].contains("schema error at line 1"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("syntax error at line 2"),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("schema error at line 1"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -908,10 +916,12 @@ mod tests {
         std::fs::write(&candidate, "sandbox: {}\n").unwrap();
         // Model replacement after the lstat-style discovery check and before
         // the checked open that supplies the candidate body.
-        assert!(std::fs::symlink_metadata(&candidate)
-            .unwrap()
-            .file_type()
-            .is_file());
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
         let outside = dir.path().join("outside.toml");
         std::fs::write(&outside, "automations: true\n").unwrap();
         std::fs::remove_file(&candidate).unwrap();
@@ -926,16 +936,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let candidate = dir.path().join(".thegn.toml");
         std::fs::write(&candidate, "sandbox: {}\n").unwrap();
-        assert!(std::fs::symlink_metadata(&candidate)
-            .unwrap()
-            .file_type()
-            .is_file());
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
         std::fs::remove_file(&candidate).unwrap();
-        nix::unistd::mkfifo(
-            &candidate,
-            nix::sys::stat::Mode::from_bits_truncate(0o600),
-        )
-        .unwrap();
+        nix::unistd::mkfifo(&candidate, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
 
         assert!(read_overlay_candidate(&candidate).is_err());
     }
@@ -1087,7 +1095,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".thegn.toml");
         let file = std::fs::File::create(&path).unwrap();
-        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1).unwrap();
+        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
         drop(file);
         std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
 
@@ -1118,7 +1127,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let oversized = dir.path().join(".thegn.toml");
         let file = std::fs::File::create(&oversized).unwrap();
-        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1).unwrap();
+        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
         drop(file);
         std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
 

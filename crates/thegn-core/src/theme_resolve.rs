@@ -159,7 +159,7 @@ fn palette_from_user_theme_base(
 ) -> Result<Palette, crate::theme_user::UserThemeError> {
     theme.validate()?;
     let c = &theme.colors;
-    let mut palette = Palette {
+    let palette = Palette {
         bg0: required_rgb(&c.bg0),
         bg1: required_rgb(&c.bg1),
         panel: required_rgb(&c.panel),

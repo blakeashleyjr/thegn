@@ -173,6 +173,7 @@ impl CompletionSource for DbSource {
         // Every step from here is `ok()?`-shaped: an unrecognised schema (a
         // renamed column, a table this build predates) must complete nothing,
         // not fail the keypress.
+        let deadline = *deadline;
         let rows = (|| -> Option<Vec<Candidate>> {
             conn.progress_handler(SQLITE_PROGRESS_OPS, Some(move || deadline.expired()))
                 .ok()?;

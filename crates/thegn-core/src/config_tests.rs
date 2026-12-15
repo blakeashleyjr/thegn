@@ -5261,9 +5261,8 @@ fn unreadable_profile_overlay_warns_instead_of_vanishing() {
     let base = dir.path().join("config.toml");
     std::fs::write(&base, "").unwrap();
 
-    let (_cfg, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
-        Config::load_layered(&env, &[], Some(base))
-    });
+    let (_cfg, warnings, _) =
+        crate::config_diagnostics::capture_quiet(|| Config::load_layered(&env, &[], Some(base)));
     assert!(
         warnings
             .iter()
@@ -5271,8 +5270,3 @@ fn unreadable_profile_overlay_warns_instead_of_vanishing() {
         "{warnings:?}"
     );
 }
-
-/// HUNT-core-14: automation detection read `.thegn.*` with a plain
-/// `read_to_string`, so an untrusted repo whose `.thegn.toml` is a FIFO hung
-/// the caller forever (and a symlink could read outside the checkout). It now
-/// uses the shared discovery, which refuses non-regular candidates.
