@@ -64,6 +64,7 @@ pub fn run(
         Action::Get { key, json } => get(cfg, &key, json, &path)?,
         Action::Edit => edit(cfg, &path)?,
         Action::Set { key, value } => {
+            let mut confirmation = None;
             thegn_core::config_write::set_key_checked(&path, &key, &value, |prior, written| {
                 // Validate the proposed generation before publishing it. A mistyped
                 // value for a typed field must never make the whole config fall
@@ -74,6 +75,13 @@ pub fn run(
                     })
                     .err();
                 let diagnostics = thegn_core::config_validate::validate_diagnostics(written);
+                let warnings: Vec<String> = diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.severity == thegn_core::config_validate::ValidationSeverity::Warning
+                    })
+                    .map(|d| d.message.clone())
+                    .collect();
                 let enum_errs: Vec<String> = diagnostics
                     .iter()
                     .filter(|d| {
@@ -111,38 +119,22 @@ pub fn run(
                         new_enum_errs.len(),
                     );
                 }
+                // Keep all output tied to the generation validated under the
+                // writer lock. Reopening the path after the write can observe
+                // a later concurrent `config set` instead.
+                let written_value =
+                    written_value_at(written, &key).unwrap_or_else(|| format!("{value:?}"));
+                confirmation = Some((written_value, enum_errs, warnings));
                 Ok(())
             })
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-            let written = std::fs::read_to_string(&path).unwrap_or_default();
-            let diagnostics = thegn_core::config_validate::validate_diagnostics(&written);
-            let enum_errs: Vec<String> = diagnostics
-                .iter()
-                .filter(|d| d.severity == thegn_core::config_validate::ValidationSeverity::Error)
-                .map(|d| d.message.clone())
-                .collect();
-            for diagnostic in diagnostics
-                .iter()
-                .filter(|d| d.severity == thegn_core::config_validate::ValidationSeverity::Warning)
-            {
-                msg::warn(&format!("{}: {}", path.display(), diagnostic.message));
+            let (written_value, enum_errs, warnings) = confirmation
+                .ok_or_else(|| anyhow::anyhow!("config write did not validate a generation"))?;
+            for warning in warnings {
+                msg::warn(&format!("{}: {warning}", path.display()));
             }
-            // Echo what was actually WRITTEN, not the raw argument: an array
-            // argument is now written as a real TOML array, and debug-quoting it
-            // made the confirmation look like it had been stored as a string.
-            let written_value = written
-                .lines()
-                .rev()
-                .find_map(|l| {
-                    let (k, v) = l.split_once('=')?;
-                    (k.trim() == key.rsplit('.').next().unwrap_or(key.as_str()))
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap_or_else(|| format!("{value:?}"));
             // Never echo a secret back (the value was just typed, but it lands
-            // in scrollback / CI logs). NOTE: the echo above is found by a
-            // reverse line scan on the last key segment, so with two tables
-            // sharing a key name it can show the other table's value.
+            // in scrollback / CI logs).
             outln!(
                 "set {key} = {} in {}",
                 shown_value(&key, &written_value),
@@ -172,6 +164,24 @@ pub fn run(
         Action::Explain { key, repo, json } => explain(cfg, &key, repo, json, path)?,
     }
     Ok(())
+}
+
+/// The value `key` holds in the written config text, rendered as TOML.
+///
+/// Walks the parsed document by the canonical dotted path (the same path
+/// `set` wrote), so a same-named key in another table, or a legacy spelling
+/// normalized on write, cannot make the confirmation echo the wrong value.
+fn written_value_at(written: &str, key: &str) -> Option<String> {
+    let canonical = thegn_core::config_compat::canonical_key(key);
+    let mut doc: toml_edit::DocumentMut = written.parse().ok()?;
+    redact_toml_table(doc.as_table_mut(), &mut Vec::new());
+    let mut item = doc.as_item();
+    for segment in canonical.split('.').filter(|s| !s.is_empty()) {
+        item = item.get(segment)?;
+    }
+    let mut value = item.as_value()?.clone();
+    value.decor_mut().clear();
+    Some(value.to_string())
 }
 
 /// Format a path without opening, canonicalizing or loading its configuration.
@@ -618,20 +628,8 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
     let health = super::config_health::collect(path, repo_context.as_deref());
     super::config_health::render_findings(&health);
 
-    if !health.main_present {
-        outln!("no config file at {} — using defaults (ok)", path.display());
-    } else if health.main_problems == 0 {
-        outln!("{} ok", path.display());
-    }
-    if let Some(profile) = &health.profile_path
-        && health.profile_problems == 0
-    {
-        outln!("{} ok", profile.display());
-    }
-    if let Some(repo) = &health.repo_path
-        && health.repo_problems == 0
-    {
-        outln!("{} ok", repo.display());
+    for line in validate_summary(path, &health) {
+        outln!("{line}");
     }
     if health.problems() == 0 {
         Ok(())
@@ -640,9 +638,94 @@ fn validate(path: &Path, repo_context: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// The per-layer status lines `config validate` prints after the findings.
+/// The main-file status is omitted when the file is absent. Startup-only
+/// admission findings remain visible without implying that a layer exists.
+fn validate_summary(path: &Path, health: &super::config_health::ConfigHealth) -> Vec<String> {
+    let mut lines = Vec::new();
+    if health.main_present && health.main_problems == 0 {
+        lines.push(format!("{} ok", path.display()));
+    }
+    if let Some(profile) = &health.profile_path
+        && health.profile_problems == 0
+    {
+        lines.push(format!("{} ok", profile.display()));
+    }
+    if let Some(repo) = &health.repo_path
+        && health.repo_problems == 0
+    {
+        lines.push(format!("{} ok", repo.display()));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_echo_reads_the_written_key_not_a_same_named_key_elsewhere() {
+        // A reverse line scan on the last segment echoed `[b] name` here.
+        let written = "[a]\nname = \"x\" # set\n[b]\nname = \"y\"\n";
+        assert_eq!(
+            written_value_at(written, "a.name").as_deref(),
+            Some("\"x\"")
+        );
+        assert_eq!(
+            written_value_at(written, "b.name").as_deref(),
+            Some("\"y\"")
+        );
+        // A legacy spelling is written under its canonical key.
+        assert_eq!(
+            written_value_at("projects_dir = \"/p\"\n", "workspaces_dir").as_deref(),
+            Some("\"/p\"")
+        );
+        assert_eq!(
+            written_value_at("repo_roots = [\"/a\", \"/b\"]\n", "repo_roots").as_deref(),
+            Some("[\"/a\", \"/b\"]")
+        );
+        assert_eq!(written_value_at("[a]\n", "a.name"), None);
+    }
+
+    #[test]
+    fn set_confirmation_uses_the_validated_generation_after_a_later_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "picker = 'auto'\n").unwrap();
+        let mut confirmed = None;
+        thegn_core::config_write::set_key_checked(&path, "picker", "first", |_, written| {
+            confirmed = written_value_at(written, "picker");
+            Ok(())
+        })
+        .unwrap();
+        thegn_core::config_write::set_key_checked(&path, "picker", "later", |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(confirmed.as_deref(), Some("\"first\""));
+        assert_eq!(
+            written_value_at(&std::fs::read_to_string(path).unwrap(), "picker").as_deref(),
+            Some("\"later\"")
+        );
+    }
+
+    #[test]
+    fn validate_does_not_call_a_missing_main_file_ok_when_it_has_problems() {
+        let path = PathBuf::from("/nonexistent/config.toml");
+        let mut health = super::super::config_health::ConfigHealth {
+            main_path: path.clone(),
+            profile_path: None,
+            repo_path: None,
+            main_present: false,
+            findings: Vec::new(),
+            main_problems: 0,
+            profile_problems: 0,
+            repo_problems: 0,
+            warnings: 0,
+        };
+        assert!(validate_summary(&path, &health).is_empty());
+        // e.g. startup refuses an invalid THEGN_* variable: owned by main.
+        health.main_problems = 1;
+        assert!(validate_summary(&path, &health).is_empty());
+    }
 
     #[test]
     fn set_reports_the_reload_class_of_the_key() {

@@ -1898,6 +1898,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             _ => unreachable!(),
         });
     }
+    // Vacuum previews are read-only by contract. Writable configuration
+    // admission opens the state DB and prunes expired notifications, so route
+    // the preview before that startup path just like tidy's preview.
+    if let Command::Db {
+        action: cmd::db::Action::Vacuum { dry_run: true, .. },
+    } = &command
+    {
+        return cmd::db::run(match &command {
+            Command::Db { action } => action.clone(),
+            _ => unreachable!(),
+        });
+    }
     // Only processes that actually own long-lived shared state are controllers;
     // a worktree-resolved `thegn dispatch report` is always a client.
     let migration_actor = if matches!(

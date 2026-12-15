@@ -696,7 +696,7 @@ fn plan_name(step: MaintenanceStep) -> String {
             live_bytes,
             free_bytes,
         } => format!(
-            "manual conversion ({}, {} free)",
+            "manual conversion ({} MiB live, {} MiB reclaimable)",
             live_bytes.div_ceil(MIB),
             free_bytes.div_ceil(MIB)
         ),
@@ -1206,6 +1206,17 @@ mod tests {
         assert_eq!(
             conversion_shortfall(&big, short),
             Some((big.live_bytes(), MIB))
+        );
+    }
+
+    #[test]
+    fn plan_name_names_units_for_a_manual_conversion() {
+        assert_eq!(
+            plan_name(MaintenanceStep::TooLargeForAuto {
+                live_bytes: 300 * MIB,
+                free_bytes: 5 * MIB,
+            }),
+            "manual conversion (300 MiB live, 5 MiB reclaimable)"
         );
     }
 

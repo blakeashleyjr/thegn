@@ -222,6 +222,43 @@ fn config_edit_refuses_non_utf8_path_before_seeding_or_editor_launch() {
 }
 
 #[test]
+
+fn vacuum_preview_preserves_expired_rows_that_writable_startup_would_prune() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_home = temp.path().join("state-home");
+    let db_path = state_home.join("thegn/thegn.db");
+    drop(thegn_core::db::Db::open_at(&db_path).unwrap());
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    writer
+        .execute(
+            "INSERT INTO notifications(kind, issue_id, message, created_at_ms, read, worktree_path)
+             VALUES('fixture', 'vacuum-preview', 'old read row', 1, 1, '')",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+
+    let output = isolated_command(&state_home)
+        .args(["db", "vacuum", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "thegn db vacuum preview failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reader = rusqlite::Connection::open(&db_path).unwrap();
+    let rows: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE issue_id='vacuum-preview'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "vacuum preview ran writable startup pruning");
+}
+
+#[test]
 fn tidy_apply_waiting_on_maintenance_lease_leaves_state_unchanged() {
     use std::time::Duration;
 
