@@ -483,6 +483,7 @@ impl SessionActor {
         let mut next_sub_recovery = None;
 
         let (exit_code, child_exited): (Option<i32>, bool) = loop {
+            let mut activity_woke = false;
             let recording_wake = self
                 .recorder
                 .as_ref()
@@ -495,7 +496,10 @@ impl SessionActor {
                     Some(PaneEvent::SessionFallback(_) | PaneEvent::Reattached(_)) => {}
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },
-                () = sleep_until_opt(next_tick) => self.observe_activity(),
+                () = sleep_until_opt(next_tick) => {
+                    self.observe_activity();
+                    activity_woke = true;
+                },
                 () = sleep_until_opt(next_sub_recovery) => {
                     self.recover_lagged_subscribers();
                     next_sub_recovery = None;
@@ -570,7 +574,12 @@ impl SessionActor {
                 },
             }
             self.finalize_done_recording();
-            next_tick = self.activity_deadline();
+            let refreshed_tick = self.activity_deadline();
+            next_tick = if activity_woke {
+                refreshed_tick
+            } else {
+                earlier_deadline(next_tick, refreshed_tick)
+            };
             if self.subs.iter().any(|sub| sub.lagged) {
                 next_sub_recovery
                     .get_or_insert_with(|| tokio::time::Instant::now() + SUB_RECOVERY_INTERVAL);
@@ -1560,6 +1569,17 @@ impl SessionActor {
 fn record_last_output(live: &Mutex<LiveMeta>, at: i64) {
     if let Ok(mut live) = live.lock() {
         live.last_output_unix_secs = Some(at);
+    }
+}
+
+fn earlier_deadline(
+    current: Option<tokio::time::Instant>,
+    refreshed: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (current, refreshed) {
+        (Some(current), Some(refreshed)) => Some(current.min(refreshed)),
+        (Some(current), None) => Some(current),
+        (None, refreshed) => refreshed,
     }
 }
 
@@ -2885,6 +2905,40 @@ mod tests {
             .await
             .expect("actor alive");
         rx.await.expect("probe reply")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_messages_do_not_postpone_activity_settling() {
+        let mut cfg = Config::default();
+        cfg.activity.spawn_grace_secs = 0.0;
+        cfg.activity.output_hint_ttl_secs = 0.1;
+        cfg.activity.quiet_grace_secs = 0.1;
+        let mut h = spawn_actor_cfg("sleep 5", None, "claude", cfg);
+        h.pane_tx
+            .send(PaneEvent::Output(0, b"working".to_vec()))
+            .await
+            .expect("actor accepts output");
+        assert_eq!(probe(&h).await.state, PaneAgentState::Working);
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"\n".to_vec()))
+            .await
+            .expect("actor accepts input");
+
+        for _ in 0..12 {
+            let (reply, response) = oneshot::channel();
+            h.msg_tx
+                .send(SessionMsg::Snapshot { reply })
+                .await
+                .expect("actor accepts snapshot");
+            response.await.expect("snapshot reply");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        assert_eq!(probe(&h).await.state, PaneAgentState::Done);
+        h.msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("actor accepts kill");
     }
 
     /// Register an output matcher, returning its reply channel unawaited.

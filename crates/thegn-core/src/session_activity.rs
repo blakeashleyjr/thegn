@@ -227,16 +227,25 @@ impl SessionActivity {
         };
 
         // Output that is fresh now stops being fresh at a knowable instant.
+        let busy_now = self.output_busy(now, cfg);
         if let Some(stamp) = self.last_output_at
-            && self.output_busy(now, cfg)
+            && busy_now
         {
             consider(stamp + cfg.output_hint_ttl() + FUTURE_SLACK_SECS);
         }
         // A quiet streak under `active` will arm the finished state.
-        if self.marks.state == "active"
-            && let Some(quiet) = self.marks.quiet_since
-        {
-            consider(quiet + cfg.quiet_grace());
+        if self.marks.state == "active" {
+            match self.marks.quiet_since {
+                Some(quiet) => consider(quiet + cfg.quiet_grace()),
+                // The last observation was busy but the signal is gone now
+                // without an observation in between (a keystroke or resize
+                // re-classified the output as solicited, or the stale deadline
+                // was overtaken by another wake). The quiet streak has not been
+                // opened yet, so observe now; arming nothing here would leave
+                // the session `active` until its next byte.
+                None if !busy_now => consider(now),
+                None => {}
+            }
         }
         // A busy streak under a red dot will clear it once sustained.
         if matches!(self.marks.state.as_str(), "waiting" | "read")
@@ -436,6 +445,32 @@ mod tests {
         assert!(d <= c.resume_grace() + 1e-9);
         a.note_output(t + d);
         assert_eq!(a.observe(obs(t + d), &c), ActivityKind::Active);
+    }
+
+    /// Regression: a keystroke (or a resize's solicited stamp) landing after the
+    /// last output, with no output following it, makes that output read as
+    /// solicited. `next_tick` used to see "not busy, no quiet streak" and arm
+    /// nothing, so the daemon never observed again and the session stayed
+    /// `active` until its next byte.
+    #[test]
+    fn input_after_output_still_arms_the_settling_timer() {
+        let c = cfg();
+        let mut a = started();
+        a.note_output(T0);
+        assert_eq!(a.observe(obs(T0), &c), ActivityKind::Active);
+        // The daemon's Stdin / Resize branches stamp input and recompute the
+        // deadline without folding an observation.
+        a.note_input(T0 + 2.0);
+        let d = a
+            .next_tick(&c, T0 + 2.0)
+            .expect("an active session whose busy signal vanished must tick");
+        let t1 = T0 + 2.0 + d;
+        a.observe(obs(t1), &c);
+        assert!(a.marks().quiet_since.is_some(), "the quiet streak opens");
+        let d2 = a.next_tick(&c, t1).expect("the quiet streak must tick");
+        let t2 = t1 + d2;
+        assert_eq!(a.observe(obs(t2), &c), ActivityKind::Waiting);
+        assert_eq!(a.next_tick(&c, t2), None);
     }
 
     #[test]
