@@ -133,6 +133,32 @@ cursor with the cells it represents.
 - **THEN** the render-plan invariant tests execute and a violation of the
   Skip/Panes/Full mapping causes CI to fail
 
+### Requirement: Pane overlays stay within content cells
+
+Prediction and selection overlays SHALL treat each painted grapheme as one
+unit, use the same terminal cell-width accounting for paint and caret placement,
+and SHALL NOT write outside a pane's content rectangle. Overlays SHALL do
+nothing when the content rectangle has collapsed to zero width or height.
+
+#### Scenario: Mixed-width predictions respect the pane edge
+
+- **WHEN** a pane has four cells remaining and predicts a wide glyph, a
+  separately written combining mark, and another wide glyph
+- **THEN** only predictions whose termwiz writes fit are painted, the border
+  cell remains untouched, and the caret advances by the width of the painted
+  predictions
+
+#### Scenario: Selecting a wide glyph preserves its text and highlight
+
+- **WHEN** a selection covers both cells of a wide grapheme
+- **THEN** the grapheme is repainted once as a unit and both occupied cells
+  retain the selection highlight
+
+#### Scenario: Collapsed content receives no overlay
+
+- **WHEN** a pane's content rectangle has zero columns or zero rows
+- **THEN** prediction and selection overlays leave neighboring cells unchanged
+
 ### Requirement: Chrome geometry is stable across tab and workspace switches
 
 Chrome geometry SHALL be recomputed (`layout::compute`) only on startup, sidebar toggle, panel toggle, and terminal resize; tab/workspace switches, palette navigation, new/close tab, split/focus, and model hydration MUST reuse the current `ChromeLayout` so the panel width and tab-label region do not shift.

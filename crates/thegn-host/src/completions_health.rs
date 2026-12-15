@@ -110,13 +110,24 @@ impl Target {
     }
 
     /// The command that (re)writes this file. Generated *as the command name*,
-    /// so the `tg` script defines a `tg` shell function.
+    /// so the `tg` script defines a `tg` shell function. The path is
+    /// shell-quoted: doctor prints this for the user to paste, and a `$HOME`
+    /// or `$XDG_DATA_HOME` with a space (or a quote) must not split the
+    /// redirect target.
     pub fn fix_command(&self) -> String {
+        let path = self.path();
+        let Some(path) = path.to_str() else {
+            return "manual repair required (destination path is not valid UTF-8)".into();
+        };
+        let quoted_path = match self.shell {
+            Shell::Fish => fish_quote(path),
+            Shell::Zsh | Shell::Bash => thegn_core::util::sh_quote(path),
+        };
         format!(
             "{} completions {} > {}",
             self.command,
             self.shell.as_str(),
-            shell_quote_path(&self.path())
+            quoted_path
         )
     }
 
@@ -142,6 +153,12 @@ impl Target {
 
 fn shell_quote_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// Quote a path as one fish token. Fish only interprets `\\` and `\'` inside
+/// single quotes, so POSIX's `\'` sequence for a literal backslash is wrong.
+fn fish_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// What an installed file is.
@@ -731,6 +748,73 @@ mod tests {
         assert_eq!(zsh.state, State::Fresh);
         assert_eq!(zsh.path, xdg_file);
         assert!(zsh.fix.ends_with(&shell_quote_path(&xdg_file)));
+    }
+
+    /// The fix command is pasted into a shell; an unquoted path with a space
+    /// redirected into `/home/my` and passed `user/...` as an extra argument.
+    #[cfg(unix)]
+    #[test]
+    fn fix_command_quotes_a_path_with_spaces() {
+        let t = Target {
+            shell: Shell::Zsh,
+            command: "thegn",
+            dir: PathBuf::from("/home/my user/.zfunc"),
+            file_name: "_thegn".into(),
+        };
+        assert_eq!(
+            t.fix_command(),
+            "thegn completions zsh > '/home/my user/.zfunc/_thegn'"
+        );
+        let quote = Target {
+            dir: PathBuf::from("/home/o'brien/.zfunc"),
+            ..t.clone()
+        };
+        assert_eq!(
+            quote.fix_command(),
+            r"thegn completions zsh > '/home/o'\''brien/.zfunc/_thegn'"
+        );
+        // An ordinary path stays readable (no gratuitous quotes).
+        let plain = Target {
+            dir: PathBuf::from("/home/u/.zfunc"),
+            ..t
+        };
+        assert_eq!(
+            plain.fix_command(),
+            "thegn completions zsh > /home/u/.zfunc/_thegn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_fix_command_preserves_consecutive_backslashes() {
+        let target = Target {
+            shell: Shell::Fish,
+            command: "tg",
+            dir: PathBuf::from("/tmp/config\\\\root/fish/completions"),
+            file_name: "tg.fish".into(),
+        };
+        assert_eq!(
+            target.fix_command(),
+            r"tg completions fish > '/tmp/config\\\\root/fish/completions/tg.fish'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_destination_gets_manual_repair_instead_of_a_lossy_path() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let target = Target {
+            shell: Shell::Zsh,
+            command: "thegn",
+            dir: PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/config-\xff".to_vec())),
+            file_name: "_thegn".into(),
+        };
+        assert_eq!(
+            target.fix_command(),
+            "manual repair required (destination path is not valid UTF-8)"
+        );
+        assert!(!target.fix_command().contains('�'));
     }
 
     #[test]
