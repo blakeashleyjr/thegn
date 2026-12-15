@@ -90,7 +90,8 @@ and `thegn config validate` warns when queue agent settings are configured.
   and `cleanup_hold` for landed rows whose cleanup was refused or held.
 - The Merge queue panel shows the same claim: a held row is marked `claimed`,
   and Full view names the owner, claim phase and lease (or says an expired
-  claim is recoverable).
+  claim is recoverable). Landed rows with a configured grace period show the
+  time remaining before automatic worktree cleanup, including in Full detail.
 - `thegn integrate` does the same from any shell. It prints the branches
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to

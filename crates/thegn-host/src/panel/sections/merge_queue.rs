@@ -234,6 +234,9 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             seg(d(), display_cell(&r.target_branch)),
         ],
     ];
+    if let Some(expiry) = expiry_label(r) {
+        detail.push(vec![seg(g2(), "expiry  "), seg(g2(), expiry)]);
+    }
     if let Some(host) = host_label(&r.location) {
         detail.push(vec![
             seg(g2(), "host  "),
@@ -464,6 +467,59 @@ mod expiry_tests {
         // Past the window ⇒ waiting on the next sweep.
         let old = expiry_label(&row("landed", now - ttl as i64 - 1)).unwrap();
         assert!(old.ends_with("due"), "{old}");
+    }
+
+    #[test]
+    fn landed_countdown_is_visible_in_normal_half_and_full_details() {
+        crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
+        let landed = row("landed", thegn_core::util::now());
+        let expected = expiry_label(&landed).unwrap();
+        let model = crate::chrome::FrameModel {
+            panel: crate::panel::PanelData {
+                merge_queue: vec![landed],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render_width = |width| {
+            let ui = crate::panel::PanelUi {
+                open: Section::MergeQueue,
+                width,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 150,
+                rows: 30,
+            };
+            content(&ctx)
+                .iter()
+                .map(|row| match &row.line {
+                    Line::Blank => String::new(),
+                    Line::Fill { ch, .. } => ch.to_string(),
+                    Line::Segs(parts) => parts
+                        .iter()
+                        .map(|part| part.text.clone())
+                        .collect::<String>(),
+                    Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => format!(
+                        "{} {}",
+                        l.iter().map(|part| part.text.clone()).collect::<String>(),
+                        r.iter().map(|part| part.text.clone()).collect::<String>()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+            crate::layout::PanelWidth::Full,
+        ] {
+            let rendered = render_width(width);
+            assert!(rendered.contains(&expected), "{width:?}: {rendered}");
+        }
     }
 
     #[test]

@@ -1170,6 +1170,9 @@ and drain the queue. Every mutation MUST run off the event loop and report its
 outcome to the user (toast or status line). The section MUST be reachable via a
 default keybinding and the command palette, and its rows MUST be cursor-
 addressable so per-row actions target the selected entry.
+When a landed row has a nonzero merged-worktree grace period, the section MUST
+show its remaining expiry time (or `due`) in compact widths and in the selected
+row's Full detail.
 
 #### Scenario: Enqueueing from the section
 
