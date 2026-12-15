@@ -159,7 +159,8 @@ async fn send_exit(frames_tx: &tokio::sync::mpsc::Sender<ExecFrame>, code: i32) 
 /// Pump one detached command: log lines → frames, stdin → `POST …/stdin`,
 /// resize ignored, close → SIGTERM then SIGKILL. A log stream that ends
 /// cleanly asks [`StreamOps::wait_exit`] for the code; an errored log stream
-/// closes the frames without an exit (the bridge decides).
+/// SIGKILLs the still-running command and closes the frames without an exit
+/// (the bridge reports the stream lost).
 pub(super) async fn drive_stream<O: StreamOps>(
     ops: O,
     mut logs: LogStream,
@@ -180,7 +181,14 @@ pub(super) async fn drive_stream<O: StreamOps>(
                     send_exit(&frames_tx, code).await;
                     return;
                 }
-                Some(LogStep::Lost) => return,
+                Some(LogStep::Lost) => {
+                    // The detached command is still running and nothing can
+                    // read it again (no reattach): don't leave it running.
+                    if let Err(e) = ops.kill(SIGKILL).await {
+                        tracing::debug!(target: "thegn::provider", error = %e, "vercel stream orphan kill failed");
+                    }
+                    return;
+                }
                 Some(LogStep::Ignore) => {}
                 None => {
                     let code = match ops.wait_exit().await {
@@ -211,8 +219,8 @@ pub(super) async fn drive_stream<O: StreamOps>(
     }
 }
 
-/// SIGTERM, wait up to `KILL_GRACE` for the command to end (forwarding its
-/// last output and exit), then SIGKILL.
+/// SIGTERM, wait up to `KILL_GRACE` for a confirmed command exit (forwarding its
+/// last output and exit), then SIGKILL if the log stream is lost or times out.
 async fn terminate<O: StreamOps>(
     ops: &O,
     logs: &mut tokio::sync::mpsc::Receiver<LogLine>,
@@ -221,7 +229,7 @@ async fn terminate<O: StreamOps>(
     if let Err(e) = ops.kill(SIGTERM).await {
         tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGTERM failed");
     }
-    let ended = tokio::time::timeout(KILL_GRACE, async {
+    let exited = tokio::time::timeout(KILL_GRACE, async {
         while let Some(line) = logs.recv().await {
             match log_step(line) {
                 LogStep::Output(bytes) => {
@@ -230,17 +238,19 @@ async fn terminate<O: StreamOps>(
                 }
                 LogStep::Exit(code) => {
                     send_exit(frames_tx, code).await;
-                    return;
+                    return true;
                 }
-                LogStep::Lost | LogStep::Ignore => {}
+                LogStep::Lost => return false,
+                LogStep::Ignore => {}
             }
         }
+        false
     })
     .await;
-    if ended.is_err()
-        && let Err(e) = ops.kill(SIGKILL).await
-    {
-        tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
+    if !matches!(exited, Ok(true)) {
+        if let Err(e) = ops.kill(SIGKILL).await {
+            tracing::debug!(target: "thegn::provider", error = %e, "vercel stream SIGKILL failed");
+        }
     }
 }
 
@@ -370,6 +380,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_log_stream_kills_the_orphaned_command() {
+        let fake = Fake::default();
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        log_tx
+            .send(LogLine::Error {
+                code: "thegn_stream".into(),
+                message: "log stream transport failed".into(),
+            })
+            .await
+            .expect("log");
+        assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(9)],
+            "the detached command must not outlive its only reader"
+        );
+    }
+
+    #[tokio::test]
     async fn stdin_is_forwarded_and_resize_is_ignored() {
         let fake = Fake {
             exit: Some(0),
@@ -451,6 +481,31 @@ mod tests {
             .expect("log");
         assert_eq!(drain(&mut sess).await, (b"bye".to_vec(), Some(143)));
         assert_eq!(fake.calls(), vec![Call::Kill(15)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_kills_after_the_log_stream_is_lost() {
+        let fake = Fake::default();
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        sess.control.send(ExecControl::Close).await.expect("close");
+        for _ in 0..10_000 {
+            if fake.calls() == vec![Call::Kill(15)] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.calls(), vec![Call::Kill(15)], "SIGTERM before log loss");
+        log_tx
+            .send(LogLine::Error {
+                code: "thegn_stream".into(),
+                message: "log stream transport failed".into(),
+            })
+            .await
+            .expect("log");
+        drop(log_tx);
+        assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+        assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Kill(9)]);
     }
 
     #[tokio::test(start_paused = true)]
