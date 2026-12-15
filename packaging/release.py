@@ -1871,7 +1871,7 @@ def check_publication_identity(
     return run_id
 
 
-def stage_verified_binary(
+def stage_manifest_binary(
     *,
     manifest: Mapping[str, Any],
     release_manifest_path: Path,
@@ -3222,7 +3222,7 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(f"{args.tag}: signed release manifest is bound to run {run_id} and current tag")
         return
-    if args.command == "stage-verified-binary":
+    if args.command == "stage-manifest-binary":
         if RELEASE_TAG_RE.fullmatch(args.tag) is None:
             raise ReleaseError(f"invalid release tag {args.tag!r}")
         manifest_snapshot = _read_release_manifest_snapshot(args.release_manifest)
@@ -3246,7 +3246,7 @@ def _run(args: argparse.Namespace) -> None:
             repository=args.repository,
             server_url=args.server_url,
         )
-        identity = stage_verified_binary(
+        identity = stage_manifest_binary(
             manifest=package_manifest,
             release_manifest_path=args.release_manifest,
             verification=verification,
@@ -3649,7 +3649,7 @@ def build_parser() -> argparse.ArgumentParser:
     publication_identity_parser.add_argument("--repository", required=True)
     publication_identity_parser.add_argument("--server-url", required=True)
     verified_binary_parser = subparsers.add_parser(
-        "stage-verified-binary",
+        "stage-manifest-binary",
         help="verify release identity and stage the exact target binary with its digest metadata",
     )
     verified_binary_parser.add_argument("--release-manifest", required=True, type=Path)

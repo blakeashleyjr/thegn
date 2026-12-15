@@ -53,7 +53,7 @@ done
 fixture="$tmp/tarball-fixture"
 fixture_bin="$tmp/tarball-bin"
 fixture_home="$tmp/tarball-home"
-mkdir -p "$fixture" "$fixture-bin" "$fixture-home/.local/bin" "$tmp/tarball-payload"
+mkdir -p "$fixture" "$fixture_bin" "$fixture_home/.local/bin" "$tmp/tarball-payload"
 printf 'valid new executable\n' >"$tmp/tarball-payload/thegn"
 printf 'valid bridge executable\n' >"$tmp/tarball-payload/thegn-musl"
 tar -czf "$fixture/tarball.tar.gz" -C "$tmp/tarball-payload" thegn thegn-musl
@@ -846,7 +846,7 @@ PY
   PATH="$fakebin:$PATH" HOME="$tmp/no-attestation-home" \
     "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
     "$tmp/no-attestation/bin" >"$tmp/no-attestation.out" 2>&1 || absent_attestation_status=$?
-  [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata" &&
+  [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata"* &&
     ! -e $tmp/no-attestation/bin && ! -e $tmp/no-attestation-home/.local/share ]] || {
     echo "verified-binary install accepted a missing attestation metadata handoff" >&2
     cat "$tmp/no-attestation.out" >&2

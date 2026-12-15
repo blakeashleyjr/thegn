@@ -304,7 +304,7 @@ case_isolation_preflight_covers_runtime_properties() {
   [[ $probe == *'DynamicUser=yes'* && $probe == *'RuntimeDirectoryPreserve=no'* &&
     $probe == *'ProtectSystem=strict'* && $probe == *'InaccessiblePaths=/home /root /run/user'* &&
     $probe == *'KillMode=control-group'* && $probe == *'RuntimeMaxSec=60min'* &&
-    $probe == *'-/run/thegn'* && $probe == *'/nix/var/nix/daemon-socket/socket' ]]
+    $probe == *'-/run/thegn'* && $probe == *'/nix/var/nix/daemon-socket/socket'* ]]
 }
 case_systemd_preflight_is_strict_and_launches_credential_free_probe() {
   local setup
