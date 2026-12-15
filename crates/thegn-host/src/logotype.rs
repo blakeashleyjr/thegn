@@ -418,6 +418,15 @@ pub fn splash_variant(cols: usize, rows: usize) -> SplashVariant {
 /// wordmark swaps for a letter-spaced text masthead. (It used to collapse the
 /// whole splash to the one-line Text variant, hiding all step progress.)
 pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::FrameModel) {
+    draw_splash_with_mascot(surface, rect, model, crate::owl::active_kind());
+}
+
+fn draw_splash_with_mascot(
+    surface: &mut Surface,
+    rect: Rect,
+    model: &crate::chrome::FrameModel,
+    mascot_kind: thegn_core::config::MascotKind,
+) {
     chrome::fill(surface, rect, col(S::Bg0));
     let accent = chrome::theme_color(model.accent_or_default());
     let bg = col(S::Bg0);
@@ -467,7 +476,6 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
             // special cases, so the anchor stays stable while steps tick.
             // `[theme] mascot` picks the sprite (owl / knight / off); its
             // cell footprint feeds the same centering math either way.
-            let mascot_kind = crate::owl::active_kind();
             let (mcols, mrows) = match mascot_kind {
                 thegn_core::config::MascotKind::Owl => (crate::owl::COLS, crate::owl::ROWS),
                 thegn_core::config::MascotKind::Knight => {
@@ -476,8 +484,10 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
                 thegn_core::config::MascotKind::Off => (0, 0),
             };
             let mascot_block = mrows + 1; // sprite + 1-row gap
-            let with_mascot =
-                mrows > 0 && rect.cols >= mcols && rect.rows >= base_rows + mascot_block + 2;
+            let with_mascot = pixel_ok
+                && mrows > 0
+                && rect.cols >= mcols
+                && rect.rows >= base_rows + mascot_block + 2;
             let total_rows = base_rows + if with_mascot { mascot_block } else { 0 };
             let top = rect.y + rect.rows.saturating_sub(total_rows) / 2;
             if with_mascot {
@@ -875,6 +885,40 @@ mod tests {
         );
         assert!(l[18].contains(env!("CARGO_PKG_VERSION")));
         assert!(l[22].contains(&chord("palette")));
+    }
+
+    #[test]
+    fn ascii_splash_does_not_draw_or_reserve_knight_mascot() {
+        use thegn_core::config::MascotKind;
+        use thegn_core::termcaps::UnicodeLevel;
+
+        crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+            let mut s = Surface::new(100, 40);
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 40,
+            };
+            draw_splash_with_mascot(
+                &mut s,
+                rect,
+                &splash_model(crate::chrome::FrameModel::default()),
+                MascotKind::Knight,
+            );
+            let rendered = lines(&mut s);
+            let all = rendered.join("\n");
+            assert!(all.contains("T H E G N"), "ASCII masthead: {all}");
+            assert!(
+                !all.contains('▀') && !all.contains('▄') && !all.contains('█'),
+                "ASCII splash contains pixel glyphs: {all}"
+            );
+            assert!(
+                rendered[22].contains(&chord("palette")),
+                "mascot space is not reserved: {:?}",
+                rendered[22]
+            );
+        });
     }
 
     #[test]

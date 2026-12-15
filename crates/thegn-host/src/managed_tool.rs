@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::AtomicBool;
@@ -389,24 +391,51 @@ fn usable_bwrap() -> Option<PathBuf> {
 struct InstallerUncontained {
     what: String,
     name: String,
+    /// Whether the install came from `thegn mcp install`, the only verb that
+    /// accepts `--unsafe-host-install`. Debug setup, launch, and attach can
+    /// also reach the managed tier, but have no such option.
+    mcp_remedy: bool,
 }
 
 impl std::fmt::Display for InstallerUncontained {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if std::env::consts::OS == "linux" {
+        let linux = std::env::consts::OS == "linux";
+        let why = if linux {
+            "bubblewrap (bwrap) with user namespaces is not usable here"
+        } else {
+            "containment is unavailable on this platform"
+        };
+        write!(
+            f,
+            "refusing to run the {} installer for `{}` uncontained: {why}, and npm install scripts / cargo build.rs would run with your host files; ",
+            self.what, self.name
+        )?;
+        if linux {
+            f.write_str("install bwrap, or ")?;
+        }
+        if self.mcp_remedy {
             write!(
                 f,
-                "refusing to run the {} installer for `{}` uncontained: bubblewrap (bwrap) with user namespaces is not usable here, and npm install scripts / cargo build.rs would run with your host files; install bwrap, or rerun interactively with `thegn mcp install {} --unsafe-host-install`",
-                self.what, self.name, self.name
+                "rerun interactively with `thegn mcp install {} --unsafe-host-install`",
+                self.name
             )
         } else {
             write!(
                 f,
-                "refusing to run the {} installer for `{}` uncontained: containment is unavailable on this platform, and npm install scripts / cargo build.rs would run with your host files; rerun interactively with `thegn mcp install {} --unsafe-host-install`",
-                self.what, self.name, self.name
+                "install the `bs` executable yourself and put it on PATH or set [managed_tools.{}].path; then retry `thegn debug run` or `thegn debug attach`",
+                self.name
             )
         }
     }
+}
+
+/// Retarget a refused-uncontained error at callers that have no
+/// `--unsafe-host-install` option, leaving every other error untouched.
+fn without_mcp_remedy(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(refusal) = error.downcast_mut::<InstallerUncontained>() {
+        refusal.mcp_remedy = false;
+    }
+    error
 }
 
 impl std::error::Error for InstallerUncontained {}
@@ -422,6 +451,7 @@ fn installer_containment(
             InstallerUncontained {
                 what,
                 name: name.to_owned(),
+                mcp_remedy: true,
             }
             .into()
         }),
@@ -457,20 +487,33 @@ impl InstallerContainment {
     }
 }
 
+struct InstallerOptions<'a> {
+    host_install: HostInstall,
+    what: &'a str,
+    tool_bin: Option<&'a Path>,
+    bwrap_path: Option<PathBuf>,
+}
+
 fn installer_command(
     installer: &str,
     inner: &[OsString],
     staging: &Path,
     home: &Path,
-    host_install: HostInstall,
-    what: &str,
-    tool_bin: Option<&Path>,
+    options: InstallerOptions<'_>,
 ) -> Result<(Command, InstallerContainment)> {
+    let InstallerOptions {
+        host_install,
+        what,
+        tool_bin,
+        bwrap_path,
+    } = options;
     let host_vars = std::env::vars_os().collect::<Vec<_>>();
-    let host_home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path != Path::new("/"));
+    let host_home = resolved_host_home(&host_vars);
+    let installer_kind = Path::new(installer)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("installer")
+        .to_owned();
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| host_home.as_ref().map(|path| path.join(".rustup")));
@@ -480,12 +523,7 @@ fn installer_command(
         rustup_home.as_deref(),
         tool_bin,
     );
-    let installer_kind = Path::new(installer)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("installer")
-        .to_owned();
-    let bwrap = installer_containment(usable_bwrap(), host_install, installer_kind, what)?;
+    let bwrap = installer_containment(bwrap_path, host_install, installer_kind, what)?;
     let containment = if bwrap.is_some() {
         InstallerContainment::Bwrap
     } else {
@@ -508,8 +546,83 @@ fn installer_command(
         cmd.args(&inner[1..]);
         cmd
     };
-    cmd.env_clear().envs(installer_env(host_vars, home));
+    cmd.env_clear()
+        .envs(installer_env(host_vars, home, host_home.as_deref()));
     Ok((cmd, containment))
+}
+
+fn resolved_host_home(host: &[(OsString, OsString)]) -> Option<PathBuf> {
+    resolved_host_home_with(host, account_home())
+}
+
+fn resolved_host_home_with(
+    host: &[(OsString, OsString)],
+    account_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let from_env = |key: &str| {
+        host.iter()
+            .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path != Path::new("/"))
+    };
+    from_env("HOME")
+        .or_else(|| {
+            #[cfg(not(unix))]
+            {
+                from_env("USERPROFILE")
+            }
+            #[cfg(unix)]
+            {
+                None
+            }
+        })
+        .or(account_home)
+        .filter(|path| path.is_absolute() && path != Path::new("/"))
+}
+
+#[cfg(unix)]
+fn account_home() -> Option<PathBuf> {
+    let mut buffer_len = 16 * 1024;
+    loop {
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut result = std::ptr::null_mut();
+        let mut buffer = vec![0_u8; buffer_len];
+        // SAFETY: `record` and `buffer` are writable for the duration of the
+        // call, and `result` is initialized by libc before it is read.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE && buffer_len < 1024 * 1024 {
+            buffer_len *= 2;
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: successful getpwuid_r initialized the record and its `pw_dir`
+        // points into the live buffer above.
+        let record = unsafe { record.assume_init() };
+        if record.pw_dir.is_null() {
+            return None;
+        }
+        let home = unsafe { std::ffi::CStr::from_ptr(record.pw_dir) };
+        return Some(PathBuf::from(std::ffi::OsString::from_vec(
+            home.to_bytes().to_vec(),
+        )));
+    }
+}
+
+#[cfg(not(unix))]
+fn account_home() -> Option<PathBuf> {
+    None
 }
 
 /// Output retained per stream for diagnostics: the first and last bytes only.
@@ -926,12 +1039,11 @@ fn run_setup_cmd_with_stderr(
 /// Keep installer subprocesses away from credentials and control variables
 /// inherited by thegn. The explicit HOME-backed locations keep package-manager
 /// configuration and caches inside the private install workspace.
-fn installer_env<I>(host: I, home: &Path) -> Vec<(OsString, OsString)>
+fn installer_env<I>(host: I, home: &Path, host_home: Option<&Path>) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
     let mut env = Vec::new();
-    let mut host_home = None;
     let mut rustup_home_present = false;
     for (key, value) in host {
         let Some(key_text) = key.to_str() else {
@@ -957,9 +1069,6 @@ where
                     | "localappdata"
                     | "comspec"
             );
-        if key_text.eq_ignore_ascii_case("HOME") {
-            host_home = Some(PathBuf::from(&value));
-        }
         if key_text.eq_ignore_ascii_case("RUSTUP_HOME") {
             rustup_home_present = true;
         }
@@ -1417,6 +1526,14 @@ pub fn known() -> Vec<ManagedTool> {
 /// installers under bubblewrap; `GithubRelease` downloads the platform asset
 /// and marks it executable.
 pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
+    acquire_with_bwrap(tool, host_install, usable_bwrap())
+}
+
+fn acquire_with_bwrap(
+    tool: &ManagedTool,
+    host_install: HostInstall,
+    bwrap_path: Option<PathBuf>,
+) -> Result<()> {
     match &tool.source {
         Source::Npm { package } => {
             anyhow::ensure!(
@@ -1463,9 +1580,12 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 &inner,
                 staging.path(),
                 home.path(),
-                host_install,
-                &tool.name,
-                Some(Path::new(&installer)),
+                InstallerOptions {
+                    host_install,
+                    what: &tool.name,
+                    tool_bin: Some(Path::new(&installer)),
+                    bwrap_path: bwrap_path.clone(),
+                },
             )?;
             run_setup_cmd(
                 cmd,
@@ -1537,9 +1657,12 @@ pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
                 &inner,
                 staging.path(),
                 home.path(),
-                host_install,
-                &tool.name,
-                None,
+                InstallerOptions {
+                    host_install,
+                    what: &tool.name,
+                    tool_bin: None,
+                    bwrap_path: bwrap_path.clone(),
+                },
             )?;
             run_setup_cmd(
                 cmd,
@@ -1615,13 +1738,30 @@ fn acquire_github_release(tool: &ManagedTool, asset: &str, url: &str) -> Result<
 /// path for tools without a bespoke setup (the pi setup drives [`acquire`]
 /// directly to preserve its seed/register ordering; the debugger uses this).
 pub fn install(tool: &ManagedTool, force: bool) -> Result<()> {
-    install_with(tool, force, HostInstall::Refuse)
+    install_non_mcp_with_bwrap(tool, force, usable_bwrap())
+}
+
+fn install_non_mcp_with_bwrap(
+    tool: &ManagedTool,
+    force: bool,
+    bwrap_path: Option<PathBuf>,
+) -> Result<()> {
+    install_inner(tool, force, HostInstall::Refuse, bwrap_path).map_err(without_mcp_remedy)
 }
 
 pub(crate) fn install_with(
     tool: &ManagedTool,
     force: bool,
     host_install: HostInstall,
+) -> Result<()> {
+    install_inner(tool, force, host_install, usable_bwrap())
+}
+
+fn install_inner(
+    tool: &ManagedTool,
+    force: bool,
+    host_install: HostInstall,
+    bwrap_path: Option<PathBuf>,
 ) -> Result<()> {
     if !tool.needs_install(force) {
         let Some((source, package)) = provenance_source(tool) else {
@@ -1651,7 +1791,7 @@ pub(crate) fn install_with(
             }
         }
     }
-    acquire(tool, host_install)?;
+    acquire_with_bwrap(tool, host_install, bwrap_path)?;
     mark_installed(tool);
     Ok(())
 }
@@ -2293,7 +2433,7 @@ mod tests {
                 OsString::from("https://proxy"),
             ),
         ];
-        let env = installer_env(host, home);
+        let env = installer_env(host, home, Some(Path::new("/real")));
         let keys = env
             .iter()
             .map(|(key, _)| key.to_string_lossy().into_owned())
@@ -2459,7 +2599,11 @@ mod tests {
         command
             .args(argv)
             .env_clear()
-            .envs(installer_env(std::env::vars_os(), &home));
+            .envs(installer_env(
+                std::env::vars_os(),
+                &home,
+                resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
+            ));
         run_bounded(&mut command, fast(), false).unwrap();
         assert!(matches!(
             listener.accept(),
@@ -2578,6 +2722,88 @@ mod tests {
     }
 
     #[test]
+    fn non_mcp_install_refusal_does_not_name_an_mcp_command() {
+        // `thegn debug setup` reaches the installer through `install`, which
+        // has no `--unsafe-host-install` option and no `[mcp_servers]` entry.
+        let refused =
+            installer_containment(None, HostInstall::Refuse, "cargo".to_owned(), "bugstalker")
+                .unwrap_err();
+        let message = without_mcp_remedy(refused).to_string();
+        assert!(!message.contains("thegn mcp install"), "{message}");
+        assert!(!message.contains("--unsafe-host-install"), "{message}");
+        assert!(
+            message.contains("[managed_tools.bugstalker] path"),
+            "{message}"
+        );
+        // Unrelated errors pass through unchanged.
+        let other = without_mcp_remedy(anyhow::anyhow!("npm install failed"));
+        assert_eq!(other.to_string(), "npm install failed");
+    }
+
+    #[test]
+    fn installer_env_ignores_an_empty_home_for_rustup() {
+        let home = Path::new("/private/install-home");
+        let host_home_dir = tempfile::tempdir().unwrap();
+        let host_home = host_home_dir.path();
+        std::fs::create_dir_all(host_home.join(".rustup/toolchains/stable")).unwrap();
+        let host = [(OsString::from("HOME"), OsString::new())];
+        let resolved_host_home =
+            resolved_host_home_with(&host, Some(host_home.to_path_buf())).unwrap();
+        assert_eq!(resolved_host_home.as_path(), host_home);
+        let env = installer_env(
+            host,
+            home,
+            Some(&resolved_host_home),
+        );
+        assert_eq!(
+            Path::new(
+                env.iter()
+                    .find(|(key, _)| key == "RUSTUP_HOME")
+                    .unwrap()
+                    .1
+                    .as_os_str()
+            ),
+            resolved_host_home.join(".rustup")
+        );
+        assert_eq!(
+            Path::new(
+                env.iter()
+                    .find(|(key, _)| key == "HOME")
+                    .unwrap()
+                    .1
+                    .as_os_str()
+            ),
+            home
+        );
+        let toolchains = installer_toolchain_dirs(
+            None,
+            Some(&resolved_host_home),
+            Some(&resolved_host_home.join(".rustup")),
+            None,
+        );
+        assert!(toolchains.contains(&resolved_host_home.join(".rustup")));
+    }
+
+    #[test]
+    fn non_mcp_install_refusal_uses_debugger_remedy() {
+        let path = tempfile::tempdir().unwrap();
+        let cargo = path.path().join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nexit 99\n").unwrap();
+        make_executable(&cargo).unwrap();
+        let path_text = path.path().to_str().unwrap();
+        let _state = crate::testenv::IsolatedState::with_env(&[("PATH", path_text)]);
+        let tool = thegn_core::debug::bs_tool();
+        let error = install_non_mcp_with_bwrap(&tool, true, None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("`bs` executable"), "{message}");
+        assert!(message.contains("PATH"), "{message}");
+        assert!(message.contains("[managed_tools.bugstalker].path"), "{message}");
+        assert!(message.contains("thegn debug run"), "{message}");
+        assert!(message.contains("thegn debug attach"), "{message}");
+        assert!(!message.contains("thegn mcp install"), "{message}");
+    }
+
+    #[test]
     fn installer_network_policy_is_offline_only_when_contained() {
         let mut contained = vec![
             OsString::from("npm"),
@@ -2655,7 +2881,11 @@ mod tests {
         let mut cmd = Command::new(bwrap);
         cmd.args(argv)
             .env_clear()
-            .envs(installer_env(std::env::vars_os(), home.path()));
+            .envs(installer_env(
+                std::env::vars_os(),
+                home.path(),
+                resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
+            ));
         run_bounded(&mut cmd, fast(), false).unwrap();
         assert!(staging.path().join("made").exists());
         let leak = std::fs::read_to_string(staging.path().join("leak"));
@@ -2783,9 +3013,12 @@ mod tests {
             probe,
             staging,
             home,
-            HostInstall::Refuse,
-            "canary",
-            tool_bin,
+            InstallerOptions {
+                host_install: HostInstall::Refuse,
+                what: "canary",
+                tool_bin,
+                bwrap_path: usable_bwrap(),
+            },
         ) {
             Ok((mut command, InstallerContainment::Bwrap)) => {
                 run_bounded(&mut command, canary_limits(), false).is_ok()
@@ -2870,9 +3103,12 @@ mod tests {
             &inner,
             fixture.staging.path(),
             fixture.home.path(),
-            HostInstall::Refuse,
-            "canary",
-            Some(npm_path),
+            InstallerOptions {
+                host_install: HostInstall::Refuse,
+                what: "canary",
+                tool_bin: Some(npm_path),
+                bwrap_path: usable_bwrap(),
+            },
         )
         .unwrap();
         assert_eq!(containment, InstallerContainment::Bwrap);
@@ -2965,9 +3201,12 @@ mod tests {
             &inner,
             fixture.staging.path(),
             fixture.home.path(),
-            HostInstall::Refuse,
-            "canary",
-            None,
+            InstallerOptions {
+                host_install: HostInstall::Refuse,
+                what: "canary",
+                tool_bin: None,
+                bwrap_path: usable_bwrap(),
+            },
         )
         .unwrap();
         assert_eq!(containment, InstallerContainment::Bwrap);
@@ -2996,7 +3235,7 @@ mod tests {
             (OsString::from("PATH"), std::env::var_os("PATH").unwrap()),
         ];
         let mut command = sh("env");
-        command.env_clear().envs(installer_env(host, home));
+        command.env_clear().envs(installer_env(host, home, None));
         let output = run_bounded(&mut command, fast(), false).unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout.head);
         assert!(stdout.lines().any(|line| line == "HOME=/synthetic-home"));
@@ -3442,6 +3681,28 @@ mod tests {
         assert!(a.lines().all(|l| l.len() == 32));
         let b = b.split_once("...]\n").unwrap().1;
         assert!(b.lines().all(|l| l.len() == 32));
+    }
+
+    #[test]
+    fn render_drops_unterminated_fragments_at_the_elision() {
+        // Built at runtime so no token-shaped literal sits in the source.
+        let token = format!("gh{}_{}", "p", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        // One unbroken line whose token straddles both the head cut (byte
+        // KEEP_HEAD) and, separately, the start of the retained tail.
+        let mut line = "a".repeat(KEEP_HEAD - 10);
+        line.push_str(&token);
+        line.push(' ');
+        line.push_str(&"b".repeat(5000));
+        line.push_str(&token);
+        line.push_str(&"c".repeat(KEEP_TAIL - 20));
+        let mut c = Capture::default();
+        c.push(line.as_bytes());
+        let r = c.render();
+        assert!(r.contains("bytes elided"), "{r}");
+        // Neither the token head (cut off in `head`) nor its tail-side
+        // remainder (left at the start of `tail`) survives.
+        assert!(!r.contains("ghp_ABCDEF"), "{r}");
+        assert!(!r.contains("0123456789"), "{r}");
     }
 
     #[test]
@@ -3941,9 +4202,12 @@ mod tests {
             &inner,
             &staging,
             &home,
-            HostInstall::AllowUnsafe,
-            "test-tool",
-            None,
+            InstallerOptions {
+                host_install: HostInstall::AllowUnsafe,
+                what: "test-tool",
+                tool_bin: None,
+                bwrap_path: usable_bwrap(),
+            },
         )
         .unwrap();
         let command_uses_bwrap = command.get_program().to_string_lossy().ends_with("bwrap");
