@@ -450,6 +450,19 @@ impl PluginIssueBackend {
         detail.issue = self.validate_issue(detail.issue)?;
         Ok(detail)
     }
+
+    /// A reply to an op on one issue must name that issue: otherwise a
+    /// plugin could answer `get_issue`/`update_issue` with another row (and
+    /// the patch check would run against the wrong issue).
+    fn requested_issue(id: &str, issue: &Issue) -> Result<(), IssueError> {
+        if issue.id == id {
+            Ok(())
+        } else {
+            Err(IssueError::Policy(
+                "plugin returned a different issue than the one requested",
+            ))
+        }
+    }
 }
 
 impl IssueBackend for PluginIssueBackend {
@@ -479,10 +492,12 @@ impl IssueBackend for PluginIssueBackend {
     fn get_issue<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>> {
         Box::pin(async move {
             self.checked_input(id)?;
-            self.validate_detail(
+            let detail = self.validate_detail(
                 self.op("get_issue", serde_json::json!({ "id": id }))
                     .await?,
-            )
+            )?;
+            Self::requested_issue(id, &detail.issue)?;
+            Ok(detail)
         })
     }
 
@@ -508,6 +523,7 @@ impl IssueBackend for PluginIssueBackend {
             });
             self.checked_input(id)?;
             let issue = self.validate_issue(self.op("update_issue", args).await?)?;
+            Self::requested_issue(id, &issue)?;
             verify_patch_applied(patch, &issue)?;
             Ok(issue)
         })
@@ -1102,6 +1118,56 @@ done
             panic!("expected a partial update");
         };
         assert_eq!(unverified, vec!["title"]);
+    }
+
+    #[test]
+    fn plugin_reply_for_a_different_issue_is_refused() {
+        let script = r#"
+while read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  printf '{"id":%s,"result":{"id":"plugin:demo:1","number":"1","provider":"plugin:demo","title":"other","status":"todo","priority":"low","url":"","updated_at_ms":0}}\n' "$id"
+done
+"#;
+        let bridge_slot: Arc<Mutex<Option<Arc<ProviderBridge>>>> = Arc::new(Mutex::new(None));
+        let route = bridge_slot.clone();
+        let fixture = FixtureSupervisor::new();
+        let session = fixture
+            .spawn(&sh(script), &BTreeMap::new(), None, move |event| {
+                if let SessionEvent::Response(response) = event
+                    && let Some(bridge) = route.lock().unwrap().as_ref()
+                {
+                    bridge.resolve(response);
+                }
+            })
+            .unwrap();
+        let bridge = ProviderBridge::new(session.writer(), Duration::from_secs(5));
+        *bridge_slot.lock().unwrap() = Some(bridge.clone());
+        let caps = IssueCaps::from_json(&serde_json::Value::Null).unwrap();
+        let backend = PluginIssueBackend::new(bridge, "demo", caps).unwrap();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend("demo".into(), Box::new(backend))
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // The reply names issue 1 although issue 2 was asked for; it even
+        // carries the requested status, so only the identity check catches it.
+        let updated = rt.block_on(router.update_issue(
+            "plugin:demo:2",
+            &IssuePatch {
+                status: Some(thegn_core::issue::IssueStatus::Todo),
+                ..Default::default()
+            },
+        ));
+        assert!(matches!(updated, Err(IssueError::Policy(_))), "{updated:?}");
+        let detail = rt.block_on(router.get_issue("plugin:demo:2"));
+        assert!(matches!(detail, Err(IssueError::Policy(_))), "{detail:?}");
+        // The matching id still succeeds.
+        assert!(rt.block_on(router.get_issue("plugin:demo:1")).is_ok());
+        session.kill();
     }
 
     #[test]
