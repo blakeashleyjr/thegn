@@ -1560,6 +1560,8 @@ pub struct DesktopChild {
     child: Child,
     pgid: i32,
     state: DesktopChildState,
+    #[cfg(test)]
+    inject_group_cleanup_error_for_test: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1582,6 +1584,8 @@ impl DesktopChild {
             child,
             pgid,
             state: DesktopChildState::Live,
+            #[cfg(test)]
+            inject_group_cleanup_error_for_test: false,
         })
     }
 
@@ -1642,12 +1646,28 @@ impl DesktopChild {
                 ));
             }
         };
-        let group_error = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .err()
-        .map(io::Error::from);
+        let group_error = {
+            #[cfg(test)]
+            if std::mem::replace(&mut self.inject_group_cleanup_error_for_test, false) {
+                Some(io::Error::other("injected process-group cleanup error"))
+            } else {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+            #[cfg(not(test))]
+            {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+        };
         let child_error = if exited {
             None
         } else {
@@ -1678,6 +1698,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a cleanup-signal
+    /// failure on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine;
     /// this method never signals a process group after ownership is uncertain.
     #[expect(
@@ -1700,6 +1727,12 @@ impl DesktopChild {
         }
     }
 
+    /// Inject a group-cleanup failure before the real direct-child wait.
+    #[cfg(test)]
+    pub(crate) fn inject_group_cleanup_error_for_test(&mut self) {
+        self.inject_group_cleanup_error_for_test = true;
+    }
+
     #[cfg(test)]
     fn mark_wait_uncertain_for_test(&mut self) {
         self.state = DesktopChildState::Uncertain;
@@ -1710,6 +1743,20 @@ impl DesktopChild {
 mod desktop_child_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn group_signal_failure_after_reap_is_reported_as_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = DesktopChild::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child.poll_exit().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.inject_group_cleanup_error_for_test();
+        assert!(child.terminate_and_wait().is_err());
+        assert!(child.is_reaped());
+    }
 
     #[test]
     fn observed_exit_keeps_group_owned_until_cleanup_and_reap() {
@@ -1769,6 +1816,7 @@ mod desktop_child_tests {
         let mut child = DesktopChild::spawn(&mut command).unwrap();
         child.mark_wait_uncertain_for_test();
         assert!(child.terminate_and_wait().is_err());
+        assert!(!child.is_reaped());
         child.child.kill().unwrap();
         child.child.wait().unwrap();
     }

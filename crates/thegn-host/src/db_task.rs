@@ -25,9 +25,16 @@
 //! process holds no writer `thegn.db` descriptors, then blocks again — zero
 //! steady idle wakes, and the 0%-idle contract is untouched.
 //!
-//! The FIFO is bounded. Overflow drops new best-effort writes and preserves
-//! the order of writes already queued; [`shutdown_flush`] exposes the total
-//! drop count for shutdown reporting and in-session notices.
+//! The shared best-effort reservation limit counts jobs retained across failed
+//! DB opens together with jobs still in the channel; critical jobs bypass this
+//! cap. A best-effort channel append is dropped when it cannot reserve a slot.
+//! In the retained queue, a best-effort append evicts the oldest retained
+//! best-effort job when it leaves the retained length at or above the cap; a
+//! critical append evicts an oldest retained best-effort job only when the
+//! retained length was already at or above the cap. Critical jobs are never
+//! evicted. Overflow drops and retained evictions are counted, and
+//! [`shutdown_flush`] exposes the total for shutdown reporting and in-session
+//! notices.
 //! Replaceable writes retain one pending job per key, regardless of how often
 //! a caller updates that key.
 
@@ -541,6 +548,9 @@ pub(crate) fn reset_for_test(timeout: Duration) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShutdownFlush {
     pub(crate) drained: bool,
+    /// The writer thread could not take the flush barrier (it never started or
+    /// has exited), so nothing queued will run; `pending` is not a backlog.
+    pub(crate) writer_gone: bool,
     pub(crate) pending: usize,
     pub(crate) dropped: u64,
     pub(crate) critical_lost: u64,
@@ -559,11 +569,20 @@ pub(crate) fn shutdown_flush(timeout: Duration) -> ShutdownFlush {
 
 fn shutdown_flush_for(writer: &Writer, timeout: Duration) -> ShutdownFlush {
     let (ack_tx, ack_rx) = sync_channel(0);
-    let acked = writer.tx.send(Msg::Flush(ack_tx)).is_ok() && ack_rx.recv_timeout(timeout).is_ok();
+    let (acked, writer_gone) = if writer.tx.send(Msg::Flush(ack_tx)).is_err() {
+        (false, true)
+    } else {
+        match ack_rx.recv_timeout(timeout) {
+            Ok(()) => (true, false),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (false, false),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, true),
+        }
+    };
     let pending =
         writer.state.depth.load(Ordering::Acquire) + writer.state.in_flight.load(Ordering::Acquire);
     ShutdownFlush {
         drained: acked && pending == 0,
+        writer_gone,
         pending,
         dropped: writer.state.dropped.load(Ordering::Relaxed),
         critical_lost: writer.state.critical_lost.load(Ordering::Relaxed),
@@ -581,17 +600,26 @@ pub(crate) fn shutdown_notice(flush: &ShutdownFlush) -> Option<String> {
         ));
     }
     let mut details = Vec::new();
-    details.push(format!("{} write(s) still pending", flush.pending));
+    if !flush.writer_gone {
+        details.push(format!("{} write(s) still pending", flush.pending));
+    } else if flush.pending > 0 {
+        details.push(format!("{} queued write(s) not written", flush.pending));
+    }
     if flush.dropped > 0 {
         details.push(format!("{} write(s) dropped", flush.dropped));
     }
     if flush.critical_lost > 0 {
         details.push(format!("{} required write(s) lost", flush.critical_lost));
     }
-    Some(format!(
-        "thegn: database shutdown flush incomplete ({})",
-        details.join(", ")
-    ))
+    let headline = if flush.writer_gone {
+        "thegn: database writer unavailable at shutdown"
+    } else {
+        "thegn: database shutdown flush incomplete"
+    };
+    if details.is_empty() {
+        return Some(headline.to_string());
+    }
+    Some(format!("{headline} ({})", details.join(", ")))
 }
 
 #[cfg(test)]
@@ -867,12 +895,35 @@ mod tests {
         assert_eq!(writer.state.depth.load(Ordering::Relaxed), 0);
         let notice = shutdown_notice(&ShutdownFlush {
             drained: false,
+            writer_gone: true,
             pending: 0,
             dropped: 0,
             critical_lost: 1,
         })
         .unwrap();
         assert!(notice.contains("1 required write(s) lost"));
+        assert!(notice.contains("database writer unavailable"));
+        assert!(!notice.contains("still pending"));
+    }
+
+    /// A writer whose thread is gone must not report a contradictory
+    /// "0 write(s) still pending" flush; it reports the writer as unavailable.
+    #[test]
+    fn shutdown_flush_with_dead_writer_reports_writer_unavailable() {
+        let (tx, rx) = channel();
+        drop(rx);
+        let writer = Writer {
+            tx,
+            state: Arc::new(QueueState::default()),
+        };
+
+        let flush = shutdown_flush_for(&writer, Duration::from_millis(10));
+        assert!(!flush.drained);
+        assert!(flush.writer_gone);
+        assert_eq!(flush.pending, 0);
+        let notice = shutdown_notice(&flush).unwrap();
+        assert_eq!(notice, "thegn: database writer unavailable at shutdown");
+        assert!(!notice.contains("0 write(s) still pending"));
     }
 
     #[test]
@@ -880,6 +931,7 @@ mod tests {
         assert_eq!(
             shutdown_notice(&ShutdownFlush {
                 drained: true,
+                writer_gone: false,
                 pending: 0,
                 dropped: 0,
                 critical_lost: 0,
@@ -888,6 +940,7 @@ mod tests {
         );
         let timed_out = shutdown_notice(&ShutdownFlush {
             drained: false,
+            writer_gone: false,
             pending: 3,
             dropped: 0,
             critical_lost: 0,
@@ -896,6 +949,7 @@ mod tests {
         assert!(timed_out.contains("3 write(s) still pending"));
         let dropped = shutdown_notice(&ShutdownFlush {
             drained: true,
+            writer_gone: false,
             pending: 0,
             dropped: 2,
             critical_lost: 0,
@@ -920,6 +974,7 @@ mod tests {
 
         let result = shutdown_flush_for(&writer, Duration::from_millis(10));
         assert!(!result.drained);
+        assert!(!result.writer_gone);
         assert!(result.pending >= 1);
 
         release_tx.send(()).unwrap();

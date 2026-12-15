@@ -1302,6 +1302,10 @@ impl DesktopChild {
     pub fn reap_owned(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+
+    pub fn is_reaped(&self) -> bool {
+        true
+    }
 }
 
 /// Redirect process stderr to `$XDG_STATE_HOME/thegn/logs/thegn-stderr.log`

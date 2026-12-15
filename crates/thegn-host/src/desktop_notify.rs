@@ -156,6 +156,7 @@ where
         if stop.load(Ordering::Acquire) {
             if let Some(mut child) = active.take()
                 && let Err(error) = child.terminate_and_wait()
+                && !cleanup_failed_after_reap(&child, &error)
             {
                 drop(rx);
                 quarantine(child, error);
@@ -168,6 +169,7 @@ where
             match child.poll_exit() {
                 Ok(true) => match child.terminate_and_wait() {
                     Ok(()) => {}
+                    Err(error) if cleanup_failed_after_reap(&child, &error) => {}
                     Err(error) => {
                         drop(rx);
                         quarantine(child, error);
@@ -200,6 +202,17 @@ where
             Err(_) => return true,
         }
     }
+}
+
+/// A cleanup-signal error on a child whose wait already succeeded leaves no
+/// ownership doubt: the direct child is reaped, so log and keep dispatching.
+/// Only an error that left the wait uncertain warrants quarantine.
+fn cleanup_failed_after_reap(child: &OwnedChild, error: &std::io::Error) -> bool {
+    if !child.is_reaped() {
+        return false;
+    }
+    tracing::warn!(target: "thegn::desktop_notify", %error, "desktop helper reaped but group cleanup signal failed");
+    true
 }
 
 fn quarantine(mut child: OwnedChild, error: std::io::Error) {
@@ -562,6 +575,47 @@ mod tests {
         tx.send(notification).unwrap();
         drop(tx);
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        drop(worker);
+        assert_eq!(launches.load(Ordering::Relaxed), 2);
+    }
+
+    /// A group-signal failure after the helper was already reaped must not
+    /// quarantine the dispatcher: later notifications are still delivered and
+    /// the worker reports a healthy exit (so `DISPATCHER_LIVE` is released).
+    #[cfg(unix)]
+    #[test]
+    fn group_signal_failure_after_reap_keeps_dispatching() {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_launches = Arc::clone(&launches);
+        let worker = std::thread::spawn(move || {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                Arc::new(AtomicBool::new(false)),
+                move |_| {
+                    worker_launches.fetch_add(1, Ordering::Relaxed);
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", "exit 0"]);
+                    let mut child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
+                    child.inject_group_cleanup_error_for_test();
+                    Some(child)
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        let notification = DesktopNotification {
+            title: "group signal".into(),
+            body: "fails after reap".into(),
+            urgency: NotificationUrgency::Normal,
+            worktree: "/wt".into(),
+        };
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
+        drop(tx);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         drop(worker);
         assert_eq!(launches.load(Ordering::Relaxed), 2);
     }
