@@ -38,9 +38,10 @@ pub struct Usage {
 
 impl Usage {
     /// Billable base total (prompt + completion). Cache tokens are reported but
-    /// not folded into the cost base.
+    /// not folded into the cost base. Saturates: both counters come from an
+    /// upstream usage block, which must not be able to overflow the sum.
     pub fn total(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
     /// Whether any billable token was observed.
     pub fn is_empty(&self) -> bool {
@@ -489,7 +490,11 @@ pub fn versioned_receipt(
             continue;
         };
         let Some(rate) = tariff.rate(category) else {
-            missing = true;
+            // A reported zero costs nothing whatever the rate would be; only a
+            // nonzero count against an absent rate leaves the estimate unknown.
+            if count > 0 {
+                missing = true;
+            }
             continue;
         };
         if rate.unit_denominator == 0 {
@@ -794,6 +799,39 @@ mod versioned_tests {
     }
 
     #[test]
+    fn reported_zero_counter_without_a_rate_does_not_make_the_estimate_unknown() {
+        use TariffCategory::*;
+        // Anthropic always reports `cache_read_input_tokens`, often as 0; a
+        // tariff with no cache-read rate must still price the request.
+        let plain = TariffRevision::new(
+            0,
+            "no-cache-rates",
+            [
+                (Input, IntegerRate::new(1, 1).unwrap()),
+                (Output, IntegerRate::new(2, 1).unwrap()),
+            ],
+        );
+        let usage = ProviderUsage::from_anthropic_usage(&serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0
+        }));
+        let receipt = versioned_receipt(&plain, usage, None, (1, 1), true);
+        assert_eq!(receipt.estimate_micro_usd, Some(20));
+        assert_eq!(receipt.cost_source, ReceiptCostSource::PriceBookEstimate);
+
+        // A nonzero count against the same missing rate stays unknown.
+        let cached = ProviderUsage {
+            cache_read: Some(3),
+            ..usage
+        };
+        let receipt = versioned_receipt(&plain, cached, None, (1, 1), true);
+        assert_eq!(receipt.estimate_micro_usd, None);
+        assert_eq!(receipt.cost_source, ReceiptCostSource::Unknown);
+    }
+
+    #[test]
     fn rational_rounding_missing_counters_overflow_and_unbounded_lanes_are_explicit() {
         use TariffCategory::*;
         let half = TariffRevision::new(0, "rounding", [(Input, IntegerRate::new(1, 2).unwrap())]);
@@ -1014,6 +1052,16 @@ mod tests {
         assert_eq!(CostSource::Header.as_str(), "header");
         assert_eq!(CostSource::Estimate.as_str(), "estimate");
         assert_eq!(CostSource::Unknown.as_str(), "unknown");
+    }
+
+    #[test]
+    fn total_saturates_on_hostile_upstream_counts() {
+        let u = Usage {
+            prompt_tokens: u64::MAX,
+            completion_tokens: 5,
+            ..Default::default()
+        };
+        assert_eq!(u.total(), u64::MAX);
     }
 
     #[test]

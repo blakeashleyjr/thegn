@@ -895,7 +895,7 @@ fn finalize_closure(
     let ident = ident.to_string();
     let ttfb_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     move |stats: RelayStats| {
-        let usage = stats.usage;
+        let usage = bound_usage_for_accounting(stats.usage);
         let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
         let (cost, source) = cost_usd(
             &state.config.price_table,
@@ -916,7 +916,7 @@ fn finalize_closure(
             &state.db,
             &state.config.budget,
             &identity,
-            usage.total() as i64,
+            accounting_counter(usage.total()),
             cost,
             now_ms(),
         );
@@ -1067,6 +1067,20 @@ fn apply_transforms(backend: &Backend, parsed: &Value, original: &[u8]) -> Vec<u
     }
 }
 
+/// Upstream counters are bounded to the largest signed value supported by the
+/// budget and audit schemas before they enter accounting.
+fn accounting_counter(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn bound_usage_for_accounting(mut usage: Usage) -> Usage {
+    usage.prompt_tokens = accounting_counter(usage.prompt_tokens) as u64;
+    usage.completion_tokens = accounting_counter(usage.completion_tokens) as u64;
+    usage.cache_read_tokens = accounting_counter(usage.cache_read_tokens) as u64;
+    usage.cache_creation_tokens = accounting_counter(usage.cache_creation_tokens) as u64;
+    usage
+}
+
 /// Builds a metadata-only audit row (no message content).
 #[allow(clippy::too_many_arguments)]
 fn build_row(
@@ -1093,10 +1107,10 @@ fn build_row(
         client_model: format!("model-proxy/{route_name}"),
         backend: backend_name.to_string(),
         backend_model: backend_model.to_string(),
-        input_tokens: usage.prompt_tokens as i64,
-        output_tokens: usage.completion_tokens as i64,
-        cache_read_tokens: usage.cache_read_tokens as i64,
-        cache_creation_tokens: usage.cache_creation_tokens as i64,
+        input_tokens: accounting_counter(usage.prompt_tokens),
+        output_tokens: accounting_counter(usage.completion_tokens),
+        cache_read_tokens: accounting_counter(usage.cache_read_tokens),
+        cache_creation_tokens: accounting_counter(usage.cache_creation_tokens),
         cost_usd: cost,
         cost_source: cost_source.to_string(),
         outcome: outcome.to_string(),
@@ -1120,7 +1134,7 @@ fn finalize_success(
     duration_ms: i64,
     ttfb_ms: Option<i64>,
 ) {
-    let usage = parse_usage(body);
+    let usage = bound_usage_for_accounting(parse_usage(body));
     let (cost, source) = cost_usd(
         &state.config.price_table,
         &backend.name,
@@ -1142,7 +1156,7 @@ fn finalize_success(
         &state.db,
         &state.config.budget,
         identity,
-        usage.total() as i64,
+        accounting_counter(usage.total()),
         cost,
         now_ms(),
     );
@@ -1290,6 +1304,68 @@ mod tests {
 
     fn proxy_state(relay: crate::relay::RelayConfig) -> SharedState {
         proxy_state_with_deadlines(relay, crate::state::UpstreamDeadlines::default())
+    }
+
+    #[test]
+    fn hostile_usage_saturates_persisted_budget_and_audit_counters() {
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let identity = Identity::global();
+        crate::budget::record_spend(
+            &state.db,
+            &state.config.budget,
+            &identity,
+            7,
+            0.0,
+            1,
+        );
+        let usage = bound_usage_for_accounting(Usage {
+            prompt_tokens: u64::MAX,
+            completion_tokens: 5,
+            ..Default::default()
+        });
+
+        crate::budget::record_spend(
+            &state.db,
+            &state.config.budget,
+            &identity,
+            accounting_counter(usage.total()),
+            0.0,
+            2,
+        );
+        let budget = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_budget_state("global")
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.spent_tokens, i64::MAX);
+
+        let row = build_row(
+            &identity,
+            "openai",
+            "standard",
+            "openrouter",
+            "model",
+            usage,
+            0.0,
+            "unknown",
+            "ok",
+            1,
+            None,
+        );
+        put_audit_row(&state, &row);
+        let mut audit_rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        let audit = audit_rows.remove(0);
+        assert_eq!(audit.input_tokens, i64::MAX);
+        assert_eq!(audit.output_tokens, 5);
+        assert_eq!(row.input_tokens, i64::MAX);
+        assert_eq!(row.output_tokens, 5);
     }
 
     fn proxy_state_with_deadlines(

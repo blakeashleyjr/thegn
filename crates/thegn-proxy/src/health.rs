@@ -211,4 +211,17 @@ mod tests {
         h.record_success("p", "m");
         assert!(!h.is_exhausted("p", "m", 0));
     }
+
+    #[test]
+    fn outage_request_id_uses_server_error_backoff_in_health() {
+        let h = Health::new();
+        let (_, reason) = thegn_core::proxy::classify::classify_response(
+            503,
+            b"request req_14012 failed",
+        );
+        h.mark_exhausted("p", "m", &reason, None, 0);
+        let snap = h.status(0);
+        let cooldown_ms = snap[0].2;
+        assert!((7_000..=13_000).contains(&cooldown_ms));
+    }
 }

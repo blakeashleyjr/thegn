@@ -428,6 +428,45 @@ mod tests {
     use thegn_core::proxy::attribution::{self, AttributionScope};
     use thegn_core::store::ModelProxyStore;
 
+    #[tokio::test]
+    async fn healthz_does_not_return_upstream_error_payloads() {
+        let config = crate::model::ProxyConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            routes: Vec::new(),
+            relay: Default::default(),
+            aliases: Default::default(),
+            last_resort: false,
+            usage_aware: false,
+            auto_tiers: Vec::new(),
+            price_table: Default::default(),
+            budget: Default::default(),
+        };
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let state = crate::state::AppState::new(config, db, 0);
+        let (_, reason) = thegn_core::proxy::classify::classify_response(
+            401,
+            br#"{"error":"Bearer private-fixture"}"#,
+        );
+        state
+            .health
+            .mark_exhausted("fixture", "model", &reason, None, 0);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let body = reqwest::get(format!("http://{address}/healthz"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        server.abort();
+        assert!(!body.contains("private-fixture"));
+        assert!(body.contains("HTTP 401 (auth)"));
+    }
+
     const SCOPE: &str = "worktree:/test/worktree";
     const WORKSPACE: &str = "workspace:/test";
 
