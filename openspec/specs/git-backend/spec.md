@@ -308,6 +308,48 @@ automatically continuing or aborting uncertain state.
 - **THEN** it reports an error with manual recovery guidance instead of
   reporting `Done`
 
+### Requirement: Git history rewrites preserve unrelated sequencer and ref state
+
+Old-commit amend SHALL refuse before creating a fixup commit when merge,
+cherry-pick, or revert markers own the index. If the amend rebase fails to
+start, the fixup SHALL be removed only with a compare-and-swap against the
+captured branch tip and verified fixup commit; concurrent ref updates SHALL
+survive. Reword SHALL leave its staged stash parked when either rebase backend
+is still active, with recovery instructions.
+
+#### Scenario: A merge owns the index during amend
+
+- **WHEN** old-commit amend is requested with an in-progress merge
+- **THEN** HEAD, staged merge changes, and `MERGE_HEAD` remain unchanged
+
+#### Scenario: Another writer advances the branch before amend rollback
+
+- **WHEN** the amend rebase fails to start after another writer advances the
+  branch
+- **THEN** rollback leaves the writer's branch tip intact
+
+#### Scenario: Reword encounters an apply-backend rebase
+
+- **WHEN** reword cannot start because an apply-backend rebase is active
+- **THEN** the staged changes remain in the stash with manual recovery guidance
+
+### Requirement: Git probes distinguish marker absence from probe failure
+
+Unstaged-only stash SHALL inspect the exact per-worktree operation marker paths,
+not resolve marker names as arbitrary Git revisions. It SHALL refuse when a
+marker exists or cannot be read, and SHALL distinguish an unborn HEAD from an
+unreadable or failed HEAD probe.
+
+#### Scenario: A ref has the same name as an absent marker
+
+- **WHEN** an ordinary ref named `MERGE_HEAD` exists without a merge marker
+- **THEN** unstaged-only stash proceeds
+
+#### Scenario: An operation marker cannot be probed
+
+- **WHEN** a marker path is unreadable or is not a regular marker file
+- **THEN** unstaged-only stash refuses before changing HEAD or the index
+
 #### Scenario: A slow push does not block local mutations
 
 - **WHEN** a push is in progress while another local git mutation runs
