@@ -496,6 +496,12 @@ recorded future work pending provider usage APIs). Budget verdicts MUST gate onl
 spend — a cap breach refuses or defers paid creates while packed placement
 onto already-paid hosts keeps serving.
 
+The `placement budget --set-limit` CLI SHALL accept only finite, non-negative
+USD amounts. An explicitly supplied zero clears the cap; a nonzero amount that
+underflows to zero is rejected. The CLI SHALL reject simultaneous `--kill` and
+`--unkill` flags so one invocation cannot both enable and release the
+kill-switch.
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
@@ -539,6 +545,13 @@ onto already-paid hosts keeps serving.
 - **THEN** the first paid-lane check or budget display assigns a reset one
   month from recovery, preserves the stored spend and kill-switch, and keeps
   an over-cap scope ineligible until that reset
+
+#### Scenario: Budget changes reject ambiguous or invalid values
+
+- **WHEN** an operator sets a negative, non-finite, or underflowing nonzero cap,
+  or supplies both `--kill` and `--unkill`
+- **THEN** the CLI rejects the invocation without clearing the cap or changing
+  the kill-switch
 
 ### Requirement: Presets set preferences, never constraints
 
