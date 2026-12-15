@@ -243,12 +243,12 @@ pub fn redact(stderr: &str) -> String {
 
 /// A whitespace-delimited word that carries credential material anywhere in
 /// it: a GitHub token prefix (`GH_TOKEN=ghp_x`, `token:ghp_x`, JSON
-/// `"token":"ghp_x"`), `token=`, or `user:pass@host` credentials with or
-/// without a scheme.
+/// `"token":"ghp_x"`), `token=` (`GH_ENTERPRISE_TOKEN=x`, `?access_token=x`),
+/// or `user:pass@host` credentials with or without a scheme.
 fn word_is_secret(w: &str) -> bool {
     const PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"];
     let lower = w.to_ascii_lowercase();
-    if PREFIXES.iter().any(|p| lower.contains(p)) || lower.starts_with("token=") {
+    if PREFIXES.iter().any(|p| lower.contains(p)) || lower.contains("token=") {
         return true;
     }
     match w.find('@') {
@@ -300,5 +300,21 @@ mod tests {
         // Not credentials.
         let ok = redact("git@github.com: permission denied for o/r");
         assert!(!ok.contains("<redacted>"), "{ok}");
+    }
+
+    /// Regression: `token=` counts anywhere in a word, as documented, so an
+    /// unprefixed (legacy 40-hex or GHES) token behind an env-var name or a
+    /// query parameter is redacted too, not only a word starting `token=`.
+    #[test]
+    fn redact_covers_token_assignment_inside_a_word() {
+        for bad in [
+            "GH_ENTERPRISE_TOKEN=0123456789abcdef0123456789abcdef01234567",
+            "GH_TOKEN=0123456789abcdef0123456789abcdef01234567",
+            "https://ghe.example/api/v3/user?access_token=0123456789abcdef0123456789abcdef01234567",
+        ] {
+            let r = redact(&format!("failed {bad} now"));
+            assert!(r.contains("<redacted>"), "{bad} -> {r}");
+            assert!(!r.contains("0123456789abcdef"), "{bad} -> {r}");
+        }
     }
 }

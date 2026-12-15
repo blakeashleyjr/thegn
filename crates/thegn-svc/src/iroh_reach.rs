@@ -21,7 +21,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use thegn_core::iroh_wire::{
     ALPN, ExecReq, Hello, MAX_WIRE_PAYLOAD, Wire, WireDecoder, WireError, encode,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
 
@@ -39,10 +39,16 @@ pub fn endpoint_id_for_secret(secret: &[u8; 32]) -> Result<String> {
 /// silent would otherwise pin a task + Connection forever (pre-auth resource
 /// hold). On expiry we close the connection and drop the task.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep stalled token lookups from filling the shared Tokio blocking pool.
+const MAX_CONCURRENT_TOKEN_VERIFIERS: usize = 2;
 
 /// Authorizes an incoming sandbox connection. Returns the sandbox id the caller
 /// is authorized to serve (the registry key), or `None` to reject the connection.
 /// The production impl checks the minted-token store; tests use a stub.
+///
+/// `verify` may block (the production impl opens the database and runs a
+/// query), so the accept loop calls it on the blocking pool, never on an async
+/// worker.
 pub trait TokenVerifier: Send + Sync + 'static {
     fn verify(&self, hello: &Hello) -> Option<String>;
 }
@@ -107,10 +113,12 @@ impl IrohHome {
     ) -> (Self, mpsc::UnboundedReceiver<String>) {
         let conns: Registry = Arc::new(Mutex::new(HashMap::new()));
         let (registered_tx, registered_rx) = mpsc::unbounded_channel();
+        let verifier_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_VERIFIERS));
 
         tokio::spawn(accept_loop(
             endpoint.clone(),
             verifier,
+            verifier_slots,
             conns.clone(),
             registered_tx.clone(),
             handshake_timeout,
@@ -209,6 +217,7 @@ impl IrohHome {
 async fn accept_loop(
     endpoint: iroh::Endpoint,
     verifier: Arc<dyn TokenVerifier>,
+    verifier_slots: Arc<Semaphore>,
     conns: Registry,
     registered_tx: mpsc::UnboundedSender<String>,
     handshake_timeout: Duration,
@@ -253,7 +262,29 @@ async fn accept_loop(
                     return;
                 }
             };
-            match verifier.verify(&hello) {
+            let verifier_permit = match verifier_slots.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::debug!("home: token verifier capacity reached; rejecting connection");
+                    conn.close(3u32.into(), b"verifier busy");
+                    return;
+                }
+            };
+            // The verifier does blocking I/O (DB open + token lookup); keep it
+            // off the async worker so a slow disk can't stall every other
+            // connection, exec stream, and timer on this runtime.
+            // The permit moves into the closure so it remains held until the
+            // blocking verifier has actually returned, even if this task exits.
+            let verdict = tokio::task::spawn_blocking(move || {
+                let _permit = verifier_permit;
+                verifier.verify(&hello)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("home: token verifier failed: {e}");
+                None
+            });
+            match verdict {
                 Some(sandbox) => {
                     tracing::info!("home: sandbox '{sandbox}' registered over iroh");
                     if let Ok(mut m) = conns.lock() {
@@ -286,10 +317,18 @@ async fn accept_loop(
 }
 
 /// Bridge the sandbox→compositor half of an exec stream into [`ExecFrame`]s.
+///
+/// Stops as soon as the consumer drops its frame receiver, even while the
+/// sandbox is silent, so a closed pane releases this task and its stream
+/// instead of holding them until the whole connection dies.
 async fn drive_frames(mut recv: RecvStream, frames_tx: mpsc::Sender<ExecFrame>) {
     let mut dec = WireDecoder::new();
     loop {
-        match read_frame(&mut recv, &mut dec).await {
+        let next = tokio::select! {
+            frame = read_frame(&mut recv, &mut dec) => frame,
+            () = frames_tx.closed() => break,
+        };
+        match next {
             Ok(Some(Wire::Stdout(b))) => {
                 if frames_tx.send(ExecFrame::Stdout(b)).await.is_err() {
                     break;
@@ -522,6 +561,206 @@ mod tests {
         );
 
         drop(held_streams);
+    }
+
+    /// Dial `home`, send a Hello for `sandbox`, and return the live connection.
+    async fn dial_and_hello(dialer: &iroh::Endpoint, home: &IrohHome, sandbox: &str) -> Connection {
+        let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
+        let (mut send, _recv) = conn.open_bi().await.expect("open bi");
+        send.write_all(&encode(&Wire::Hello(Hello {
+            token: "tok".into(),
+            sandbox: sandbox.into(),
+        })).expect("hello fits"))
+        .await
+        .expect("send hello");
+        send.finish().expect("finish hello");
+        conn
+    }
+
+    /// Regression: the token verifier does blocking I/O (the production impl
+    /// opens the DB), so it must run on the blocking pool. Run inline on the
+    /// (single-threaded) test runtime it would starve every other task: here
+    /// the verifier waits for a signal that only another async task can send,
+    /// so an inline call never sees it and rejects the sandbox.
+    #[tokio::test]
+    async fn token_verifier_runs_off_the_async_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc as std_mpsc;
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let (go_tx, go_rx) = std_mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let verifier_entered = entered.clone();
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(FnVerifier(move |h: &Hello| {
+            verifier_entered.store(true, Ordering::SeqCst);
+            let got = go_rx
+                .lock()
+                .expect("verifier signal lock")
+                .recv_timeout(Duration::from_secs(2));
+            got.ok().map(|()| h.sandbox.clone())
+        }));
+        let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
+
+        // Releases the verifier once it is blocked. This can only run while
+        // the verifier blocks if the verifier is not occupying the runtime.
+        let releaser = tokio::spawn(async move {
+            while !entered.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The receiver lives in the verifier, which the home keeps alive.
+            go_tx.send(()).expect("verifier signal receiver alive");
+        });
+
+        let dialer = local_endpoint().await;
+        let _conn = dial_and_hello(&dialer, &home, "wt-blocking").await;
+        let sandbox = tokio::time::timeout(Duration::from_secs(10), registered.recv())
+            .await
+            .expect("registration timed out: verifier blocked the async runtime")
+            .expect("registered channel closed");
+        assert_eq!(sandbox, "wt-blocking");
+        assert!(home.is_connected("wt-blocking"));
+        releaser.abort();
+    }
+
+    /// Regression: a stalled verifier must not fill Tokio's blocking pool or
+    /// leave verifier jobs queued without a bound. Capacity returns after a
+    /// blocking verifier exits so a later authenticated peer can be checked.
+    #[tokio::test]
+    async fn stalled_token_verifiers_are_bounded_and_capacity_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc as std_mpsc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let verifier_active = active.clone();
+        let verifier_peak = peak.clone();
+        let verifier_entered = entered.clone();
+        let verifier: Arc<dyn TokenVerifier> = Arc::new(FnVerifier(move |h: &Hello| {
+            let current = verifier_active.fetch_add(1, Ordering::SeqCst) + 1;
+            verifier_peak.fetch_max(current, Ordering::SeqCst);
+            verifier_entered.fetch_add(1, Ordering::SeqCst);
+            let released = release_rx
+                .lock()
+                .expect("verifier release lock")
+                .recv_timeout(Duration::from_secs(10));
+            verifier_active.fetch_sub(1, Ordering::SeqCst);
+            released.ok().map(|()| h.sandbox.clone())
+        }));
+        let (home, _registered) = IrohHome::serve(local_endpoint().await, verifier);
+        let dialer = local_endpoint().await;
+
+        let _first = dial_and_hello(&dialer, &home, "wt-verifier-1").await;
+        let _second = dial_and_hello(&dialer, &home, "wt-verifier-2").await;
+        assert!(
+            wait_until(
+                || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS,
+                Duration::from_secs(5),
+            )
+            .await,
+            "both verifier slots should become occupied"
+        );
+
+        let rejected = dial_and_hello(&dialer, &home, "wt-verifier-rejected").await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), rejected.closed()).await;
+        assert!(closed.is_ok(), "connection should be rejected when verifier slots are full");
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
+
+        release_tx.send(()).expect("stalled verifier receiver alive");
+        assert!(
+            wait_until(
+                || active.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS - 1,
+                Duration::from_secs(5),
+            )
+            .await,
+            "released verifier should leave one slot occupied"
+        );
+        let recovery_deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovery_attempt = 0;
+        while entered.load(Ordering::SeqCst) < MAX_CONCURRENT_TOKEN_VERIFIERS + 1
+            && Instant::now() < recovery_deadline
+        {
+            let sandbox = format!("wt-verifier-recovered-{recovery_attempt}");
+            let recovered = dial_and_hello(&dialer, &home, &sandbox).await;
+            if !wait_until(
+                || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS + 1,
+                Duration::from_millis(250),
+            )
+            .await
+            {
+                let closed = tokio::time::timeout(Duration::from_secs(1), recovered.closed()).await;
+                assert!(closed.is_ok(), "peer without a verifier slot should be rejected");
+            }
+            recovery_attempt += 1;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS + 1,
+            "a later peer should enter verification after capacity is released"
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
+
+        release_tx.send(()).expect("stalled verifier receiver alive");
+        release_tx.send(()).expect("stalled verifier receiver alive");
+    }
+
+    /// Regression: dropping an `ExecSession` while the sandbox is silent must
+    /// release the frame pump and its recv stream. Before the fix the pump sat
+    /// in `read` until the sandbox wrote again, so the sandbox's send half was
+    /// never stopped and the task + stream lived as long as the connection.
+    #[tokio::test]
+    async fn dropped_exec_session_stops_the_silent_stream() {
+        let verifier: Arc<dyn TokenVerifier> =
+            Arc::new(FnVerifier(|h: &Hello| Some(h.sandbox.clone())));
+        let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
+        let dialer = local_endpoint().await;
+        let conn = dial_and_hello(&dialer, &home, "wt-exec").await;
+        tokio::time::timeout(Duration::from_secs(5), registered.recv())
+            .await
+            .expect("registration timed out")
+            .expect("registered channel closed");
+
+        let session = home
+            .open_exec(
+                "wt-exec",
+                ExecSpec {
+                    argv: vec!["sh".into()],
+                    tty: true,
+                    cols: 80,
+                    rows: 24,
+                    env: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .expect("open exec");
+
+        // Act as the agent: accept the exec stream and read the request, then
+        // stay silent (never write output or an exit).
+        let (agent_send, mut agent_recv) =
+            tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
+                .await
+                .expect("accept exec stream timed out")
+                .expect("accept exec stream");
+        let mut dec = WireDecoder::new();
+        let req = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_frame(&mut agent_recv, &mut dec),
+        )
+        .await
+        .expect("read exec request timed out")
+        .expect("read exec request");
+        assert!(matches!(req, Some(Wire::Exec(_))), "{req:?}");
+
+        drop(session);
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), agent_send.stopped()).await;
+        assert!(
+            matches!(stopped, Ok(Ok(Some(_)))),
+            "home kept reading a silent exec stream after its session was dropped"
+        );
     }
 
     /// Regression: when a registered sandbox's connection dies, the registry must
