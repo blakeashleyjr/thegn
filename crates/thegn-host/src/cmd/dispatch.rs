@@ -2360,6 +2360,8 @@ fn verify_facts_observed(
             artifact_content: pipeline_run::ArtifactContent::NotRead,
             exists: false,
             tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty: false,
             worktree_state: None,
             // A plain (non-pipeline) row is never gated; the report fact is
@@ -2412,7 +2414,7 @@ fn verify_facts_observed(
     let tracked_in_index = git_exit_0_or_1(
         wt,
         &["ls-files", "--error-unmatch", "--", artifact.as_str()],
-    ) == Some(true);
+    );
     let git_root = match thegn_core::util::git_out_path(wt, &["rev-parse", "--show-toplevel"]) {
         Ok(root) => root.canonicalize().ok(),
         Err(error) => {
@@ -2426,9 +2428,17 @@ fn verify_facts_observed(
     // The artifact must be present in HEAD and byte-for-byte clean relative to
     // it. `ls-files` alone blesses a newly staged file, which is not a durable
     // handoff and disappears if the worktree is cleaned.
+    let artifact_diff_clean = if worktree_binding_valid && tracked_in_index == Some(true) {
+        git_exit_0_or_1(wt, &["diff", "--quiet", "HEAD", "--", artifact.as_str()])
+    } else {
+        None
+    };
+    let artifact_probe_unknown = !worktree_binding_valid
+        || tracked_in_index.is_none()
+        || (tracked_in_index == Some(true) && artifact_diff_clean.is_none());
     let tracked = worktree_binding_valid
-        && tracked_in_index
-        && git_exit_0_or_1(wt, &["diff", "--quiet", "HEAD", "--", artifact.as_str()]) == Some(true);
+        && tracked_in_index == Some(true)
+        && artifact_diff_clean == Some(true);
     let status = match git_text_local(wt, &["status", "--porcelain"]) {
         Ok(status) => Some(status),
         Err(error) => {
@@ -2449,6 +2459,8 @@ fn verify_facts_observed(
         artifact_content,
         exists,
         tracked,
+        artifact_probe_unknown,
+        artifact_snapshot_moved: false,
         dirty,
         worktree_state: Some(worktree_state),
         report_present,
@@ -2525,6 +2537,7 @@ fn verify_facts_observed(
         );
         facts.worktree_state = Some(pipeline_run::WorktreeState::Unknown);
         facts.dirty = false;
+        facts.artifact_snapshot_moved = true;
     }
     facts
 }
@@ -2814,6 +2827,8 @@ fn reap_facts(
         worker,
         artifact_exists: f.exists,
         artifact_tracked: f.tracked,
+        artifact_probe_unknown: f.artifact_probe_unknown,
+        artifact_snapshot_moved: f.artifact_snapshot_moved,
         report_present: f.report_present,
         report_verdict: f.report_verdict,
         report_gate_valid: f.report_gate_valid,
@@ -5555,6 +5570,7 @@ mod tests {
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert_eq!(f.artifact.as_deref(), Some(ARTIFACT));
         assert!(!f.exists && !f.tracked);
+        assert!(!f.artifact_probe_unknown);
         assert!(!f.dirty, "a fresh repo with one commit is clean");
 
         // Written but never committed: exists, but is not a handoff — the
@@ -5564,6 +5580,7 @@ mod tests {
         std::fs::write(&path, "wip").unwrap();
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && !f.tracked);
+        assert!(!f.artifact_probe_unknown);
         // …and writing it left the worktree dirty (whole-tree read).
         assert!(f.dirty);
 
@@ -5572,11 +5589,13 @@ mod tests {
         assert!(git_ok(&root, &["add", "--", ARTIFACT]));
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && !f.tracked && f.dirty);
+        assert!(!f.artifact_probe_unknown);
 
         // Committed: tracked, and the tree is clean again.
         commit_artifact(&root);
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && f.tracked && !f.dirty);
+        assert!(!f.artifact_probe_unknown);
     }
 
     #[test]
@@ -5627,6 +5646,7 @@ mod tests {
         let facts = verify_facts(&row_in(dir.path(), Some(ARTIFACT)));
         assert!(facts.exists);
         assert!(!facts.tracked);
+        assert!(facts.artifact_probe_unknown);
         assert!(!facts.dirty);
         assert_eq!(
             facts.worktree_state,
@@ -6022,6 +6042,31 @@ mod tests {
     }
 
     #[test]
+    fn reap_keeps_a_newly_committed_handoff_unknown_when_it_appears_mid_observation() {
+        let (_d, root) = git_repo("reap-snap-head");
+        let row = row_in(&root, Some(ARTIFACT));
+        let facts = verify_facts_observed(&row, None, &mut || commit_artifact(&root));
+        assert!(!facts.exists, "the initial metadata observation saw no file");
+        assert!(facts.artifact_snapshot_moved);
+
+        let reap = reap_facts(&facts, pipeline_reap::WorkerLiveness::Exited, false);
+        assert!(matches!(
+            pipeline_reap::classify(&row, &reap),
+            pipeline_reap::ReapVerdict::Unknown { why } if why.contains("retry the reap")
+        ));
+
+        let stable_missing_row = row_in(&root, Some(".thegn/pipeline/THE-76/code/8.md"));
+        let stable_missing = verify_facts(&stable_missing_row);
+        assert!(!stable_missing.exists);
+        assert!(!stable_missing.artifact_snapshot_moved);
+        let stable_reap = reap_facts(&stable_missing, pipeline_reap::WorkerLiveness::Exited, false);
+        assert!(matches!(
+            pipeline_reap::classify(&stable_missing_row, &stable_reap),
+            pipeline_reap::ReapVerdict::MarkFailed { why } if why.contains("never written")
+        ));
+    }
+
+    #[test]
     fn verify_snapshot_artifact_rewritten_mid_verification_is_unknown() {
         let (_d, root) = git_repo("snap-artifact");
         commit_artifact(&root);
@@ -6365,7 +6410,7 @@ mod tests {
     }
 
     #[test]
-    fn reap_facts_carries_an_unknown_worktree_status() {
+    fn reap_facts_preserves_artifact_probe_and_snapshot_uncertainty() {
         let facts = pipeline_run::VerifyFacts {
             stage: Some("code".into()),
             artifact: Some("artifact.md".into()),
@@ -6373,16 +6418,20 @@ mod tests {
             artifact_empty: false,
             artifact_content: pipeline_run::ArtifactContent::Valid,
             exists: true,
-            tracked: true,
+            tracked: false,
+            artifact_probe_unknown: true,
+            artifact_snapshot_moved: true,
             dirty: false,
-            worktree_state: Some(pipeline_run::WorktreeState::Unknown),
+            worktree_state: Some(pipeline_run::WorktreeState::Clean),
             report_present: true,
             report_verdict: pipeline_report::Verdict::Pass,
             report_gate_valid: true,
             report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
         };
         let reap = reap_facts(&facts, pipeline_reap::WorkerLiveness::Exited, false);
-        assert!(reap.worktree_unknown);
+        assert!(!reap.worktree_unknown);
+        assert!(reap.artifact_probe_unknown);
+        assert!(reap.artifact_snapshot_moved);
         assert_eq!(reap.worker, pipeline_reap::WorkerLiveness::Exited);
     }
 
@@ -6396,6 +6445,8 @@ mod tests {
             artifact_content: pipeline_run::ArtifactContent::Valid,
             exists: true,
             tracked: true,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty: false,
             worktree_state: Some(pipeline_run::WorktreeState::Unknown),
             report_present: true,
@@ -8025,6 +8076,8 @@ mod tests {
                 artifact_content: pipeline_run::ArtifactContent::Valid,
                 exists: true,
                 tracked: true,
+                artifact_probe_unknown: false,
+                artifact_snapshot_moved: false,
                 dirty: false,
                 worktree_state: Some(pipeline_run::WorktreeState::Clean),
                 report_present: true,

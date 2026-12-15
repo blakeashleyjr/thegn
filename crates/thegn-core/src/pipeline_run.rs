@@ -121,6 +121,12 @@ pub struct VerifyFacts {
     pub exists: bool,
     /// The file is committed in `HEAD` and unchanged at this path.
     pub tracked: bool,
+    /// A Git probe needed to determine whether the artifact is committed
+    /// failed, so `tracked == false` is not a confirmed negative.
+    pub artifact_probe_unknown: bool,
+    /// HEAD or artifact bytes changed, or a closing observation could not
+    /// confirm the snapshot collected by this verification.
+    pub artifact_snapshot_moved: bool,
     /// The worktree has uncommitted changes.
     pub dirty: bool,
     /// Typed observation of the complete worktree status probe. `None` means
@@ -918,6 +924,8 @@ mod tests {
             artifact_content: ArtifactContent::NotRead,
             exists,
             tracked,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty,
             worktree_state: artifact.map(|_| {
                 if dirty {

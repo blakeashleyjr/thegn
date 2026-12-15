@@ -42,6 +42,11 @@ pub struct ReapFacts {
     pub artifact_exists: bool,
     /// The artifact is committed in `HEAD` and unchanged at that path.
     pub artifact_tracked: bool,
+    /// A required artifact-specific Git probe failed, so a negative
+    /// `artifact_tracked` value is unobservable rather than definitive.
+    pub artifact_probe_unknown: bool,
+    /// The enclosing HEAD/artifact snapshot changed during observation.
+    pub artifact_snapshot_moved: bool,
     /// The stage row points to its canonical, non-empty artifact. Plain rows remain valid.
     pub artifact_ok: bool,
     /// The row carries a worker report.
@@ -149,11 +154,12 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
 ///
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
 /// never touched, and only a positively exited worker reaches artifact
-/// classification. `artifact_exists`
-/// without `artifact_tracked` counts as *no handoff* — an uncommitted file is
-/// exactly the state a worker leaves behind when it dies mid-stage, and it is
-/// also what a worker leaves when its sandbox forbade the commit (THE-91), so
-/// it must never read as success.
+/// classification. `artifact_exists` without `artifact_tracked` counts as *no
+/// handoff* only when the artifact-specific Git probes gave a definitive
+/// negative and the HEAD/artifact snapshot stayed stable. An uncommitted file
+/// is exactly the state a worker leaves behind when it dies mid-stage, and it
+/// is also what a worker leaves when its sandbox forbade the commit (THE-91),
+/// so it must never read as success.
 pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
     if !matches!(
         row.status,
@@ -218,6 +224,15 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
                   claims PASS without a successful gate citation — read the artifact and close \
                   it yourself; auto-closing would mean forcing the gate or inventing evidence",
         },
+        // A negative artifact result is actionable only when both the
+        // artifact-specific probes and the enclosing worktree snapshot were
+        // observed. Otherwise a concurrent commit or failed Git read could
+        // turn stale absence into an unattended failure.
+        (false, _, _) if facts.artifact_probe_unknown || facts.artifact_snapshot_moved => {
+            ReapVerdict::Unknown {
+                why: "worker is gone but whether its artifact is committed could not be observed (an artifact Git probe failed or the worktree snapshot changed); retry the reap, or reconcile this row by hand",
+            }
+        }
         (false, _, _) if facts.artifact_exists => ReapVerdict::MarkFailed {
             why: "worker is gone and its artifact exists but is NOT committed and clean in \
                   HEAD — an uncommitted or subsequently edited artifact is not a handoff (a \
@@ -331,6 +346,8 @@ mod tests {
         worker: WorkerLiveness::Exited,
         artifact_exists: true,
         artifact_tracked: true,
+        artifact_probe_unknown: false,
+        artifact_snapshot_moved: false,
         artifact_ok: true,
         report_present: true,
         report_verdict: crate::pipeline_report::Verdict::Pass,
@@ -431,11 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_worktree_status_does_not_hide_a_missing_artifact_failure() {
+    fn unknown_worktree_status_preserves_a_missing_artifact_for_retry() {
         let facts = ReapFacts {
             worker: WorkerLiveness::Exited,
             artifact_exists: false,
             artifact_tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: true,
             report_present: false,
             report_verdict: crate::pipeline_report::Verdict::None,
             report_gate_valid: false,
@@ -445,7 +464,84 @@ mod tests {
         };
         assert!(matches!(
             classify(&row(1, S::Running), &facts),
-            ReapVerdict::MarkFailed { why } if why.contains("never written")
+            ReapVerdict::Unknown { why } if why.contains("retry the reap")
+        ));
+    }
+
+    #[test]
+    fn unknown_artifact_probe_does_not_mark_an_existing_artifact_failed() {
+        let facts = ReapFacts {
+            worker: WorkerLiveness::Exited,
+            artifact_exists: true,
+            artifact_tracked: false,
+            artifact_probe_unknown: true,
+            artifact_snapshot_moved: false,
+            report_present: true,
+            report_verdict: crate::pipeline_report::Verdict::Pass,
+            report_gate_valid: true,
+            worktree_unknown: true,
+            trusted_gate_ok: false,
+            artifact_ok: true,
+        };
+        let verdict = classify(&row(1, S::Running), &facts);
+        assert!(
+            matches!(&verdict, ReapVerdict::Unknown { why } if why.contains("retry the reap")),
+            "{verdict:?}"
+        );
+        assert!(!verdict.is_actionable());
+        // A confirmed modified artifact is a failure even if full status
+        // output was unavailable; the artifact-specific diff exit 1 is
+        // definitive and the HEAD/artifact snapshot stayed stable.
+        let observed = ReapFacts {
+            worktree_unknown: false,
+            artifact_probe_unknown: false,
+            ..facts
+        };
+        assert!(matches!(
+            classify(&row(1, S::Running), &observed),
+            ReapVerdict::MarkFailed { why } if why.contains("THE-91")
+        ));
+    }
+
+    #[test]
+    fn a_confirmed_artifact_negative_survives_unknown_full_status() {
+        let facts = ReapFacts {
+            worker: WorkerLiveness::Exited,
+            artifact_exists: true,
+            artifact_tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
+            report_present: false,
+            report_verdict: crate::pipeline_report::Verdict::None,
+            report_gate_valid: true,
+            worktree_unknown: true,
+            trusted_gate_ok: false,
+            artifact_ok: true,
+        };
+        assert!(matches!(
+            classify(&row(1, S::Running), &facts),
+            ReapVerdict::MarkFailed { why } if why.contains("not committed")
+        ));
+    }
+
+    #[test]
+    fn artifact_probe_failure_keeps_an_exited_row_active_for_retry() {
+        let facts = ReapFacts {
+            worker: WorkerLiveness::Exited,
+            artifact_exists: true,
+            artifact_tracked: false,
+            artifact_probe_unknown: true,
+            artifact_snapshot_moved: false,
+            report_present: false,
+            report_verdict: crate::pipeline_report::Verdict::None,
+            report_gate_valid: true,
+            worktree_unknown: false,
+            trusted_gate_ok: false,
+            artifact_ok: true,
+        };
+        assert!(matches!(
+            classify(&row(1, S::Running), &facts),
+            ReapVerdict::Unknown { why } if why.contains("retry the reap")
         ));
     }
 
@@ -497,6 +593,8 @@ mod tests {
             worker: WorkerLiveness::Exited,
             artifact_exists: true,
             artifact_tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             report_present: false,
             report_verdict: crate::pipeline_report::Verdict::None,
             report_gate_valid: true,
@@ -522,6 +620,8 @@ mod tests {
             worker: WorkerLiveness::Exited,
             artifact_exists: false,
             artifact_tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             report_present: false,
             report_verdict: crate::pipeline_report::Verdict::None,
             report_gate_valid: true,
@@ -543,6 +643,8 @@ mod tests {
             worker: WorkerLiveness::Exited,
             artifact_exists: true,
             artifact_tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             report_present: true,
             report_verdict: crate::pipeline_report::Verdict::Pass,
             report_gate_valid: true,
@@ -584,6 +686,8 @@ mod tests {
                 worker: WorkerLiveness::Exited,
                 artifact_exists: false,
                 artifact_tracked: false,
+                artifact_probe_unknown: false,
+                artifact_snapshot_moved: false,
                 report_present: false,
                 report_verdict: crate::pipeline_report::Verdict::None,
                 report_gate_valid: true,
