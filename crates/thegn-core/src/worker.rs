@@ -30,12 +30,6 @@ impl WorkerCaps {
     pub const EGRESS_CONTROL: Self = Self(1 << 12);
     /// Provider can raise the spend limit on a live worker.
     pub const RAISE_BUDGET: Self = Self(1 << 13);
-    pub const PREFLIGHT: Self = Self(1 << 7);
-    pub const EVENTS: Self = Self(1 << 8);
-    pub const INTERRUPT: Self = Self(1 << 9);
-    pub const APPROVE: Self = Self(1 << 10);
-    pub const INVENTORY: Self = Self(1 << 12);
-    pub const ARCHIVE: Self = Self(1 << 13);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -238,9 +232,6 @@ pub enum WorkerEvent {
     },
     Output {
         text: String,
-    },
-    ApprovalRequested {
-        request_id: String,
     },
     Artifact(ResultArtifact),
 }
