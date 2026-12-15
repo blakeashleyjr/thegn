@@ -513,6 +513,24 @@ pub(crate) async fn verify_local_daemon(
     }
 }
 
+/// Verify that an already reached daemon belongs to one of the expected
+/// state scopes. Unknown scope endpoints remain valid for pre-upgrade daemons.
+pub(crate) async fn verify_daemon_scope(
+    client: &ControlClient,
+    scopes: &[String],
+) -> Result<()> {
+    match check_daemon_scope(client, scopes).await {
+        ScopeCheck::Match | ScopeCheck::Unknown => Ok(()),
+        ScopeCheck::Mismatch(actual) => {
+            Err(scope_mismatch_error(&client_socket_label(client), &actual))
+        }
+        ScopeCheck::NotOurs => Err(no_daemon_error()),
+        ScopeCheck::TimedOut => Err(anyhow!(
+            "pane daemon scope probe timed out; endpoint remains unverified"
+        )),
+    }
+}
+
 /// Find a live daemon for this state dir WITHOUT spawning one: probe the
 /// configured socket, then registry discovery. `None` = no daemon is
 /// running (so there is nothing to kill/list — callers must not spawn one as
