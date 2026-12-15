@@ -3907,8 +3907,8 @@ pub fn health_check(spec: &SandboxSpec) -> bool {
     // Judge the same resolved view that ensure used to create the container.
     launchable(spec)
         .map(|view| {
-            let status = container_status(&view);
-            status.running && status.reusable
+            let (running, reusable) = container_status(&view);
+            running && reusable
         })
         .unwrap_or(false)
 }
@@ -4064,17 +4064,6 @@ fn parse_apple_inspect_sealed(
     (true, mounts_match(&req, &active, sealed, nix_expected))
 }
 
-fn parse_apple_container_id(stdout: &str) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
-    value
-        .as_array()?
-        .first()?
-        .get("id")?
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-}
-
 /// Force-remove this spec's container on the SAME daemon `run -d` creates it on.
 ///
 /// Must go through `oci_prefix` (which carries `sudo -n` for rootful, and
@@ -4211,16 +4200,6 @@ pub(crate) fn mount_drift_cleanup_error(
     format!("sandbox mount drift after create: {why}; {detail}; the launch was refused")
 }
 
-fn remove_container_id(spec: &SandboxSpec, id: &str) {
-    let mut rm = oci_prefix(spec);
-    rm.extend(["rm".into(), "-f".into(), id.to_owned()]);
-    if run_control_owned(spec, &rm, PROBE_TIMEOUT) != Some(true) {
-        msg::warn(&format!(
-            "sandbox: removal of stale container {id} was not confirmed; recreate may fail"
-        ));
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OwnerVerdict {
     Ours,
@@ -4229,18 +4208,26 @@ pub(crate) enum OwnerVerdict {
     Unknown,
 }
 
+pub(crate) fn owner_label_probe_argv(spec: &SandboxSpec) -> Vec<String> {
+    let mut argv = oci_prefix(spec);
+    argv.extend([
+        "container".into(),
+        "inspect".into(),
+        "--format".into(),
+        format!(
+            "{{{{index .Config.Labels \"{}\"}}}}",
+            crate::sandbox_manage::WORKTREE_LABEL_KEY
+        ),
+        spec.name.clone(),
+    ]);
+    argv
+}
+
 pub(crate) fn owner_verdict(probe: Option<(bool, String)>, expected: &str) -> OwnerVerdict {
     let Some((true, stdout)) = probe else {
         return OwnerVerdict::Unknown;
     };
-    let value = stdout
-        .strip_suffix("\r\n")
-        .or_else(|| stdout.strip_suffix('\n'))
-        .unwrap_or(&stdout);
-    if value.contains(['\n', '\r']) {
-        return OwnerVerdict::Unknown;
-    }
-    let value = value.trim();
+    let value = stdout.trim();
     if value.is_empty() || value == "<no value>" {
         OwnerVerdict::Legacy
     } else if value == expected {
@@ -4248,6 +4235,22 @@ pub(crate) fn owner_verdict(probe: Option<(bool, String)>, expected: &str) -> Ow
     } else {
         OwnerVerdict::Foreign(value.to_owned())
     }
+}
+
+fn container_owner(spec: &SandboxSpec) -> OwnerVerdict {
+    if spec.backend == Backend::Apple {
+        return OwnerVerdict::Legacy;
+    }
+    let argv = owner_label_probe_argv(spec);
+    let probe = if spec.placement.is_local() {
+        output_with_timeout(&argv, PROBE_TIMEOUT)
+    } else {
+        output_control_owned(spec, &argv, PROBE_TIMEOUT)
+    };
+    owner_verdict(
+        probe,
+        &crate::sandbox_manage::worktree_label_value(spec.worktree.as_os_str().as_encoded_bytes()),
+    )
 }
 
 pub(crate) fn foreign_owner_refusal(
@@ -4272,31 +4275,12 @@ pub(crate) fn foreign_owner_refusal(
     Some(refusal(spec, RefusalClass::ContainerOwner, None, message))
 }
 
-/// Format a typed container fallback response with delimited metadata fields.
-fn container_inspect_format() -> &'static str {
-    "{{if .State}}thegn-container-begin\n{{if .State.Running}}RUNNING{{end}}\n{{index .Config.Labels \"thegn.seal_home\"}}\n{{index .Config.Labels \"thegn.policy\"}}\n{{range .Mounts}}{{if eq .Type \"bind\"}}{{.Source}}\n{{end}}{{end}}thegn-mounts-end\nthegn-owner-begin{{index .Config.Labels \"thegn.worktree\"}}thegn-owner-end\nthegn-container-image-begin{{.Image}}thegn-container-image-end\nthegn-container-id-begin{{.Id}}thegn-container-id-end\nthegn-container-end{{else}}thegn-image-begin\n{{.Id}}\nthegn-image-end{{end}}"
-}
-
-#[derive(Debug)]
-struct ContainerStatus {
-    running: bool,
-    reusable: bool,
-    owner: OwnerVerdict,
-    container_id: Option<String>,
-    image_resolved: bool,
-}
-
-fn empty_container_status() -> ContainerStatus {
-    ContainerStatus {
-        running: false,
-        reusable: false,
-        owner: OwnerVerdict::Unknown,
-        container_id: None,
-        image_resolved: false,
-    }
-}
-
-fn container_status(spec: &SandboxSpec) -> ContainerStatus {
+/// Return `(running, reusable)` after checking the policy label, mounts, and
+/// the runtime image id against the current local image id. Docker reports
+/// both ids as `sha256:<64 hex>`; Podman reports both as bare 64-hex ids.
+/// Apple retains its mount-only check because its CLI has no verified Go
+/// templates or image-id probe (THE-513 residual).
+fn container_status(spec: &SandboxSpec) -> (bool, bool) {
     let sealed = spec.seal_home.is_some();
     let nix_expected = emits_nix_bind(spec);
     let expected_fp = expected_policy(spec);
@@ -4307,109 +4291,46 @@ fn container_status(spec: &SandboxSpec) -> ContainerStatus {
         .map(|m| m.host.as_str())
         .collect();
 
-    // Docker and Podman return a JSON record for each requested object. The
-    // parser validates object types and requires a complete container and image.
-    let fmt = container_inspect_format();
+    // Emit "RUNNING" if actually running (not "created"/"exited"), then one
+    // bind-mount source per line. A container in "created" state passes inspect
+    // but cannot accept exec sessions — we must not treat it as healthy.
+    let fmt = "{{if .State.Running}}RUNNING{{end}}\n{{index .Config.Labels \"thegn.seal_home\"}}\n{{index .Config.Labels \"thegn.policy\"}}\n{{range .Mounts}}{{if eq .Type \"bind\"}}{{.Source}}\n{{end}}{{end}}thegn-image:{{.Image}}\n";
     let mut argv = oci_prefix(spec);
-    // The local adapter captures subprocess stdout; the remote adapter captures
-    // stdout across the control transport so both paths can parse the records.
+    // For remote worktrees the transport wraps the argv; for local we call
+    // podman/docker directly. run_control_t_owned gives us the timeout but
+    // discards stdout, so we use output_with_timeout for local transport and
+    // fall back to run_control_owned (exit-code only → assume stale) for remote.
     if spec.placement.is_local() {
         // Apple's `container` has no `container` noun and no Go templates — see
         // `parse_apple_inspect`. Ask it in its own dialect and parse the JSON.
         if spec.backend == Backend::Apple {
             argv.extend(["inspect".into(), spec.name.clone()]);
             let Some((ok, stdout)) = output_with_timeout(&argv, PROBE_TIMEOUT) else {
-                return empty_container_status(); // timed out
+                return (false, false); // timed out
             };
             if !ok && stdout.is_empty() {
-                return empty_container_status(); // container doesn't exist
+                return (false, false); // container doesn't exist
             }
             let req: Vec<&str> = required.iter().copied().collect();
             // Apple has no verified policy label; mount-only reuse is a THE-513 residual.
-            let (running, reusable) =
-                parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
-            return ContainerStatus {
-                running,
-                reusable,
-                owner: OwnerVerdict::Legacy,
-                container_id: parse_apple_container_id(&stdout),
-                image_resolved: false,
-            };
+            return parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
         }
-        argv.extend(["inspect".into(), spec.name.clone(), effective_image(spec)]);
+        argv.extend([
+            "container".into(),
+            "inspect".into(),
+            "--format".into(),
+            fmt.to_string(),
+            spec.name.clone(),
+        ]);
         let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
             Some(r) => r,
-            None => return empty_container_status(), // timed out
+            None => return (false, false), // timed out
         };
         if !ok && stdout.is_empty() {
-            return empty_container_status(); // container doesn't exist
+            return (false, false); // container doesn't exist
         }
-        let (inspect_stdout, container_image, owner_label, container_id, requested_image) =
-            parse_multi_inspect_json(&stdout);
-        // A collision or incomplete record falls back to typed probes. This
-        // keeps the current tag resolution and never treats a partial response
-        // as authorization to reuse.
-        let (
-            inspect_stdout,
-            container_image,
-            owner_label,
-            container_id,
-            requested_image,
-            evidence_ok,
-        ) = if inspect_stdout.is_some()
-            && container_image.is_some()
-            && owner_label.is_some()
-            && container_id.is_some()
-            && requested_image.is_some()
-            && ok
-        {
-            (
-                inspect_stdout,
-                container_image,
-                owner_label,
-                container_id,
-                requested_image,
-                true,
-            )
-        } else {
-            let mut typed = oci_prefix(spec);
-            typed.extend([
-                "container".into(),
-                "inspect".into(),
-                "--format".into(),
-                fmt.to_string(),
-                spec.name.clone(),
-            ]);
-            let container = output_with_timeout(&typed, PROBE_TIMEOUT);
-            let container_ok = container.as_ref().is_some_and(|(success, _)| *success);
-            let (body, image, owner, id) = container
-                .filter(|(success, _)| *success)
-                .and_then(|(_, out)| split_container_inspect(&out))
-                .map(|(body, image, owner, id)| (Some(body), image, owner, Some(id)))
-                .unwrap_or((None, None, None, None));
-            let image_id = output_with_timeout(&image_id_argv(spec), PROBE_TIMEOUT)
-                .filter(|(success, _)| *success)
-                .map(|(_, out)| out.trim().to_owned());
-            (body, image, owner, id, image_id, container_ok)
-        };
-        let owner = owner_verdict(
-            if evidence_ok {
-                owner_label.map(|label| (true, label))
-            } else {
-                None
-            },
-            &crate::sandbox_manage::worktree_label_value(
-                spec.worktree.as_os_str().as_encoded_bytes(),
-            ),
-        );
-        let Some(inspect_stdout) = inspect_stdout else {
-            return ContainerStatus {
-                owner,
-                container_id,
-                image_resolved: requested_image.is_some(),
-                ..empty_container_status()
-            };
-        };
+        // First line must be "RUNNING" — "CREATED" / "EXITED" / missing → not usable.
+        let (inspect_stdout, container_image) = split_image_line(&stdout);
         let verdict = judge_inspect(
             &inspect_stdout,
             &required,
@@ -4418,94 +4339,30 @@ fn container_status(spec: &SandboxSpec) -> ContainerStatus {
             &expected_fp,
         );
         if verdict != (true, true) {
-            return ContainerStatus {
-                running: verdict.0,
-                reusable: false,
-                owner,
-                container_id,
-                image_resolved: requested_image.is_some(),
-            };
+            return verdict;
         }
-        ContainerStatus {
-            running: true,
-            reusable: image_reusable(container_image.as_deref(), requested_image.as_deref()),
-            owner,
-            container_id,
-            image_resolved: requested_image.is_some(),
+        let image_argv = image_id_argv(spec);
+        match output_with_timeout(&image_argv, PROBE_TIMEOUT) {
+            Some((true, expected_image)) => (
+                true,
+                image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
+            ),
+            Some((false, _)) | None => (true, false),
         }
     } else {
         // Remote: run the same inspect command over SSH to verify mounts.
         let mut remote_argv = oci_prefix(spec);
-        remote_argv.extend(["inspect".into(), spec.name.clone(), effective_image(spec)]);
-        let Some((ok, stdout)) = output_control_owned(spec, &remote_argv, PROBE_TIMEOUT) else {
-            return empty_container_status();
+        remote_argv.extend([
+            "container".into(),
+            "inspect".into(),
+            "--format".into(),
+            fmt.to_string(),
+            spec.name.clone(),
+        ]);
+        let Some((_, stdout)) = output_control_owned(spec, &remote_argv, PROBE_TIMEOUT) else {
+            return (false, false);
         };
-        if !ok && stdout.is_empty() {
-            return empty_container_status();
-        }
-        let (inspect_stdout, container_image, owner_label, container_id, requested_image) =
-            parse_multi_inspect_json(&stdout);
-        let (
-            inspect_stdout,
-            container_image,
-            owner_label,
-            container_id,
-            requested_image,
-            evidence_ok,
-        ) = if inspect_stdout.is_some()
-            && container_image.is_some()
-            && owner_label.is_some()
-            && container_id.is_some()
-            && requested_image.is_some()
-            && ok
-        {
-            (
-                inspect_stdout,
-                container_image,
-                owner_label,
-                container_id,
-                requested_image,
-                true,
-            )
-        } else {
-            let mut typed = oci_prefix(spec);
-            typed.extend([
-                "container".into(),
-                "inspect".into(),
-                "--format".into(),
-                fmt.to_string(),
-                spec.name.clone(),
-            ]);
-            let container = output_control_owned(spec, &typed, PROBE_TIMEOUT);
-            let container_ok = container.as_ref().is_some_and(|(success, _)| *success);
-            let (body, image, owner, id) = container
-                .filter(|(success, _)| *success)
-                .and_then(|(_, out)| split_container_inspect(&out))
-                .map(|(body, image, owner, id)| (Some(body), image, owner, Some(id)))
-                .unwrap_or((None, None, None, None));
-            let image_id = output_control_owned(spec, &image_id_argv(spec), PROBE_TIMEOUT)
-                .filter(|(success, _)| *success)
-                .map(|(_, out)| out.trim().to_owned());
-            (body, image, owner, id, image_id, container_ok)
-        };
-        let owner = owner_verdict(
-            if evidence_ok {
-                owner_label.map(|label| (true, label))
-            } else {
-                None
-            },
-            &crate::sandbox_manage::worktree_label_value(
-                spec.worktree.as_os_str().as_encoded_bytes(),
-            ),
-        );
-        let Some(inspect_stdout) = inspect_stdout else {
-            return ContainerStatus {
-                owner,
-                container_id,
-                image_resolved: requested_image.is_some(),
-                ..empty_container_status()
-            };
-        };
+        let (inspect_stdout, container_image) = split_image_line(&stdout);
         let verdict = judge_inspect(
             &inspect_stdout,
             &required,
@@ -4514,20 +4371,15 @@ fn container_status(spec: &SandboxSpec) -> ContainerStatus {
             &expected_fp,
         );
         if verdict != (true, true) {
-            return ContainerStatus {
-                running: verdict.0,
-                reusable: false,
-                owner,
-                container_id,
-                image_resolved: requested_image.is_some(),
-            };
+            return verdict;
         }
-        ContainerStatus {
-            running: true,
-            reusable: image_reusable(container_image.as_deref(), requested_image.as_deref()),
-            owner,
-            container_id,
-            image_resolved: requested_image.is_some(),
+        let image_argv = image_id_argv(spec);
+        match output_control_owned(spec, &image_argv, PROBE_TIMEOUT) {
+            Some((true, expected_image)) => (
+                true,
+                image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
+            ),
+            Some((false, _)) | None => (true, false),
         }
     }
 }
@@ -4572,7 +4424,6 @@ fn image_reusable(container: Option<&str>, expected: Option<&str>) -> bool {
 /// `judge_inspect`, whose remaining lines retain their established positions.
 /// Only the final line is metadata: a bind source named `thegn-image:x` earlier
 /// in the output remains an ordinary mount source.
-#[cfg(test)]
 fn split_image_line(stdout: &str) -> (String, Option<String>) {
     // Docker 29 appends its own newline after the template's trailing `\n`
     // (`…thegn-image:sha256:…\n\n`); Podman does not. Drop every trailing
@@ -4589,227 +4440,6 @@ fn split_image_line(stdout: &str) -> (String, Option<String>) {
         format!("{rest}\n"),
         Some(image_id.trim_end_matches('\r').to_string()),
     )
-}
-
-/// Strip inspection metadata added after the mount list before judging it.
-#[cfg(test)]
-fn split_inspect_metadata(stdout: &str) -> (String, Option<String>, Option<String>) {
-    let (without_image, image) = split_image_line(stdout);
-    let without_final_newline = without_image.trim_end_matches(['\n', '\r']);
-    let Some((rest, final_line)) = without_final_newline.rsplit_once('\n') else {
-        return (without_image, image, None);
-    };
-    let Some(owner) = final_line.strip_prefix("thegn-owner:") else {
-        return (without_image, image, None);
-    };
-    (
-        format!("{rest}\n"),
-        image,
-        Some(owner.trim_end_matches('\r').to_string()),
-    )
-}
-
-/// Parse the complete tagged output of `inspect container image`. Every
-/// section must appear exactly once; delimiters make owner and image values
-/// unambiguous even if an engine emits unexpected newlines in a field.
-/// `(inspect body, container image, owner label, container id, requested image)`.
-type MultiInspect = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
-
-fn parse_multi_inspect_json(
-    stdout: &str,
-) -> MultiInspect {
-    let Ok(objects) = serde_json::from_str::<serde_json::Value>(stdout) else {
-        return (None, None, None, None, None);
-    };
-    let Some(objects) = objects.as_array().filter(|objects| objects.len() == 2) else {
-        return (None, None, None, None, None);
-    };
-    let mut containers = objects.iter().filter(|object| {
-        object.get("State").is_some()
-            && object
-                .get("Mounts")
-                .and_then(serde_json::Value::as_array)
-                .is_some()
-            && object
-                .get("Config")
-                .and_then(serde_json::Value::as_object)
-                .is_some()
-    });
-    let Some(container) = containers.next() else {
-        return (None, None, None, None, None);
-    };
-    if containers.next().is_some() {
-        return (None, None, None, None, None);
-    }
-    let mut images = objects.iter().filter(|object| {
-        object.get("State").is_none()
-            && object
-                .get("Id")
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-            && (object.get("RootFS").is_some() || object.get("RepoTags").is_some())
-    });
-    let Some(image) = images.next() else {
-        return (None, None, None, None, None);
-    };
-    if images.next().is_some() {
-        return (None, None, None, None, None);
-    }
-    let id = |object: &serde_json::Value| {
-        object
-            .get("Id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    let container_id = id(container);
-    let requested_image = id(image);
-    let container_image = container
-        .get("Image")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let labels = container
-        .get("Config")
-        .and_then(|config| config.get("Labels"));
-    let owner = labels
-        .and_then(serde_json::Value::as_object)
-        .map(|labels| {
-            labels
-                .get("thegn.worktree")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        })
-        .filter(|value| !value.contains(['\n', '\r']));
-    let seal = labels
-        .and_then(|labels| labels.get(SEAL_LABEL))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let policy = labels
-        .and_then(|labels| labels.get(POLICY_LABEL))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let running = container
-        .get("State")
-        .and_then(|state| state.get("Running"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let mut inspect = format!(
-        "{}\n{seal}\n{policy}\n",
-        if running { "RUNNING" } else { "" }
-    );
-    if let Some(mounts) = container
-        .get("Mounts")
-        .and_then(serde_json::Value::as_array)
-    {
-        for mount in mounts {
-            if mount.get("Type").and_then(serde_json::Value::as_str) == Some("bind")
-                && let Some(source) = mount.get("Source").and_then(serde_json::Value::as_str)
-            {
-                inspect.push_str(source);
-                inspect.push('\n');
-            }
-        }
-    }
-    (
-        Some(inspect),
-        container_image,
-        owner,
-        container_id,
-        requested_image,
-    )
-}
-
-fn split_multi_inspect(
-    stdout: &str,
-) -> MultiInspect {
-    fn section<'a>(input: &'a str, begin: &str, end: &str) -> Option<&'a str> {
-        let mut starts = input.match_indices(begin);
-        let (start, _) = starts.next()?;
-        if starts.next().is_some() {
-            return None;
-        }
-        let value_start = start + begin.len();
-        let tail = &input[value_start..];
-        let (end_start, _) = tail.match_indices(end).next()?;
-        if tail[end_start + end.len()..].contains(end) {
-            return None;
-        }
-        Some(&tail[..end_start])
-    }
-
-    let Some(container) = section(stdout, "thegn-container-begin\n", "thegn-container-end") else {
-        return (None, None, None, None, None);
-    };
-    let Some(image_record) = section(stdout, "thegn-image-begin\n", "thegn-image-end") else {
-        return (None, None, None, None, None);
-    };
-    if stdout.matches("thegn-container-begin\n").count() != 1
-        || stdout.matches("thegn-image-begin\n").count() != 1
-    {
-        return (None, None, None, None, None);
-    }
-    let Some((inspect, _)) = container.split_once("thegn-mounts-end\n") else {
-        return (None, None, None, None, None);
-    };
-    let owner = section(container, "thegn-owner-begin", "thegn-owner-end")
-        .filter(|value| !value.contains(['\n', '\r']))
-        .map(str::to_owned);
-    let container_image = section(
-        container,
-        "thegn-container-image-begin",
-        "thegn-container-image-end",
-    )
-    .filter(|value| !value.contains(['\n', '\r']))
-    .map(str::to_owned);
-    let container_id = section(
-        container,
-        "thegn-container-id-begin",
-        "thegn-container-id-end",
-    )
-    .filter(|value| !value.contains(['\n', '\r']) && !value.is_empty())
-    .map(str::to_owned);
-    let requested_image = (!image_record.contains(['\n', '\r']) && !image_record.is_empty())
-        .then(|| image_record.to_owned());
-    (
-        Some(inspect.to_owned()),
-        container_image,
-        owner,
-        container_id,
-        requested_image,
-    )
-}
-
-fn split_container_inspect(
-    stdout: &str,
-) -> Option<(String, Option<String>, Option<String>, String)> {
-    let (body, image, owner, id, _) = split_multi_inspect_with_missing_image(stdout);
-    Some((body?, image, owner, id?))
-}
-
-fn split_multi_inspect_with_missing_image(
-    stdout: &str,
-) -> MultiInspect {
-    let marker = "thegn-image-begin\n";
-    if stdout.contains(marker) {
-        return split_multi_inspect(stdout);
-    }
-    let fake = format!("{stdout}{marker}<missing>thegn-image-end");
-    let (body, image, owner, id, _) = split_multi_inspect(&fake);
-    (body, image, owner, id, None)
-}
-
-/// Whether a separate image-prefetch probe is needed after inspecting a
-/// running container. The Apple backend has no verified image-id evidence.
-fn image_prefetch_needed(running: bool, reusable: bool, image_identity_verified: bool) -> bool {
-    !(running && reusable && image_identity_verified)
 }
 
 /// Ensure any persistent state exists (OCI: a keep-alive container we `exec`
@@ -4852,10 +4482,10 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     ) -> Result<bool, anyhow::Error> {
         use crate::progress::{SandboxPhase, emit};
 
-        let status = container_status(spec);
+        let (running, reusable) = container_status(spec);
         match crate::sandbox_mountcheck::post_create_verdict(
-            status.running,
-            status.reusable,
+            running,
+            reusable,
             crate::sandbox_mountcheck::identity_drift(admitted, &|path| {
                 crate::sandbox_mountcheck::mount_identity(std::path::Path::new(path))
             }),
@@ -4879,64 +4509,37 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         }
     }
 
+    // A local Dockerfile build (devcontainer `build`) produces a tag no registry
+    // has — skip the pull-prefetch; it's built below, right before create.
+    if spec.build.is_none() {
+        crate::sandbox_prefetch::prefetch_image(spec)?;
+    }
+
     let rt = spec.backend.binary();
 
-    // One container inspect checks liveness, policy, mounts, and worktree owner.
-    // Its image id is compared with the requested image's id for drift checking.
-    let mut status = container_status(spec);
-    if status.running {
-        // Legacy and unreadable containers are retained for explicit migration.
-        // Apple's runtime cannot emit or inspect these labels, so its existing
-        // mount-only path remains a known THE-513 gap.
+    // Single inspect call: are we running, and do policy and mounts match?
+    let (running, mounts_ok) = container_status(spec);
+    if running {
+        // A matching mount/policy probe does not establish which worktree owns
+        // this name. Require the exact path label before either reusing or
+        // replacing a live container; legacy and unreadable containers are
+        // retained for explicit migration. Apple's runtime cannot emit or
+        // inspect these labels, so its existing mount-only path remains a
+        // known THE-513 gap.
         if spec.backend != Backend::Apple
-            && let Some(error) = foreign_owner_refusal(spec, &status.owner)
+            && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
         {
             return Err(anyhow::Error::new(error));
         }
-        if status.reusable && spec.backend != Backend::Apple {
+        if mounts_ok {
             return Ok(()); // already running with the correct mounts
         }
-    }
-    // A matching, owned container has already established that the requested
-    // image exists and has the same immutable id, so a separate existence probe
-    // is redundant. Apple has no image-id probe and keeps the prefetch path.
-    if image_prefetch_needed(
-        status.running,
-        status.reusable,
-        status.image_resolved && spec.backend != Backend::Apple,
-    ) && spec.build.is_none()
-    {
-        crate::sandbox_prefetch::prefetch_image(spec)?;
-        status = container_status(spec);
-        if status.running
-            && spec.backend != Backend::Apple
-            && let Some(error) = foreign_owner_refusal(spec, &status.owner)
-        {
-            return Err(anyhow::Error::new(error));
-        }
-        if status.running && status.reusable {
-            return Ok(());
-        }
-    }
-    if status.running {
         // Stale policy or mounts — force-remove and fall through to recreate.
         msg::warn(&format!(
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
             spec.name
         ));
-        if let Some(id) = status.container_id.as_deref() {
-            remove_container_id(spec, id);
-        } else {
-            return Err(anyhow::Error::new(refusal(
-                spec,
-                RefusalClass::ContainerOwner,
-                None,
-                format!(
-                    "sandbox container '{}' could not be tied to the inspected container id; it was left running and this launch was refused",
-                    spec.name
-                ),
-            )));
-        }
+        remove_container_best_effort(spec);
     }
     // Build the image now (synchronous, correct ordering) when a Dockerfile
     // build was requested — the tag is `spec.image`, so the run below finds it.
