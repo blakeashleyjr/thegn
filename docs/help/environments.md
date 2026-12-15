@@ -90,6 +90,14 @@ of claiming a spare.
 Warm-pool claims are published only after the requested branch checks out and
 local parity succeeds. If either step fails, the spare is quarantined and the
 worktree is provisioned fresh; the failed spare remains visible in `thegn doctor`.
+If a Sprites exec WebSocket returns HTTP 404 during checkout or parity replay,
+thegn checks the Sprites inventory and records whether the spare is gone or its
+exec route was rejected while the Sprite still exists. `thegn doctor` shows that diagnosis;
+quarantined spares are retained for operator review by default. The opt-in
+Sprites lifetime reaper can still destroy a recorded, unbound cold or warm
+Sprite after its configured lifetime, on a pass throttled to 300 seconds. That
+provider reaper does not remove the warm-pool row, which remains visible in
+`thegn doctor` for review.
 On the dev channel, and for Sprites and Vercel environments on stable, before a spare is handed to a worktree, the worktree's
 network allow/block policy is verified on that spare and re-applied if it
 drifted. An unverifiable spare is quarantined (listed in `thegn doctor`) and

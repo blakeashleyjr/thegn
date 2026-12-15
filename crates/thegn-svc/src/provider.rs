@@ -777,6 +777,19 @@ pub struct SpritesProvider {
     client: reqwest::Client,
 }
 
+/// Whether an error came from the Sprites exec WebSocket handshake with the
+/// requested HTTP status. This inspects the typed transport source so command
+/// output cannot masquerade as a handshake failure.
+pub fn is_sprites_exec_handshake_status(error: &anyhow::Error, status: u16) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status().as_u16() == status
+        )
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SpritesListPage {
     rows: Vec<SandboxInfo>,

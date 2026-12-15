@@ -264,7 +264,8 @@ mod db_open_memo;
 /// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
 /// v131: indexes notification identity lookups used to deduplicate source events.
-pub const SCHEMA_VERSION: i64 = 131;
+/// v132: warm-pool quarantine diagnostics.
+pub const SCHEMA_VERSION: i64 = 132;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1521,6 +1522,8 @@ pub struct PoolSpare {
     pub env_name: String,
     /// `"provisioning"` | `"ready"` | `"claiming"` | `"claimed"` | `"quarantined"`.
     pub state: String,
+    /// The recorded cause when `state` is `"quarantined"`.
+    pub quarantine_reason: Option<String>,
     pub checkpoint_id: Option<String>,
     pub lock_hash: Option<String>,
     /// Canonical `provider:owner:resource` scope. Missing on legacy rows.
@@ -2255,6 +2258,7 @@ impl Db {
                     crate::db_migrate::verify_v128_schema(&conn)?;
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
+                    crate::db_migrate::verify_v132_schema(&conn)?;
                     Ok(())
                 };
                 let verified = if let Some(key) = verification_key {
@@ -3042,6 +3046,7 @@ impl Db {
         crate::db_migrate::verify_v124_schema(&conn)?;
         crate::db_migrate::migrate_v129(&conn)?;
         crate::db_migrate::migrate_v130(&conn)?;
+        crate::db_migrate::migrate_v132(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3106,6 +3111,7 @@ impl Db {
         crate::db_migrate::verify_v69_schema(&conn)?;
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
+        crate::db_migrate::verify_v132_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3162,6 +3168,7 @@ impl Db {
             crate::db_migrate::verify_v128_schema(&conn)?;
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
+            crate::db_migrate::verify_v132_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

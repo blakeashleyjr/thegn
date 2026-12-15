@@ -115,7 +115,12 @@ pub trait PoolStore {
 
     /// Quarantine exactly one spare currently in `expected_state` so it is
     /// neither claimable nor counted by pool reconciliation.
-    fn quarantine_pool_spare(&self, name: &str, expected_state: &str) -> Result<()>;
+    fn quarantine_pool_spare(
+        &self,
+        name: &str,
+        expected_state: &str,
+        reason: &str,
+    ) -> Result<()>;
 
     /// The pool-spare row for one sandbox name (any state), or `None`.
     fn pool_spare_by_name(&self, name: &str) -> Result<Option<PoolSpare>>;
