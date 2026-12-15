@@ -10,8 +10,11 @@ or discarded.
 ### Method
 
 Run `just bench-git-diff` on an otherwise idle machine. The Criterion group uses
-a hermetic temporary repository with 2,000 tracked text files and 1,000 modified
-files. It checks parity before timing and measures:
+paired hermetic worktrees named `thegn-checkout` (a disposable clone at the
+current thegn `HEAD`, with 100 tracked Rust/Markdown files edited) and
+`large-20k-worktree` (20,000 tracked text files, with 10,000 edited). Both
+backends see identical revisions and worktree edits within each pair. It checks
+row parity before timing and measures:
 
 | Operation                              | gix/native route                                                | Git CLI route             |
 | -------------------------------------- | --------------------------------------------------------------- | ------------------------- |
@@ -19,36 +22,49 @@ files. It checks parity before timing and measures:
 | Inline file preview, one modified file | The API currently delegates to the CLI, so no gix timing exists | `CliGit::diff_hunks`      |
 | Per-file numstat rows against `HEAD`   | `GixGit::diff_files`                                            | `CliGit::diff_files`      |
 
-The benchmark hides `git` from `PATH` during native status and numstat checks
-and samples, so an unexpected native fallback fails instead of being timed as
-gix. Numstat is explicitly a warm gix measurement: the parity check primes the
-stat-keyed native diff memo before Criterion samples. CLI calls still spawn git
-for each iteration. File previews are measured as a CLI baseline because
-`diff_hunks` is CLI-backed even when called on `GixGit`; it is not evidence of
-native file-preview performance.
+Cold samples construct a fresh worktree for each paired native/CLI observation.
+“Cold” means an empty native worktree-diff memo and a newly opened gix
+repository; the OS page cache is not flushed and may be warm. The CLI cold
+sample starts a new Git process for each observation. Warm native setup waits
+three seconds beyond the memo's two-second racy-file window, primes the memo,
+and asserts that every timed call increments the memo-hit counter. The benchmark
+removes `git` from `PATH` during native reads, so native fallback cannot be
+timed as gix. CLI calls
+spawn Git for each iteration. File previews remain a CLI baseline because
+`diff_hunks` is CLI-backed even when called on `GixGit`.
+
+The status and preview rows use a separate 2,000-file fixture. For panel
+measurements, run the application once with each `[git] backend`
+setting on the same worktree and edits. At debug log level, collect
+`panel_refresh_kind`, `panel_diff_files_calls`, `panel_git_cache_hit`,
+`git_backend`, and `panel_publish_ms` from `thegn::hydrate`'s “panel refresh
+assembled” event. Use only events with `panel_refresh_kind=active`. The cache
+share is the fraction of those active refresh events where
+`panel_git_cache_hit=true`; background prefetch events are explicitly marked
+and excluded. `panel_publish_ms` ends when the fully assembled panel is ready
+to be returned to the hydration caller, after `panel_header_cache` merges
+last-known fields. Report `panel_publish_ms` median/p95 on cache misses for each
+backend, alongside the cache hit share and total active refresh count.
 
 Reproduction command:
 
 ```sh
 cargo bench -p thegn-svc --bench git_hot -- diff_operations \
-  --sample-size 20 --measurement-time 5 --warm-up-time 2
+  --sample-size 10 --measurement-time 10 --warm-up-time 2
 ```
 
 ### Results
 
-No timing results are available yet. The Mac build bridge could not resolve its
-configured build host (`the Mac build host`: temporary DNS failure) after the local SSH
-configuration was isolated in a private temporary directory. The bridge failed
-before shipping the worktree, so the benchmark did not run. Do not infer timings
-from this attempt. Rerun the command above through the Mac bridge and add the
-host CPU, OS, toolchain, commit, and Criterion output here.
+No paired timing or panel-refresh results are available yet. The required quiet
+machine run has not been performed. The earlier Mac build bridge attempt failed
+before shipping the worktree, so it produced no measurements. See
+[`audits/dependency-audit-2026-09-15.md`](audits/dependency-audit-2026-09-15.md)
+for the dated run status and remaining decision gate.
 
 ### Recommendation
 
-Keep the current gix native status and numstat paths for now, and keep the Git
-CLI fallback. The parity assertions and benchmark make the comparison
-reproducible, but a measurement on the target host is still needed before making
-a performance claim or considering dependency changes.
+No keep-or-retire decision is supported without the paired measurements and
+panel observations. Keep THE-673 open until a quiet-machine run records them.
 
 ## thegn vs tmux vs zellij (THE-2661)
 

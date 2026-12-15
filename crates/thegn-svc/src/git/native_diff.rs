@@ -20,6 +20,7 @@
 //! behavior rather than to a wrong number on screen.
 
 use anyhow::{Context, Result, bail};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -98,6 +99,13 @@ struct WorktreeDiffMemo {
 // stale until its worktree file changes or the memo clears.
 static WORKTREE_DIFF_MEMO: LazyLock<Mutex<WorktreeDiffMemo>> =
     LazyLock::new(|| Mutex::new(WorktreeDiffMemo::default()));
+static WORKTREE_DIFF_MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of worktree diff entries served by the memo, for benchmark evidence.
+#[doc(hidden)]
+pub fn worktree_diff_memo_hits() -> u64 {
+    WORKTREE_DIFF_MEMO_HITS.load(Ordering::Relaxed)
+}
 
 fn worktree_diff_memo_key(
     workdir: &std::path::Path,
@@ -768,6 +776,7 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
             if key.file.modified < diff_started - WORKTREE_DIFF_RACY_MARGIN
                 && let Some(entry) = entry
             {
+                WORKTREE_DIFF_MEMO_HITS.fetch_add(1, Ordering::Relaxed);
                 out.push(entry);
                 continue;
             }

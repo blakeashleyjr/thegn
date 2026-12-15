@@ -84,20 +84,48 @@ fn bench_git_hot(c: &mut Criterion) {
     }
     scan.finish();
 
-    // A medium repository exercises the actual working-tree paths without
-    // spending most of the run constructing fixtures.
-    let n = 2_000;
-    let f = fixture::build_diff(n);
-    let loc = &f.worktrees[0];
-    let empty_bin = f.dir.path().join("empty-bin");
-    std::fs::create_dir(&empty_bin).unwrap();
-    let original_path = std::env::var_os("PATH");
-
-    let cli_status = CliGit.dirty_and_count(loc, u32::MAX).unwrap();
-    unsafe {
-        std::env::set_var("PATH", &empty_bin);
+    // Paired numstat datasets: this checkout at HEAD and a substantially larger
+    // named fixture. Each pair shares one revision and one deterministic edit set.
+    // Cold samples get a fresh worktree from Criterion's untimed setup closure;
+    // this starts the native memo empty and the gix repository object cache new.
+    // The OS page cache is intentionally not flushed and may be warm.
+    #[derive(Clone)]
+    enum Dataset {
+        Thegn { source: std::path::PathBuf, edits: usize },
+        LargeSynthetic { files: usize },
     }
-    let gix_status = gix.dirty_and_count(loc, u32::MAX).unwrap();
+    let cwd = std::env::current_dir().expect("benchmark current directory");
+    let source = thegn_core::util::git_cmd(&cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .expect("locate thegn checkout");
+    assert!(source.status.success(), "benchmark must run in the thegn checkout");
+    let source = std::path::PathBuf::from(
+        String::from_utf8(source.stdout)
+            .expect("UTF-8 checkout path")
+            .trim(),
+    );
+    let datasets = [
+        ("thegn-checkout", Dataset::Thegn { source, edits: 100 }),
+        (
+            "large-20k-worktree",
+            Dataset::LargeSynthetic { files: 20_000 },
+        ),
+    ];
+    let original_path = std::env::var_os("PATH");
+    let numstat = |rows: &[thegn_svc::git::DiffEntry]| {
+        rows.iter()
+            .map(|row| (row.path.clone(), row.added, row.deleted, row.binary))
+            .collect::<Vec<_>>()
+    };
+    let mut operations = c.benchmark_group("diff_operations");
+    let status_fixture = fixture::build_diff(2_000);
+    let status_loc = &status_fixture.worktrees[0];
+    let status_empty_bin = status_fixture.dir.path().join("empty-bin");
+    std::fs::create_dir(&status_empty_bin).unwrap();
+    let cli_status = CliGit.dirty_and_count(status_loc, u32::MAX).unwrap();
+    unsafe { std::env::set_var("PATH", &status_empty_bin) };
+    let gix_status = gix.dirty_and_count(status_loc, u32::MAX).unwrap();
     unsafe {
         match &original_path {
             Some(path) => std::env::set_var("PATH", path),
@@ -105,26 +133,9 @@ fn bench_git_hot(c: &mut Criterion) {
         }
     }
     assert_eq!(gix_status, cli_status, "native status differs from CLI");
-
-    let cli_rows = CliGit.diff_files(loc, "HEAD").unwrap();
-    unsafe {
-        std::env::set_var("PATH", &empty_bin);
-    }
-    let gix_rows = gix.diff_files(loc, "HEAD").unwrap();
-    let numstat = |rows: &[thegn_svc::git::DiffEntry]| {
-        rows.iter()
-            .map(|row| (row.path.clone(), row.added, row.deleted, row.binary))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        numstat(&gix_rows),
-        numstat(&cli_rows),
-        "native numstat rows differ from CLI"
-    );
-
-    let mut operations = c.benchmark_group("diff_operations");
+    unsafe { std::env::set_var("PATH", &status_empty_bin) };
     operations.bench_function("worktree_status/gix_native", |b| {
-        b.iter(|| black_box(gix.dirty_and_count(loc, u32::MAX).unwrap()))
+        b.iter(|| black_box(gix.dirty_and_count(status_loc, u32::MAX).unwrap()))
     });
     unsafe {
         match &original_path {
@@ -133,34 +144,100 @@ fn bench_git_hot(c: &mut Criterion) {
         }
     }
     operations.bench_function("worktree_status/git_cli", |b| {
-        b.iter(|| black_box(CliGit.dirty_and_count(loc, u32::MAX).unwrap()))
+        b.iter(|| black_box(CliGit.dirty_and_count(status_loc, u32::MAX).unwrap()))
     });
-    // `diff_hunks` is the inline file preview. GitBackend's default method
-    // uses `git diff` even on GixGit, so measure the real CLI route once.
     operations.bench_function("file_diff/git_cli", |b| {
         b.iter(|| {
             black_box(
                 CliGit
-                    .diff_hunks(loc, "HEAD", "src/0/f_0.txt", 200)
+                    .diff_hunks(status_loc, "HEAD", "src/0/f_0.txt", 200)
                     .unwrap(),
             )
         })
     });
-    unsafe {
-        std::env::set_var("PATH", &empty_bin);
-    }
-    operations.bench_function("numstat/gix_native_warm", |b| {
-        b.iter(|| black_box(gix.diff_files(loc, "HEAD").unwrap()))
-    });
-    unsafe {
-        match original_path {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
+    for (name, dataset) in datasets {
+        let build_fixture = |dataset: &Dataset| match dataset {
+            Dataset::Thegn { source, edits } => fixture::build_diff_from_repo(source, *edits),
+            Dataset::LargeSynthetic { files } => fixture::build_diff(*files),
+        };
+        let warm = build_fixture(&dataset);
+        let loc = &warm.worktrees[0];
+        let empty_bin = warm.dir.path().join("empty-bin");
+        std::fs::create_dir(&empty_bin).unwrap();
+
+        // The memo excludes files modified in its two-second racy window.
+        // Wait once, then the first native read populates it and the next read
+        // must increment the memo-hit counter for every changed file.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let cli_rows = CliGit.diff_files(loc, "HEAD").unwrap();
+        unsafe { std::env::set_var("PATH", &empty_bin) };
+        let cold_rows = gix.diff_files(loc, "HEAD").unwrap();
+        assert_eq!(numstat(&cold_rows), numstat(&cli_rows), "numstat parity: {name}");
+        let hits_before = thegn_svc::git::native_diff_memo_hits();
+        let warm_rows = gix.diff_files(loc, "HEAD").unwrap();
+        let hits_after = thegn_svc::git::native_diff_memo_hits();
+        assert_eq!(numstat(&warm_rows), numstat(&cli_rows), "warm numstat parity: {name}");
+        assert!(hits_after > hits_before, "native memo was not hit: {name}");
+        unsafe {
+            match &original_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
         }
+
+        unsafe { std::env::set_var("PATH", &empty_bin) };
+        operations.bench_function(BenchmarkId::new("numstat/native_warm", name), |b| {
+            b.iter(|| {
+                let before = thegn_svc::git::native_diff_memo_hits();
+                let rows = gix.diff_files(loc, "HEAD").unwrap();
+                assert!(thegn_svc::git::native_diff_memo_hits() > before);
+                black_box(rows)
+            })
+        });
+        unsafe {
+            match &original_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        operations.bench_function(BenchmarkId::new("numstat/cli_warm", name), |b| {
+            b.iter(|| black_box(CliGit.diff_files(loc, "HEAD").unwrap()))
+        });
+
+        operations.bench_function(BenchmarkId::new("numstat/cold_paired", name), |b| {
+            b.iter_custom(|iterations| {
+                let mut native_total = std::time::Duration::ZERO;
+                let mut cli_total = std::time::Duration::ZERO;
+                for _ in 0..iterations {
+                    // Both backends see this exact HEAD and the same edits.
+                    let sample = build_fixture(&dataset);
+                    let sample_loc = &sample.worktrees[0];
+                    let sample_bin = sample.dir.path().join("empty-bin");
+                    std::fs::create_dir(&sample_bin).unwrap();
+                    unsafe { std::env::set_var("PATH", &sample_bin) };
+                    let started = std::time::Instant::now();
+                    black_box(gix.diff_files(sample_loc, "HEAD").unwrap());
+                    native_total += started.elapsed();
+                    unsafe {
+                        match &original_path {
+                            Some(path) => std::env::set_var("PATH", path),
+                            None => std::env::remove_var("PATH"),
+                        }
+                    }
+                    let started = std::time::Instant::now();
+                    black_box(CliGit.diff_files(sample_loc, "HEAD").unwrap());
+                    cli_total += started.elapsed();
+                }
+                eprintln!(
+                    "paired cold numstat {name}: native={:.3}ms/sample \
+                     cli={:.3}ms/sample ({iterations} pairs)",
+                    native_total.as_secs_f64() * 1_000.0 / iterations as f64,
+                    cli_total.as_secs_f64() * 1_000.0 / iterations as f64,
+                );
+                native_total + cli_total
+            })
+        });
     }
-    operations.bench_function("numstat/git_cli", |b| {
-        b.iter(|| black_box(CliGit.diff_files(loc, "HEAD").unwrap()))
-    });
     operations.finish();
 }
 
