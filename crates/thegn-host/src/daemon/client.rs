@@ -833,6 +833,9 @@ pub(crate) fn pane_client_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("compositor-{}-{n}", std::process::id())
+    /// PID from the open reply or a later roster lookup, shared across the
+    /// short-lived sources created by `LazyDaemonSource`.
+    pub session_pid: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
 }
 
 /// Whether THIS PANE has already been fed a session's screen.
@@ -951,6 +954,15 @@ impl Drop for HistoryClaim {
 }
 
 impl DaemonSource {
+    fn cached_pid(&self, session: &str) -> Option<u32> {
+        self.session_pid
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(cached_session, _)| cached_session == session)
+            .map(|(_, pid)| *pid)
+    }
+
     async fn open_and_attach(&self, spec: &ExecSpec) -> Result<ExecSession> {
         let info: SessionInfo = self
             .client
@@ -969,6 +981,11 @@ impl DaemonSource {
                 ..Default::default()
             })
             .await?;
+        if let Some(pid) = info.pid
+            && let Ok(mut cached) = self.session_pid.lock()
+        {
+            *cached = Some((info.id.clone(), pid));
+        }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
         let session = self
@@ -995,12 +1012,20 @@ impl DaemonSource {
 }
 
 impl DaemonSource {
-    /// The session's PTY child pid from the daemon's listing. One extra local
-    /// HTTP round-trip per (re)connect — attach/open are rare, and the pid is
-    /// what makes `/proc`-based cwd/cmd capture work for daemon panes.
+    /// Return the cached PID, or get it from the daemon's session listing.
     async fn lookup_pid(&self, session: &str) -> Option<u32> {
+        if let Ok(cached) = self.session_pid.lock()
+            && let Some((cached_session, pid)) = cached.as_ref()
+            && cached_session == session
+        {
+            return Some(*pid);
+        }
         let sessions = self.client.sessions().await.ok()?;
-        sessions.iter().find(|s| s.id == session)?.pid
+        let pid = sessions.iter().find(|s| s.id == session)?.pid?;
+        if let Ok(mut cached) = self.session_pid.lock() {
+            *cached = Some((session.to_owned(), pid));
+        }
+        Some(pid)
     }
 }
 
@@ -1044,6 +1069,10 @@ impl ExecSource for DaemonSource {
 
     fn session_pid<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Option<u32>> {
         Box::pin(self.lookup_pid(session))
+    }
+
+    fn cached_session_pid(&self, session: &str) -> Option<u32> {
+        self.cached_pid(session)
     }
 }
 
@@ -1280,6 +1309,8 @@ pub(crate) struct LazyDaemonSource {
     /// This pane's attach client id, from [`pane_client_id`]. One source is
     /// built per pane, so every pane gets its own subscriber slot.
     pub client_id: String,
+    /// Shared PID cache for the daemon source instances built during relays.
+    pub session_pid: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
 }
 
 impl LazyDaemonSource {
@@ -1320,6 +1351,7 @@ impl LazyDaemonSource {
                 std::sync::Arc::clone(&self.gap_streak),
             ),
             client_id: self.client_id.clone(),
+            session_pid: std::sync::Arc::clone(&self.session_pid),
         })
     }
 
@@ -1340,6 +1372,7 @@ impl LazyDaemonSource {
                 std::sync::Arc::clone(&self.gap_streak),
             ),
             client_id: self.client_id.clone(),
+            session_pid: std::sync::Arc::clone(&self.session_pid),
         })
     }
 }
@@ -1393,11 +1426,21 @@ impl ExecSource for LazyDaemonSource {
     fn session_pid<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Option<u32>> {
         Box::pin(async move { self.recorded_source().ok()?.lookup_pid(session).await })
     }
+
+    fn cached_session_pid(&self, session: &str) -> Option<u32> {
+        self.session_pid
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(cached_session, _)| cached_session == session)
+            .map(|(_, pid)| *pid)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::SinkExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
 
@@ -1443,6 +1486,164 @@ mod tests {
             source.last_client.lock().unwrap().is_none(),
             "admission is checked before daemon discovery or session creation"
         );
+    }
+
+    #[tokio::test]
+    async fn open_reply_pid_is_immediate_and_reattach_lookup_is_concurrent() {
+        use axum::{
+            Router,
+            extract::ws::{Message, WebSocket, WebSocketUpgrade},
+            extract::Path,
+            routing::{get, post},
+        };
+
+        let roster_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_roster = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_frame = std::sync::Arc::new(tokio::sync::Notify::new());
+        let roster_started_handler = roster_started.clone();
+        let release_roster_handler = release_roster.clone();
+        let roster_gets = std::sync::Arc::new(AtomicUsize::new(0));
+        let roster_gets_handler = roster_gets.clone();
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(serde_json::json!({"id":"fresh", "pid":314}))
+                })
+                .get(move || {
+                    let started = roster_started_handler.clone();
+                    let release = release_roster_handler.clone();
+                    let gets = roster_gets_handler.clone();
+                    async move {
+                        gets.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        axum::Json(serde_json::json!({
+                            "sessions": [{"id":"reattached", "pid":2718}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{session}/attach",
+                get(move |Path(session): Path<String>, upgrade: WebSocketUpgrade| {
+                    let release_frame = release_frame.clone();
+                    async move {
+                        upgrade.on_upgrade(move |socket| {
+                            send_test_pane_stream(socket, session, release_frame)
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = std::sync::Arc::new(LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: Some(ControlAddr::HttpOrigin {
+                origin: format!("http://{address}"),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: std::sync::Mutex::new(None),
+            session_pid: Default::default(),
+        });
+
+        let fresh = source
+            .open(&ExecSpec {
+                argv: vec!["/bin/sh".into()],
+                cwd: None,
+                env: vec![],
+                rows: 24,
+                cols: 80,
+                tty: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(source.cached_session_pid("fresh"), Some(314));
+        assert_eq!(roster_gets.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), fresh.frames.recv())
+                .await
+                .unwrap(),
+            Some(ExecFrame::Stdout(bytes)) if bytes == b"daemon output"
+        ));
+        drop(fresh);
+
+        let attached = source.attach("reattached", 80, 24).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), attached.frames.recv())
+                .await
+                .unwrap(),
+            Some(ExecFrame::Stdout(bytes)) if bytes == b"daemon output"
+        ));
+        let lookup_source = source.clone();
+        let lookup = tokio::spawn(async move { lookup_source.session_pid("reattached").await });
+        tokio::time::timeout(Duration::from_secs(1), roster_started.notified())
+            .await
+            .expect("reattach starts a roster lookup");
+        release_frame.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), attached.frames.recv())
+                .await
+                .unwrap(),
+            Some(ExecFrame::Stdout(bytes)) if bytes == b"next frame"
+        ));
+        release_roster.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), lookup)
+                .await
+                .unwrap(),
+            Ok(Some(2718))
+        );
+        assert_eq!(source.cached_session_pid("reattached"), Some(2718));
+        server.abort();
+    }
+
+    async fn send_test_pane_stream(
+        mut socket: WebSocket,
+        session: String,
+        release_frame: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        use thegn_core::control_wire::{EventFrame, Hello, PROTO_VERSION};
+
+        let snapshot = EventFrame::PaneSnapshot {
+            session: session.clone(),
+            seq: 0,
+            cols: 80,
+            rows: 24,
+            bytes: b"daemon output".to_vec(),
+        };
+        for frame in [
+            EventFrame::Hello(Hello {
+                proto: PROTO_VERSION,
+                server: "test".into(),
+                scopes: vec![],
+            }),
+            snapshot,
+        ] {
+            if socket
+                .send(Message::Binary(frame.encode().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if session == "reattached" {
+            release_frame.notified().await;
+        }
+        let delta = EventFrame::PaneDelta {
+            session,
+            seq: 1,
+            bytes: b"next frame".to_vec(),
+        };
+        socket
+            .send(Message::Binary(delta.encode().into()))
+            .await
+            .unwrap();
     }
 
     fn gap_tracker(window: Duration) -> GapTracker {
@@ -2546,6 +2747,7 @@ mod tests {
                 admission_root: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
+                session_pid: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
                     ControlAddr::HttpOrigin {
                         origin: format!("http://{address}"),
@@ -2567,6 +2769,7 @@ mod tests {
             admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
             client_id: pane_client_id(),
         };
@@ -2623,6 +2826,7 @@ mod tests {
             admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
             client_id: pane_client_id(),
         };

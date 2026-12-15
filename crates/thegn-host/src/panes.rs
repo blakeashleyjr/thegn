@@ -1578,6 +1578,7 @@ impl Panes {
             // process already attached the same session.
             attached_once: Default::default(),
             gap_streak: Default::default(),
+            session_pid: Default::default(),
             last_client: Default::default(),
             // Unique per pane: a shared id lets one pane's attach evict
             // another's stream on the same daemon session.

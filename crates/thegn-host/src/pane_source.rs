@@ -40,6 +40,11 @@ pub(crate) trait ExecSource: Send + Sync {
     /// Health feedback after an open/attach outcome (e.g. flips `exec=auto`
     /// panes to the CLI fallback during a cooldown). Default: no-op.
     fn report_health(&self, _ok: bool) {}
+    /// Return a PID already known without I/O. The relay publishes this before
+    /// forwarding frames, then starts `session_pid` only when it is unknown.
+    fn cached_session_pid(&self, _session: &str) -> Option<u32> {
+        None
+    }
     /// Kill a persisted session server-side. The relay fires this on pane drop
     /// when the pane was NOT marked detached — an explicitly closed pane must
     /// not leak a live process into a relay lease. Default: no-op. A provider

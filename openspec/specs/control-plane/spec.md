@@ -202,6 +202,11 @@ A client SHALL be able to warm-reattach to a daemon-owned session and MUST recei
 
 When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes.
 
+The pane relay MUST begin forwarding output as soon as an open or attach stream is
+available. It MUST use the PID from a fresh-open reply when present, and any PID
+lookup needed after reattach MUST run concurrently with frame forwarding so a
+delayed session listing cannot hold pane output.
+
 #### Scenario: Reattach restores live screen
 
 - **WHEN** a client reattaches to a session whose agent has been running while detached
@@ -226,6 +231,16 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 - **WHEN** session state is persisted while daemon-backed panes are running
 - **THEN** their cwd, foreground command, and scrollback tail are captured just like in-process panes
+
+#### Scenario: Fresh open reply PID is available before output
+
+- **WHEN** a daemon-backed pane freshly opens and the open reply includes its child PID
+- **THEN** the pane publishes that PID before forwarding output and does not request the session roster
+
+#### Scenario: Delayed PID lookup does not hold pane output
+
+- **WHEN** a daemon-backed pane reattaches, or freshly opens without a PID in its reply, while its session-list PID lookup is delayed
+- **THEN** the pane forwards available output immediately and publishes the PID when the lookup completes
 
 ### Requirement: Attach streams begin with a protocol greeting
 
