@@ -917,10 +917,21 @@ impl TokenKind {
 
 /// The two halves of a parsed credential: the public lookup `id` (safe to log,
 /// the `pairings.pairing_id` key) and the `secret` whose sha-256 the store holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenParts {
     pub id: String,
     pub secret: String,
+}
+
+/// Redacts the secret half, like [`PairingUrl`]'s `Debug`: a `{:?}` in a log
+/// line, panic message or failed assertion must never print the credential.
+impl std::fmt::Debug for TokenParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenParts")
+            .field("id", &self.id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Expected hex length of the id half (4 random bytes).
@@ -1580,6 +1591,16 @@ mod tests {
         }
         assert!(format_token(TokenKind::Control, ID, SECRET).starts_with("tgc1_"));
         assert!(format_token(TokenKind::PairingCode, ID, SECRET).starts_with("tgp1_"));
+    }
+
+    #[test]
+    fn token_parts_debug_never_prints_the_secret() {
+        let token = format_token(TokenKind::Control, ID, SECRET);
+        let parsed = parse_token(&token).unwrap();
+        let rendered = format!("{parsed:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(rendered.contains(ID), "the public id half stays visible");
+        assert!(rendered.contains("[REDACTED]"));
     }
 
     #[test]
