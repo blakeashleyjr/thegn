@@ -80,7 +80,9 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
 container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. A read or parse
+mount polymorphic forms SHALL be normalized for later phases. For shorthand
+mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
+explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
 the worktree from opening.
 
@@ -270,7 +272,9 @@ implemented behavior. A scalar string feature value SHALL map to the feature's
 `version` option. Provision step IDs MUST be unique across the whole plan,
 including collisions between positional suffixes and another feature's short
 name; step labels SHALL retain the short name. A feature without a declared
-`version` option may ignore the runner's exported `VERSION` value.
+`version` option may ignore the runner's exported `VERSION` value. A feature step SHALL fail when fetching or extraction
+fails, or the fetched artifact lacks `install.sh`; remaining best-effort
+provisioning steps SHALL continue.
 
 #### Scenario: Explicit feature override order takes priority
 
@@ -283,6 +287,13 @@ name; step labels SHALL retain the short name. A feature without a declared
 - **WHEN** a feature artifact's fetched metadata declares `installsAfter`
 - **THEN** thegn makes no dependency-order guarantee beyond explicit override
   order and its deterministic fallback
+
+#### Scenario: Failed feature installation does not stop provisioning
+
+- **WHEN** a native feature fetch or extraction fails, or its artifact has no
+  `install.sh`
+- **THEN** that feature step is reported failed and later provisioning steps
+  still run
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes
 
