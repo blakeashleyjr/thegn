@@ -18,6 +18,10 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+#[cfg(all(test, unix))]
+#[path = "forward_bridge_tests.rs"]
+mod forward_bridge_tests;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -289,7 +289,10 @@ fn spawn_proxy(listener: std::net::TcpListener, argv: Vec<String>) -> std::io::R
 
 /// Bridge one accepted TCP connection to a fresh `podman exec` child whose stdio
 /// is wired to the dev server's loopback inside the container netns.
-async fn bridge_conn(mut sock: tokio::net::TcpStream, argv: &[String]) -> std::io::Result<()> {
+pub(crate) async fn bridge_conn(
+    mut sock: tokio::net::TcpStream,
+    argv: &[String],
+) -> std::io::Result<()> {
     let mut child = tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::piped())
@@ -301,15 +304,27 @@ async fn bridge_conn(mut sock: tokio::net::TcpStream, argv: &[String]) -> std::i
     let (mut rd, mut wr) = sock.split();
     let to_child = tokio::io::copy(&mut rd, &mut cin);
     let to_sock = tokio::io::copy(&mut cout, &mut wr);
-    // Whichever half closes first ends the connection; shut the child stdin so a
-    // half-close (client EOF) propagates, then reap.
+    tokio::pin!(to_sock);
+    // A client half-close (EOF on its write side) is propagated by shutting the
+    // child's stdin, but the response may still be in flight: keep relaying the
+    // child's stdout until it closes. The child closing stdout ends the
+    // connection outright.
+    let mut relay_error = None;
     tokio::select! {
-        // best-effort: teardown: the child may already have exited or been reaped
-        _ = to_child => { let _ = cin.shutdown().await; }
-        _ = to_sock => {}
+        result = to_child => {
+            if let Err(error) = result {
+                relay_error = Some(error);
+            } else {
+                // Best-effort: the child may already have exited.
+                let _ = cin.shutdown().await;
+                drop(cin);
+                let _ = (&mut to_sock).await; // best-effort: relay errors end the connection
+            }
+        }
+        _ = &mut to_sock => {}
     }
     let _ = child.kill().await; // best-effort: teardown: the child may already have exited or been reaped
-    Ok(())
+    relay_error.map_or(Ok(()), Err)
 }
 
 /// Shared target the loop updates when the active worktree changes; `None` means
