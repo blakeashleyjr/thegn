@@ -4473,6 +4473,34 @@ mod audit_capture {
         guard
     }
 
+    /// Install a thread-local capture for this test's `thegn::control::audit`
+    /// records, robustly against the parallel test harness.
+    ///
+    /// tracing-core caches each callsite's interest the first time any thread
+    /// hits it. While only one dispatcher is live it takes a shortcut and asks
+    /// just the *hitting thread's* default — so a parallel test with no capture
+    /// that reaches the shared audit callsite first caches `never`, and every
+    /// capture installed later sees no records (THE-3418). A second dispatcher
+    /// kept alive for the whole process disables that shortcut: callsite
+    /// registration then consults every live dispatcher, this capture
+    /// included, and installing a capture rebuilds every cached interest.
+    pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
+        install_with_setup(captured, || {})
+    }
+
+    fn install_with_setup(
+        captured: &Captured,
+        during_setup: impl FnOnce(),
+    ) -> tracing::subscriber::DefaultGuard {
+        let _setup = super::http::AUDIT_CAPTURE_SETUP.lock().unwrap();
+        during_setup();
+        static KEEP_ALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP_ALIVE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+        let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
     pub struct AuditSubscriber(pub Captured);
     impl Subscriber for AuditSubscriber {
         fn register_callsite(
@@ -4522,6 +4550,36 @@ fn audit_capture_survives_callsite_registered_on_another_thread() {
     let recs = captured.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0].get("probe").map(String::as_str), Some("the-3416"));
+}
+
+/// THE-3418: an audit callsite first reached by a parallel test thread that has
+/// no capture must still deliver to this thread's capture. Without the
+/// keep-alive dispatcher in `audit_capture::install`, the other thread caches
+/// `never` for the callsite and the record below is silently dropped.
+#[test]
+fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
+    let captured = audit_capture::Captured::default();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let mut emitter = None;
+    let _guard = audit_capture::install_with_setup(&captured, || {
+        emitter = Some(std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            super::http::audit_lead_refusal(
+                "pairing",
+                "test",
+                thegn_core::control::Verb::OpenSession,
+                "worktree",
+            );
+        }));
+        started_rx.recv().unwrap();
+    });
+    emitter.unwrap().join().unwrap();
+    let recs = captured.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(
+        recs[0].get("outcome").map(String::as_str),
+        Some("lead_confined")
+    );
 }
 
 /// Every mutating control call, the network-reaching read-scoped preview fetch,

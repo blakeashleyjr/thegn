@@ -49,6 +49,9 @@ fn audit_resource(target: &str) -> &str {
     &target[..end]
 }
 
+#[cfg(test)]
+pub(super) static AUDIT_CAPTURE_SETUP: Mutex<()> = Mutex::new(());
+
 /// Shared state for the control router. One instance per listener, so the
 /// unix-socket listener can carry `local_admin` while the TCP one never does.
 #[derive(Clone)]
@@ -594,6 +597,8 @@ fn audit_anon(verb: Verb, target: &str, outcome: AuditOutcome) {
 }
 
 fn emit_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: AuditOutcome) {
+    #[cfg(test)]
+    let _setup = AUDIT_CAPTURE_SETUP.lock().unwrap();
     let rec = AuditRecord::for_verb(pairing_id, label, verb, target, outcome);
     tracing::info!(
         target: "thegn::control::audit",
