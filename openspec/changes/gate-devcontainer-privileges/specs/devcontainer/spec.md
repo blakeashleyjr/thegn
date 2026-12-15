@@ -47,12 +47,17 @@ SHALL keep startup on the native OCI path.
 
 thegn MUST refuse `privileged`, `capAdd`, `securityOpt`, `runArgs`, and `init`
 without creating an approval path or passing them to the CLI provider. It MUST
-also refuse bind mounts whose resolved source equals, contains, or follows a
-symlink to a container-engine socket or thegn control/state directory. Such a
-mount MUST be omitted from the sandbox mount list and from the generic
-`devcontainer.mounts` approval request, and the refusal MUST be reported with
-text beginning `refused: engine-socket`. The refusal remains unconditional
-until a per-repository privilege grant exists.
+also refuse bind mounts whose resolved source equals or is an ancestor of a
+container-engine socket, or equals, contains, or lies beneath a thegn
+control/state directory. Symlink aliases count. Such a mount MUST be omitted
+from the sandbox mount list and from the generic `devcontainer.mounts` approval
+request, and the refusal MUST be reported
+with text beginning `refused: engine-socket`. The refusal remains unconditional
+until a per-repository privilege grant exists. A bind whose substituted source
+or target contains `:` MUST be skipped with a warning naming its mount index
+and affected field; its resolved values MUST NOT appear in that warning. A
+refused or skipped bind MUST make the raw CLI provider ineligible, so native
+fallback cannot pass the original declaration through to `devcontainer up`.
 
 Thegn SHALL report recognized reserved repo fields, including
 `hostRequirements`, port attributes, `waitFor`, `userEnvProbe`,
@@ -102,3 +107,12 @@ legacy lifecycle approvals, requiring one-time reapproval after upgrade.
 - **WHEN** a stored lifecycle approval uses the legacy value format
 - **THEN** it does not approve lifecycle commands under the versioned format,
   the commands remain pending, and no lifecycle step is emitted
+
+
+#### Scenario: Protected descendants and unrepresentable binds use native fallback
+
+- **WHEN** an approved devcontainer contains a bind inside thegn's control/state
+  directory or a bind whose substituted source or target contains `:`
+- **THEN** the protected bind is refused and the unrepresentable bind is
+  skipped, neither bind reaches native sandbox mounts, and the raw CLI provider
+  remains ineligible even when no mount approval is pending for the refusal
