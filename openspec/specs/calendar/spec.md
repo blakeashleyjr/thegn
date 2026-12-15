@@ -238,8 +238,7 @@ It MUST also enforce per-event size and child-count ceilings, a
 content-line ceiling, and a source-document ceiling. A process-wide budget
 MUST bound admitted records and reserved bytes across every concurrent fetch.
 Reservations MUST be non-blocking, and each MUST be released when the data it
-accounts for is dropped. Every returned page, including an unchanged page,
-MUST retain an admission reservation for its sync cursor bytes.
+accounts for is dropped.
 
 A source that exceeds any budget MUST fail with a typed admission error. A
 truncated result MUST NOT be published. The account MUST keep its previous
@@ -266,12 +265,6 @@ the account.
 - **WHEN** concurrent fetches hold the process-wide budget
 - **THEN** a further fetch is refused immediately with a typed error, and
   nothing is recorded that would delay its next attempt
-
-#### Scenario: An unchanged page has an oversized sync cursor
-
-- **WHEN** an unchanged page's sync cursor exceeds its retained-byte budget
-- **THEN** the fetch fails with an admission error and the account keeps its
-  previous cached events and sync cursor
 
 #### Scenario: A long-history subscribed feed
 

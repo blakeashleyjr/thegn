@@ -299,9 +299,7 @@ ahead. Recurring series that can still reach the horizon are kept in full,
 and a series that repeats by `COUNT` rather than `UNTIL` cannot be ruled out
 without expanding it, so such a feed still counts every one of them. The
 account's byte budget grows with `max_events` (above about 4000, where it
-leaves its floor), so raising it is the fix for either kind of overflow. The
-retained-byte budget also covers provider sync cursors; an oversized cursor
-fails that account's sync without advancing its saved cursor.
+leaves its floor), so raising it is the fix for either kind of overflow.
 
 The budget is enforced while a source is being parsed. A source that goes over
 is refused as a whole. It is never truncated, because a truncated full fetch

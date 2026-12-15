@@ -754,10 +754,10 @@ impl CommandBackend {
                 } else {
                     a.sync_token.as_str()
                 };
-                EventPage::unchanged(
-                    super::ics_url::stored_cursor(self.zone.name(), token),
-                    &self.admission,
-                )
+                Ok(EventPage::unchanged(super::ics_url::stored_cursor(
+                    self.zone.name(),
+                    token,
+                )))
             }
             PageMode::Delta if !resumed => Err(CalendarError::Parse(
                 "plugin declared a delta for a request that carried no cursor".into(),

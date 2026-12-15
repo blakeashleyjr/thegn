@@ -713,56 +713,6 @@ async fn every_redirect_status_is_refused_without_following_or_replaying_auth() 
 }
 
 #[tokio::test]
-async fn ics_url_304_releases_body_reservation_before_retaining_cursor() {
-    use axum::Router;
-    use axum::http::StatusCode;
-    use axum::routing::any;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().fallback(any(|| async { StatusCode::NOT_MODIFIED })),
-        )
-        .await
-        .unwrap();
-    });
-
-    let pool = AdmissionPool::new(
-        thegn_core::calendar::admission::GLOBAL_MAX_RECORDS,
-        crate::http::MAX_BODY_BYTES,
-    );
-    let admission = AccountAdmission::new(
-        AdmissionBudget::default(),
-        pool.clone(),
-        thegn_core::calendar::Tz::UTC,
-    );
-    let backend = ics_url::IcsUrlBackend::new(
-        &CalendarAccount {
-            url: format!("http://{address}/calendar"),
-            allow_private_network: true,
-            ..account("remote", CalendarProviderKind::IcsUrl)
-        },
-        admission,
-    );
-    let cursor = ics_url::stored_cursor("UTC", "sync-secret");
-    let page = backend
-        .list_events(window().0, window().1, &cursor)
-        .await
-        .unwrap();
-
-    assert!(page.is_unchanged());
-    assert_eq!(page.sync_token(), cursor);
-    assert_eq!(page.reserved(), (0, cursor.len()));
-    assert_eq!(pool.in_use(), (0, cursor.len()));
-    drop(page);
-    assert_eq!(pool.in_use(), (0, 0));
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
 async fn caldav_redirect_never_replays_a_sync_token_body_for_any_status() {
     use axum::Router;
     use axum::body::{Body, to_bytes};
@@ -2538,72 +2488,6 @@ async fn pass_deadline_reports_the_hung_duplicate_name_account_not_its_finished_
         .await;
 
     assert_eq!(got, vec![("fast-provider", true), ("hung-provider", false)]);
-}
-
-#[tokio::test(start_paused = true)]
-
-async fn pass_deadline_tracks_same_named_accounts_by_scheduled_identity() {
-    use axum::Router;
-    use axum::extract::Request;
-    use axum::routing::any;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().fallback(any(|_request: Request| async {
-                std::future::pending::<axum::response::Response>().await
-            })),
-        )
-        .await
-        .unwrap();
-    });
-
-    let tmp = Tmp::new("duplicate-calendar-name");
-    let path = tmp.0.join("local.ics");
-    std::fs::write(&path, ics_feed(1)).unwrap();
-    let cfg = CalendarConfig {
-        accounts: vec![
-            CalendarAccount {
-                url: format!("http://{address}/calendar"),
-                allow_private_network: true,
-                ..account("same-name", CalendarProviderKind::IcsUrl)
-            },
-            CalendarAccount {
-                path: path.display().to_string(),
-                ..account("same-name", CalendarProviderKind::Ics)
-            },
-        ],
-        ..CalendarConfig::default()
-    };
-    let router = router(&cfg);
-    let mut got = Vec::new();
-    let stats = router
-        .list_events_pass_bounded(
-            calendar_window(),
-            &BTreeMap::new(),
-            || true,
-            std::time::Duration::from_secs(30),
-            |result| {
-                got.push((
-                    result.provider,
-                    matches!(
-                        result.result,
-                        Err(CalendarError::Timeout("calendar pass deadline"))
-                    ),
-                ));
-            },
-        )
-        .await;
-
-    assert_eq!(stats.completed, 1);
-    assert_eq!(stats.abandoned, 1);
-    assert_eq!(got.len(), 2);
-    assert!(got.contains(&("ics", false)));
-    assert!(got.contains(&("ics_url", true)));
-    server.abort();
-    let _ = server.await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4688,30 +4572,7 @@ fn page_construction_rejects_contradictory_modes() {
     assert!(ev(PageMode::Snapshot, vec!["a".into()]).is_err());
     assert!(ev(PageMode::Reset, vec!["a".into()]).is_err());
     assert!(ev(PageMode::Unchanged, vec![]).is_err());
-    assert!(EventPage::unchanged("t", &adm()).unwrap().is_unchanged());
-}
-
-#[test]
-fn unchanged_page_retains_admission_for_its_sync_token() {
-    let admission = adm();
-    let token = "cursor";
-    let page = EventPage::unchanged(token, &admission).unwrap();
-
-    assert_eq!(page.reserved(), (0, token.len()));
-    assert_eq!(admission.pool().in_use(), page.reserved());
-    drop(page);
-    assert_eq!(admission.pool().in_use(), (0, 0));
-}
-
-#[test]
-fn unchanged_page_rejects_a_sync_token_over_the_account_byte_budget() {
-    let admission = adm();
-    let token = "x".repeat(AdmissionBudget::default().account_bytes() + 1);
-
-    assert!(matches!(
-        EventPage::unchanged(token, &admission),
-        Err(CalendarError::Admission(_))
-    ));
+    assert!(EventPage::unchanged("t").is_unchanged());
 }
 
 #[test]

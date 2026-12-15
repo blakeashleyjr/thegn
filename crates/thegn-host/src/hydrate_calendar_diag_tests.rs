@@ -162,14 +162,7 @@ fn an_unchanged_page_keeps_the_last_persisted_diagnostics() {
         },
     )
     .unwrap();
-    let page = EventPage::unchanged(
-        "tok",
-        &thegn_svc::calendar::AccountAdmission::isolated(
-            thegn_core::calendar::AdmissionBudget::default(),
-            thegn_core::calendar::Tz::UTC,
-        ),
-    )
-    .unwrap();
+    let page = EventPage::unchanged("tok");
     let window = CalendarWindow::new(
         NaiveDate::from_ymd_opt(2026, 8, 1).unwrap(),
         NaiveDate::from_ymd_opt(2026, 8, 31).unwrap(),

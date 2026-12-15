@@ -474,19 +474,12 @@ impl EventPage {
     }
 
     /// Nothing changed since `sync_token`: keep the cache, keep the cursor.
-    pub fn unchanged(
-        sync_token: impl Into<String>,
-        admission: &AccountAdmission,
-    ) -> Result<Self, CalendarError> {
-        let sync_token = sync_token.into();
-        let mut meter = admission.meter();
-        meter.charge_retained(sync_token.len())?;
-        Ok(EventPage {
+    pub fn unchanged(sync_token: impl Into<String>) -> Self {
+        EventPage {
             mode: PageMode::Unchanged,
-            sync_token,
-            lease: meter.into_lease(),
+            sync_token: sync_token.into(),
             ..Default::default()
-        })
+        }
     }
 
     /// Seal a fetch whose events and deletions were admitted through `meter`
