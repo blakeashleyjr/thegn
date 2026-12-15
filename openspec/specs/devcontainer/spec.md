@@ -67,6 +67,16 @@ The actual launch decision SHALL distinguish positively not-started outcomes fro
 - **WHEN** a successful result is not committed to the session registry
 - **THEN** the same fixed entry retains the snapshot and uncertain operation instead of treating result delivery as accepted completion.
 
+#### Scenario: Retry overlaps disposal after a pre-spawn refusal
+
+- **WHEN** a previous startup reports `NOT_STARTED` while its owner is still disposing resources and another retry arrives
+- **THEN** the retry preserves the `NotStarted` disposition, waits only within the bounded disposal interval without holding the reservation mutex, and revalidates the prior slot before admitting a new operation.
+
+#### Scenario: Startup failure diagnostics contain terminal formatting
+
+- **WHEN** bounded stderr contains blank or formatting-only lines, Unicode control characters, or terminal control strings
+- **THEN** startup selects the last useful sanitized diagnostic line and keeps interim processing proportional to newly read bytes while publishing the completed summary under a short diagnostic lock.
+
 #### Scenario: Registry insertion unwinds before acknowledgement
 
 - **WHEN** a new session displaces an old session and publication unwinds immediately after insertion

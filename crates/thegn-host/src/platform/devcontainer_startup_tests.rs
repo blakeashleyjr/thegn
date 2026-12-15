@@ -497,6 +497,61 @@ fn zero_timeout_refuses_before_provider_factory() {
     assert!(controller.slot.lock().unwrap().is_none());
 }
 
+fn summary(stderr: &[u8]) -> String {
+    let mut diagnostic = Diagnostic::default();
+    diagnostic.summarize(stderr);
+    String::from_utf8(diagnostic.bytes[..diagnostic.len].to_vec()).unwrap()
+}
+
+#[test]
+fn diagnostic_skips_banner_and_blank_lines_and_strips_control_bytes() {
+    // Previously only the first line was kept: a banner hid the error and a
+    // leading blank line produced no diagnostic at all.
+    assert_eq!(
+        summary(b"[1 ms] @devcontainers/cli 0.70.0\nError: image not found\n"),
+        "Error: image not found"
+    );
+    assert_eq!(summary(b"\n\nprovider broke\n"), "provider broke");
+    assert_eq!(
+        summary(b"warming up\nERROR pull denied\ncleanup done\n"),
+        "ERROR pull denied"
+    );
+    assert_eq!(summary(b"step one\nstep two\n\n"), "step two");
+    assert_eq!(summary(b"provider broke\n\x1b[0m\n"), "provider broke");
+    assert_eq!(
+        summary(b"\x1b[31mError:\x1b[0m bad\tconfig\r\n"),
+        "Error: badconfig"
+    );
+    assert_eq!(
+        summary(
+            "\u{009b}31mprovider\u{0085} broke\u{009d}0;hidden title\u{0007}".as_bytes()
+        ),
+        "provider broke"
+    );
+    assert_eq!(
+        summary(b"provider broke\x1b]0;hidden title\x07"),
+        "provider broke"
+    );
+    assert_eq!(summary(b"\r\n \x1b[0m\n"), "");
+    let long = [b'x'; 2048];
+    assert_eq!(summary(&long).len(), 512);
+}
+
+#[test]
+fn nonzero_display_prints_exit_integer_or_signal_not_debug_option() {
+    let mut diagnostic = Diagnostic {
+        exit_code: Some(23),
+        ..Diagnostic::default()
+    };
+    let text = StartFailure::HeldUnknown(StartReason::Nonzero, Arc::new(diagnostic)).to_string();
+    assert!(text.contains("up failed with exit code 23"), "{text}");
+    assert!(!text.contains("Some("), "{text}");
+    diagnostic.exit_code = None;
+    let text = StartFailure::HeldUnknown(StartReason::Nonzero, Arc::new(diagnostic)).to_string();
+    assert!(text.contains("up was terminated by a signal"), "{text}");
+    assert!(!text.contains("None"), "{text}");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -725,7 +780,8 @@ mod unix {
             StartReason::Nonzero,
         );
         assert!(error.to_string().contains("provider broke"));
-        assert!(error.to_string().contains("failed with exit code Some(23)"));
+        assert!(error.to_string().contains("failed with exit code 23"));
+        assert!(!error.to_string().contains("Some("));
         assert!(h.directory.path().join("resource").exists());
         assert_held(h.fixture.pending(Duration::from_secs(1)), StartReason::Busy);
     }
@@ -923,7 +979,12 @@ mod unix {
             fixture.pending(Duration::from_secs(1)),
             Err(StartFailure::NotStarted(StartReason::OwnerUnavailable))
         ));
-        assert_held(fixture.pending(Duration::from_secs(1)), StartReason::Busy);
+        // No owner ever ran, so nothing was started: refuse without claiming
+        // that work may still be running (callers may use their fallback).
+        assert!(matches!(
+            fixture.pending(Duration::from_secs(1)),
+            Err(StartFailure::NotStarted(StartReason::Busy))
+        ));
         assert_eq!(calls.load(Ordering::Acquire), 0);
         let controller = fixture.controller.clone();
         assert!(
@@ -935,6 +996,110 @@ mod unix {
         );
         assert_held(fixture.pending(Duration::from_secs(1)), StartReason::Busy);
         assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    /// Probe-unavailable provider whose destructor blocks on a gate, holding
+    /// the NotStarted owner between publishing NOT_STARTED and `clean`.
+    struct UnreadySlowDrop(Arc<Gate>);
+    impl Drop for UnreadySlowDrop {
+        fn drop(&mut self) {
+            self.0.wait();
+        }
+    }
+    impl DevcontainerProvider for UnreadySlowDrop {
+        fn probe(&self) -> super::super::super::ProbeReport {
+            super::super::super::ProbeReport {
+                state: super::super::super::ProbeState::Unavailable,
+                executable: None,
+                version: None,
+                reason: Some("fixture unavailable".into()),
+            }
+        }
+        fn prepare_start(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &thegn_core::devcontainer_select::SelectedIdentity,
+            _: &[u8; 32],
+            _: &[u8],
+            _: &[(String, String)],
+        ) -> anyhow::Result<PreparedStartup> {
+            anyhow::bail!("unready fixture never prepares")
+        }
+        fn exec_argv(
+            &self,
+            _: &super::super::super::DevcontainerHandle,
+            _: &str,
+        ) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("unready fixture never executes")
+        }
+    }
+
+    #[test]
+    fn retry_while_not_started_owner_disposes_is_not_reported_as_held_work() {
+        let mut h = harness("exit 0");
+        let gate = Arc::new(Gate::default());
+        h.fixture
+            .controller
+            .hooks
+            .gates
+            .lock()
+            .unwrap()
+            .push(gate.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let drop_gate = gate.clone();
+        Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            Arc::new(UnreadySlowDrop(drop_gate.clone()))
+        });
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::ProbeUnavailable))
+        ));
+        // The owner now sits in provider disposal: NOT_STARTED, not yet clean.
+        gate.entered();
+        assert!(!h.fixture.operation().clean.load(Ordering::Acquire));
+        let controller = h.fixture.controller.clone();
+        let workspace = h.fixture.workspace.clone();
+        let config_path = h.fixture.config_path.clone();
+        let config_identity = h.fixture.config_identity.clone();
+        let digest = h.fixture.digest;
+        let content = h.fixture.content.clone();
+        let env = h.fixture.env.clone();
+        let retry = std::thread::spawn(move || {
+            controller.start(
+                StartInputs {
+                    workspace: &workspace,
+                    config_path: &config_path,
+                    config_identity: &config_identity,
+                    digest: &digest,
+                    content: &content,
+                    env: &env,
+                },
+                Duration::from_secs(3),
+            )
+        });
+        match retry.join().unwrap() {
+            Err(StartFailure::NotStarted(StartReason::Busy)) => {}
+            Err(other) => panic!("NotStarted owner reported as: {other}"),
+            Ok(_) => panic!("unready fixture produced success"),
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Disposal finishing inside the bounded wait admits a fresh start.
+        let releaser = gate.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            releaser.release();
+        });
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::ProbeUnavailable))
+        ));
+        release.join().unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(!h.directory.path().join("starts").exists());
     }
 
     #[test]
