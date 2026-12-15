@@ -138,37 +138,6 @@ row.
 - **THEN** strict validation reports the unsupported minute cadence, and a
   tolerant runtime load falls back to the inherited calendar time format
 
-### Requirement: Embedded calendar timezones preserve transition semantics
-
-When an imported iCalendar file defines a `VTIMEZONE`, the importer MUST only
-map it to a bundled IANA zone when the supported observances agree with that
-zone at the event year's probes. A recurrence year with no matching ordinal
-weekday MUST contribute no transition, while the most recent prior transition
-continues to determine the offset until another transition occurs. `UNTIL` with
-a UTC suffix MUST compare transition instants; an accepted value without the
-suffix MUST retain its local wall-time meaning. Dates outside the supported
-four-digit iCalendar year syntax or transitions whose UTC instant cannot be
-computed MUST leave that timezone unmapped, without aborting neighboring
-events.
-
-#### Scenario: A sparse recurring transition has no occurrence for two years
-
-- **WHEN** a custom timezone's fifth-Sunday rule has no occurrence in two
-  consecutive years
-- **THEN** its prior transition remains in effect for events in those years
-
-#### Scenario: A floating UNTIL includes a western-zone transition
-
-- **WHEN** a custom timezone's local `UNTIL` equals its final transition wall
-  time in a zone west of UTC
-- **THEN** the transition is included through that local boundary
-
-#### Scenario: An unrepresentable VTIMEZONE does not poison adjacent events
-
-- **WHEN** a timezone definition uses an out-of-range year or an onset whose
-  UTC instant cannot be represented
-- **THEN** its events are quarantined and valid neighboring events are imported
-
 ### Requirement: Events are read from configurable sources
 
 thegn SHALL read calendar events from any number of configured accounts, each
