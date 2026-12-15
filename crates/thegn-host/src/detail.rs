@@ -533,6 +533,13 @@ pub struct DetailOverlay {
     /// `fit_to_screen` or key handling, kept so an in-place drill stays within
     /// what the layer will draw. `None` until the overlay has been fitted.
     screen_cap: Option<(usize, usize)>,
+
+    /// The tallest content height the layer can draw on the last screen this
+    /// overlay was sized or painted against (`screen.rows - 3`, mirroring
+    /// `layer::box_dims`). Popups whose content height changes after open —
+    /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
+    /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
+    max_rows: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,6 +597,46 @@ impl DetailOverlay {
             DetailContent::Log(lg) => lg.match_count(),
             _ => 0,
         }
+    }
+
+    /// Record the screen this overlay is drawn on, and re-fit any popup whose
+    /// box height tracks its content (the calendar) to it.
+    ///
+    /// The loop calls this every frame before [`DetailOverlay::render`], so a
+    /// terminal resize re-clamps the box too.
+    pub fn note_screen(&mut self, screen: Rect) {
+        let max_rows = screen.rows.saturating_sub(3).max(1);
+        if self.max_rows == max_rows {
+            return;
+        }
+        self.max_rows = max_rows;
+        self.refit_calendar();
+        self.refit_ci_drill();
+    }
+
+    /// Re-derive a calendar popup's box height from its current content.
+    ///
+    /// The calendar's content height moves after open — the agenda grows with
+    /// the selected day's events and the grid with the month's week count —
+    /// and the calendar never scrolls (every key and wheel notch navigates),
+    /// so a height frozen at open clips the weather and clock blocks off the
+    /// bottom, or leaves blank rows. No-op for any other content.
+    fn refit_calendar(&mut self) {
+        if let DetailContent::Calendar(c) = &self.content {
+            self.rows = calendar::content_height(&c.st).min(self.max_rows).max(1);
+        }
+    }
+
+    /// Re-derive a CI drill's box height from its content and the last screen.
+    /// CI detail can arrive before the first paint, and its log tail can be
+    /// taller than a later resized viewport. Keep the scroll offset within the
+    /// rows the layer can actually draw.
+    fn refit_ci_drill(&mut self) {
+        if !self.title.starts_with("CI ") {
+            return;
+        }
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
+        self.scroll = self.scroll.min(self.scroll_max());
     }
 
     /// Total stacked row height of a Sections popup (0 otherwise).
@@ -800,7 +847,9 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            let out = calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            self.refit_calendar();
+            return out;
         }
         if key == &KeyCode::Char('f')
             && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
@@ -1282,16 +1331,20 @@ impl DetailOverlay {
         let DetailContent::Calendar(c) = &mut self.content else {
             return DetailOutcome::Pending;
         };
-        match calendar::hit(inner, scroll, &c.st, x, y) {
+        let out = match calendar::hit(inner, scroll, &c.st, x, y) {
             Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
             None => DetailOutcome::Pending,
-        }
+        };
+        self.note_screen(screen);
+        out
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
     pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            let out = calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            self.refit_calendar();
+            return out;
         }
         let max = self.scroll_max();
         self.scroll = if delta < 0 {
@@ -1740,6 +1793,8 @@ fn graph(
         info_ticket: None,
 
         screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1767,6 +1822,8 @@ fn keyval(
         info_ticket: None,
 
         screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1788,6 +1845,8 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         info_ticket: None,
 
         screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -1841,6 +1900,8 @@ fn sections_detail(
         info_ticket: None,
 
         screen_cap: None,
+
+        max_rows: usize::MAX,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1877,6 +1938,8 @@ fn list(
         info_ticket: None,
 
         screen_cap: None,
+
+        max_rows: usize::MAX,
     }
 }
 
@@ -2796,6 +2859,7 @@ fn row_width(r: &DetailRow) -> usize {
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
     ov.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
     ov.apply_screen_cap();
+    ov.max_rows = screen.rows.saturating_sub(3).max(1);
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the

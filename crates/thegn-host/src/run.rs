@@ -19118,7 +19118,10 @@ async fn event_loop<T: Terminal>(
                 }
                 // A bar-item detail popup/modal sits above the rest of the chrome
                 // overlays but below which-key/toasts (which stay topmost).
-                if let Some(d) = &bar_detail {
+                if let Some(d) = &mut bar_detail {
+                    // Re-fit content-tracking popups (calendar) to this frame's
+                    // screen before painting, so a resize re-clamps the box.
+                    d.note_screen(screen);
                     d.render(&mut scratch, screen);
                 }
                 // The system monitor is a modal at the same layer — drawn after the

@@ -41,6 +41,16 @@ ASCII-only, non-colour terminal.
 - **WHEN** the popup is opened on a terminal narrower than the tightest grid
 - **THEN** a date, time and zone readout is shown instead of a broken grid
 
+#### Scenario: The popup's content grows or shrinks while open
+
+- **WHEN** navigation, a delivered month, or a weather change alters the
+  popup's content height (a six-week month, a day with more agenda rows)
+- **THEN** the popup's box height follows the new content, capped to what the
+  terminal can draw
+- **AND** when the full content stack fits within the available interior height,
+  the weather and world-clock blocks are visible and no blank rows are left
+  behind
+
 ### Requirement: Month navigation is immediate and never blocks
 
 The calendar SHALL support moving by day, week, month and year, jumping to
