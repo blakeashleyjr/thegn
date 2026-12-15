@@ -53,6 +53,20 @@ fn backend(base: &str) -> TodoistBackend {
     .unwrap()
 }
 
+fn backend_with_file_token(base: &str, token_path: &std::path::Path) -> TodoistBackend {
+    std::fs::write(token_path, TOKEN).unwrap();
+    thegn_core::fsperm::restrict_to_owner(token_path).unwrap();
+    TodoistBackend::new(&InboxAccount {
+        name: "t".into(),
+        kind: InboxKind::Todoist,
+        token: format!("file:{}", token_path.display()),
+        filter: "today".into(),
+        base_url: base.into(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 #[tokio::test]
 async fn two_pages_are_joined_and_mapped() {
     let p1 = r#"{"results":[{"id":"a1","content":"One","priority":4,"labels":["x"],"due":{"date":"2026-11-20"}}],"next_cursor":"c2"}"#;
@@ -128,6 +142,51 @@ async fn max_items_truncates() {
     let page = backend(&base).fetch("", 2).await.unwrap();
     assert_eq!(page.items.len(), 2);
     assert!(page.truncated);
+}
+
+#[tokio::test]
+async fn exactly_max_items_across_pages_is_not_truncated() {
+    // The first page fills max_items and names a next page; that page is
+    // empty and final, so nothing was left out.
+    let p1 = r#"{"results":[{"id":"1","content":"a"}],"next_cursor":"c2"}"#;
+    let p2 = r#"{"results":[],"next_cursor":null}"#;
+    let (base, _) = fake(vec![http("200 OK", "", p1), http("200 OK", "", p2)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let page = backend_with_file_token(&base, &dir.path().join("token"))
+        .fetch("", 1)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(!page.truncated, "the final page had no next cursor");
+}
+
+#[tokio::test]
+async fn page_cap_with_a_pending_cursor_is_truncated() {
+    // A provider that keeps naming a next page stops at MAX_PAGES; the
+    // snapshot is then incomplete even though max_items was never reached.
+    let p = r#"{"results":[{"id":"1","content":"a"}],"next_cursor":"again"}"#;
+    let responses = (0..MAX_PAGES).map(|_| http("200 OK", "", p)).collect();
+    let (base, seen) = fake(responses).await;
+    let dir = tempfile::tempdir().unwrap();
+    let page = backend_with_file_token(&base, &dir.path().join("token"))
+        .fetch("", 500)
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), MAX_PAGES);
+    assert_eq!(page.items.len(), MAX_PAGES);
+    assert!(page.truncated, "pages were left unfetched");
+}
+
+#[tokio::test]
+async fn usize_max_item_limit_is_capped_before_request_limit_arithmetic() {
+    let (base, seen) = fake(vec![http("200 OK", "", r#"{"results":[],"next_cursor":null}"#)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let page = backend_with_file_token(&base, &dir.path().join("token"))
+        .fetch("", usize::MAX)
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+    assert!(seen.lock().unwrap()[0].contains("limit=200"));
 }
 
 #[tokio::test]

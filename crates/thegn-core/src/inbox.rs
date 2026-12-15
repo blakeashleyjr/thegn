@@ -49,7 +49,8 @@ pub struct InboxPage {
     /// The next cursor to persist, when the backend has one.
     pub cursor: Option<String>,
     pub mode: PageMode,
-    /// The backend had more than `max_items`.
+    /// The snapshot is incomplete: it exceeded `max_items` or the backend's
+    /// pagination cap left another page unfetched.
     pub truncated: bool,
 }
 

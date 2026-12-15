@@ -81,6 +81,34 @@ validation SHALL refuse an account that violates any of these rules.
   `=`, a key containing NUL, or a value containing NUL
 - **THEN** `config validate` refuses the account
 
+### Requirement: Command program paths
+
+A command account's program path SHALL be normalized identically by its
+availability probe and runner. A leading `~/` SHALL expand to the daemon
+user's home only when that path can be represented without lossy conversion;
+bare names, including `~`, SHALL remain eligible for `PATH` lookup.
+
+#### Scenario: Tilde-prefixed executable path
+
+- **WHEN** the configured program starts with `~/` and the home path is UTF-8
+- **THEN** the probe checks and the runner starts the same expanded path
+
+#### Scenario: Bare tilde executable name
+
+- **WHEN** the configured program is exactly `~`
+- **THEN** the probe and runner treat it as a bare executable name on `PATH`
+
+### Requirement: Incomplete backend snapshots
+
+A backend returning a partial snapshot SHALL set `truncated` when it exceeds
+the requested item limit or its pagination cap leaves another page unfetched.
+
+#### Scenario: Todoist page cap
+
+- **WHEN** Todoist returns a next-page cursor on every page through its page cap
+- **THEN** the returned snapshot is marked truncated, even below the requested
+  item limit
+
 ### Requirement: Panel reports failed account refreshes
 
 The native Notifications panel SHALL display the stored refresh error beside
