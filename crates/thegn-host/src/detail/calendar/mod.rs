@@ -503,6 +503,50 @@ mod request_tests {
         }
     }
 
+    #[test]
+    fn late_weather_delivery_after_disable_keeps_model_and_open_calendar_clear() {
+        let mut cfg = thegn_core::config_weather::WeatherConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let key = crate::hydrate_weather::live_key(&cfg, None);
+        let mut model = crate::chrome::FrameModel::default();
+        let mut slot = Some(overlay((2026, 10)));
+        cfg.enabled = false;
+        let snap = thegn_core::weather::WeatherSnapshot {
+            provider: "wttr_in".into(),
+            place: "Reykjavik".into(),
+            sky: thegn_core::weather::Sky::Partly,
+            description: "Partly cloudy".into(),
+            temp: 7.5,
+            feels_like: 3.0,
+            hi: 9.0,
+            lo: 2.0,
+            humidity_pct: 81,
+            wind: 24.0,
+            units: thegn_core::weather::Units::Metric,
+            fetched_at: 1_760_000_000,
+            forecast: Vec::new(),
+        };
+
+        let (bars_changed, popup_changed) = crate::run::apply_weather_result(
+            &mut model,
+            &mut slot,
+            &cfg,
+            None,
+            &key,
+            snap,
+        );
+
+        assert!(!bars_changed && !popup_changed);
+        assert!(model.weather.is_none());
+        let super::super::DetailContent::Calendar(calendar) = &slot.as_ref().unwrap().content
+        else {
+            panic!("calendar overlay expected");
+        };
+        assert!(calendar.st.weather.is_none());
+    }
+
     fn payload(month: (i32, u32), request: u64) -> CalendarPayload {
         let (from, to) = thegn_core::calendar::month_bounds(month.0, month.1).unwrap();
         let covered = crate::hydrate_calendar::widen(from, to);
