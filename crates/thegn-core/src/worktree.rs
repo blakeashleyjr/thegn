@@ -3990,6 +3990,68 @@ mod tests {
             .collect()
     }
 
+    /// Spawn budget for the per-row lookups a hydrate pass makes over a
+    /// registry of thousands of worktrees: every row's main worktree, the
+    /// repo's default branch asked once per row, and discovery's suppression
+    /// keys for every worktree. None of it may grow with the row count.
+    #[cfg(unix)]
+    #[test]
+    fn per_row_lookups_over_thousands_of_worktrees_spawn_a_constant_number_of_gits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(scratch.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let many = register_many_worktrees(&repo, 2_000);
+        let rows: Vec<&Path> = std::iter::once(repo.as_path())
+            .chain(many.iter().map(PathBuf::as_path))
+            .collect();
+
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::git_spawn_stats::reset_for_test();
+        let spawns = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("rowbudget".into())
+                .spawn_scoped(scope, || {
+                    let count = || -> u64 {
+                        crate::git_spawn_stats::take_window()
+                            .into_iter()
+                            .filter(|(_, thread, _, _)| thread == "rowbudget")
+                            .map(|(_, _, _, count)| count)
+                            .sum()
+                    };
+                    for _pass in 0..2 {
+                        for row in &rows {
+                            assert_eq!(repo::main_worktree(row).as_deref(), Some(repo.as_path()));
+                        }
+                    }
+                    let main_worktree = count();
+                    for _row in &rows {
+                        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+                    }
+                    let default_branch = count();
+                    let keys = crate::worktree_suppress::keys_for_many(&rows);
+                    assert!(keys.iter().all(|k| k.as_ref().is_ok_and(|k| k.admin.is_some())));
+                    let suppression = count();
+                    (main_worktree, default_branch, suppression)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let (main_worktree, default_branch, suppression) = spawns;
+        assert_eq!(main_worktree, 0, "main_worktree reads the admin files");
+        assert!(
+            default_branch <= 3,
+            "{default_branch} spawns for one repository's default branch"
+        );
+        assert!(
+            suppression <= 4,
+            "{suppression} spawns for one repository's suppression keys"
+        );
+    }
+
     /// Thousands of registered worktrees: the single-path probe no longer
     /// trips the listing bound, and the batch resolves every identity with a
     /// fixed number of git spawns, matching the single-path probe exactly.
