@@ -1618,12 +1618,13 @@ fn bounded_rows(
             .then_with(|| b.id.cmp(&a.id))
     });
     if truncated {
-        thegn_core::msg::warn(&format!(
-            "{what} only the oldest {} active rows",
-            Db::ROSTER_ACTIVE_LIMIT
-        ));
+        thegn_core::msg::warn(&bounded_rows_truncation_warning(what));
     }
     Ok((rows, truncated))
+}
+
+fn bounded_rows_truncation_warning(what: &str) -> String {
+    format!("{what} only the oldest {} active rows", Db::ROSTER_ACTIVE_LIMIT)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1658,6 +1659,28 @@ fn list_rows(db: &Db, active: bool, page: HistoryPage) -> Result<(Vec<AgentDispa
         return db.dispatch_history_page(page.before, page.limit);
     }
     bounded_rows(db, &ACTIVE_STATUSES, "dispatch list --active shows")
+}
+
+/// The stderr hint a truncated history page prints: how many rows it showed
+/// and the `--before` cursor (the oldest row id on the page) that continues it.
+/// `None` for an empty page, which has no cursor to offer.
+fn history_cursor_hint(command: &str, rows: &[AgentDispatch]) -> Option<String> {
+    let last = rows.last()?;
+    Some(format!(
+        "{command} shows the newest {} rows of this page; older rows: `thegn {command} --before {}`",
+        rows.len(),
+        last.id
+    ))
+}
+
+fn list_history_cursor_hint(
+    active: bool,
+    truncated: bool,
+    rows: &[AgentDispatch],
+) -> Option<String> {
+    (!active && truncated)
+        .then(|| history_cursor_hint("dispatch list", rows))
+        .flatten()
 }
 
 fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
@@ -1715,12 +1738,8 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
             vals.push(v);
         }
         super::emit_json(&vals)?;
-        if truncated && let Some(last) = rows.last() {
-            thegn_core::msg::warn(&format!(
-                "dispatch list shows the newest {} rows of this page; older rows: `thegn dispatch list --before {}`",
-                last.id,
-                rows.len()
-            ));
+        if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
+            thegn_core::msg::warn(&hint);
         }
         return Ok(());
     }
@@ -1803,12 +1822,8 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
              `thegn dispatch status <id>` before re-running anything."
         );
     }
-    if truncated && let Some(last) = rows.last() {
-        thegn_core::msg::warn(&format!(
-            "dispatch list shows the newest {} rows of this page; older rows: `thegn dispatch list --before {}`",
-            last.id,
-            rows.len()
-        ));
+    if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
+        thegn_core::msg::warn(&hint);
     }
     Ok(())
 }
@@ -2868,6 +2883,10 @@ pub(crate) fn reap_plan_rows(
     plan
 }
 
+/// Printed by a human-mode `dispatch reap` when the daemon cannot be reached.
+const REAP_NO_DAEMON_NOTE: &str = "note: daemon liveness is unavailable — rows without a durable exit stamp stay \
+     unknown. Retry when the daemon is reachable, or reconcile those rows by hand.";
+
 fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let live_ids = rt.block_on(live_session_ids(cfg));
@@ -2906,10 +2925,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
         }))?;
     } else {
         if !daemon_up {
-            outln!(
-                "note: daemon liveness is unavailable — rows without a durable exit stamp stay \\
-                 unknown. Retry when the daemon is reachable, or reconcile those rows by hand."
-            );
+            outln!("{REAP_NO_DAEMON_NOTE}");
         }
         for r in &plan {
             match &r.verdict {
@@ -3476,12 +3492,8 @@ fn read_status(
             }
         }
     }
-    if truncated && let Some(last) = rows.last() {
-        thegn_core::msg::warn(&format!(
-            "dispatch status --all shows the newest {} rows; older rows: `thegn dispatch status --all --before {}`",
-            last.id,
-            rows.len()
-        ));
+    if truncated && let Some(hint) = history_cursor_hint("dispatch status --all", &rows) {
+        thegn_core::msg::warn(&hint);
     }
     Ok(())
 }
@@ -3724,6 +3736,21 @@ fn wake_handoff(
     (outcome, report, artifact)
 }
 
+/// Bound one daemon wait by the caller's `--timeout`. The daemon starts its
+/// own timer after this one, so this local timer normally fires first; that is
+/// the same answer the daemon would give (`matched: false`, a timeout), not a
+/// control failure, so the remaining targets keep waiting and an all-timeout
+/// wait still prints the documented timeout output and exits 2.
+async fn bounded_wait<F>(ms: i64, wait: F) -> anyhow::Result<serde_json::Value>
+where
+    F: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    match tokio::time::timeout(std::time::Duration::from_millis(ms.max(0) as u64), wait).await {
+        Ok(out) => out,
+        Err(_) => Ok(serde_json::json!({ "matched": false })),
+    }
+}
+
 async fn wait_wake(
     cfg: &Config,
     targets: Vec<FencedWaitTarget>,
@@ -3746,21 +3773,17 @@ async fn wait_wake(
         let client = client.clone();
         set.spawn(async move {
             let out = match timeout {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms as u64),
-                    client.wait(
-                        &t.target.session_id,
-                        serde_json::json!({ "kind": "exited" }),
-                        Some(ms),
-                    ),
-                )
-                .await
-                {
-                    Ok(out) => out,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "dispatch wait timed out after {ms} milliseconds"
-                    )),
-                },
+                Some(ms) => {
+                    bounded_wait(
+                        ms,
+                        client.wait(
+                            &t.target.session_id,
+                            serde_json::json!({ "kind": "exited" }),
+                            Some(ms),
+                        ),
+                    )
+                    .await
+                }
                 None => {
                     client
                         .wait(
@@ -3844,7 +3867,8 @@ async fn wait_wake(
         }
         return Ok(());
     }
-    // Every target answered `matched: false` — the daemon-side timeout fired.
+    // Every target answered `matched: false` — either the local deadline or
+    // the daemon-side timeout fired.
     if json {
         super::emit_json(&serde_json::json!({ "matched": false }))?;
     } else {
@@ -8021,5 +8045,98 @@ mod tests {
         plain.artifact = None;
         apply_trusted_gate_verdict(42, &mut plain, &TrustedGate::Missing);
         assert!(plain.ok);
+    }
+
+    #[test]
+    fn history_cursor_hint_names_the_row_count_and_the_oldest_row_id() {
+        // Regression: the hint printed the oldest row id as the row count and
+        // the row count as the `--before` cursor, so a supervisor following
+        // the documented cursor paged from the wrong row.
+        let root = std::path::Path::new("/tmp");
+        let rows: Vec<AgentDispatch> = [912, 905, 870]
+            .into_iter()
+            .map(|id| AgentDispatch {
+                id,
+                ..row_in(root, None)
+            })
+            .collect();
+        let hint = history_cursor_hint("dispatch list", &rows).unwrap();
+        assert_eq!(
+            hint,
+            "dispatch list shows the newest 3 rows of this page; older rows: `thegn dispatch list --before 870`"
+        );
+        let hint = history_cursor_hint("dispatch status --all", &rows).unwrap();
+        assert!(
+            hint.ends_with("`thegn dispatch status --all --before 870`"),
+            "{hint}"
+        );
+        assert_eq!(history_cursor_hint("dispatch list", &[]), None);
+    }
+
+    #[test]
+    fn truncated_active_list_warns_without_history_hint_in_human_and_json() {
+        let root = std::path::Path::new("/tmp");
+        let rows = vec![row_in(root, None)];
+
+        for mode in ["human", "JSON"] {
+            assert_eq!(
+                bounded_rows_truncation_warning("dispatch list --active shows"),
+                format!(
+                    "dispatch list --active shows only the oldest {} active rows",
+                    Db::ROSTER_ACTIVE_LIMIT
+                ),
+                "the active-row truncation warning must remain on stderr in {mode} mode"
+            );
+            assert_eq!(
+                list_history_cursor_hint(true, true, &rows),
+                None,
+                "active-list truncation must not suggest --before in {mode} mode"
+            );
+        }
+    }
+
+    #[test]
+    fn reap_no_daemon_note_is_one_clean_sentence() {
+        // Regression: an escaped `\\` before the line break printed a literal
+        // backslash and the next line's indentation into the human output.
+        assert!(!REAP_NO_DAEMON_NOTE.contains('\\'), "{REAP_NO_DAEMON_NOTE}");
+        assert!(!REAP_NO_DAEMON_NOTE.contains('\n'), "{REAP_NO_DAEMON_NOTE}");
+        assert!(!REAP_NO_DAEMON_NOTE.contains("  "), "{REAP_NO_DAEMON_NOTE}");
+        assert!(REAP_NO_DAEMON_NOTE.contains("stay unknown."));
+    }
+
+    #[test]
+    fn local_wait_deadline_is_a_timeout_answer_not_a_control_failure() {
+        // Regression: the local `--timeout` timer fires before the daemon's
+        // own timer answers `matched: false`, and it was turned into an error
+        // that aborted every other target's wait and skipped the documented
+        // timeout output.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt
+            .block_on(bounded_wait(
+                1,
+                std::future::pending::<anyhow::Result<serde_json::Value>>(),
+            ))
+            .expect("a local deadline is a timeout answer");
+        assert_eq!(
+            classify_wait_outcome(Ok(out)).unwrap(),
+            (false, None, false),
+            "a timed-out target must read as not matched, so other targets keep waiting"
+        );
+        // A daemon answer inside the deadline passes through unchanged.
+        let out = rt
+            .block_on(bounded_wait(1_000, async {
+                Ok(serde_json::json!({ "matched": true, "exit_code": 0 }))
+            }))
+            .unwrap();
+        assert_eq!(
+            classify_wait_outcome(Ok(out)).unwrap(),
+            (true, Some(0), false)
+        );
+        // A control failure still surfaces as an error.
+        assert!(
+            rt.block_on(bounded_wait(1_000, async { Err(anyhow::anyhow!("boom")) }))
+                .is_err()
+        );
     }
 }
