@@ -79,7 +79,7 @@ pub(crate) fn effective_watchdog_deadline(
 /// On a watchdog expiry, whether to EXTEND the deadline once more (`true`)
 /// instead of falling back to a clean shell. Only a remote tab that has not yet
 /// extended earns the extension; a local tab, or a remote tab that already
-/// extended, falls back. Pairs with [`effective_watchdog_deadline`].
+/// extended, falls back. Pairs with `effective_watchdog_deadline`.
 pub(crate) fn watchdog_should_extend(remote: bool, already_extended: bool) -> bool {
     remote && !already_extended
 }
@@ -99,7 +99,7 @@ pub(crate) fn is_shell_wait(steps: &[LoadStep]) -> bool {
 }
 
 /// Map provisioning step views (from the off-loop env provisioner) into the
-/// splash's [`LoadStep`]s for a live "setting up your environment" loading screen.
+/// splash's `LoadStep`s for a live "setting up your environment" loading screen.
 pub(crate) fn provision_load_steps(views: &[crate::agent::ProvisionStepView]) -> Vec<LoadStep> {
     use crate::agent::ProvisionState;
     use crate::chrome::StepState;
@@ -132,7 +132,7 @@ pub(crate) fn provision_load_steps(views: &[crate::agent::ProvisionStepView]) ->
 /// step lands. Absent, empty (the lingering eager-success park), or an old
 /// shell-wait entry ⇒ seed; live steps ⇒ keep them.
 pub(crate) fn seed_materialize_steps(existing: Option<&[LoadStep]>) -> bool {
-    !existing.is_some_and(|s| !s.is_empty() && !is_shell_wait(s))
+    !existing.is_some_and(|s| !s.is_empty() && !is_shell_wait(s) && !is_terminal_splash(s))
 }
 
 /// Which flow requested a spec batch. Tags every `SpecBatch` so the `spec_rx`
@@ -151,15 +151,18 @@ pub(crate) enum SpecOrigin {
 
 /// True when a materialize/provision currently OWNS this tab's bring-up: its
 /// key is in `materialize_inflight`, or `loading_state` holds LIVE (non-empty,
-/// non-shell-wait) provisioning steps. EMPTY steps do NOT own — the
+/// non-shell-wait, non-terminal) provisioning steps. Empty and terminal steps
+/// do NOT own — the
 /// eager-success and warm-spare paths park an empty Vec in `loading_state`
-/// (via `provision_rx`) that can linger for the whole session, and it must not
-/// block pre-warm of a ready tab.
+/// (via `provision_rx`) that can linger for the whole session, and terminal
+/// failures stay visible without blocking pre-warm or a focused retry.
 pub(crate) fn provision_owns_tab(
     materialize_inflight: bool,
     loading_steps: Option<&[LoadStep]>,
 ) -> bool {
-    materialize_inflight || loading_steps.is_some_and(|s| !s.is_empty() && !is_shell_wait(s))
+    materialize_inflight
+        || loading_steps
+            .is_some_and(|s| !s.is_empty() && !is_shell_wait(s) && !is_terminal_splash(s))
 }
 
 /// Whether a landed spec batch should be applied (spawn panes, update the
@@ -180,7 +183,7 @@ pub(crate) fn apply_spec_batch(
 /// path: is there ANY splash currently in the clearable *shell-wait* shape?
 ///
 /// The eager-success / warm-spare paths park a lingering EMPTY Vec in
-/// `loading_state` for the whole session (see [`provision_owns_tab`]), so
+/// `loading_state` for the whole session (see `provision_owns_tab`), so
 /// `!loading_state.is_empty()` stays true forever — gating the drain on the raw
 /// map emptiness made it rescan every tab (and re-log "first pane output") on
 /// *every* output chunk of *every* pane for the rest of the session. Only a
@@ -356,6 +359,11 @@ mod tests {
                 LoadStep::active("shell"),
             ])
         ));
+        // A fully terminal eager failure remains visible but releases ownership.
+        assert!(!provision_owns_tab(
+            false,
+            Some(&[LoadStep::done("clone"), LoadStep::failed("connect")])
+        ));
     }
 
     #[test]
@@ -368,6 +376,10 @@ mod tests {
             LoadStep::done("sandbox"),
             LoadStep::done("container"),
             LoadStep::active("shell"),
+        ])));
+        assert!(seed_materialize_steps(Some(&[
+            LoadStep::done("clone"),
+            LoadStep::failed("connect"),
         ])));
         // LIVE provisioning steps (eager owns the key) must be kept — seeding
         // would flip the splash to the shell-wait shape mid-provision.

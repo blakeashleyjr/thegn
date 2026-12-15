@@ -88,7 +88,7 @@ pub(crate) fn second_press(open: Option<QuitKind>, action: Option<&Action>) -> O
 /// picker, ...) is open. Those menus swallow every Ctrl chord, so without this
 /// the documented quit key was dead until the menu was dismissed. Only a Ctrl
 /// chord counts: plain keys belong to the menu (`q` cancels it). Returns the
-/// quit to request, which still goes through [`request`] and so honours
+/// quit to request, which still goes through `request` and so honours
 /// `ui.confirm_quit`. Pure.
 pub(crate) fn modal_quit_request(
     open: Option<QuitKind>,
@@ -160,6 +160,40 @@ mod tests {
         assert_eq!(k.selected(), 1);
         assert_eq!(is_quit_prompt(&k), Some(QuitKind::Kill));
         assert_eq!(k.title, "Quit and kill every pane?");
+    }
+
+    #[test]
+    fn detach_prompt_keys_match_the_documented_contract() {
+        // Enter accepts the highlighted row; Down selects Cancel from the
+        // default Confirm row. Ctrl-c and Ctrl-g cancel directly.
+        use crate::menu::MenuOutcome;
+        use termwiz::input::{KeyCode, Modifiers};
+        let confirm = MenuChoice::Confirm {
+            tag: TAG,
+            arg: "detach".into(),
+        };
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            MenuOutcome::Pending
+        ));
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        ));
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            MenuOutcome::Pick(c) if c == confirm
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('c'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('g'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
     }
 
     #[test]
