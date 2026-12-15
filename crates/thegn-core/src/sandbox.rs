@@ -5095,18 +5095,35 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         .strip_prefix("exec ")
         .map(str::trim_start)
         .unwrap_or(inner);
-    if spec.devenv {
+    let compound = inner.contains("&&")
+        || inner.contains("||")
+        || inner.contains('|')
+        || inner.contains(';')
+        || inner.contains('\n');
+    let login_snippet = inner.starts_with("# thegn-oci-login-snippet\n");
+    if spec.devenv && !login_snippet {
         // Prefer the absolute path resolved at spec-build time so OCI containers
         // (which don't inherit the host PATH) can exec devenv without it being on
         // their default PATH.
         let devenv = spec.devenv_path.as_deref().unwrap_or("devenv");
-        write!(s, "exec {devenv} shell -- {bare}").expect("writing to String cannot fail");
-    } else if inner.contains("&&")
-        || inner.contains("||")
-        || inner.contains('|')
-        || inner.contains(';')
-        || inner.contains('\n')
-    {
+        if compound {
+            // `devenv shell -- <argv>` takes ONE command. Splicing a compound
+            // expression after it lets the outer shell parse the operators:
+            // `exec devenv shell -- command -v zsh && exec zsh -l; …` execs
+            // devenv for `command -v zsh` alone and the rest never runs. Hand
+            // the whole expression to a shell inside the devenv environment.
+            let quoted = inner.replace('\'', "'\\''");
+            write!(
+                s,
+                "exec {} shell -- /bin/sh -c '{quoted}'",
+                util::sh_quote(devenv)
+            )
+            .expect("writing to String cannot fail");
+        } else {
+            write!(s, "exec {} shell -- {bare}", util::sh_quote(devenv))
+                .expect("writing to String cannot fail");
+        }
+    } else if compound {
         // Compound expressions (e.g. a shell probe chain like
         // `command -v zsh && exec zsh -l; exec bash -l`, or an `||` fallback
         // like `claude --resume || claude`) must NOT be prefixed with `exec` —
@@ -7647,12 +7664,41 @@ pub fn run_gc(db_worktrees: &[String]) -> Vec<String> {
 }
 
 /// [`run_gc`] results grouped by backend for the on-demand `thegn sandbox gc`
-/// report. Only this profile's labelled orphans are removed; unverified
-/// orphan-looking names are returned for the user to review. The startup sweep
-/// uses the flattened removals and logs the unverified count.
+/// report. Only this profile's labelled orphans are removed; failed removals
+/// and unverified orphan-looking names are returned for the user to review.
+/// The startup sweep uses the flattened successes and logs failures.
 pub struct GcReport {
     pub removed: Vec<(&'static str, Vec<String>)>,
+    pub failed: Vec<(&'static str, Vec<String>)>,
     pub unverified: Vec<(&'static str, Vec<String>)>,
+}
+
+struct GcBackendPlan {
+    backend: Backend,
+    listed: Vec<String>,
+    remove: Vec<String>,
+    unverified: Vec<String>,
+}
+
+/// Force-remove each planned orphan and return only the names the runtime
+/// confirmed removing. A failed or timed-out `rm -f` may leave the container
+/// (and its VPN sidecar staging) in place, so it must not be reported as removed
+/// nor feed the staging sweep, which deletes staging for names gone everywhere.
+fn remove_gc_orphans(orphans: Vec<String>, mut rm: impl FnMut(&str) -> bool) -> Vec<String> {
+    orphans
+        .into_iter()
+        .filter(|orphan| {
+            let ok = rm(orphan);
+            if !ok {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    container = %orphan,
+                    "orphan GC could not remove container; kept"
+                );
+            }
+            ok
+        })
+        .collect()
 }
 
 pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
@@ -7681,10 +7727,8 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             "swept stale Compose adoption records"
         );
     }
-    let mut removed_report = Vec::new();
-    let mut unverified_report = Vec::new();
     let mut listed_names = std::collections::HashSet::new();
-    let mut removed_names = Vec::new();
+    let mut plans = Vec::new();
     let mut listed_any = false;
     for backend in Backend::all_oci() {
         let Some(list) = gc_list_argv(backend) else {
@@ -7755,26 +7799,23 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             plan
         };
 
-        for orphan in &plan.remove {
-            removed_names.push(orphan.clone());
-            let mut rm = backend_prefix(backend);
-            rm.extend(["rm".into(), "-f".into(), orphan.clone()]);
-            let _ = status_with_timeout(&rm, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-        }
-        if !plan.remove.is_empty() {
-            removed_report.push((backend.label(), plan.remove));
-        }
-        if !plan.unverified.is_empty() {
-            unverified_report.push((backend.label(), plan.unverified));
-        }
+        plans.push(GcBackendPlan {
+            backend,
+            listed: containers,
+            remove: plan.remove,
+            unverified: plan.unverified,
+        });
     }
-    let swept_vpn_staging = sweep_orphan_vpn_staging_in(
+    let (removed_report, failed_report, unverified_report, swept_vpn_staging) = gc_remove_and_sweep(
+        plans,
+        listed_any.then_some(listed_names),
         &state_home,
-        std::path::Path::new("thegn/vpn"),
-        listed_any.then_some(&listed_names),
-        &removed_names,
         SystemTime::now(),
-        SECRET_ENV_FILE_MAX_AGE,
+        |backend, orphan| {
+            let mut rm = backend_prefix(backend);
+            rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+        },
     );
     if swept_vpn_staging > 0 {
         tracing::debug!(
@@ -7785,8 +7826,65 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     }
     GcReport {
         removed: removed_report,
+        failed: failed_report,
         unverified: unverified_report,
     }
+}
+
+fn gc_remove_and_sweep(
+    plans: Vec<GcBackendPlan>,
+    listed_names: Option<std::collections::HashSet<String>>,
+    state_home: &std::path::Path,
+    now: SystemTime,
+    mut rm: impl FnMut(Backend, &str) -> bool,
+) -> (
+    Vec<(&'static str, Vec<String>)>,
+    Vec<(&'static str, Vec<String>)>,
+    Vec<(&'static str, Vec<String>)>,
+    usize,
+) {
+    let mut removed_report = Vec::new();
+    let mut failed_report = Vec::new();
+    let mut unverified_report = Vec::new();
+    let mut remaining_names = std::collections::HashSet::new();
+    let mut removed_names = Vec::new();
+    for plan in plans {
+        let backend = plan.backend;
+        let attempted = plan.remove;
+        let removed = remove_gc_orphans(attempted.clone(), |name| rm(backend, name));
+        let failed: Vec<String> = attempted
+            .into_iter()
+            .filter(|name| !removed.contains(name))
+            .collect();
+        remaining_names.extend(
+            plan.listed
+                .into_iter()
+                .filter(|name| !removed.contains(name)),
+        );
+        removed_names.extend(removed.iter().cloned());
+        if !removed.is_empty() {
+            removed_report.push((backend.label(), removed));
+        }
+        if !failed.is_empty() {
+            failed_report.push((backend.label(), failed));
+        }
+        if !plan.unverified.is_empty() {
+            unverified_report.push((backend.label(), plan.unverified));
+        }
+    }
+    let gone_names: Vec<String> = removed_names
+        .into_iter()
+        .filter(|name| !remaining_names.contains(name))
+        .collect();
+    let swept = sweep_orphan_vpn_staging_in(
+        state_home,
+        std::path::Path::new("thegn/vpn"),
+        listed_names.as_ref(),
+        &gone_names,
+        now,
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    (removed_report, failed_report, unverified_report, swept)
 }
 
 /// Which owned resource kinds a prune touches. Default = all three.

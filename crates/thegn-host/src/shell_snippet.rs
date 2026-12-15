@@ -92,7 +92,7 @@ fn oci_login_snippet_for(host_shell: &str) -> String {
              if [ -e \"$tg_marker/ran\" ]; then rm -rf \"$tg_marker\"; exit; fi; \
          fi; ";
     format!(
-        "{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""
+        "# thegn-oci-login-snippet\n{path_export}sel='{sel}'; {devshell}sh -lc \"$sel\" thegn-shell \"$tg_marker\"; status=$?; [ -z \"$tg_marker\" ] || rm -rf \"$tg_marker\"; exit \"$status\""
     )
 }
 
@@ -286,5 +286,69 @@ mod tests {
             std::fs::read(&launched).expect("read launch count").len(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oci_login_snippet_falls_back_after_one_failed_devenv_activation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn executable(path: &std::path::Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let tools = root.path().join("tools with spaces");
+        std::fs::create_dir(&tools).unwrap();
+        let count = root.path().join("activation-count");
+        let reached = root.path().join("login-shell-reached");
+        executable(
+            &tools.join("devenv"),
+            &format!(
+                "#!/bin/sh\necho activation >> '{}'\nif [ \"$ACTIVATION_FAIL\" = 1 ]; then exit 1; fi\nshift 2\nTHEGN_ACTIVATED=1 exec \"$@\"\n",
+                count.display()
+            ),
+        );
+        executable(
+            &tools.join("bash"),
+            &format!(
+                "#!/bin/sh\necho \"$THEGN_ACTIVATED\" >> '{}'\nexit 0\n",
+                reached.display()
+            ),
+        );
+        executable(
+            &tools.join("sh"),
+            "#!/bin/sh\nif [ \"$1\" = -lc ]; then exec /bin/sh -c \"$2\"; fi\nexec /bin/sh \"$@\"\n",
+        );
+        std::fs::write(root.path().join("devenv.nix"), "{}").unwrap();
+
+        let snippet = oci_login_snippet();
+        assert!(snippet.starts_with("# thegn-oci-login-snippet\n"));
+        for fail in [false, true] {
+            if count.exists() {
+                std::fs::remove_file(&count).unwrap();
+            }
+            if reached.exists() {
+                std::fs::remove_file(&reached).unwrap();
+            }
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&snippet)
+                .current_dir(root.path())
+                .env("HOME", root.path())
+                .env("PATH", &tools)
+                .env("ACTIVATION_FAIL", if fail { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "failed={fail}, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+            let selected_env = std::fs::read_to_string(&reached).unwrap();
+            assert_eq!(selected_env.trim(), if fail { "" } else { "1" });
+        }
     }
 }
