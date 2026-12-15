@@ -917,7 +917,7 @@ impl FileSink {
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(FileSink(Arc::new(Mutex::new(Rotating {
             path,
-            cap_bytes: cfg.rotation_size_mb.max(1) * 1024 * 1024,
+            cap_bytes: cfg.rotation_size_mb.max(1).saturating_mul(1024 * 1024),
             max_files: cfg.max_files.max(1),
             file,
             size,
@@ -1053,6 +1053,22 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("t.log")).unwrap(), b"next\n");
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn huge_rotation_size_saturates_instead_of_overflowing() {
+        // `rotation_size_mb` is a user u64; MiB → bytes must not overflow (a
+        // debug panic at startup, or a wrapped tiny cap that rotates on every
+        // write in release).
+        let dir = tmp("huge-cap");
+        let cfg = LogConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: u64::MAX / 1024,
+            ..LogConfig::default()
+        };
+        let sink = FileSink::open(&cfg, "thegn.log").unwrap();
+        assert_eq!(sink.0.lock().unwrap().cap_bytes, u64::MAX);
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
     }
 
     #[test]
