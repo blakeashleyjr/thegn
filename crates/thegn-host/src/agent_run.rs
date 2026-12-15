@@ -726,12 +726,12 @@ pub(crate) fn check_dispatch_before_provision(
     }
 }
 
-/// The git common dir to require writable for a queue agent, or `None` when a
-/// main checkout's worktree mount already covers it.
+/// The git common dir to require writable for a queue agent, including when it
+/// is nested under the main checkout's writable worktree mount.
 fn queue_git_common_dir(worktree: &std::path::Path) -> Option<std::path::PathBuf> {
     let common = thegn_core::util::git_common_dir(worktree);
     let common = std::fs::canonicalize(&common).unwrap_or(common);
-    (!common.starts_with(worktree)).then_some(common)
+    Some(common)
 }
 
 /// Why a queue agent must be held because its composed sandbox cannot write
@@ -3113,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_git_common_dir_normalizes_a_linked_worktree() {
+    fn queue_git_common_dir_preserves_main_and_normalizes_linked_worktree() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         let worktree = root.path().join("worktree");
@@ -3127,6 +3127,11 @@ mod tests {
         .unwrap();
         std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
 
+        let main_common = queue_git_common_dir(&repo).expect("main checkout has a common dir");
+        assert_eq!(
+            main_common,
+            std::fs::canonicalize(repo.join(".git")).unwrap()
+        );
         let common = queue_git_common_dir(&worktree).expect("linked worktree has a common dir");
         assert!(
             !common

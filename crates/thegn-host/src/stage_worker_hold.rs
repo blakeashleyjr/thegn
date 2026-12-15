@@ -31,7 +31,7 @@ pub(crate) struct StageHoldFacts<'a> {
 pub(crate) fn stage_git_common_dir(worktree: &Path) -> Option<PathBuf> {
     let common = thegn_core::util::git_common_dir(worktree);
     let common = std::fs::canonicalize(&common).unwrap_or(common);
-    (!common.starts_with(worktree)).then_some(common)
+    Some(common)
 }
 
 pub(crate) fn stage_worker_hold(
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_git_common_dir_normalizes_a_linked_worktree() {
+    fn stage_git_common_dir_preserves_main_and_normalizes_linked_worktree() {
         let state = crate::testenv::IsolatedState::new();
         let repo = state.root().join("repo");
         let worktree = state.root().join("worktree");
@@ -255,6 +255,11 @@ mod tests {
         }
 
         git(&repo, &["init", "-q"]);
+        let main_common = stage_git_common_dir(&repo).expect("main checkout has a common dir");
+        assert_eq!(
+            main_common,
+            std::fs::canonicalize(repo.join(".git")).unwrap()
+        );
         std::fs::write(repo.join("seed"), "seed\n").unwrap();
         git(&repo, &["add", "seed"]);
         git(
