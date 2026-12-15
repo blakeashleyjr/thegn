@@ -2057,7 +2057,7 @@ mod tests {
     fn ambiguous_configured_id_stays_visible_and_cannot_apply_a_fallback_row() {
         let dir = tempfile::tempdir().unwrap();
         let palette = thegn_core::theme::Palette::default();
-        let mut first = UserTheme::from_palette("First", &palette);
+        let first = UserTheme::from_palette("First", &palette);
         let mut second = UserTheme::from_palette("Second", &palette);
         second.meta.id = first.meta.id.clone();
         std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();

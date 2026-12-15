@@ -84,10 +84,8 @@ fn read_host_setup_script(
     }
 }
 
-pub(crate) type SelectedDotfiles = std::collections::HashMap<
-    String,
-    crate::platform::open_beneath::SelectedRegularFile,
->;
+pub(crate) type SelectedDotfiles =
+    std::collections::HashMap<String, crate::platform::open_beneath::SelectedRegularFile>;
 
 /// Resolve which host dotfiles to upload under the env's `ShellStrategy`, and
 /// (for host-parity) the host `/nix/store` roots they reference.
@@ -172,10 +170,10 @@ pub(crate) fn resolve_personal_dotfiles_selected(
                         }
                     }
                 }
-                dotfiles.push(name);
                 if let Some(selected) = selected {
                     selections.insert(name.clone(), selected);
                 }
+                dotfiles.push(name);
             }
             ShellStrategy::Portable | ShellStrategy::ToolParity => {
                 if home.portable_dotfiles_only
@@ -198,10 +196,10 @@ pub(crate) fn resolve_personal_dotfiles_selected(
                         continue;
                     }
                 }
-                dotfiles.push(name);
                 if let Some(selected) = selected {
                     selections.insert(name.clone(), selected);
                 }
+                dotfiles.push(name);
             }
         }
     }
@@ -267,8 +265,6 @@ mod tests {
 
     #[test]
     fn setup_script_falls_back_only_when_host_candidate_is_missing() {
-        use thegn_core::config::HomeConfig;
-
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let missing = read_host_setup_script(
@@ -280,11 +276,9 @@ mod tests {
 
         let discovered_path = outside.path().join("setup-script");
         std::fs::write(&discovered_path, "echo host script").unwrap();
-        let error = read_host_setup_script(
-            &discovered_path,
-            Some(&home.path().canonicalize().unwrap()),
-        )
-        .unwrap_err();
+        let error =
+            read_host_setup_script(&discovered_path, Some(&home.path().canonicalize().unwrap()))
+                .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
@@ -385,7 +379,10 @@ mod tests {
         std::fs::write(&component, "host file").unwrap();
         let script = format!("{}/tool/setup.sh", root.path().display());
         let cmds = resolve_setup_with_home(&setup_config(&script), None).unwrap();
-        assert_eq!(cmds[1], format!("sh {}", thegn_core::util::sh_quote(&script)));
+        assert_eq!(
+            cmds[1],
+            format!("sh {}", thegn_core::util::sh_quote(&script))
+        );
     }
 
     #[test]
@@ -453,16 +450,17 @@ mod tests {
         crate::platform::test_symlink(&target, &alias).unwrap();
 
         let canonical_home = home.path().canonicalize().unwrap();
-        let selected = select_dotfile_source_with_store(
-            &alias,
-            Some(&canonical_home),
-            &canonical_store,
-        )
-        .unwrap()
-        .unwrap();
+        let selected =
+            select_dotfile_source_with_store(&alias, Some(&canonical_home), &canonical_store)
+                .unwrap()
+                .unwrap();
         use std::io::Read;
         let mut contents = String::new();
-        selected.open().unwrap().read_to_string(&mut contents).unwrap();
+        selected
+            .open()
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
         assert_eq!(contents, "store config");
     }
 }

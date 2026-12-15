@@ -580,7 +580,11 @@ fn plan_spec_before_ensure_with_host(
         warnings.push(w);
     }
     (spec.backend.is_oci() && !spec.placement.is_local()).then(|| RemoteSyncPlan {
-        authority: format!("{}|{}", spec.backend.label(), ssh_authority(&spec.placement)),
+        authority: format!(
+            "{}|{}",
+            spec.backend.label(),
+            ssh_authority(&spec.placement)
+        ),
         slug: spec.name.clone(),
         recursive_submodules,
     })
@@ -913,10 +917,7 @@ fn sync_worktree_uncached(
             }
         })?;
     runner
-        .host_exec_classified(
-            &cleanup_attempt_command(&dir, identity),
-            secs(30),
-        )
+        .host_exec_classified(&cleanup_attempt_command(&dir, identity), secs(30))
         .map_err(|error| {
             remote_sync_pipe_error(
                 placement,
@@ -943,11 +944,10 @@ mod tests {
     use super::{
         MAX_SYNC_BYTES, MAX_SYNC_FILES, SyncCache, UNTRACKED_STREAM_LIMIT, UntrackedSize,
         apply_diff_command, apply_remote_sync_with, attempt_identity, claim_command,
-        degrade_oci_runtime_with,
-        pipe_step_error, plan_spec_before_ensure, plan_spec_before_ensure_with_host, probes_apply,
-        promote_command, record_command, refresh_command, restore_command,
-        should_apply_tracked_diff, ssh_none_guard, sync_key, sync_once, sync_worktree_uncached,
-        untracked_budget, untracked_size,
+        degrade_oci_runtime_with, pipe_step_error, plan_spec_before_ensure,
+        plan_spec_before_ensure_with_host, probes_apply, promote_command, record_command,
+        refresh_command, restore_command, should_apply_tracked_diff, ssh_none_guard, sync_key,
+        sync_once, sync_worktree_uncached, untracked_budget, untracked_size,
     };
     use std::process::Command;
     use std::sync::{
@@ -1120,10 +1120,14 @@ mod tests {
     ) {
         let source = local_sync_source();
         let (runner, fake_dir, env) = fake_ssh_runner(script);
+        let worktree = source.path().to_str().expect("UTF-8 source path");
+        let head = super::local_git(worktree, &["rev-parse", "HEAD"]).expect("source HEAD");
         let error = sync_worktree_uncached(
             &runner,
-            source.path().to_str().expect("UTF-8 source path"),
+            worktree,
             "fake-sandbox",
+            "fake-attempt",
+            &head,
             false,
             &mut Vec::new(),
         )
@@ -1135,8 +1139,8 @@ mod tests {
     fn attempt_identity_mismatch_retains_staging_and_marker() {
         let home = temp_home("claim");
         let mut first_spec = sandbox_spec(thegn_core::sandbox::Backend::Podman, true);
-        let first_plan = plan_spec_before_ensure(&mut first_spec, "/source", false, &mut Vec::new())
-            .unwrap();
+        let first_plan =
+            plan_spec_before_ensure(&mut first_spec, "/source", false, &mut Vec::new()).unwrap();
         let mut second_spec = sandbox_spec(thegn_core::sandbox::Backend::Podman, true);
         if let thegn_core::placement::Placement::Ssh(ssh) = &mut second_spec.placement {
             ssh.port = 2222;
@@ -1202,7 +1206,10 @@ mod tests {
         run_git(&source, &["config", "user.name", "agent"]);
         std::fs::write(source.join("tracked.txt"), "committed\n").unwrap();
         run_git(&source, &["add", "tracked.txt"]);
-        run_git(&source, &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
         std::fs::write(source.join("payload"), "streamed contents\n").unwrap();
 
         let ssh = bin.join("ssh");
@@ -1296,9 +1303,10 @@ mod tests {
         );
         assert!(staging.is_dir());
         assert!(!staging.join(".thegn-attempt").exists());
-        assert!(home
-            .join("thegn-worktrees/fresh.thegn-staging.thegn-owner")
-            .exists());
+        assert!(
+            home.join("thegn-worktrees/fresh.thegn-staging.thegn-owner")
+                .exists()
+        );
         assert!(!destination.exists());
         assert!(home.join("thegn-worktrees/fresh.thegn-incomplete").exists());
         std::fs::remove_dir_all(home).unwrap();
@@ -1664,11 +1672,17 @@ mod tests {
         let tracked = home.join("tracked.txt");
         std::fs::write(&tracked, "first\n").unwrap();
         run_git(&home, &["add", "tracked.txt"]);
-        run_git(&home, &["-c", "commit.gpgsign=false", "commit", "-qm", "first"]);
+        run_git(
+            &home,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "first"],
+        );
         let generation = run_git_output(&home, &["rev-parse", "HEAD"]);
         std::fs::write(&tracked, "second\n").unwrap();
         run_git(&home, &["add", "tracked.txt"]);
-        run_git(&home, &["-c", "commit.gpgsign=false", "commit", "-qm", "second"]);
+        run_git(
+            &home,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "second"],
+        );
 
         assert!(!super::generation_is_current(
             home.to_str().unwrap(),

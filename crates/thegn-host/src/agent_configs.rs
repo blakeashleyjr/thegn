@@ -851,14 +851,8 @@ pub(crate) fn configured_claude_profile(
     cfg: &thegn_core::config::Config,
     agent: &str,
 ) -> Option<std::path::PathBuf> {
-    let effective = thegn_core::agent_task::effective_agent_with(
-        cfg,
-        agent,
-        None,
-        &[],
-        false,
-    )
-    .ok()?;
+    let effective =
+        thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false).ok()?;
     if effective.harness != "claude" && effective.harness != "claude-code" {
         return None;
     }
@@ -898,17 +892,12 @@ fn upload_configured_claude_profiles(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
-        let is_selected_claude = thegn_core::agent_task::effective_agent_with(
-            cfg,
-            &entry.name,
-            None,
-            &[],
-            false,
-        )
-        .is_ok_and(|effective| {
-            (effective.harness == "claude" || effective.harness == "claude-code")
-                && agents.iter().any(|agent| agent == &effective.harness)
-        });
+        let is_selected_claude =
+            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
+                .is_ok_and(|effective| {
+                    (effective.harness == "claude" || effective.harness == "claude-code")
+                        && agents.iter().any(|agent| agent == &effective.harness)
+                });
         if !is_selected_claude {
             continue;
         }
@@ -933,18 +922,15 @@ fn upload_configured_claude_profiles(
         let remote = claude_profile_remote_home(sprite_home, &entry.name);
         let remote_credentials = format!("{remote}/.credentials.json");
         let credential_result = block_on_provider(|| async {
-            tokio::time::timeout(
-                AGENT_CONFIG_UPLOAD_TIMEOUT,
-                async {
-                    let script = format!("mkdir -p -- {}", account_shell_quote(&remote));
-                    let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
-                    let (code, _) = provider.run_exec(id, &argv, None, &[]).await?;
-                    anyhow::ensure!(code == 0, "Claude profile directory setup exited {code}");
-                    provider
-                        .write_private(id, &remote_credentials, &bytes)
-                        .await
-                },
-            )
+            tokio::time::timeout(AGENT_CONFIG_UPLOAD_TIMEOUT, async {
+                let script = format!("mkdir -p -- {}", account_shell_quote(&remote));
+                let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
+                let (code, _) = provider.run_exec(id, &argv, None, &[]).await?;
+                anyhow::ensure!(code == 0, "Claude profile directory setup exited {code}");
+                provider
+                    .write_private(id, &remote_credentials, &bytes)
+                    .await
+            })
             .await
             .map_err(|_| anyhow::anyhow!("Claude credential upload timed out"))?
         });
@@ -967,7 +953,7 @@ fn validate_claude_credentials(
             continue;
         }
         let path = claude_credentials_path(source, host_home);
-        let bytes = path.as_deref().and_then(read).map(|(data, _)| data);
+        let bytes = path.as_deref().and_then(&mut *read).map(|(data, _)| data);
         if let Some(reason) = claude_credentials_problem(bytes.as_deref()) {
             let label = path
                 .as_deref()
@@ -990,7 +976,9 @@ fn validate_selected_claude_sources(
         }
         if let Some(home) = login_homes.get("claude").map(|value| value.trim())
             && !home.is_empty()
-            && !sources.iter().any(|(source_agent, _)| source_agent == agent)
+            && !sources
+                .iter()
+                .any(|(source_agent, _)| source_agent == agent)
         {
             anyhow::bail!(
                 "Claude login sync failed for login_homes.claude={home}: selected login home is missing or not a directory"
@@ -1071,6 +1059,7 @@ fn collect_auth_critical(
 
 /// The relocation core, pure over an env lookup (unit-tested without touching
 /// process env). `None` ⇒ no provider relocates `rel` (use `$HOME/<rel>`).
+#[cfg(test)]
 fn relocated_source(rel: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
     for p in thegn_core::account::providers() {
         let Some(root) = env(p.home_env)
@@ -1332,7 +1321,10 @@ pub(crate) fn resync_agent_auth(
     );
     claude_credential_upload_result(&failures, "refresh")?;
     if !profile_failures.is_empty() {
-        anyhow::bail!("Claude profile refresh failed: {}", profile_failures.join("; "));
+        anyhow::bail!(
+            "Claude profile refresh failed: {}",
+            profile_failures.join("; ")
+        );
     }
     Ok(())
 }
@@ -1625,7 +1617,10 @@ pub(crate) fn upload_agent_configs(
         anyhow::bail!("{failure}");
     }
     if !profile_failures.is_empty() {
-        anyhow::bail!("Claude profile sync failed: {}", profile_failures.join("; "));
+        anyhow::bail!(
+            "Claude profile sync failed: {}",
+            profile_failures.join("; ")
+        );
     }
     // Nothing uploaded at all AND things failed ⇒ a real problem (provider down).
     anyhow::ensure!(
@@ -1987,7 +1982,9 @@ pub(crate) fn upload_agent_accounts(
                     continue;
                 }
                 let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-                let Some(cleanup_timeout) = account_cleanup_timeout(deadline, written_by_upload[upload_index] > 0) else {
+                let Some(cleanup_timeout) =
+                    account_cleanup_timeout(deadline, written_by_upload[upload_index] > 0)
+                else {
                     let reason = error.to_string();
                     tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
                     failures.push(account_failure_line(&upload.provider_id, identity, &reason));
@@ -2885,9 +2882,7 @@ mod tests {
             Some("Claude credential file is missing or unreadable")
         );
         assert_eq!(
-            claude_credentials_problem(Some(
-                br#"{"claudeAiOauth":{"accessToken":"  "}}"#
-            )),
+            claude_credentials_problem(Some(br#"{"claudeAiOauth":{"accessToken":"  "}}"#)),
             Some("Claude OAuth login has no access token")
         );
         assert_eq!(
@@ -2914,7 +2909,11 @@ mod tests {
             },
         )];
         let error = validate_claude_credentials(&sources, "/host", &mut |_| None).unwrap_err();
-        assert!(error.to_string().contains("/host/profile/.credentials.json"));
+        assert!(
+            error
+                .to_string()
+                .contains("/host/profile/.credentials.json")
+        );
         assert!(error.to_string().contains("missing or unreadable"));
     }
 
@@ -2928,10 +2927,7 @@ mod tests {
             claude_credential_upload_failure(&failures),
             Some("/sprite/.claude/.credentials.json: write timed out")
         );
-        assert_eq!(
-            claude_credential_upload_failure(&failures[..1]),
-            None
-        );
+        assert_eq!(claude_credential_upload_failure(&failures[..1]), None);
         let refresh_error = claude_credential_upload_result(&failures, "refresh").unwrap_err();
         assert!(refresh_error.to_string().contains("login refresh failed"));
         assert!(refresh_error.to_string().contains("write timed out"));

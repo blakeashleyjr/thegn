@@ -210,12 +210,12 @@ pub(crate) fn provision_managed(
         // VpsProvider returns this cap refusal before issuing the server POST.
         // It is a definitive non-create, unlike transport/vendor failures
         // whose outcome can be ambiguous and must retain their meter.
-        if is_definitive_provider_cap_refusal(&e) {
-            if let Err(stop_error) = db.stop_compute_meter(&name, thegn_core::util::now_ms()) {
-                thegn_core::msg::warn(&format!(
-                    "placement: could not retire refused admission for {name}: {stop_error:#}; it remains counted"
-                ));
-            }
+        if is_definitive_provider_cap_refusal(&e)
+            && let Err(stop_error) = db.stop_compute_meter(&name, thegn_core::util::now_ms())
+        {
+            thegn_core::msg::warn(&format!(
+                "placement: could not retire refused admission for {name}: {stop_error:#}; it remains counted"
+            ));
         }
         // A provider error can mean the response was lost after allocation.
         // Keep the durable admission unless the provider definitively refused
@@ -445,7 +445,7 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
     let victims =
         thegn_core::scheduler::decide_scaledown(&inputs, a.scale_down_idle_secs, a.min_hosts);
     for host in victims {
-        destroy_engine_host(cfg, &db, &host, &rows);
+        destroy_engine_host(&db, &host, &rows);
     }
     reap_unregistered(cfg, &db, &rows);
 }
@@ -511,7 +511,7 @@ fn warn_scaledown_unreadable(what: &str, error: &anyhow::Error) {
     }
 }
 
-fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
+fn destroy_engine_host(db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
     let Some(row) = rows.iter().find(|r| &r.host == host) else {
         return;
     };
@@ -566,7 +566,9 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
                         &scale_down_blocked_message(
                             name,
                             &row.provider,
-                            &format!("deletion was confirmed but final cost accounting failed ({error:#})"),
+                            &format!(
+                                "deletion was confirmed but final cost accounting failed ({error:#})"
+                            ),
                         ),
                     );
                 }
@@ -752,16 +754,14 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
                         || forget_engine_host_def_if_matches(db, &name, &expected).map(|_| ()),
                         destroy,
                     ) {
-                        Ok(()) => {
-                            match db.stop_compute_meter(&name, thegn_core::util::now_ms()) {
-                                Ok(_) => thegn_core::msg::warn(&format!(
-                                    "placement: reaped unregistered engine host {name} (crashed create?)"
-                                )),
-                                Err(error) => thegn_core::msg::warn(&format!(
-                                    "placement: destroyed unregistered engine host {name}, but could not finalize its meter: {error:#}; its admission remains live and continues counting controller capacity"
-                                )),
-                            }
-                        }
+                        Ok(()) => match db.stop_compute_meter(&name, thegn_core::util::now_ms()) {
+                            Ok(_) => thegn_core::msg::warn(&format!(
+                                "placement: reaped unregistered engine host {name} (crashed create?)"
+                            )),
+                            Err(error) => thegn_core::msg::warn(&format!(
+                                "placement: destroyed unregistered engine host {name}, but could not finalize its meter: {error:#}; its admission remains live and continues counting controller capacity"
+                            )),
+                        },
                         Err(error) => thegn_core::msg::warn(&format!(
                             "placement: destroy or cleanup of unregistered engine host {name} failed: {error:#}; will retry next scan"
                         )),

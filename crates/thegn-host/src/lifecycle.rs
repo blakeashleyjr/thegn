@@ -645,9 +645,7 @@ where
                     s.sandbox_name
                 ));
                 drop(spare_lease);
-                if let Err(error) =
-                    crate::provision_gate::destroy_spare(cfg, env_name, s)
-                {
+                if let Err(error) = crate::provision_gate::destroy_spare(cfg, env_name, s) {
                     // best-effort: stale-spare cleanup: a failed destroy is retried on the next reconcile
                     thegn_core::msg::warn(&format!(
                         "warm pool: stale spare {} destroy failed; keeping it for retry: {error:#}",
@@ -731,8 +729,7 @@ where
                 .is_some_and(|s| recycle_spare(cfg, env_name, s, &current_lock));
         if !recycled
             && let Some(spare) = spares.iter().find(|spare| spare.sandbox_name == *name)
-            && let Err(error) =
-                crate::provision_gate::destroy_spare(cfg, env_name, spare)
+            && let Err(error) = crate::provision_gate::destroy_spare(cfg, env_name, spare)
         {
             thegn_core::msg::warn(&format!(
                 "warm pool: spare {name} destroy failed; kept for retry on the next reconcile: {error:#}"
@@ -1041,11 +1038,9 @@ fn delete_disposition(
 
 /// Forget a pool spare after its provider sandbox was successfully destroyed.
 pub fn forget_destroyed_spare(name: &str) {
-    let result = thegn_core::db::Db::open().and_then(|db| {
-        match db.pool_spare_by_name(name)? {
-            Some(spare) => db.finalize_destroyed_pool_spare(&spare),
-            None => Ok(()),
-        }
+    let result = thegn_core::db::Db::open().and_then(|db| match db.pool_spare_by_name(name)? {
+        Some(spare) => db.finalize_destroyed_pool_spare(&spare),
+        None => Ok(()),
     });
     if let Err(error) = result {
         tracing::warn!(
@@ -1791,14 +1786,12 @@ mod live_recycle {
     }
     impl Drop for SpareGuard {
         fn drop(&mut self) {
-            if !self.done {
-                if let Ok(Some(row)) = thegn_core::db::Db::open()
-                    .and_then(|db| db.pool_spare_by_name(&self.name))
-                    && let Err(error) =
-                        crate::provision_gate::destroy_spare(&self.cfg, "tglive", &row)
-                {
-                    tracing::warn!(%error, spare = %self.name, "test cleanup failed");
-                }
+            if !self.done
+                && let Ok(Some(row)) =
+                    thegn_core::db::Db::open().and_then(|db| db.pool_spare_by_name(&self.name))
+                && let Err(error) = crate::provision_gate::destroy_spare(&self.cfg, "tglive", &row)
+            {
+                tracing::warn!(%error, spare = %self.name, "test cleanup failed");
             }
         }
     }

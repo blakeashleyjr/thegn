@@ -231,16 +231,15 @@ pub(crate) fn provision_worktree_on_host(
     let host_dotfiles = if sealed { dotfiles.clone() } else { Vec::new() };
     let dropped_dotfiles = host_dotfiles.len();
     let (dotfiles, atuin) = personal_host_layer(sealed, dotfiles, home_cfg.atuin);
-    let (setup, setup_resolution_error) = if home_cfg.strategy
-        == thegn_core::config::ShellStrategy::Clean
-    {
-        (Vec::new(), None)
-    } else {
-        match crate::agent_home::resolve_setup(home_cfg) {
-            Ok(setup) => (setup, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        }
-    };
+    let (setup, setup_resolution_error) =
+        if home_cfg.strategy == thegn_core::config::ShellStrategy::Clean {
+            (Vec::new(), None)
+        } else {
+            match crate::agent_home::resolve_setup(home_cfg) {
+                Ok(setup) => (setup, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
+        };
     let opts = envplan::PlanOpts {
         workdir: worktree.to_string(),
         origin: None,
@@ -359,9 +358,7 @@ pub(crate) fn provision_worktree_on_host(
                 StepKind::Exec(error) => error.clone(),
                 _ => "personal setup resolution failed".to_string(),
             })
-        } else if let Some(refusal) =
-            host_credential_step_refusal(&step.kind, sealed)
-        {
+        } else if let Some(refusal) = host_credential_step_refusal(&step.kind, sealed) {
             Err(refusal)
         } else if step.id == TOOLCHAIN_PROVIDER_STEP {
             detect_error.clone().map_or_else(
@@ -392,22 +389,24 @@ pub(crate) fn provision_worktree_on_host(
                         Err(e) => Err(e),
                     }
                 }
-                StepKind::Dotfiles(names) => match home.as_deref() {
-                    Ok(home) => stage_and_push(runner, &container, home, false, |staging| {
-                        for name in names {
-                            let rel = safe_relative_path(name)?;
-                            let resolved = selected_dotfiles.get(name).ok_or_else(|| {
+                StepKind::Dotfiles(names) => {
+                    match home.as_deref() {
+                        Ok(home) => stage_and_push(runner, &container, home, false, |staging| {
+                            for name in names {
+                                let rel = safe_relative_path(name)?;
+                                let resolved = selected_dotfiles.get(name).ok_or_else(|| {
                                 format!("selected dotfile {name:?} could not be verified during scan")
                             })?;
-                            stage_selected_file(staging, resolved, &staging.join(rel), false)?;
+                                stage_selected_file(staging, resolved, &staging.join(rel), false)?;
+                            }
+                            Ok(())
+                        }),
+                        Err(reason) => {
+                            home_error_reported = true;
+                            Err(format!("container HOME unusable: {reason}"))
                         }
-                        Ok(())
-                    }),
-                    Err(reason) => {
-                        home_error_reported = true;
-                        Err(format!("container HOME unusable: {reason}"))
                     }
-                },
+                }
                 StepKind::AgentConfigs(_) => match home.as_deref() {
                     Ok(home) => stage_and_push(runner, &container, home, true, |staging| {
                         fill_agent_config_staging(staging)
@@ -544,8 +543,7 @@ fn host_dotfile_digests(
             .get(name)
             .ok_or_else(|| format!("selected dotfile {name:?} could not be verified during scan"))
             .and_then(|selected| {
-                read_selected_source(selected)
-                    .map_err(|e| format!("read {}: {e}", name))
+                read_selected_source(selected).map_err(|e| format!("read {}: {e}", name))
             })
             .map(|bytes| {
                 Sha256::digest(&bytes)
@@ -891,7 +889,9 @@ fn fill_atuin_staging(
     let config = safe_relative_path(".config/atuin/config.toml")?;
     let config_source = host_home.join(&config);
     match discover_optional_source(&config_source, &[host_home]) {
-        Ok(Some(resolved)) => stage_selected_file(staging, &resolved, &staging.join(config), false)?,
+        Ok(Some(resolved)) => {
+            stage_selected_file(staging, &resolved, &staging.join(config), false)?
+        }
         Ok(None) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
@@ -907,7 +907,9 @@ fn fill_atuin_staging(
     let session = safe_relative_path(".local/share/atuin/session")?;
     let session_source = host_home.join(&session);
     match discover_optional_source(&session_source, &[host_home]) {
-        Ok(Some(resolved)) => stage_selected_file(staging, &resolved, &staging.join(session), false),
+        Ok(Some(resolved)) => {
+            stage_selected_file(staging, &resolved, &staging.join(session), false)
+        }
         Ok(None) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("resolve {}: {error}", session_source.display())),
@@ -1133,6 +1135,9 @@ pub(crate) fn plan_summary(req: &envplan::EnvRequirements, cfg: &Config) -> (Str
 }
 
 #[cfg(test)]
+pub(crate) use tests::assert_private_staging_modes_under_test_umask;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1286,12 +1291,14 @@ mod tests {
     #[test]
     fn sealed_scrub_computes_no_digests_for_an_unknown_host_home() {
         // An empty host home must never hash relative names against the current directory.
-        assert!(host_dotfile_digests(
-            std::path::Path::new(""),
-            &["Cargo.toml".into()],
-            &std::collections::HashMap::new(),
-        )
-        .is_empty());
+        assert!(
+            host_dotfile_digests(
+                std::path::Path::new(""),
+                &["Cargo.toml".into()],
+                &std::collections::HashMap::new(),
+            )
+            .is_empty()
+        );
     }
 
     fn run_scrub(script: &str, state: &std::path::Path) -> std::process::ExitStatus {
@@ -2098,7 +2105,8 @@ mod tests {
         let staging = root.path().join("staging");
         std::fs::create_dir(&staging).unwrap();
         let nested = staging.join("a").join("b").join("key");
-        stage_file(&staging, &source, &nested, false).unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        stage_selected_file(&staging, &selected, &nested, false).unwrap();
         let mode = |path: &std::path::Path| {
             thegn_core::fsperm::mode_bits(path)
                 .unwrap()
@@ -2435,6 +2443,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-pub(crate) use tests::assert_private_staging_modes_under_test_umask;

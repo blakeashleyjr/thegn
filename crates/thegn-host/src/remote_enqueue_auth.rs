@@ -507,13 +507,11 @@ fn rotate_verified(
             );
             Ok(())
         });
-    if let Err(error) = verification {
-        // Publication may have taken effect even when the acknowledgement or
-        // read-back failed. Keep the successor live and its pending journal so
-        // restart reconciliation can authenticate the installed generation;
-        // revoking it here could strand a pane that read it after rename.
-        return Err(error);
-    }
+    // Publication may have taken effect even when the acknowledgement or
+    // read-back failed. Keep the successor live and its pending journal so
+    // restart reconciliation can authenticate the installed generation;
+    // revoking it here could strand a pane that read it after rename.
+    verification?;
     operation.state = RouteCredentialState::Verified;
     operation.updated_at = now_ms();
     store.put_route_credential_rotation(&operation)?;
@@ -1026,7 +1024,9 @@ fn reusable_credential(
         store,
         &token,
         at_ms.saturating_add(MIN_REMAINING_MS),
-    )?.is_none() {
+    )?
+    .is_none()
+    {
         return Ok(None);
     }
     if auth.scopes != ScopeSet::of(&[Scope::MergeAdd]) {

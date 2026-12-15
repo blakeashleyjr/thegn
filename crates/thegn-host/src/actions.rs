@@ -2870,13 +2870,12 @@ mod tests {
 
     #[test]
     fn log_pager_path_uses_configured_log_directory() {
-        let mut cfg = thegn_core::config::LogConfig::default();
-        cfg.dir = "/tmp/custom logs".to_owned();
+        let cfg = thegn_core::config::LogConfig {
+            dir: "/tmp/custom logs".to_owned(),
+            ..Default::default()
+        };
         let path = thegn_core::log_view::log_file_path(&cfg);
-        assert_eq!(
-            path,
-            std::path::PathBuf::from("/tmp/custom logs/thegn.log")
-        );
+        assert_eq!(path, std::path::PathBuf::from("/tmp/custom logs/thegn.log"));
         assert_eq!(
             log_pager_argv(Some("less"), &path)
                 .last()
@@ -3029,7 +3028,9 @@ mod tests {
         ])
         .unwrap();
 
-        let stored = db.usage_history("claude-fixture", "5h", now - 24 * 3600).unwrap();
+        let stored = db
+            .usage_history("claude-fixture", "5h", now - 24 * 3600)
+            .unwrap();
         let points: Vec<(i64, f32)> = stored
             .iter()
             .map(|sample| (sample.sampled_at, sample.used_percent))

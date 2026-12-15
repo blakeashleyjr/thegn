@@ -40,6 +40,7 @@ impl HealGate {
 
     /// True when the heal completed (healed or not) before the deadline. Never
     /// blocks unboundedly: a lost/spawn-failed thread costs one timeout.
+    #[cfg(test)]
     pub(crate) fn wait_bounded(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());

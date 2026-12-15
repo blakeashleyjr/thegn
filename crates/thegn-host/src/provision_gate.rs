@@ -741,9 +741,7 @@ pub(crate) fn provision_reserved(
                 ))),
             }
         }
-        Err(error) => {
-            Err(rollback_spare_failure(cfg, env_name, &name, error))
-        }
+        Err(error) => Err(rollback_spare_failure(cfg, env_name, &name, error)),
     }
 }
 
@@ -1235,10 +1233,9 @@ pub(crate) fn destroy_spare(
     expected: &thegn_core::db::PoolSpare,
 ) -> anyhow::Result<()> {
     let name = expected.sandbox_name.as_str();
-    let _lease = crate::pool_lease::spare_lease(name)
-        .map_err(|error| {
-            anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
-        })?;
+    let _lease = crate::pool_lease::spare_lease(name).map_err(|error| {
+        anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
+    })?;
     anyhow::ensure!(
         expected.env_name == env_name,
         "refusing to destroy spare {name}: environment changed"
@@ -1265,15 +1262,19 @@ pub(crate) fn destroy_spare(
     })?;
     destroy_verified(
         name,
-        || crate::agent::block_on_provider(|| async {
-            use thegn_svc::provider::InventoryReport;
-            match provider.inventory().await? {
-                InventoryReport::Complete(rows) => Ok(rows.into_iter().map(|row| row.id).collect()),
-                InventoryReport::Partial { reason, .. } => {
-                    Err(anyhow::anyhow!("provider inventory is incomplete: {reason}"))
+        || {
+            crate::agent::block_on_provider(|| async {
+                use thegn_svc::provider::InventoryReport;
+                match provider.inventory().await? {
+                    InventoryReport::Complete(rows) => {
+                        Ok(rows.into_iter().map(|row| row.id).collect())
+                    }
+                    InventoryReport::Partial { reason, .. } => Err(anyhow::anyhow!(
+                        "provider inventory is incomplete: {reason}"
+                    )),
                 }
-            }
-        }),
+            })
+        },
         || crate::agent::block_on_provider(|| async { provider.destroy(name).await }),
         || {
             db.finalize_destroyed_pool_spare(expected)?;
@@ -1291,9 +1292,7 @@ fn destroy_verified(
     finalize: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if list()
-        .map_err(|error| {
-            anyhow::anyhow!("cannot verify spare {name} before destroy: {error:#}")
-        })?
+        .map_err(|error| anyhow::anyhow!("cannot verify spare {name} before destroy: {error:#}"))?
         .iter()
         .any(|listed| listed == name)
     {
@@ -1305,7 +1304,10 @@ fn destroy_verified(
         .map_err(|error| anyhow::anyhow!("cannot verify spare {name} is absent: {error:#}"))?
         .iter()
         .any(|listed| listed == name);
-    anyhow::ensure!(!remains, "provider still reports spare {name} after destroy");
+    anyhow::ensure!(
+        !remains,
+        "provider still reports spare {name} after destroy"
+    );
     finalize()
 }
 
@@ -1339,7 +1341,11 @@ fn rollback_spare_failure(
         .ok()
         .flatten();
     let result = row.map_or_else(
-        || Err(anyhow::anyhow!("warm pool: no ownership row for rollback of {name}")),
+        || {
+            Err(anyhow::anyhow!(
+                "warm pool: no ownership row for rollback of {name}"
+            ))
+        },
         |row| destroy_spare(cfg, env_name, &row),
     );
     match result {
@@ -1982,7 +1988,13 @@ mod tests {
         let finalized = Cell::new(false);
         let result = destroy_verified(
             "spare-a",
-            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
             || Err(anyhow::anyhow!("provider refused")),
             || {
                 finalized.set(true);
@@ -2006,6 +2018,10 @@ mod tests {
             lock_hash: Some("lock-old".into()),
             created_at: 10,
             updated_at: 10,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
         };
         let replacement = thegn_core::db::PoolSpare {
             repo_path: "/repo/replacement".into(),
@@ -2032,7 +2048,13 @@ mod tests {
         let finalized = Cell::new(false);
         let first = destroy_verified(
             "spare-a",
-            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
             || {
                 destroy_calls.set(destroy_calls.get() + 1);
                 present.set(false);
@@ -2047,7 +2069,13 @@ mod tests {
 
         destroy_verified(
             "spare-a",
-            || Ok(if present.get() { vec!["spare-a".into()] } else { vec![] }),
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
             || {
                 destroy_calls.set(destroy_calls.get() + 1);
                 Ok(())

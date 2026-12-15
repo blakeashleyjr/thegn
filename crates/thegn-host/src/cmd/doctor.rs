@@ -4955,8 +4955,8 @@ fn builder_status_rows(
     now: i64,
 ) -> Vec<serde_json::Value> {
     cfg.host
-        .iter()
-        .map(|(name, _host)| {
+        .keys()
+        .map(|name| {
             let binding = cfg.host_binding(name);
             let id = binding
                 .as_ref()
@@ -8399,6 +8399,7 @@ fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
     )
 }
 
+#[allow(clippy::type_complexity)]
 fn mcp_servers(
     cfg: &Config,
 ) -> Vec<(
@@ -8477,7 +8478,7 @@ fn mcp_servers(
                 .get("env")
                 .and_then(|env| env.get("PATH"))
                 .and_then(toml::Value::as_str)
-                .map(|path| std::ffi::OsString::from(path))
+                .map(std::ffi::OsString::from)
                 .or_else(|| stage_path.clone());
             servers.push((
                 format!("pipeline `{}` Codex", stage.name),
@@ -8493,6 +8494,7 @@ fn mcp_servers(
 
 /// Inspect an MCP executable without starting the MCP server. Only a `thegn`
 /// binary in the running install prefix receives a bounded version probe.
+#[cfg(test)]
 fn mcp_binary_status(command: Option<&str>) -> Option<String> {
     mcp_binary_status_in_path(command, None)
 }
@@ -8511,7 +8513,7 @@ fn mcp_binary_status_in_path(
         let Some(path) = executable_on_path(command, launch_path.or(system_path.as_deref())) else {
             return Some(format!("missing ({command} is not on PATH)"));
         };
-        std::path::PathBuf::from(path)
+        path
     };
     if !mcp_executable(&path) {
         return Some(format!("missing ({})", path.display()));
@@ -8639,6 +8641,7 @@ fn version_is_older(found: &str, running: &str) -> bool {
 #[cfg(test)]
 mod mcp_binary_status_tests {
     use super::{mcp_binary_status, version_is_older};
+    use thegn_core::config::Config;
 
     #[test]
     fn version_check_detects_older_thegn_builds() {
@@ -11166,7 +11169,7 @@ args = ["--verbose"]
     fn provider_cache_reports_env_devshell_and_bridge_relation() {
         let _state = crate::testenv::IsolatedState::new();
         // No provider envs by default → the surface is an empty object.
-        let cfg = Config::default();
+        let mut cfg = Config::default();
         assert!(provider_env_names(&cfg).is_empty());
         assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
 

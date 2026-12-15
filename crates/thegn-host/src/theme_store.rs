@@ -2125,7 +2125,7 @@ mod tests {
         let mut second = first.clone();
         second.colors.text = "#222222".into();
         request_tx
-            .send(Work::Request(Box::new(Request::Save(second))))
+            .send(Work::Request(Box::new(Request::Save(second.clone()))))
             .unwrap();
         assert!(matches!(
             result_rx.blocking_recv(),

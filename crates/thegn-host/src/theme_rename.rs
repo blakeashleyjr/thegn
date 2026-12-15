@@ -176,18 +176,12 @@ mod tests {
         let temp = private_temp_dir();
         save(temp.path(), "Old Name");
 
-        let outcome = rename_theme_with_remover(
-            temp.path(),
-            "Old Name",
-            "New Name",
-            None,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "read-only themes directory",
-                ))
-            },
-        )
+        let outcome = rename_theme_with_remover(temp.path(), "Old Name", "New Name", None, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only themes directory",
+            ))
+        })
         .unwrap();
 
         assert_eq!(
@@ -216,7 +210,7 @@ mod tests {
 
         let outcome = rename_theme(dir, "Legacy Theme", "Renamed Theme", Some("prism")).unwrap();
 
-        assert!(outcome.old_removed);
+        assert_eq!(outcome.old_removal, OldFileRemoval::Removed);
         assert!(!dir.join("legacy-theme.toml").exists());
         let renamed =
             UserTheme::from_toml(&std::fs::read_to_string(dir.join("renamed-theme.toml")).unwrap())
@@ -397,11 +391,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"changed");
         assert_eq!(
-            remove_if_unchanged(
-                &temp.path().join("missing.toml"),
-                expected,
-                |_| Ok(()),
-            ),
+            remove_if_unchanged(&temp.path().join("missing.toml"), expected, |_| Ok(()),),
             OldFileRemoval::Changed
         );
     }

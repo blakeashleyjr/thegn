@@ -129,11 +129,11 @@ fn run_with_log_root(
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= timeout => {
                 timed_out = true;
-                eprintln!(
-                    "thegn: hook child wait timed out after {}s (pid {}; spawn completed; pipe drain not started)",
+                thegn_core::msg::warn(&format!(
+                    "hook child wait timed out after {}s (pid {}; spawn completed; pipe drain not started)",
                     spec.timeout_secs,
                     child.id()
-                );
+                ));
                 group.kill();
                 // Reap the direct child after the group termination request.
                 break child.wait().ok();

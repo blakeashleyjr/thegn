@@ -358,7 +358,10 @@ mod tests {
             }
         );
         assert_eq!(target_for_pane(Some("src/main.rs")), DropTarget::None);
-        assert_eq!(preview_target(false, Some("docs/guide.md")), DropTarget::None);
+        assert_eq!(
+            preview_target(false, Some("docs/guide.md")),
+            DropTarget::None
+        );
     }
 
     #[test]
@@ -391,7 +394,7 @@ mod tests {
             release_surface(Some(4), Some("docs/guide.md"), true, Some("docs/other.md")),
             (None, DropTarget::None)
         );
-        let mut click = FileDrag::new("assets/map.png".into(), (8, 2));
+        let click = FileDrag::new("assets/map.png".into(), (8, 2));
         let (pane, target) = release_surface(Some(4), None, false, None);
         assert_eq!(click.release_target(pane), None);
         assert_eq!(target, DropTarget::Terminal);

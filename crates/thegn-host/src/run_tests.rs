@@ -6,6 +6,7 @@ use thegn_svc::git::GitBackend;
 fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
+        #[expect(clippy::disallowed_methods, reason = "test fixture git")]
         let output = thegn_core::util::git_cmd(dir.path())
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test")
@@ -29,12 +30,8 @@ fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
     git(&["commit", "-q", "-am", "two"]);
     let captured_tip = git(&["rev-parse", "HEAD"]);
     let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
-    let initial_checkout = super::parse_commit_checkout(&git(&[
-        "status",
-        "--porcelain=v2",
-        "--branch",
-    ]))
-    .unwrap();
+    let initial_checkout =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
     assert_eq!(initial_checkout, (captured_tip.clone(), "main".into()));
     let in_flight_page = thegn_svc::git::CliGit
         .log_commits_page(&loc, &captured_tip, 1, 80)
@@ -43,12 +40,8 @@ fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
 
     git(&["branch", "same-tip"]);
     git(&["checkout", "-q", "same-tip"]);
-    let same_tip_other_branch = super::parse_commit_checkout(&git(&[
-        "status",
-        "--porcelain=v2",
-        "--branch",
-    ]))
-    .unwrap();
+    let same_tip_other_branch =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
     assert_eq!(same_tip_other_branch.0, captured_tip);
     assert!(!crate::panel::gitui::commit_page_is_current(
         &initial_checkout.0,
@@ -62,12 +55,8 @@ fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
     std::fs::write(dir.path().join("history.txt"), "three\n").unwrap();
     git(&["commit", "-q", "-am", "three"]);
     let moved_tip = git(&["rev-parse", "HEAD"]);
-    let moved_checkout = super::parse_commit_checkout(&git(&[
-        "status",
-        "--porcelain=v2",
-        "--branch",
-    ]))
-    .unwrap();
+    let moved_checkout =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
     assert_eq!(moved_checkout.0, moved_tip);
     assert!(!crate::panel::gitui::commit_page_is_current(
         &same_tip_other_branch.0,
@@ -96,19 +85,16 @@ fn selected_local_branch_template_vars_are_scoped_to_local_rows() {
         subject: String::new(),
         pr: None,
     };
-    assert!(super::selected_local_branch_vars(Some(row(
-        thegn_svc::git::BranchRefKind::Tag
-    )))
-    .is_none());
-    assert!(super::selected_local_branch_vars(Some(row(
-        thegn_svc::git::BranchRefKind::RemoteTracking
-    )))
-    .is_none());
+    assert!(
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::Tag))).is_none()
+    );
+    assert!(
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::RemoteTracking)))
+            .is_none()
+    );
     assert_eq!(
-        super::selected_local_branch_vars(Some(row(
-            thegn_svc::git::BranchRefKind::Local
-        )))
-        .map(|vars| vars.name),
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::Local)))
+            .map(|vars| vars.name),
         Some("release".into())
     );
 }
@@ -2045,12 +2031,8 @@ fn sidebar_delete_reports_skips_and_confirms_live_marked_worktree() {
         ("lib".into(), "lib".into(), "repo-lib".into(), String::new()),
     ];
     let mut sb = focused_state(&mut model, &session);
-    let mut dormant = crate::sidebar::SidebarRow::base(
-        crate::sidebar::RowKind::Worktree,
-        1,
-        "dormant",
-        "app",
-    );
+    let mut dormant =
+        crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Worktree, 1, "dormant", "app");
     dormant.pin_key = "app/dormant".into();
     dormant.tab_target = Some(crate::sidebar::RowTarget::Workspace {
         repo_path: "/tmp/app".into(),
@@ -2067,12 +2049,7 @@ fn sidebar_delete_reports_skips_and_confirms_live_marked_worktree() {
     sb.marked
         .extend(["app".into(), "app/dormant".into(), "lib/live".into()]);
 
-    let outcome = sb.handle_key(
-        &KeyCode::Char('d'),
-        Modifiers::NONE,
-        &mut model,
-        &session,
-    );
+    let outcome = sb.handle_key(&KeyCode::Char('d'), Modifiers::NONE, &mut model, &session);
     assert!(
         matches!(outcome, SidebarOutcome::ConfirmCloseOrDelete(groups) if groups == vec![1]),
         "expected confirmation for only the marked live group"
@@ -3206,16 +3183,18 @@ fn prune_vanished_group_lands_on_home_and_returns_pane_ids() {
     assert_eq!(session.active_group().unwrap().name, "app/home");
 
     // Out of range is a no-op.
-    assert!(prune_vanished_group(
-        &mut session,
-        9,
-        &mut crate::handlers::tab_keys::GroupIndexedState {
-            respawn_crash_count: &mut counts,
-            shell_watchdog_fired: &mut fired,
-            shell_watchdog_extended: &mut extended,
-        },
-    )
-    .is_empty());
+    assert!(
+        prune_vanished_group(
+            &mut session,
+            9,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        )
+        .is_empty()
+    );
     assert_eq!(session.worktrees.len(), 1);
 }
 

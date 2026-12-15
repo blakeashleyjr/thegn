@@ -424,7 +424,7 @@ pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Resul
                     .is_some_and(|h| h.eq_ignore_ascii_case("pi"))
         }) || pi_dir
             .as_deref()
-            .map(|dir| resolve_pi_dir(home, dir))
+            .map(|dir| resolve_pi_dir(&home, dir))
             .unwrap_or_else(|| home.join(".pi"))
             .is_dir()
             || (pi_dir.is_none() && home.join(".pi").is_dir());
@@ -903,8 +903,7 @@ fn wire_file(
     } else {
         wire::apply_all(a.format, &body, a.container, command, &[], remove)
     };
-    let (rendered, outcomes) = merged
-        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let (rendered, outcomes) = merged.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
 
     let changed = outcomes
         .iter()
@@ -936,7 +935,10 @@ fn write_settings_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
                 std::fs::symlink_metadata(path),
                 Ok(meta) if meta.file_type().is_symlink()
             ) {
-                bail!("cannot replace dangling settings symlink {}", path.display());
+                bail!(
+                    "cannot replace dangling settings symlink {}",
+                    path.display()
+                );
             }
             path.to_path_buf()
         }
@@ -1216,8 +1218,15 @@ mod wire_tests {
 
         append_preset_to_config(&path, &thegn_core::mcp::presets::PRESETS[0]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "model = 'test'\n");
-        assert!(std::fs::read_to_string(&path).unwrap().contains("[mcp_servers."));
+        assert_eq!(
+            std::fs::read_to_string(&witness).unwrap(),
+            "model = 'test'\n"
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("[mcp_servers.")
+        );
     }
 
     #[test]
@@ -1231,10 +1240,12 @@ mod wire_tests {
             return;
         }
         assert!(write_settings_atomic(&dangling, b"x").is_err());
-        assert!(std::fs::symlink_metadata(&dangling)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(!missing_target.exists());
 
         let directory = tmp.path().join("settings-directory");
@@ -1580,7 +1591,8 @@ mod wire_tests {
         assert!(parsed["mcpServers"].get("thegn").is_some());
         assert!(parsed["mcpServers"].get("thegn-serve").is_some());
         wire_file(pi, &path, "/bin/thegn", true).unwrap();
-        let removed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let removed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(removed["mcpServers"]["git"]["command"], "git-mcp");
         assert!(removed["mcpServers"].get("thegn").is_none());
         assert!(removed["mcpServers"].get("thegn-serve").is_none());
@@ -1629,7 +1641,11 @@ mod wire_tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("thegn-serve"));
         wire_file(pi, &path, "/bin/thegn", true).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("thegn-serve"));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("thegn-serve")
+        );
         assert!(!home.join(".pi/agent/mcp.json").exists());
     }
 

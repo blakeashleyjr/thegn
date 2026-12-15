@@ -184,6 +184,10 @@ fn read_user_themes(active: Option<&str>) -> Vec<UserTheme> {
     themes
 }
 
+fn write_selection(path: &Path, preset: &str) -> Result<()> {
+    crate::theme_store::write_theme_selection(path, preset, None).map_err(anyhow::Error::msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::selection_from_catalog;
@@ -193,7 +197,7 @@ mod tests {
     fn cli_selection_reports_a_quarantined_duplicate_id() {
         let dir = tempfile::tempdir().unwrap();
         let palette = thegn_core::theme::Palette::default();
-        let mut first = UserTheme::from_palette("First", &palette);
+        let first = UserTheme::from_palette("First", &palette);
         let mut second = UserTheme::from_palette("Second", &palette);
         second.meta.id = first.meta.id.clone();
         std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();
@@ -205,8 +209,4 @@ mod tests {
         let error = selection_from_catalog(&id, &users, &warnings).unwrap_err();
         assert!(error.contains("ambiguous"));
     }
-}
-
-fn write_selection(path: &Path, preset: &str) -> Result<()> {
-    crate::theme_store::write_theme_selection(path, preset, None).map_err(anyhow::Error::msg)
 }

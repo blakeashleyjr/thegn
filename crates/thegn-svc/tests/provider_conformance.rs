@@ -889,6 +889,7 @@ fn machine0_provider(fake: &Machine0Fake, key_path: PathBuf, name: &str) -> Prov
         Machine0Provider::new(Machine0Spec {
             endpoint: fake.endpoint.clone(),
             api_key: "local-fake-key".into(),
+            account_identity: "local-fake-account".into(),
             name: name.into(),
             image: "fixture-image".into(),
             size: "fixture-size".into(),
@@ -984,6 +985,7 @@ async fn machine0_passes_the_conformance_suite() {
 
 #[tokio::test]
 async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
+    use thegn_svc::provider::RemoteProvider;
     let _state = thegn_core::testenv::IsolatedState::new();
     let tmp = tempfile::tempdir().unwrap();
     let fake = machine0_fake();

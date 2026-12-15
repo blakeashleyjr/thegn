@@ -3781,6 +3781,7 @@ fn spawn_branch_log_fetch(
 
 const COMMIT_PAGE_SIZE: usize = 80;
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_commit_page_fetch(
     generation: u64,
     hydration_generation: u64,
@@ -3816,7 +3817,6 @@ fn spawn_commit_page_fetch(
             .and_then(|page| {
                 let checkout = loc
                     .git_out(&["status", "--porcelain=v2", "--branch"])
-                    .ok()
                     .and_then(|status| parse_commit_checkout(&status));
                 anyhow::ensure!(
                     checkout

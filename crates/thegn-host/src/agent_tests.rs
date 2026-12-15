@@ -29,8 +29,8 @@ fn missing_git_for_remote_sync_produces_typed_install_halt() {
 
 #[test]
 fn missing_nix_spawn_error_has_an_actionable_optional_operation_hint() {
-    let error = nix_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
-    assert!(error.to_string().contains("`nix` is missing"));
+    let error = HomeClosurePushError::NixMissing;
+    assert!(error.to_string().contains("nix is missing"));
     assert!(error.to_string().contains("install Nix"));
 }
 

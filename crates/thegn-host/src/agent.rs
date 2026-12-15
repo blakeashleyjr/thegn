@@ -3257,16 +3257,16 @@ fn native_exec_for(
             return PaneNativeExec::Unavailable;
         }
     };
-    if let Some(choice) = agent_choice {
-        if crate::agent_configs::configured_claude_profile(cfg, choice).is_some() {
-            let Some(sprite_home) = crate::provider_workdir::cached_home(&sandbox_id) else {
-                tracing::warn!(target: "thegn::provider", agent = choice, "native exec refused: sprite home is not cached for Claude profile");
-                return PaneNativeExec::Unavailable;
-            };
-            let remote = crate::agent_configs::claude_profile_remote_home(&sprite_home, choice);
-            env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
-            env.push(("CLAUDE_CONFIG_DIR".to_string(), remote));
-        }
+    if let Some(choice) = agent_choice
+        && crate::agent_configs::configured_claude_profile(cfg, choice).is_some()
+    {
+        let Some(sprite_home) = crate::provider_workdir::cached_home(&sandbox_id) else {
+            tracing::warn!(target: "thegn::provider", agent = choice, "native exec refused: sprite home is not cached for Claude profile");
+            return PaneNativeExec::Unavailable;
+        };
+        let remote = crate::agent_configs::claude_profile_remote_home(&sprite_home, choice);
+        env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+        env.push(("CLAUDE_CONFIG_DIR".to_string(), remote));
     }
     // Resolve the pane cwd against the sandbox's cached `$HOME` (the workspace lives
     // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
@@ -5151,7 +5151,7 @@ fn provision_provider_env_inner_run(
             }
             StepKind::Dotfiles(files) => upload_dotfiles(&provider, &id, &sprite_home, files),
             StepKind::AgentConfigs(agents) => {
-                let synced = if !allow_account_uploads {
+                if !allow_account_uploads {
                     Ok(())
                 } else {
                     let account_failures = crate::agent_configs::upload_agent_accounts(
@@ -5169,8 +5169,7 @@ fn provision_provider_env_inner_run(
                         cfg,
                     );
                     crate::agent_configs::agent_configs_step_result(configs, &account_failures)
-                };
-                synced
+                }
             }
             StepKind::AgentIntegrations(agents) => {
                 // This path is credential-free, so it remains after login sync is stripped.
@@ -5791,6 +5790,10 @@ mod shell_path_probe_tests {
             .to_string();
         let child_stopped = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test polls a short-lived fake child"
+            )]
             let still_running = std::process::Command::new("kill")
                 .args(["-0", &pid])
                 .stdout(std::process::Stdio::null())
