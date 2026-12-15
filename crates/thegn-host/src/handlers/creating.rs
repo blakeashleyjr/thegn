@@ -65,16 +65,26 @@ pub(crate) fn open_tab(
 ) {
     if session.worktrees.iter().any(|g| g.name == tab) {
         // The name is already taken. Only adopt it for this generation when the
-        // existing group is ITSELF mid-creation (idempotent re-open, or a
-        // same-name collision with another in-flight creation) — then later
-        // Step/abort events route to it safely. If it is a settled LIVE tab,
+        // existing group is itself mid-creation and is not owned by a different
+        // generation (idempotent re-open) — then later Step/abort events route
+        // to it safely. If it is a settled LIVE tab,
         // adopting it would let reconcile_name hijack (rename/repoint) it or
         // abort_gen delete it — corrupting the user's open tab. In that case do
         // NOT map the generation: leave the placeholder unopened and let the
         // worker's authoritative TabOpened open a fresh tab under its deduped,
         // non-colliding name.
-        if creating_tabs.contains(&(tab.clone(), 0)) {
-            gen_tab.insert(generation, (tab, 0));
+        //
+        // THE-3463: a placeholder another in-flight GENERATION already owns is
+        // not shared either. Aliasing it would let that creation's
+        // reconcile_name rename the group under this one, and its failure tear
+        // down the splash this one is using. Leave this generation unmapped
+        // until its own authoritative TabOpened.
+        let key = (tab, 0);
+        let owned_by_other = gen_tab
+            .iter()
+            .any(|(other, mapped)| *other != generation && *mapped == key);
+        if creating_tabs.contains(&key) && !owned_by_other {
+            gen_tab.insert(generation, key);
         }
         return;
     }
@@ -154,7 +164,9 @@ pub(crate) fn open_optimistic(
         path,
         jump,
     );
-    loading_state.set_env(key, env);
+    if gen_tab.get(&generation) == Some(&key) {
+        loading_state.set_env(key, env);
+    }
 }
 
 /// Reconcile an optimistically-opened placeholder group (opened on the loop at
@@ -259,6 +271,40 @@ pub(crate) fn open_or_reconcile(
     ) {
         refresh_tab_model(model, session, sb);
     } else {
+        // The authoritative name may arrive for B while A still owns an
+        // optimistic placeholder with that name. Move A's provisional splash
+        // aside intact, then let B own the authoritative name and path.
+        if let Some(owner) = gen_tab.iter().find_map(|(owner, mapped)| {
+            (mapped == &key && *owner != generation && creating_tabs.contains(mapped))
+                .then_some(*owner)
+        }) {
+            let old_key = key.clone();
+            let mut displaced = format!("{} [creating-{owner}]", key.0);
+            let mut suffix = 1usize;
+            while session
+                .worktrees
+                .iter()
+                .any(|group| group.name == displaced)
+            {
+                displaced = format!("{} [creating-{owner}-{suffix}]", key.0);
+                suffix += 1;
+            }
+            if let Some(group) = session
+                .worktrees
+                .iter_mut()
+                .find(|group| group.name == key.0)
+            {
+                group.name = displaced.clone();
+            }
+            creating_tabs.remove(&old_key);
+            let new_key = (displaced.clone(), old_key.1);
+            creating_tabs.insert(new_key.clone());
+            loading_state.rename(&old_key, new_key.clone());
+            if sb.creating.remove(&old_key.0) {
+                sb.creating.insert(displaced.clone());
+            }
+            gen_tab.insert(owner, new_key);
+        }
         open_tab(
             session,
             model,
@@ -273,7 +319,9 @@ pub(crate) fn open_or_reconcile(
             focus,
         );
     }
-    loading_state.set_env(key, &env);
+    if gen_tab.get(&generation) == Some(&key) {
+        loading_state.set_env(key, &env);
+    }
 }
 
 /// Mirror the latest accumulated creation steps into the open tab's splash
@@ -955,6 +1003,360 @@ mod tests {
             session.worktrees[0].path, "/wt/live",
             "the live tab's path is untouched",
         );
+    }
+
+    /// THE-3463: A owns the optimistic placeholder; B's authoritative event
+    /// wins the shared name first. B gets its own path and halt handling while
+    /// A's splash remains available for its later deduped name.
+    #[test]
+    fn authoritative_collision_preserves_generation_ownership_through_halt() {
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs = HashSet::new();
+        let mut inflight = InFlight::default();
+        inflight
+            .progress
+            .insert(1, CreationProgress::new("x".into()));
+        inflight
+            .progress
+            .insert(2, CreationProgress::new("x".into()));
+        open_tab(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight.gen_tab,
+            None,
+            1,
+            "repo/x".into(),
+            "/wt/a-provisional".into(),
+            true,
+        );
+
+        assert!(on_tab_opened(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight,
+            2,
+            "repo/x".into(),
+            "/wt/b-authoritative".into(),
+            "env-b".into(),
+            true,
+        ));
+        let a_key = inflight
+            .gen_tab
+            .get(&1)
+            .cloned()
+            .expect("A retains its splash");
+        let b_key = ("repo/x".to_string(), 0);
+        assert_ne!(a_key, b_key);
+        assert_eq!(inflight.gen_tab.get(&2), Some(&b_key));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == a_key.0)
+                .unwrap()
+                .path,
+            "/wt/a-provisional"
+        );
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == b_key.0)
+                .unwrap()
+                .path,
+            "/wt/b-authoritative"
+        );
+
+        let mut wizard = None;
+        let mut sender = None;
+        let halted = on_halted(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight,
+            &mut wizard,
+            &mut sender,
+            2,
+        );
+        assert_eq!(halted, Some(b_key.clone()));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == b_key.0)
+                .unwrap()
+                .path,
+            "/wt/b-authoritative"
+        );
+        assert!(creating_tabs.contains(&a_key));
+        assert!(!creating_tabs.contains(&b_key));
+    }
+
+    /// The authoritative winner can also finish first: adopting B settles only
+    /// B's key, then A reconciles its still-owned placeholder to the deduped path.
+    #[test]
+    fn authoritative_collision_done_keeps_later_creation_path_correct() {
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs = HashSet::new();
+        let mut inflight = InFlight::default();
+        inflight
+            .progress
+            .insert(1, CreationProgress::new("x".into()));
+        inflight
+            .progress
+            .insert(2, CreationProgress::new("x".into()));
+        open_tab(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight.gen_tab,
+            None,
+            1,
+            "repo/x".into(),
+            "/wt/a-provisional".into(),
+            true,
+        );
+        on_tab_opened(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight,
+            2,
+            "repo/x".into(),
+            "/wt/b-authoritative".into(),
+            "env-b".into(),
+            true,
+        );
+        let a_key = inflight.gen_tab.get(&1).cloned().unwrap();
+        assert!(adopt(
+            &mut session,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight.gen_tab,
+            2,
+            "repo/x",
+            "/wt/b-authoritative",
+        ));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == "repo/x")
+                .unwrap()
+                .path,
+            "/wt/b-authoritative"
+        );
+        on_tab_opened(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight,
+            1,
+            "repo/x-1".into(),
+            "/wt/a-final".into(),
+            "env-a".into(),
+            true,
+        );
+        assert_eq!(inflight.gen_tab.get(&1), Some(&("repo/x-1".to_string(), 0)));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .find(|g| g.name == "repo/x-1")
+                .unwrap()
+                .path,
+            "/wt/a-final"
+        );
+        assert!(!session.worktrees.iter().any(|g| g.name == a_key.0));
+    }
+
+    #[test]
+    fn rejected_creation_env_does_not_overwrite_owner_splash() {
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs = HashSet::new();
+        let mut gen_tab = GenTab::new();
+        let cfg = thegn_core::config::Config::default();
+        let root = tempfile::tempdir().unwrap();
+        let wizard = crate::wizard::NewWorktreeWizard::new_isolated_for_test(
+            root.path().to_path_buf(),
+            &cfg,
+        );
+        let progress = CreationProgress::new("x".into());
+        let key = (
+            thegn_core::repo::branch_tab(&wizard.repo_slug, &progress.branch),
+            0,
+        );
+        open_optimistic(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            &progress,
+            1,
+            &wizard,
+            &cfg,
+            "env-a",
+        );
+        open_optimistic(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            &progress,
+            2,
+            &wizard,
+            &cfg,
+            "env-b",
+        );
+        assert_eq!(loading.env_for(&key), Some("env-a"));
+        open_or_reconcile(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            None,
+            2,
+            key.0.clone(),
+            "/wt/b".into(),
+            "env-b".into(),
+            true,
+        );
+        assert_eq!(loading.env_for(&key), Some("env-b"));
+        let a_key = gen_tab.get(&1).unwrap();
+        assert_eq!(loading.env_for(a_key), Some("env-a"));
+    }
+
+    /// Two in-flight creations whose optimistic names collide do not share one
+    /// placeholder. The second stays unmapped until an authoritative name opens.
+    #[test]
+    fn open_tab_does_not_alias_another_generations_placeholder() {
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs: HashSet<Key> = HashSet::new();
+        let mut gen_tab: GenTab = HashMap::new();
+        let open = |session: &mut Session,
+                    model: &mut FrameModel,
+                    sb: &mut SidebarState,
+                    loading: &mut LoadingState,
+                    creating_tabs: &mut HashSet<Key>,
+                    gen_tab: &mut GenTab,
+                    generation: u64| {
+            open_tab(
+                session,
+                model,
+                sb,
+                loading,
+                creating_tabs,
+                gen_tab,
+                None,
+                generation,
+                "repo/x".to_string(),
+                format!("/wt/opt-{generation}"),
+                true,
+            );
+        };
+        // A (gen 1) opens the placeholder; B (gen 2) collides optimistically.
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            1,
+        );
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+        );
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+        assert!(
+            !gen_tab.contains_key(&2),
+            "B must not alias A's placeholder"
+        );
+        // Idempotent re-open by the OWNER still maps.
+        open(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            1,
+        );
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+
+        // B's worker settles on repo/x-1: B gets its own fresh tab and A's
+        // placeholder keeps its name.
+        open_or_reconcile(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            None,
+            2,
+            "repo/x-1".to_string(),
+            "/wt/x-1".to_string(),
+            String::new(),
+            true,
+        );
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x"));
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x-1"));
+        assert_eq!(gen_tab.get(&1), Some(&("repo/x".to_string(), 0)));
+        assert_eq!(gen_tab.get(&2), Some(&("repo/x-1".to_string(), 0)));
+
+        // B fails: only B's tab goes; A's splash group survives.
+        abort_gen(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            2,
+        );
+        assert!(session.worktrees.iter().any(|g| g.name == "repo/x"));
+        assert!(!session.worktrees.iter().any(|g| g.name == "repo/x-1"));
+        assert!(creating_tabs.contains(&("repo/x".to_string(), 0)));
     }
 
     /// After the collision above, a `Failed`/abort for that generation must NOT

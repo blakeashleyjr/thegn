@@ -1427,12 +1427,51 @@ message instead of installing.
 - **THEN** a confirmation modal names the host and the runtime before any
   install runs, and declining fails provisioning with the decline recorded
 
+#### Scenario: A consent ask lapses with its provisioning attempt
+
+- **WHEN** the provisioning attempt that asked for install consent finishes
+  (the ask timed out or the attempt aborted) before the user answers
+- **THEN** a still-queued confirmation modal is never raised, an already-open
+  one closes with a "lapsed" status line, and no grant or decline is reported
+
+#### Scenario: A consent answer arrives after the parked flight expires
+
+- **WHEN** the user answers a consent modal after its parked provisioning
+  flight has expired
+- **THEN** the answer is rejected and the status reports that the ask lapsed
+
 #### Scenario: Background paths defer instead of installing
 
 - **WHEN** eager pre-provisioning or warm-pool reconcile encounters a host
   needing runtime installation
 - **THEN** no prompt appears and nothing installs; the work is deferred to a
   focused materialize
+
+### Requirement: Host heal backoff belongs only to currently configured hosts
+
+The host heal scheduler SHALL discard attempt and in-flight state for host IDs
+that disappear from the current host snapshot. A host removed and later
+re-added with the same ID SHALL start with a fresh backoff schedule.
+
+#### Scenario: Removed host is re-added
+
+- **WHEN** a failed host is removed from configuration and later re-added with
+  the same ID
+- **THEN** its old retry escalation and in-flight marker are forgotten
+
+### Requirement: Orphan session cleanup follows each daemon endpoint
+
+Quit-time orphan cleanup SHALL retain each batch's daemon configuration and
+give independent endpoints a chance to complete within one shared quit-time
+deadline. A stalled endpoint MUST NOT prevent later batches from being
+attempted.
+
+#### Scenario: Reload changes the daemon socket while kills are pending
+
+- **WHEN** orphan kills for an old daemon endpoint are pending as a config
+  reload queues kills for a new endpoint
+- **THEN** quit cleanup attempts both endpoint batches concurrently within its
+  overall bound and reports only kills that completed
 
 ### Requirement: Base images are delivered by the best available route and verified by digest before boot
 

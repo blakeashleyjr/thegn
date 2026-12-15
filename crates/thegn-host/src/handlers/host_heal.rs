@@ -94,6 +94,13 @@ impl HealState {
                 e.1 = now;
             }
         }
+        // Forget hosts gone from the snapshot list (host-remove, config edit):
+        // a re-added host with the same id starts from a clean backoff, and the
+        // maps do not grow with churn.
+        self.attempts
+            .retain(|id, _| hosts.iter().any(|h| &h.id == id));
+        self.inflight
+            .retain(|id, _| hosts.iter().any(|h| &h.id == id));
         due
     }
 }
@@ -274,6 +281,32 @@ mod tests {
         // Next attempt honors the LONGER step (30s at attempt 1), not 15s.
         assert!(st.due_hosts(&snaps, 1040).is_empty());
         assert_eq!(st.due_hosts(&snaps, 1051).len(), 1);
+    }
+
+    /// THE-3463: a host removed from config/DB is forgotten, so a re-added host
+    /// with the same id starts at the first backoff step, not the escalated one.
+    #[test]
+    fn hosts_gone_from_the_snapshot_list_are_forgotten() {
+        let mut st = test_state();
+        let snaps = [failed_snap("a", true)];
+        let _ = st.due_hosts(&snaps, 1000); // best-effort: test: stamps attempt 0; asserts below check the state
+        assert_eq!(st.due_hosts(&snaps, 1016).len(), 1);
+        assert!(st.attempts.contains_key("host:a"));
+        assert!(st.inflight.contains_key("host:a"));
+
+        // Host removed: the next tick no longer lists it.
+        assert!(st.due_hosts(&[], 1020).is_empty());
+        assert!(st.attempts.is_empty(), "attempts pruned");
+        assert!(st.inflight.is_empty(), "inflight pruned");
+
+        // Re-added and failing again: a fresh first sighting (attempt 0).
+        assert!(st.due_hosts(&snaps, 1030).is_empty());
+        assert_eq!(st.attempts["host:a"], (0, 1030));
+        assert_eq!(
+            st.due_hosts(&snaps, 1046).len(),
+            1,
+            "first 15s step, not 30s"
+        );
     }
 
     #[test]

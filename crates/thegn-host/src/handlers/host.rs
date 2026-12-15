@@ -10,7 +10,7 @@ use thegn_core::host::HostFailure;
 use thegn_core::store::HostStore;
 
 use crate::agent::ProvisionStepView;
-use crate::host_flow::{HostUiEvent, failure_reason, resolve_consent};
+use crate::host_flow::{HostUiEvent, consent_answerable, failure_reason, resolve_consent};
 use crate::ingress_budget::{HOST_UI_SOURCE, IterationBudget, take_batch};
 use crate::menu::{self, MenuChoice, MenuOverlay};
 
@@ -36,6 +36,11 @@ pub(crate) struct HostDrainOutcome {
     /// The per-drain cap left events queued: the loop re-arms its one shared
     /// wake so the rest are applied next turn (lossless, never dropped).
     pub more: bool,
+    /// Hosts whose driver reported `Done` this drain. Any consent ask they
+    /// queued is void (the parked flight is gone, so an answer would be a
+    /// no-op); the loop closes a consent modal already up for one of them via
+    /// [`close_lapsed_consent`].
+    pub finished: Vec<String>,
 }
 
 pub(crate) struct HostRuntime {
@@ -85,6 +90,12 @@ impl HostRuntime {
                     }
                 }
                 HostUiEvent::Done { host, result } => {
+                    // The driver gave up on (or got past) its consent ask: a
+                    // still-queued modal would be answered into the void.
+                    self.pending_consent.retain(|(h, _)| h != &host);
+                    if !out.finished.contains(&host) {
+                        out.finished.push(host.clone());
+                    }
                     let v = self.state.entry(host).or_default();
                     v.provisioning = false;
                     match result {
@@ -101,9 +112,14 @@ impl HostRuntime {
                 }
             }
         }
-        if !overlay_open && let Some((host, runtime)) = self.pending_consent.pop_front() {
-            out.consent = Some((consent_menu(&host, &runtime), host));
-            out.dirty = true;
+        if !overlay_open {
+            while let Some((host, runtime)) = self.pending_consent.pop_front() {
+                if consent_answerable(&host) {
+                    out.consent = Some((consent_menu(&host, &runtime), host));
+                    out.dirty = true;
+                    break;
+                }
+            }
         }
         out
     }
@@ -120,6 +136,7 @@ impl HostRuntime {
             let out = self.drain(true, &mut budget, &mut rotation);
             merged.dirty |= out.dirty;
             merged.any_ready |= out.any_ready;
+            merged.finished.extend(out.finished);
             if !out.more {
                 break;
             }
@@ -129,6 +146,7 @@ impl HostRuntime {
         let last = self.drain(overlay_open, &mut budget, &mut rotation);
         merged.dirty |= last.dirty;
         merged.any_ready |= last.any_ready;
+        merged.finished.extend(last.finished);
         merged.consent = last.consent;
         merged
     }
@@ -158,6 +176,33 @@ impl HostRuntime {
         }
         None
     }
+}
+
+/// Close the install-consent modal when its host's driver already finished
+/// (consent timeout, abort, or another path resolved it): answering it would be
+/// a no-op that the status line misreports as granted/declined. Only the modal
+/// that actually carries this host's `host-install` confirm is closed. Returns
+/// the status line when one was closed.
+pub(crate) fn close_lapsed_consent(
+    finished: &[String],
+    pending: &mut Option<String>,
+    active_menu: &mut Option<MenuOverlay>,
+) -> Option<String> {
+    let host = pending.as_ref().filter(|h| finished.contains(h))?.clone();
+    *pending = None;
+    let is_consent_modal = active_menu.as_ref().is_some_and(|m| {
+        m.items().iter().any(|i| {
+            matches!(&i.choice, MenuChoice::Confirm { tag: "host-install", arg } if arg == &host)
+        })
+    });
+    if !is_consent_modal {
+        return None;
+    }
+    *active_menu = None;
+    let name = host.strip_prefix("host:").unwrap_or(&host);
+    Some(format!(
+        "host {name}: install ask lapsed — grant from System ▸ Hosts"
+    ))
 }
 
 /// The per-host install-consent confirm modal. `[y]` resolves the parked
@@ -370,7 +415,11 @@ pub(crate) fn intercept_menu_choice(
             tag: "host-install",
             arg,
         } => {
-            resolve_consent(arg, true);
+            if !resolve_consent(arg, true) {
+                *pending = None;
+                let name = arg.strip_prefix("host:").unwrap_or(arg);
+                return Some(format!("host {name}: install ask lapsed"));
+            }
             *pending = None;
             let name = arg.strip_prefix("host:").unwrap_or(arg);
             Some(format!("host {name}: install granted"))
@@ -428,11 +477,14 @@ pub(crate) fn intercept_menu_choice(
         }
         MenuChoice::Dismiss if pending.is_some() => {
             let host = pending.take().expect("checked");
-            resolve_consent(&host, false);
             let name = host.strip_prefix("host:").unwrap_or(&host);
-            Some(format!(
-                "host {name}: install declined — grant later from System ▸ Hosts"
-            ))
+            if resolve_consent(&host, false) {
+                Some(format!(
+                    "host {name}: install declined — grant later from System ▸ Hosts"
+                ))
+            } else {
+                Some(format!("host {name}: install ask lapsed"))
+            }
         }
         _ => None,
     }
@@ -549,18 +601,109 @@ mod tests {
 
     #[test]
     fn consent_queues_behind_open_overlays_and_never_drops() {
+        crate::host_flow::test_park_consent("host:queue-test");
         let (mut rt, _tx) = runtime_with(vec![HostUiEvent::NeedsConsent {
-            host: "host:a".into(),
+            host: "host:queue-test".into(),
             runtime: "podman".into(),
         }]);
         let out = rt.drain_all(true);
         assert!(out.consent.is_none(), "held while an overlay is up");
         let out = rt.drain_all(false);
         let (menu, host) = out.consent.expect("released when clear");
-        assert_eq!(host, "host:a");
+        assert_eq!(host, "host:queue-test");
         assert!(menu.title.contains("podman"));
         // Drained queue: no duplicate modal next turn.
         assert!(rt.drain_all(false).consent.is_none());
+        crate::host_flow::test_remove_flight("host:queue-test");
+    }
+
+    /// THE-3463: a consent ask queued behind another overlay must not be raised
+    /// once its driver finished (timeout/abort) — answering it is a no-op.
+    #[test]
+    fn queued_consent_is_dropped_when_its_driver_finishes() {
+        crate::host_flow::test_park_consent("host:queued-test");
+        let (mut rt, tx) = runtime_with(vec![HostUiEvent::NeedsConsent {
+            host: "host:queued-test".into(),
+            runtime: "podman".into(),
+        }]);
+        assert!(
+            rt.drain_all(true).consent.is_none(),
+            "queued behind overlay"
+        );
+        tx.send(HostUiEvent::Done {
+            host: "host:queued-test".into(),
+            result: Err(HostFailure {
+                step: HostStep::Consent,
+                error: "consent timed out".into(),
+                retryable: false,
+            }),
+        })
+        .unwrap();
+        let out = rt.drain_all(false);
+        assert!(out.consent.is_none(), "lapsed ask must not be raised");
+        assert_eq!(out.finished, vec!["host:queued-test".to_string()]);
+        crate::host_flow::test_remove_flight("host:queued-test");
+    }
+
+    #[test]
+    fn consent_past_drain_budget_is_not_presented_after_flight_finishes() {
+        crate::host_flow::test_park_consent("host:budget-test");
+        let mut events = vec![HostUiEvent::NeedsConsent {
+            host: "host:budget-test".into(),
+            runtime: "podman".into(),
+        }];
+        events.extend((0..31).map(|i| HostUiEvent::Progress {
+            host: format!("host:progress-{i}"),
+            steps: Vec::new(),
+        }));
+        events.push(HostUiEvent::Done {
+            host: "host:budget-test".into(),
+            result: Err(HostFailure {
+                step: HostStep::Consent,
+                error: "expired".into(),
+                retryable: false,
+            }),
+        });
+        let (mut rt, _tx) = runtime_with(events);
+        crate::host_flow::test_expire_consent("host:budget-test");
+        let mut budget =
+            IterationBudget::new(Instant::now(), std::time::Duration::from_secs(2), false);
+        let mut rotation = 0;
+        let out = rt.drain(false, &mut budget, &mut rotation);
+        assert!(out.more, "the 33rd event remains beyond the host drain cap");
+        assert!(
+            out.consent.is_none(),
+            "the completed flight is not answerable"
+        );
+        crate::host_flow::test_remove_flight("host:budget-test");
+    }
+
+    /// THE-3463: a consent modal already up when its driver finishes is closed
+    /// (and only that modal), so the user's answer is not silently dropped.
+    #[test]
+    fn open_consent_modal_closes_when_its_driver_finishes() {
+        let finished = vec!["host:a".to_string()];
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:a", "podman"));
+        let status = close_lapsed_consent(&finished, &mut pending, &mut menu).expect("closed");
+        assert!(status.contains("lapsed"), "{status}");
+        assert!(menu.is_none());
+        assert!(pending.is_none());
+
+        // Another host's driver finishing leaves the modal alone.
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:a", "podman"));
+        let other = vec!["host:b".to_string()];
+        assert!(close_lapsed_consent(&other, &mut pending, &mut menu).is_none());
+        assert!(menu.is_some());
+        assert_eq!(pending.as_deref(), Some("host:a"));
+
+        // A stale pending mark never closes an unrelated menu.
+        let mut pending = Some("host:a".to_string());
+        let mut menu = Some(consent_menu("host:z", "podman"));
+        assert!(close_lapsed_consent(&finished, &mut pending, &mut menu).is_none());
+        assert!(menu.is_some());
+        assert!(pending.is_none());
     }
 
     #[test]
@@ -568,11 +711,12 @@ mod tests {
         // host_ui = None (no fake waker in tests); the paths exercised here don't
         // spawn a drive, so config + host_ui are inert.
         let cfg = thegn_core::config::Config::default();
-        let mut pending = Some("host:a".to_string());
+        crate::host_flow::test_park_consent("host:answer-test");
+        let mut pending = Some("host:answer-test".to_string());
         let s = intercept_menu_choice(
             &MenuChoice::Confirm {
                 tag: "host-install",
-                arg: "host:a".into(),
+                arg: "host:answer-test".into(),
             },
             &mut pending,
             &cfg,
@@ -583,11 +727,31 @@ mod tests {
         assert!(s.contains("granted"));
         assert!(pending.is_none());
 
-        let mut pending = Some("host:a".to_string());
+        crate::host_flow::test_park_consent("host:answer-test");
+        let mut pending = Some("host:answer-test".to_string());
         let s = intercept_menu_choice(&MenuChoice::Dismiss, &mut pending, &cfg, None, None)
             .expect("consumed");
         assert!(s.contains("declined"));
         assert!(pending.is_none());
+
+        crate::host_flow::test_park_consent("host:answer-test");
+        crate::host_flow::test_expire_consent("host:answer-test");
+        let mut pending = Some("host:answer-test".to_string());
+        let s = intercept_menu_choice(
+            &MenuChoice::Confirm {
+                tag: "host-install",
+                arg: "host:answer-test".into(),
+            },
+            &mut pending,
+            &cfg,
+            None,
+            None,
+        )
+        .expect("stale modal is consumed");
+        assert!(s.contains("lapsed"));
+        assert!(!s.contains("granted"));
+        assert!(pending.is_none());
+        crate::host_flow::test_remove_flight("host:answer-test");
 
         // A dismiss with no pending consent is someone else's dismiss.
         let mut none = None;
@@ -737,6 +901,7 @@ mod tests {
 
     #[test]
     fn host_ui_consent_behind_a_flood_is_raised_never_dropped() {
+        crate::host_flow::test_park_consent("host:late");
         let mut events = (0..40)
             .map(|i| progress(&format!("host:{i}")))
             .collect::<Vec<HostUiEvent>>();
@@ -758,5 +923,6 @@ mod tests {
         let out = rt.drain(false, &mut wide_budget(), &mut rotation);
         assert!(out.consent.is_none(), "raised exactly once");
         assert!(!out.dirty);
+        crate::host_flow::test_remove_flight("host:late");
     }
 }

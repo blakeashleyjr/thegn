@@ -123,7 +123,7 @@ const HEARTBEAT_FRESH_SECS: i64 = 60;
 
 /// Resolve a parked consent ask (the loop's confirm-modal handler and the
 /// panel's consent action call this).
-pub(crate) fn resolve_consent(host: &str, granted: bool) {
+pub(crate) fn resolve_consent(host: &str, granted: bool) -> bool {
     let (map, cv) = &*FLIGHTS;
     let mut m = map
         .lock()
@@ -133,7 +133,52 @@ pub(crate) fn resolve_consent(host: &str, granted: bool) {
     {
         f.consent = Some(Some(granted));
         cv.notify_all();
+        return true;
     }
+    false
+}
+
+/// Whether the named flight still has an unanswered interactive consent ask.
+pub(crate) fn consent_answerable(host: &str) -> bool {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(host)
+        .is_some_and(|flight| matches!(flight.consent, Some(None)) && flight.done.is_none())
+}
+
+#[cfg(test)]
+pub(crate) fn test_park_consent(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            host.to_string(),
+            Flight {
+                consent: Some(None),
+                ..Flight::default()
+            },
+        );
+}
+
+#[cfg(test)]
+pub(crate) fn test_expire_consent(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    if let Some(flight) = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(host)
+    {
+        flight.consent = Some(Some(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_flight(host: &str) {
+    let (map, _) = &*FLIGHTS;
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(host);
 }
 
 /// Per-worktree assets registered by a completed `ensure_ready`, consumed at
@@ -1111,7 +1156,15 @@ fn consent_answer(
             loop {
                 match m.get(&key).and_then(|f| f.consent) {
                     Some(Some(granted)) => return Some(granted),
-                    _ if std::time::Instant::now() >= deadline => return Some(false),
+                    _ if std::time::Instant::now() >= deadline => {
+                        if let Some(flight) = m.get_mut(&key)
+                            && matches!(flight.consent, Some(None))
+                        {
+                            flight.consent = Some(Some(false));
+                            cv.notify_all();
+                        }
+                        return Some(false);
+                    }
                     _ => {
                         let (guard, _) = cv
                             .wait_timeout(m, Duration::from_secs(5))
