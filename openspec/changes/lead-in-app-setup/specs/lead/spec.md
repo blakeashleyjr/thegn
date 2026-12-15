@@ -20,6 +20,13 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **WHEN** the setup is interrupted and the jump key is pressed again
 - **THEN** the step shown is derived from the config file and host state, not remembered state
 
+#### Scenario: Resume with a delimiter in the configured Claude agent name
+
+- **WHEN** `[lead] agent` names a configured Claude agent whose name contains `;` or `|`, and
+  the daemon's Lead listener is not up
+- **THEN** setup preserves that agent name in its menu rows and offers the daemon restart path
+- **AND** the ready step can still reset the Lead config
+
 #### Scenario: Stable channel
 
 - **WHEN** the running channel is stable

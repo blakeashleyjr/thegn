@@ -53,7 +53,7 @@ impl AgentOption {
     /// Only claude is supported as the Lead's agent today (login, harness home
     /// and the sandbox bind are claude-specific).
     pub(crate) fn supported(&self) -> bool {
-        self.harness == "claude" && !self.name.contains([';', '|'])
+        self.harness == "claude"
     }
 }
 
@@ -123,9 +123,14 @@ impl Plan {
     }
 
     fn encode(&self) -> String {
+        let agent = self
+            .agent
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         format!(
-            "{}|{}|{}|{}",
-            self.agent,
+            "{agent}|{}|{}|{}",
             u8::from(self.restarted),
             u8::from(self.macos_keychain),
             u8::from(self.macos_keychain_chosen)
@@ -136,8 +141,19 @@ impl Plan {
         let (prefix, macos_keychain_chosen) = s.rsplit_once('|')?;
         let (prefix, macos_keychain) = prefix.rsplit_once('|')?;
         let (agent, restarted) = prefix.rsplit_once('|')?;
+        if agent.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = agent
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).ok()?;
+                u8::from_str_radix(pair, 16).ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(Plan {
-            agent: agent.to_string(),
+            agent: String::from_utf8(bytes).ok()?,
             restarted: restarted == "1",
             macos_keychain: macos_keychain == "1",
             macos_keychain_chosen: macos_keychain_chosen == "1",
@@ -1010,13 +1026,62 @@ mod tests {
     #[test]
     fn plan_round_trips_and_rejects_garbage() {
         let p = Plan {
-            agent: "my-claude".into(),
+            agent: "my;claude|custom".into(),
             macos_keychain: true,
             macos_keychain_chosen: true,
             restarted: true,
         };
         assert_eq!(Plan::decode(&p.encode()), Some(p));
         assert_eq!(Plan::decode("nopipes"), None);
+        assert_eq!(Plan::decode("é|0"), None);
+    }
+
+    #[test]
+    fn configured_claude_agent_with_row_delimiters_resumes_setup_and_can_reset() {
+        let name = "my;claude";
+        let option = AgentOption {
+            name: name.into(),
+            harness: "claude".into(),
+            on_path: false,
+        };
+        let mut f = ready();
+        f.agents = vec![option];
+        f.file_agent = Some(name.into());
+        f.listener_up = false;
+        let mut host = Fake {
+            facts: f,
+            ..Fake::default()
+        };
+        let menu = begin(&host);
+        assert_eq!(menu.title, "Restart the daemon?");
+        let plan = Plan {
+            agent: name.into(),
+            restarted: false,
+        };
+        let restart_ask = apply(&mut host, &first_arg(&menu));
+        assert_eq!(restart_ask.job, Some(Job::Sessions(plan.clone())));
+        let confirm = async_menu(
+            &host,
+            Async::Sessions {
+                plan: plan.clone(),
+                live: Some(0),
+            },
+        );
+        let confirmed = apply(&mut host, &first_arg(&confirm));
+        assert_eq!(confirmed.job, Some(Job::Restart(plan)));
+
+        host.facts.listener_up = true;
+        host.facts.logged_in = true;
+        let ready_menu = begin(&host);
+        assert_eq!(ready_menu.title, "The Lead is ready");
+        let reset = args(&ready_menu)
+            .into_iter()
+            .flatten()
+            .find(|arg| arg.starts_with("reset;"))
+            .expect("reset row");
+        let reset = apply(&mut host, &reset);
+        assert_eq!(host.resets, 1);
+        assert_eq!(reset.status.as_deref(), Some("Lead config reset"));
     }
 
     #[test]
@@ -1198,7 +1263,7 @@ mod tests {
             harness: "claude".into(),
             on_path: true,
         };
-        assert!(!odd.supported());
+        assert!(odd.supported());
         let f = Facts {
             agents: vec![claude(), codex],
             ..Facts::default()

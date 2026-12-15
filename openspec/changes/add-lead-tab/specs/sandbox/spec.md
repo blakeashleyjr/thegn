@@ -81,6 +81,24 @@ the legacy shared-host network setting.
 - **WHEN** any address resolved for an HTTP(S) proxy destination is restricted
 - **THEN** the proxy refuses the request with 403 and closes the connection
 
+#### Scenario: Proxy client write-side EOF reaches the upstream
+
+- **WHEN** a proxy client sends a request body and shuts down its write side
+- **THEN** the upstream receives EOF after the request body
+- **AND** the client can still read the upstream's response
+
+#### Scenario: Proxy upstream write-side EOF reaches the client
+
+- **WHEN** the upstream sends a response body and shuts down its write side
+- **THEN** the proxy client receives EOF after the response body
+
+#### Scenario: Incomplete and oversized proxy headers have distinct responses
+
+- **WHEN** either the host proxy or sandbox-side TCP proxy receives EOF before the header ends
+- **THEN** it returns 400 Bad Request
+- **WHEN** either proxy receives a header larger than its limit
+- **THEN** it returns 431 Request Header Fields Too Large
+
 #### Scenario: Control relay target is scoped
 
 - **WHEN** the sandbox connects to its control loopback port
