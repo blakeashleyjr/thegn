@@ -1299,6 +1299,14 @@ fn map_with_db_error(error: anyhow::Error) -> ControlError {
     ControlError::Internal(error)
 }
 
+/// Resolution errors can contain paths, SQL, or provider details. Keep the
+/// public control error internal and expose a stable recovery hint only.
+fn map_launch_resolution_error(_: anyhow::Error) -> ControlError {
+    ControlError::Internal(anyhow::anyhow!(
+        "agent launch could not be resolved; check daemon logs and retry"
+    ))
+}
+
 /// Branch inventory for a creation door. Fails closed: when git cannot list
 /// branches or worktrees, creating could pick a name that is already taken.
 fn taken_or_refuse(root: &std::path::Path) -> Result<thegn_core::worktree::BranchSet, String> {
@@ -2391,7 +2399,20 @@ impl DaemonService {
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
                             .await;
-                    self.with_db(move |db| {
+                    if require_roster {
+                        let roster_spec = spec2.clone();
+                        self.with_db(move |db| validate_confined_agent_roster(db, &roster_spec))
+                            .await?;
+                    }
+                    let shared_db = self.db.clone();
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                        // Open a peer while holding the shared handle briefly,
+                        // then release the mutex before config, Git and sandbox
+                        // resolution can block.
+                        let db = {
+                            let db = shared_db.lock().expect("daemon db lock");
+                            db.open_peer()?
+                        };
                         // Per-request config: a `[[agents]]` entry added or
                         // retuned since the daemon started is honoured now,
                         // not after a restart. The snapshot is the fallback
@@ -2400,9 +2421,6 @@ impl DaemonService {
                         let fresh = crate::config_source::fresh(&snapshot)
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                        if require_roster {
-                            validate_confined_agent_roster(db, &spec2)?;
-                        }
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
@@ -2415,11 +2433,16 @@ impl DaemonService {
                             });
                         let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
                         let resolved =
-                            super::agent_open::resolve(cfg, db, &spec2, &launch, branch)?;
+                            super::agent_open::resolve(cfg, &db, &spec2, &launch, branch)?;
                         Ok((recipe, Some(resolved), assigned))
                     })
                     .await
-                    .map_err(|e| ControlError::Conflict(e.to_string()))?
+                    .map_err(|_| {
+                        ControlError::Internal(anyhow::anyhow!(
+                            "agent launch resolution task failed"
+                        ))
+                    })?
+                    .map_err(map_launch_resolution_error)?
                 }
                 None => (
                     Some(thegn_core::session_fork::DaemonRecipe::Raw(
@@ -6034,6 +6057,84 @@ mod tests {
                 "source history arrived"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn launch_resolution_errors_are_internal_and_redacted() {
+        let error = map_launch_resolution_error(anyhow::anyhow!(
+            "could not open /private/state/thegn.db: SQL detail"
+        ));
+        assert_eq!(error.code(), thegn_svc::control::ControlErrorCode::Internal);
+        assert!(matches!(error, ControlError::Internal(_)));
+        assert!(!error.to_string().contains("/private/state/thegn.db"));
+        assert!(!error.to_string().contains("SQL detail"));
+        assert!(error.to_string().contains("check daemon health"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn daemon_agent_open_reads_the_service_database() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let mut config = thegn_core::config::Config::default();
+        config.sandbox.enabled = false;
+        config.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            drawer_scope: Default::default(),
+            drawer_cwd: Default::default(),
+            name: "worker".into(),
+            command: "sh".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+        });
+        let (svc, _events) = service_with_config(0, config);
+        let path = worktree.path().to_string_lossy().into_owned();
+        svc.with_db(move |db| {
+            db.set_ui_state("parity_degraded", &path, "x")?;
+            Ok(())
+        })
+        .await
+        .expect("mark service store degraded");
+
+        let opened = svc
+            .open(OpenSpec {
+                cwd: Some(worktree.path().to_string_lossy().into_owned()),
+                worktree: Some(worktree.path().to_string_lossy().into_owned()),
+                rows: 24,
+                cols: 80,
+                agent: Some(thegn_svc::control::AgentLaunch {
+                    agent: "worker".into(),
+                    backend: None,
+                    prompt: "do it".into(),
+                    headless: Some(true),
+                    bind_worktree: false,
+                    resume: None,
+                    continue_last: false,
+                    stage: None,
+                    permissions: Vec::new(),
+                    widen_permissions: false,
+                    fork: false,
+                    native_session_id: None,
+                }),
+                ..Default::default()
+            })
+            .await;
+        match opened {
+            Err(error) => {
+                assert_eq!(error.code(), thegn_svc::control::ControlErrorCode::Internal);
+                assert!(!error.to_string().contains(&worktree.path().display().to_string()));
+            }
+            Ok(session) => {
+                let _ = svc.kill(&session.id).await;
+                panic!("service-store parity marker must refuse autonomous launch");
+            }
         }
     }
 

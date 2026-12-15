@@ -7,6 +7,20 @@ use crate::store::{
 use rusqlite::params;
 
 #[test]
+fn peer_connection_shares_the_in_memory_state_store() {
+    let db = Db::open_memory().unwrap();
+    db.set_ui_state("parity_degraded", "/wt/p", "x")
+        .unwrap();
+
+    let peer = db.open_peer().unwrap();
+
+    assert_eq!(
+        peer.get_ui_state("parity_degraded", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");

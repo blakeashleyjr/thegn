@@ -437,7 +437,7 @@ fn resolve_inner(
     // The one call that does everything: sandbox preparation, bundle/identity
     // env, credential directories, build-cache mounts, the CPU cap, and the
     // `worktrees.agent` record.
-    let mut spec = crate::agent::launch_spec_full(
+    let mut spec = crate::agent::launch_spec_full_with_db(
         cfg,
         &worktree,
         branch.as_deref(),
@@ -453,6 +453,7 @@ fn resolve_inner(
             widen_permissions: launch.widen_permissions,
             ..LaunchExtras::default()
         },
+        db,
     )?;
     // The audit-only caller label (THE-2184): daemon-launched agents say who
     // they are to `thegn mcp serve`. Never an authorization input.
@@ -519,7 +520,7 @@ fn sprite_hold_env(
 /// selection did not resolve to a remote `[env.<name>]`.
 fn effective_env_name(cfg: &Config, db: &Db, worktree: &str) -> Option<String> {
     let path = std::path::Path::new(worktree);
-    let location = thegn_core::remote::GitLoc::for_worktree_op(path, "sprite keep-awake")
+    let location = thegn_core::remote::GitLoc::for_worktree_op_in(db, path, "sprite keep-awake")
         .inspect_err(|error| {
             tracing::debug!(target: "thegn::sprites", %error, "keep-awake: worktree location unreadable; no hold");
         })
@@ -691,7 +692,7 @@ impl From<String> for RenderedCommand {
 /// written here is one the agent can read.
 fn ensure_local_prompt_file_placement(cfg: &Config, db: &Db, worktree: &str) -> Result<()> {
     let path = std::path::Path::new(worktree);
-    let location = thegn_core::remote::GitLoc::for_worktree_op(path, "prompt file")
+    let location = thegn_core::remote::GitLoc::for_worktree_op_in(db, path, "prompt file")
         .map_err(|error| anyhow::anyhow!("{{prompt_file}}: {error}"))?;
     if location.is_remote() {
         bail!(crate::agent_run::PROMPT_FILE_REMOTE_REFUSAL);
