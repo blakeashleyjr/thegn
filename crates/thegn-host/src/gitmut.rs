@@ -765,7 +765,19 @@ fn execute_at_with_db(
             marked_base,
         } => stopped(g.rebase_onto(loc, &target, &marked_base, &opts)),
         GitOp::FastForward { branch, current } => {
-            done(g.fast_forward(loc, &branch, current, "origin"))
+            if current {
+                // Git already resolves @{u} on the current-branch service
+                // path. Avoid two sequential GitLoc reads here; for remote
+                // placements each can spend the full read deadline.
+                done(g.fast_forward(loc, &branch, true, "", ""))
+            } else {
+                match branch_upstream(loc, &branch) {
+                    Ok((remote, remote_branch)) => {
+                        done(g.fast_forward(loc, &branch, false, &remote, &remote_branch))
+                    }
+                    Err(error) => GitOpResult::Err(error),
+                }
+            }
         }
         GitOp::PushBranch { branch, force } => {
             let remote = branch_remote(loc, &branch);
@@ -1045,6 +1057,55 @@ fn branch_remote(loc: &GitLoc, branch: &str) -> String {
         .ok()
         .filter(|remote| !remote.is_empty())
         .unwrap_or_else(|| "origin".to_owned())
+}
+
+/// The `(remote, remote branch)` a non-current local branch fast-forwards
+/// from. Missing upstream keys together retain the historical origin/name
+/// fallback. Partial, unreadable, multi-valued, or unsupported configured
+/// upstreams fail before any ref mutation (THE-3462).
+fn branch_upstream(loc: &GitLoc, branch: &str) -> Result<(String, String), String> {
+    fn values(loc: &GitLoc, key: &str) -> Result<Vec<String>, String> {
+        match loc.git_text(&["config", "--null", "--get-all", key]) {
+            Ok(output) => {
+                if output.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(output.split_terminator('\0').map(str::to_owned).collect())
+                }
+            }
+            Err(GitTextError::Failed(thegn_core::git_run::GitOutcome::Exit {
+                code: Some(1),
+                ..
+            })) => Ok(Vec::new()),
+            Err(error) => Err(format!("could not read {key}: {error}")),
+        }
+    }
+
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let remotes = values(loc, &remote_key)?;
+    let merges = values(loc, &merge_key)?;
+    if remotes.is_empty() && merges.is_empty() {
+        return Ok(("origin".to_owned(), branch.to_owned()));
+    }
+    let [remote] = remotes.as_slice() else {
+        return Err(format!("{remote_key} must contain exactly one configured value"));
+    };
+    let [merge] = merges.as_slice() else {
+        return Err(format!("{merge_key} must contain exactly one configured value"));
+    };
+    if remote.as_str() == "." {
+        return Err(format!(
+            "{remote_key}=. is a local upstream and cannot be fetched as a remote"
+        ));
+    }
+    let Some(remote_branch) = merge.strip_prefix("refs/heads/") else {
+        return Err(format!("{merge_key} must name a refs/heads branch"));
+    };
+    if remote_branch.is_empty() {
+        return Err(format!("{merge_key} has an empty branch name"));
+    }
+    Ok((remote.clone(), remote_branch.to_owned()))
 }
 
 fn no_upstream_result(
@@ -1440,6 +1501,167 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// THE-3462: FastForward of a non-HEAD branch hardcoded `origin` and the
+    /// local branch's own name, so `feat` tracking `upstream/feature-x`
+    /// fetched `origin/feat` — here no `origin` exists and the op failed.
+    /// The upstream must come from `branch.feat.{remote,merge}`.
+    #[test]
+    fn fast_forward_resolves_the_tracked_remote_and_branch_name() {
+        let upstream = tmp_repo("ff-upstream");
+        git_out(&upstream, &["branch", "feature-x"]);
+        let clone_root = tempfile::tempdir().unwrap();
+        let clone = clone_root.path().join("clone");
+        git_out(
+            clone_root.path(),
+            &[
+                "clone",
+                "-q",
+                "-o",
+                "upstream",
+                upstream.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        git_out(
+            &clone,
+            &["branch", "-q", "--track", "feat", "upstream/feature-x"],
+        );
+        let loc = GitLoc::Local(clone.clone());
+        assert_eq!(
+            branch_upstream(&loc, "feat").expect("configured upstream resolves"),
+            ("upstream".to_owned(), "feature-x".to_owned())
+        );
+        assert_eq!(
+            branch_upstream(&loc, "no-such-branch").expect("absent upstream uses fallback"),
+            ("origin".to_owned(), "no-such-branch".to_owned()),
+            "no upstream config falls back to origin and the branch's own name"
+        );
+
+        // Advance the upstream's feature-x; the clone stays on main.
+        git_out(&upstream, &["checkout", "-q", "feature-x"]);
+        git_out(
+            &upstream,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "advance",
+            ],
+        );
+        let tip = git_out(&upstream, &["rev-parse", "HEAD"]);
+        assert_ne!(git_out(&clone, &["rev-parse", "feat"]), tip);
+
+        match execute(
+            GitOp::FastForward {
+                branch: "feat".into(),
+                current: false,
+            },
+            &loc,
+            false,
+        ) {
+            GitOpResult::Ok(_) => {}
+            other => panic!("fast-forward of feat failed: {other:?}"),
+        }
+        assert_eq!(git_out(&clone, &["rev-parse", "feat"]), tip);
+        let _ = std::fs::remove_dir_all(&upstream); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    /// A configured local source must not be replaced by a same-named origin
+    /// branch. This setup makes origin/feat a valid, fast-forwardable but
+    /// competing source; the operation must refuse the unsupported local
+    /// upstream before changing feat (THE-3462).
+    #[test]
+    fn fast_forward_refuses_a_local_upstream_instead_of_using_origin() {
+        let dir = tmp_repo("ff-local-upstream");
+        git_out(&dir, &["branch", "feat"]);
+        let origin_root = tempfile::tempdir().unwrap();
+        let origin = origin_root.path().join("origin");
+        git_out(
+            origin_root.path(),
+            &[
+                "clone",
+                "-q",
+                dir.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        git_out(&origin, &["checkout", "-q", "-b", "feat"]);
+        git_out(
+            &origin,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "origin competing tip",
+            ],
+        );
+        let competing_tip = git_out(&origin, &["rev-parse", "HEAD"]);
+        git_out(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_out(&dir, &["update-ref", "refs/remotes/origin/feat", &competing_tip]);
+        git_out(&dir, &["config", "branch.feat.remote", "."]);
+        git_out(
+            &dir,
+            &["config", "branch.feat.merge", "refs/heads/feature-x"],
+        );
+        let before = git_out(&dir, &["rev-parse", "feat"]);
+        let loc = GitLoc::Local(dir.clone());
+
+        assert!(
+            branch_upstream(&loc, "feat").is_err(),
+            "the configured local source is refused instead of replaced"
+        );
+        assert!(matches!(
+            execute(
+                GitOp::FastForward {
+                    branch: "feat".into(),
+                    current: false,
+                },
+                &loc,
+                false,
+            ),
+            GitOpResult::Err(_)
+        ));
+        assert_eq!(git_out(&dir, &["rev-parse", "feat"]), before);
+        assert_ne!(competing_tip, before, "origin/feat is a competing fast-forward");
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::debug!(target: "thegn::gitmut::tests", %error, "failed to remove fast-forward test repo");
+        }
+    }
+
+    #[test]
+    fn fast_forward_refuses_multiple_configured_merge_sources() {
+        let dir = tmp_repo("ff-multiple-upstream");
+        git_out(&dir, &["branch", "feat"]);
+        git_out(&dir, &["config", "branch.feat.remote", "upstream"]);
+        git_out(
+            &dir,
+            &["config", "--add", "branch.feat.merge", "refs/heads/feature-x"],
+        );
+        git_out(
+            &dir,
+            &["config", "--add", "branch.feat.merge", "refs/heads/feature-y"],
+        );
+
+        let result = branch_upstream(&GitLoc::Local(dir.clone()), "feat");
+        assert!(
+            result.is_err(),
+            "multiple merge sources are ambiguous and must not silently select the last"
+        );
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::debug!(target: "thegn::gitmut::tests", %error, "failed to remove fast-forward test repo");
+        }
     }
 
     #[test]

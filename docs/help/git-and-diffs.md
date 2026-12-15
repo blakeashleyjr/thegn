@@ -121,8 +121,10 @@ delete, pull, push, fast-forward, and rebase actions apply only to suitable
 local branch rows. Open-PR badges ride local branch rows. At Normal width, `↵`
 widens to Half. The selected ref's recent commits appear at Half and Full width.
 `p` pulls HEAD when its local branch row is selected, or fast-forwards another
-selected local branch without checking it out; `P` pushes HEAD or the selected
-local branch without changing its upstream. `n` opens the new-branch name input.
+selected local branch from its tracked upstream (remote and branch name from
+`branch.<name>.remote` and `.merge`, else `origin` and the same name) without
+checking it out; `P` pushes HEAD or the selected local branch without changing
+its upstream. `n` opens the new-branch name input.
 The menu's pull and push actions still operate on HEAD only.
 `W` opens the read-only diff viewer for the selected branch ref, including
 staged and unstaged tracked changes, without changing the index.

@@ -663,7 +663,10 @@ existing daemon-backed pane path. Claiming SHALL drain the selected intents so
 they cannot accumulate indefinitely. Stale, malformed, duplicate, or
 unreachable intents SHALL be discarded safely, and an actionable unreachable
 target SHALL be reported to the user. Adoption SHALL NOT move focus unless the
-intent requests focus.
+intent requests focus. An intent requesting a new tab without focus SHALL leave
+the previously active tab selected while focusing the adopted session inside
+the new tab. Attach-on-open surplus sessions SHALL land in the opened tab
+without moving its focused pane.
 
 #### Scenario: A fresh headless session becomes a resident pane
 
@@ -671,6 +674,19 @@ intent requests focus.
   worktree
 - **THEN** the compositor attaches one ordinary daemon-backed pane in that
   worktree without changing focus by default
+
+#### Scenario: No-focus adoption requests a new tab
+
+- **WHEN** an adoption intent requests `tab: true` and `focus: false`
+- **THEN** the previous tab remains selected and the new tab's focused pane is
+  the adopted session
+
+#### Scenario: Surplus attach arrives after the tab opens
+
+- **WHEN** a live daemon session is attached as a surplus split after the
+  worktree tab has opened
+- **THEN** it lands in the tab while the pane that was focused before the
+  surplus attach remains focused
 
 #### Scenario: An old or duplicate intent is bounded
 
