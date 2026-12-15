@@ -3720,6 +3720,7 @@ ready_timeout_secs = 20
 # subdomain_host = "share.example.com"  # the server's subDomainHost (for the URL)
 # subdomain = ""                     # "" = a stable per-worktree slug <name>-<port>
 # remote_port = 0                    # tcp/udp only; 0 = server chooses
+# vhost_http_port = 80               # server HTTP vhost port (for the URL suffix)
 # vhost_https_port = 443             # server HTTPS vhost port (for the URL suffix)
 # extra = []                         # extra frpc.toml lines (appended to [[proxies]])
 

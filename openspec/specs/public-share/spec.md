@@ -305,7 +305,25 @@ The planner SHALL serialize server, optional token authentication and one proxy 
 - **THEN** its existing proxy type and applicable port/subdomain fields are retained
 - **AND** IPv6 is unbracketed in the FRP server field and bracketed in a derived host-port URL
 - **AND** a zero configured virtual-host port retains the existing omitted URL suffix behavior
+- **AND** HTTP URLs use `vhost_http_port` (default 80) and HTTPS URLs use `vhost_https_port` (default 443)
+- **AND** each protocol omits its own default listener port from the derived URL and includes a nondefault configured port, including HTTP on port 443 when configured
 - **AND** a 63-byte worktree label remains accepted for a TCP proxy name
+
+### Requirement: Preserve the supervised share termination grace period
+
+When a supervised Unix share receives TERM, the service SHALL keep the
+unreaped leader pinned until the configured grace deadline before sweeping the
+process group, even if the leader exits before its descendants. `stop_now`
+SHALL continue to kill the process group immediately for host shutdown.
+
+#### Scenario: A descendant completes bounded TERM cleanup after the leader exits
+
+- **WHEN** a process-group stop sends TERM, the leader exits, and a descendant
+  runs a bounded TERM handler
+- **THEN** the service keeps the process-group identity pinned through the
+  grace deadline so the descendant can complete its handler
+- **AND** remaining group members are killed before the leader is reaped
+- **AND** an immediate stop still skips the grace period
 
 ### Requirement: Isolate public-share client credentials and environment
 

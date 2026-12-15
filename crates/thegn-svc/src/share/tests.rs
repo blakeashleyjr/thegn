@@ -671,6 +671,39 @@ fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
     );
 }
 
+/// HUNT-svc-43: `{statedir}` in provider args must expand to the exact native
+/// path bytes. A lossy UTF-8 expansion points frpc at a file that does not
+/// exist when the state base (XDG_STATE_HOME/HOME) is not valid UTF-8.
+#[cfg(unix)]
+#[test]
+fn start_expands_statedir_token_with_non_utf8_path_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temporary root");
+    let statedir = temp.path().join(std::ffi::OsStr::from_bytes(b"state-\xff"));
+    let ready = temp.path().join("file-check-passed");
+    match std::fs::create_dir(&statedir) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+        Err(error) => panic!("non-UTF-8 state dir: {error}"),
+    }
+    let plan = file_plan(
+        vec![("frpc.toml", "config")],
+        "sh",
+        vec![
+            "-c".into(),
+            "test -f \"$1\" || exit 3; : > \"$2\"; exec sleep 30".into(),
+            "sh".into(),
+            "{statedir}/frpc.toml".into(),
+            ready.to_string_lossy().into_owned(),
+        ],
+    );
+    let running = start(&plan, &statedir, Duration::from_secs(3))
+        .expect("provider must find its materialized file under a non-UTF-8 state dir");
+    assert!(ready.is_file(), "provider must announce after checking the file");
+    running.stop();
+}
+
 #[test]
 fn share_state_identity_distinguishes_unicode_normalization_when_supported() {
     let temp = tempfile::tempdir().expect("temporary root");
@@ -889,6 +922,68 @@ fn frp_token_and_explicit_subdomain_and_vhost_port() {
     assert!(toml.contains("[auth]"));
     assert!(toml.contains("token = \"literal-token\""));
     assert!(toml.contains("subdomain = \"demo\""));
+}
+
+/// HUNT-svc-43: `vhost_https_port` (default 443) is the HTTPS vhost port; it
+/// must not turn the default plain-HTTP URL into `http://…:443`.
+#[test]
+fn frp_http_default_vhost_https_port_does_not_leak_into_http_url() {
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        proxy_type: FrpProxyType::Http,
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    assert_eq!(frp.vhost_https_port, 443, "test relies on the default");
+    assert_eq!(frp.vhost_http_port, 80, "test relies on the default");
+    let plan = process_plan(&frp_spec(frp, "wt", 3000));
+    assert_eq!(
+        plan.url_rule
+            .fixed()
+            .map(|endpoint| endpoint.canonical())
+            .as_deref(),
+        Some("http://wt-3000.share.example.com")
+    );
+}
+
+#[test]
+fn frp_http_and_https_urls_use_their_matching_vhost_ports() {
+    for (proxy_type, http_port, expected_url) in [
+        (
+            FrpProxyType::Http,
+            8080,
+            "http://wt-3000.share.example.com:8080",
+        ),
+        (
+            FrpProxyType::Https,
+            8080,
+            "https://wt-3000.share.example.com:8443",
+        ),
+        (
+            FrpProxyType::Http,
+            443,
+            "http://wt-3000.share.example.com:443",
+        ),
+    ] {
+        let frp = FrpConfig {
+            server_addr: "frps.example.com".into(),
+            subdomain_host: "share.example.com".into(),
+            proxy_type,
+            vhost_http_port: http_port,
+            vhost_https_port: 8443,
+            token: String::new(),
+            ..FrpConfig::default()
+        };
+        let plan = process_plan(&frp_spec(frp, "wt", 3000));
+        assert_eq!(
+            plan.url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .as_deref(),
+            Some(expected_url)
+        );
+    }
 }
 
 #[test]
@@ -2016,6 +2111,49 @@ fn group_stop_kills_pipe_holding_grandchild() {
     assert!(
         gone,
         "pipe-holding grandchild must be gone after group stop"
+    );
+}
+
+/// HUNT-svc-43: a descendant must complete bounded TERM cleanup after its
+/// leader exits, while the group sweep still closes inherited output pipes.
+#[cfg(unix)]
+#[test]
+fn group_stop_preserves_grace_for_grandchild_after_leader_exits() {
+    let state = tempfile::tempdir().expect("private temporary state");
+    let ready_path = state.path().join("grandchild-ready");
+    let cleaned_path = state.path().join("grandchild-cleaned");
+    let script = format!(
+        "(trap 'trap \"\" TERM; sleep 0.25; : > \"{}\"; sleep 3; exit' TERM; : > \"{}\"; while :; do sleep 1; done) </dev/null & echo 'public: grand.example:443'; wait",
+        cleaned_path.display(),
+        ready_path.display(),
+    );
+    let plan = group_stop_plan(script);
+    let running = start_cancellable(
+        &plan,
+        state.path(),
+        Duration::from_secs(3),
+        &AtomicBool::new(false),
+    )
+    .expect("start grouped client");
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_path.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = ready_path.is_file();
+    assert_eq!(
+        running
+            .stop_handle()
+            .stop_with_grace(Duration::from_secs(1)),
+        StopOutcome::Terminated
+    );
+    let started = Instant::now();
+    let report = running.wait_verified();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(report.leaked_readers, 0);
+    assert!(ready, "grandchild must install TERM handler before stop");
+    assert!(
+        cleaned_path.is_file(),
+        "descendant must finish bounded TERM cleanup before the group sweep"
     );
 }
 

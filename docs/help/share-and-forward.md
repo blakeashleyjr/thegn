@@ -77,10 +77,16 @@ the tunnel does not come up after the stop request.
 A Tailscale share reports its URL only after `tailscale serve status` in the
 sidecar shows it; if it does not, the serve is turned off and the share fails.
 A share client started by thegn runs in its own process group. Stopping it sends
-TERM to the group, then KILL after a short grace period if processes remain; the
-row stays `stopping…` until the group has exited.
+TERM to the group, then KILL after a short grace period if processes remain.
+That grace period still applies when the group leader exits before a descendant
+finishes its TERM handler; the row stays `stopping…` until the group has exited.
 A Tailscale share cannot restart on a port whose previous share is still
 stopping; wait for teardown to finish first.
+
+For FRP, set `share.frp.vhost_http_port` to match the server's `vhostHTTPPort`
+(default 80), and `share.frp.vhost_https_port` to match `vhostHTTPSPort`
+(default 443). The default listener port is omitted from the URL; a configured
+nondefault port is included.
 
 Each share provider has a different credential channel and limit:
 
