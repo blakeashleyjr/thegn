@@ -528,6 +528,11 @@ pub struct DetailOverlay {
     /// popup it was spawned for, so a stale report for an earlier open with the
     /// same title cannot replace a fresh one. `None` outside the Info popup.
     info_ticket: Option<u64>,
+
+    /// The `(cols, rows)` content cap for the latest screen size observed by
+    /// `fit_to_screen` or key handling, kept so an in-place drill stays within
+    /// what the layer will draw. `None` until the overlay has been fitted.
+    screen_cap: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -931,6 +936,19 @@ impl DetailOverlay {
         }
     }
 
+    /// Handle a key using the current terminal dimensions for in-place drills.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        if self.screen_cap.is_some() {
+            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+        }
+        self.handle_key(key, mods)
+    }
+
     /// The Enter action for the selected row (if any).
     fn selected_enter(&self) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
@@ -1121,6 +1139,16 @@ impl DetailOverlay {
         l.lines.get(idx).map(|ln| ln.raw.clone())
     }
 
+    /// Re-clamp `cols`/`rows` to the latest screen cap, so key-driven scroll
+    /// state (`scroll_max`/`scroll_to_sel`) reasons about the box actually drawn.
+    /// No-op for an overlay never fitted.
+    fn apply_screen_cap(&mut self) {
+        if let Some((cols, rows)) = self.screen_cap {
+            self.cols = self.cols.min(cols).max(1);
+            self.rows = self.rows.min(rows).max(1);
+        }
+    }
+
     /// Swap this overlay's content in place for the log viewer over `lines`
     /// (the notification → log drilldown). Opens error-gated and pinned to the
     /// most-recent matching line; grows the box to the log size.
@@ -1136,6 +1164,7 @@ impl DetailOverlay {
         self.title = log_title(level);
         self.cols = 72;
         self.rows = 18;
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1170,6 +1199,7 @@ impl DetailOverlay {
         self.title = "Notification".into();
         self.cols = 72;
         self.rows = (n + 2).clamp(5, 22);
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1708,6 +1738,8 @@ fn graph(
         ci_autofix: None,
         notif: None,
         info_ticket: None,
+
+        screen_cap: None,
     }
 }
 
@@ -1733,6 +1765,8 @@ fn keyval(
         ci_autofix: None,
         notif: None,
         info_ticket: None,
+
+        screen_cap: None,
     }
 }
 
@@ -1752,6 +1786,8 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         ci_autofix: None,
         notif: None,
         info_ticket: None,
+
+        screen_cap: None,
     }
 }
 
@@ -1803,6 +1839,8 @@ fn sections_detail(
         ci_autofix: None,
         notif: None,
         info_ticket: None,
+
+        screen_cap: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1837,6 +1875,8 @@ fn list(
         ci_autofix: None,
         notif: None,
         info_ticket: None,
+
+        screen_cap: None,
     }
 }
 
@@ -2754,8 +2794,8 @@ fn row_width(r: &DetailRow) -> usize {
 /// `screen` (mirrors [`layer::box_dims`]), so `rows` — which `scroll_max`
 /// measures the content against — never exceeds the visible window.
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
-    ov.cols = ov.cols.min(screen.cols.saturating_sub(6)).max(1);
-    ov.rows = ov.rows.min(screen.rows.saturating_sub(3)).max(1);
+    ov.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+    ov.apply_screen_cap();
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the

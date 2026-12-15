@@ -67,12 +67,25 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection is the 28th in the short month and the 31st in the next
   long one
 
+#### Scenario: Day navigation from the agenda onto an empty day
+
+- **WHEN** the agenda has focus and the user moves to a day with no events
+- **THEN** focus returns to the grid, so the up/down keys move by week instead
+  of walking an empty event list
+
 #### Scenario: Mouse navigation
 
 - **WHEN** the user clicks a day cell, a month chevron, or the today chip, or
   scrolls the wheel over the popup
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
+
+#### Scenario: Clicking an agenda row
+
+- **WHEN** the user clicks a visible agenda row within the popup content
+- **THEN** that event becomes selected
+- **WHEN** the user clicks the popup's padding columns at the same height
+- **THEN** the agenda selection and focus remain unchanged
 
 ### Requirement: World clocks are configurable and timezone-accurate
 
