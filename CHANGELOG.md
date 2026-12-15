@@ -14,6 +14,13 @@ release build failed, so 0.1.0-alpha.167 was never published.
 
 ### Fixed
 
+- Workspaces with hundreds of worktrees no longer stall startup and
+  switching. alpha.166 checked each worktree's Git identity with several Git
+  commands per worktree, repeated on every session load, and gave up on
+  repositories whose worktree list exceeded 64 KiB. A repository is now
+  checked with four Git commands in total, and the listing limit is 64 MiB.
+- Registry rows with no repository or tab name are no longer reported as an
+  ambiguous legacy tab every few seconds.
 - The first-run release smoke recognises the full-size welcome header, not
   only the small-window fallback, so release builds no longer fail when the
   first frame is drawn at full size.
