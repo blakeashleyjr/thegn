@@ -1608,11 +1608,31 @@ fn pending_teardown_cap_fits_the_record_size_limit() {
 fn pending_teardown_updates_under_the_record_lock_keep_both_ports() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let worktree = pending_fixture_worktree();
-    write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 4, Vec::new())
-        .unwrap();
 
-    mark_teardown_pending("c-tgvpn", worktree.path(), 443).unwrap();
-    mark_teardown_pending("c-tgvpn", worktree.path(), 8443).unwrap();
+    // Two concurrent marks: without the record lock, one read-modify-write
+    // overwrites the other and a port is lost.
+    for _ in 0..25 {
+        write_sidecar_record_for_test("c-tgvpn", worktree.path(), &"a".repeat(64), 4, Vec::new())
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let marks: Vec<_> = [443_u16, 8443]
+                .into_iter()
+                .map(|port| {
+                    let barrier = &barrier;
+                    let worktree = worktree.path();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        mark_teardown_pending("c-tgvpn", worktree, port)
+                    })
+                })
+                .collect();
+            for mark in marks {
+                mark.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443, 8443]);
+    }
     clear_teardown_pending("c-tgvpn", worktree.path(), 9999).unwrap();
     assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443, 8443]);
     assert_eq!(read_sidecar_record("c-tgvpn").unwrap().generation, Some(4));

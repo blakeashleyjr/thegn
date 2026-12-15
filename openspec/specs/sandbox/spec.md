@@ -1086,7 +1086,10 @@ recycled in place — when stale or surplus. `thegn env image-bake` SHALL
 build the speed substitute: a throwaway instance runs the repo-independent
 provisioning prefix (Nix, direnv; docker via first-boot cloud-init), is
 snapshotted and destroyed, and the printed `template = "snapshot:<id>"` makes
-later provisions boot from the baked image.
+later provisions boot from the baked image. While a Hetzner image is creating,
+its response MAY omit `created_from`; a reported source that differs from the
+bake instance SHALL be refused at any status, and a successful bake SHALL
+require the available image to report a matching source.
 
 #### Scenario: Stale VPS pool spares destroy instead of recycling
 
