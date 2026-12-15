@@ -753,9 +753,28 @@ pub(crate) fn repo_branch_ci_cache_key(repo_root: &std::path::Path, branch: &str
     format!("repo-ci:{}:{repo_key}{branch}", repo_key.len())
 }
 
+/// The repo root a worktree's repo/branch CI key is built from: its main
+/// worktree, or the worktree path itself when that cannot be resolved (a
+/// remote or missing checkout).
+pub(crate) fn ci_repo_root(host_path: &std::path::Path) -> std::path::PathBuf {
+    thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf())
+}
+
 pub(crate) fn get_ci_cache_entry_for_branch(
     db: &thegn_core::db::Db,
     host_path: &std::path::Path,
+    branch: &str,
+) -> Option<(String, String, i64)> {
+    get_ci_cache_entry_for_branch_in(db, host_path, None, branch)
+}
+
+/// [`get_ci_cache_entry_for_branch`] with the worktree's [`ci_repo_root`]
+/// already resolved by the caller (`None` resolves it here), so a per-row loop
+/// does not re-derive the same repo root for every worktree.
+pub(crate) fn get_ci_cache_entry_for_branch_in(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    repo_root: Option<&std::path::Path>,
     branch: &str,
 ) -> Option<(String, String, i64)> {
     use thegn_core::store::CacheStore;
@@ -766,8 +785,7 @@ pub(crate) fn get_ci_cache_entry_for_branch(
             .ok()
             .flatten();
     }
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = repo_root.map_or_else(|| ci_repo_root(host_path), std::path::Path::to_path_buf);
     db.get_ci_cache_entry(&repo_branch_ci_cache_key(&repo_root, branch))
         .ok()
         .flatten()
@@ -788,14 +806,26 @@ pub(crate) fn put_ci_cache_write_through(
     json: &str,
     context: Option<&str>,
 ) -> anyhow::Result<()> {
+    put_ci_cache_write_through_in(db, host_path, None, branch, json, context)
+}
+
+/// [`put_ci_cache_write_through`] with the worktree's [`ci_repo_root`] already
+/// resolved by the caller (`None` resolves it here).
+fn put_ci_cache_write_through_in(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    repo_root: Option<&std::path::Path>,
+    branch: &str,
+    json: &str,
+    context: Option<&str>,
+) -> anyhow::Result<()> {
     use thegn_core::store::CacheStore;
 
     let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(host_path);
     if branch.is_empty() || branch == "HEAD" {
         return put_ci_cache_with_context(db, &worktree_key, branch, json, context);
     }
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = repo_root.map_or_else(|| ci_repo_root(host_path), std::path::Path::to_path_buf);
     let repo_branch_key = repo_branch_ci_cache_key(&repo_root, branch);
     put_ci_cache_with_context(db, &repo_branch_key, branch, json, context)?;
     purge_logs_on_context_change(db, &worktree_key, context);
@@ -1148,8 +1178,7 @@ fn refresh_ci_cache_for(
     // Read the branch before admission so sibling worktrees share only this
     // repo/branch poll. Keep the worktree row warm through write-through for
     // readers that intentionally aggregate or address worktrees individually.
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = ci_repo_root(host_path);
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
@@ -1211,9 +1240,10 @@ fn refresh_ci_cache_for(
                     discarded_rows: result.discarded_rows,
                     context: provider_context.clone().unwrap_or_default(),
                 }) && crate::hydrate_schedule::generation_is_current(generation.as_ref())
-                    && let Err(error) = put_ci_cache_write_through(
+                    && let Err(error) = put_ci_cache_write_through_in(
                         &db,
                         host_path,
+                        Some(&repo_root),
                         branch.as_deref().unwrap_or(""),
                         &json,
                         provider_context.as_deref(),
