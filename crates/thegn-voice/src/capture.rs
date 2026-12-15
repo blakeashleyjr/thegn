@@ -4,7 +4,7 @@ use crate::{Normalizer, SAMPLE_RATE, STOP_TAIL, tail_done};
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
@@ -40,12 +40,7 @@ impl Capture {
                     &stopped,
                     &aborted,
                 );
-                if let Ok(mut a) = shared.lock() {
-                    if let Err(e) = result {
-                        a.error = Some(format!("microphone: {e:#}"));
-                    }
-                    a.closed = true;
-                }
+                finish_capture(&shared, result);
             })?;
         Ok(Self {
             audio,
@@ -55,20 +50,14 @@ impl Capture {
         })
     }
     pub fn progress(&self) -> Result<(usize, bool)> {
-        let a = self
-            .audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?;
+        let a = lock_audio(&self.audio)?;
         if let Some(e) = &a.error {
             bail!("{e}");
         }
         Ok((a.samples.len(), a.closed))
     }
     pub fn snapshot(&self, last: Option<usize>) -> Result<(usize, Vec<f32>, bool)> {
-        let a = self
-            .audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?;
+        let a = lock_audio(&self.audio)?;
         if let Some(e) = &a.error {
             bail!("{e}");
         }
@@ -94,6 +83,44 @@ impl Capture {
                 .map_err(|_| anyhow::anyhow!("microphone worker crashed"))?;
         }
         Ok(())
+    }
+}
+
+fn finish_capture(audio: &Mutex<Audio>, result: Result<()>) {
+    let result_error = result.err().map(|error| format!("microphone: {error:#}"));
+    let (mut audio, poisoned) = match audio.lock() {
+        Ok(audio) => (audio, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    };
+    if audio.error.is_none() {
+        audio.error = result_error;
+    }
+    if poisoned && audio.error.is_none() {
+        audio.error = Some("microphone buffer mutex poisoned".into());
+    }
+    audio.closed = true;
+}
+
+fn record_error(audio: &Mutex<Audio>, error: String) {
+    let mut audio = match audio.lock() {
+        Ok(audio) => audio,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if audio.error.is_none() {
+        audio.error = Some(error);
+    }
+}
+
+fn lock_audio(audio: &Mutex<Audio>) -> Result<MutexGuard<'_, Audio>> {
+    match audio.lock() {
+        Ok(audio) => Ok(audio),
+        Err(poisoned) => {
+            let audio = poisoned.into_inner();
+            if let Some(error) = &audio.error {
+                bail!("{error}");
+            }
+            bail!("microphone buffer mutex poisoned");
+        }
     }
 }
 impl Drop for Capture {
@@ -163,9 +190,7 @@ fn run(
                         .map(|v| *v as f32 / 2147483648.0)
                         .collect(),
                     _ => {
-                        if let Ok(mut a) = input.lock() {
-                            a.error = Some("unsupported microphone sample format".into());
-                        }
+                        record_error(&input, "unsupported microphone sample format".into());
                         return;
                     }
                 };
@@ -174,9 +199,7 @@ fn run(
                 }
             },
             move |e| {
-                if let Ok(mut a) = on_error.lock() {
-                    a.error = Some(e.to_string());
-                }
+                record_error(&on_error, e.to_string());
             },
             Some(Duration::from_secs(5)),
         )
@@ -195,12 +218,7 @@ fn run(
         if tail_done(stop_seen, now, STOP_TAIL) {
             break;
         }
-        if audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?
-            .error
-            .is_some()
-        {
+        if lock_audio(&audio)?.error.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -215,6 +233,54 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn capture(audio: Arc<Mutex<Audio>>) -> Capture {
+        Capture {
+            audio,
+            stop: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn healthy_capture_finalizes_samples_without_inventing_an_error() {
+        let audio = Arc::new(Mutex::new(Audio {
+            samples: vec![0.25, -0.5],
+            ..Audio::default()
+        }));
+        finish_capture(&audio, Ok(()));
+
+        let capture = capture(audio);
+        assert_eq!(capture.progress().expect("healthy progress"), (2, true));
+        assert_eq!(
+            capture.snapshot(None).expect("healthy snapshot"),
+            (0, vec![0.25, -0.5], true)
+        );
+    }
+
+    #[test]
+    fn poisoned_capture_preserves_the_callback_error_through_finalization() {
+        let audio = Arc::new(Mutex::new(Audio::default()));
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _guard = audio.lock().expect("mutex starts unpoisoned");
+            panic!("poison capture mutex");
+        }))
+        .is_err());
+
+        record_error(&audio, "device disappeared".into());
+        finish_capture(
+            &audio,
+            Err(anyhow::anyhow!("microphone buffer mutex poisoned")),
+        );
+
+        let error = match capture(audio).progress() {
+            Ok(_) => panic!("poisoned capture returns its callback error"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "device disappeared");
+    }
 
     #[test]
     fn device_failures_tell_the_user_where_to_look() {

@@ -6,6 +6,9 @@
 ))]
 pub mod capture;
 pub mod level;
+#[cfg(all(test, unix))]
+#[path = "build_support.rs"]
+mod build_support;
 #[cfg(all(
     feature = "native",
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -55,6 +58,7 @@ pub struct Normalizer {
     channels: usize,
     filled: u32,
     sum: f64,
+    partial_frame: Vec<f32>,
 }
 impl Normalizer {
     pub fn new(rate: u32, channels: usize) -> Self {
@@ -64,34 +68,57 @@ impl Normalizer {
             channels,
             filled: 0,
             sum: 0.0,
+            partial_frame: Vec::with_capacity(channels),
         }
     }
     pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>, limit: usize) {
-        for frame in input.chunks_exact(self.channels) {
-            let value = frame
-                .iter()
-                .map(|x| {
-                    if x.is_finite() {
-                        x.clamp(-1.0, 1.0) as f64
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f64>()
-                / self.channels as f64;
-            let mut remaining = SAMPLE_RATE as u32;
-            while remaining > 0 {
-                let n = remaining.min(self.rate - self.filled);
-                self.sum += value * n as f64;
-                self.filled += n;
-                remaining -= n;
-                if self.filled == self.rate {
-                    if output.len() < limit {
-                        output.push((self.sum / self.rate as f64) as f32);
-                    }
-                    self.filled = 0;
-                    self.sum = 0.0;
+        let mut offset = 0;
+        if !self.partial_frame.is_empty() {
+            let needed = self.channels - self.partial_frame.len();
+            let take = needed.min(input.len());
+            self.partial_frame.extend_from_slice(&input[..take]);
+            offset = take;
+            if self.partial_frame.len() == self.channels {
+                let partial_frame = std::mem::take(&mut self.partial_frame);
+                self.push_frame(&partial_frame, output, limit);
+                self.partial_frame = partial_frame;
+                self.partial_frame.clear();
+            } else {
+                return;
+            }
+        }
+        let complete_len = (input.len() - offset) / self.channels * self.channels;
+        for frame in input[offset..offset + complete_len].chunks_exact(self.channels) {
+            self.push_frame(frame, output, limit);
+        }
+        self.partial_frame
+            .extend_from_slice(&input[offset + complete_len..]);
+    }
+
+    fn push_frame(&mut self, frame: &[f32], output: &mut Vec<f32>, limit: usize) {
+        let value = frame
+            .iter()
+            .map(|x| {
+                if x.is_finite() {
+                    x.clamp(-1.0, 1.0) as f64
+                } else {
+                    0.0
                 }
+            })
+            .sum::<f64>()
+            / self.channels as f64;
+        let mut remaining = SAMPLE_RATE as u32;
+        while remaining > 0 {
+            let n = remaining.min(self.rate - self.filled);
+            self.sum += value * n as f64;
+            self.filled += n;
+            remaining -= n;
+            if self.filled == self.rate {
+                if output.len() < limit {
+                    output.push((self.sum / self.rate as f64) as f32);
+                }
+                self.filled = 0;
+                self.sum = 0.0;
             }
         }
     }
@@ -221,6 +248,19 @@ mod tests {
             assert_eq!(a.len(), SAMPLE_RATE);
             assert!(a.iter().all(|x| (*x - 0.25).abs() < 0.0001));
         }
+    }
+    #[test]
+    fn resampling_carries_partial_channel_frames_across_callbacks() {
+        let mut normalizer = Normalizer::new(16_000, 2);
+        let mut output = Vec::new();
+
+        normalizer.push(&[0.2], &mut output, 10);
+        assert!(output.is_empty());
+        normalizer.push(&[0.4, 0.6, 0.8, 1.0], &mut output, 10);
+
+        let mut unsplit = Vec::new();
+        Normalizer::new(16_000, 2).push(&[0.2, 0.4, 0.6, 0.8, 1.0], &mut unsplit, 10);
+        assert_eq!(output, unsplit);
     }
     #[test]
     fn wav_has_exact_pcm_header() {
