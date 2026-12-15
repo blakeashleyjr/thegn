@@ -814,7 +814,7 @@ impl PaletteSession {
     /// Draw the palette layer. Two-line rows for content/symbol/file matches.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
         const COLS: usize = 72;
-        const MAX_ITEMS: usize = 8;
+        const MAX_ITEMS: usize = crate::palette::LIVE_VISIBLE_ROWS;
         let shown = self.visible_count().min(MAX_ITEMS);
         let sectioned = self.mode == PaletteMode::All && self.palette.is_main();
         let all_sections = if sectioned {
@@ -1000,7 +1000,14 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => {
-                let offset = self.palette.scroll_offset();
+                // A short terminal can expose fewer rows than the normal
+                // keyboard window. Keep the selected item inside what this
+                // layer actually drew, even before another key press clamps it.
+                let selected = self.palette.selected_idx();
+                let offset = self
+                    .palette
+                    .scroll_offset()
+                    .max(selected.saturating_add(1).saturating_sub(rows_avail));
                 for (row, item) in self
                     .palette
                     .matches()
