@@ -2640,13 +2640,13 @@ impl WorktreeAuxStore for Db {
             .map_err(Into::into)
     }
 
+    /// Always refreshes `fetched_at`, even when the sizes are unchanged: the
+    /// disk lane re-stamps a quiet row from cache so its scheduler sees it fresh.
     fn put_worktree_disk(&self, worktree: &str, size_bytes: i64, target_bytes: i64) -> Result<()> {
         self.conn().execute(
             r#"INSERT INTO worktree_disk(worktree,size_bytes,target_bytes,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4
-               WHERE worktree_disk.size_bytes IS NOT excluded.size_bytes
-                  OR worktree_disk.target_bytes IS NOT excluded.target_bytes"#,
+               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4"#,
             params![worktree, size_bytes, target_bytes, util::now()],
         )?;
         Ok(())
