@@ -167,6 +167,16 @@ entered, never what was requested.
   the opt-outs named: `isolation_floor = "off"`, `enabled = false`,
   `backend = "none"`, or run on host
 
+#### Scenario: Unreadable worktree environment selection halts its launch
+
+- **WHEN** a worktree launch that resolves its execution environment cannot
+  read the worktree pin or sandbox profile pin from the state database
+- **THEN** the launch halts with a typed message naming the read error and the
+  pin-clear recovery command, on every channel and for local worktrees too,
+  rather than resolving the default environment
+- **AND** explicit command splits that launch directly with `spawn_argv_env_in`
+  do not use this environment-resolution halt
+
 #### Scenario: Doctor gives a macOS-valid floor remedy
 
 - **WHEN** `thegn doctor` reports a missed `shared-kernel` floor on macOS

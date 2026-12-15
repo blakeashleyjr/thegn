@@ -1915,6 +1915,150 @@ fn env_halt_reason_halts_on_a_selected_env_with_no_table() {
     });
 }
 
+#[test]
+fn env_halt_reason_names_the_missing_setting_for_a_provider_without_a_token_var() {
+    // THE-3459: a provider with no built-in default token var and no
+    // `api_key_env` used to halt with "API token  could not be resolved" (blank
+    // variable name). The reason must name the missing setting instead.
+    with_temp_state("halt-no-token-var", || {
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n[env.odd]\nplacement = \"provider\"\n[env.odd.provider]\nprovider = \"nonesuch\"\n",
+        )
+        .unwrap();
+        let wt = std::env::temp_dir()
+            .join(format!("tg-halt-odd-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/odd", "/x/app", &wt, "tg/odd", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "odd").unwrap();
+        let halt = env_halt_reason(&cfg, &wt).expect("a tokenless provider env halts");
+        assert!(
+            !halt.reason.contains("API token  "),
+            "no blank variable name: {}",
+            halt.reason
+        );
+        assert!(
+            halt.reason
+                .contains("no api_key_env set in [env.odd.provider]")
+                && halt
+                    .reason
+                    .contains("provider 'nonesuch' has no default token variable"),
+            "reason names the missing setting: {}",
+            halt.reason
+        );
+    });
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture command")]
+fn env_halt_reason_never_spawns_git_for_a_worktree_without_a_repo_root_row() {
+    // THE-3459: `env_halt_reason` runs on the event loop (spawn_worktree_shell_pane).
+    // With no `repo_root` row it used to fall back to `repo::main_worktree`, which
+    // runs `git rev-parse` on a memo miss (and stores the answer). The loop-safe
+    // check must only peek at the memo; the off-loop variant may resolve it.
+    with_temp_state("halt-no-git-on-loop", || {
+        let wt = std::env::temp_dir().join(format!(
+            "tg-halt-no-git-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&wt).unwrap();
+        let init = thegn_core::util::git_cmd(&wt)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let path = wt.to_string_lossy().into_owned();
+        let cfg = Config::default();
+        assert_eq!(thegn_core::repo::main_worktree_memoised(&wt), None);
+
+        assert!(env_halt_reason(&cfg, &path).is_none());
+        assert_eq!(
+            thegn_core::repo::main_worktree_memoised(&wt),
+            None,
+            "the loop-safe check resolved the repo through git"
+        );
+
+        assert!(crate::agent::env_halt_reason_off_loop(&cfg, &path).is_none());
+        assert!(
+            thegn_core::repo::main_worktree_memoised(&wt).is_some(),
+            "the off-loop check still resolves the repo root through git"
+        );
+        let _ = std::fs::remove_dir_all(&wt); // best-effort: test cleanup: scratch removal must never fail the test
+    });
+}
+
+#[test]
+fn cold_linked_worktree_halt_uses_the_canonical_repo_overlay_root() {
+    with_temp_state("halt-cold-linked-root", || {
+        let scratch = std::env::temp_dir().join(format!(
+            "tg-halt-linked-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let main = scratch.join("main");
+        let linked = scratch.join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example-host")] {
+            assert!(
+                thegn_core::util::git_cmd(&main)
+                    .args(["config", key, value])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["commit", "--allow-empty", "-m", "initial"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            thegn_core::util::git_cmd(&main)
+                .args(["worktree", "add", "-b", "feature", linked.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(main.join(".thegn.toml"), "env = \"remote\"\n[sandbox\n").unwrap();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nfailover = \"halt\"\n[env.remote]\nplacement = \"provider\"\n[env.remote.provider]\nprovider = \"sprites\"\n",
+        )
+        .unwrap();
+        let linked_path = linked.to_string_lossy().into_owned();
+        assert_eq!(thegn_core::repo::main_worktree_memoised(&linked), None);
+
+        let halt = crate::agent::env_halt_reason_off_loop(&cfg, &linked_path)
+            .expect("malformed root overlay selecting a remote env must halt");
+        assert_eq!(halt.env_name, "remote");
+        assert!(halt.reason.contains("failed to parse"));
+        assert_eq!(
+            thegn_core::repo::main_worktree_memoised(&linked)
+                .flatten()
+                .as_deref(),
+            Some(main.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&scratch); // best-effort: test cleanup: scratch removal must never fail the test
+    });
+}
+
 fn cfg_with(agents: &[(&str, &str)], tools: &[(&str, &str)]) -> Config {
     let mut cfg = Config::default();
     let mk = |(n, c): &(&str, &str)| thegn_core::config::NamedCommand {

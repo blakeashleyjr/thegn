@@ -103,6 +103,42 @@ pub struct GridSnapshot {
     pub damaged_rows: Vec<(usize, usize, usize)>,
 }
 
+/// Drop damage spans that lie outside a `rows × cols` grid and clamp `right`
+/// to the last column, so every remaining `(row, left, right)` entry maps to
+/// exactly `right - left + 1` copied cells. The compositor advances its cell
+/// offset by that width for every entry, so an entry kept without its cells
+/// would misalign every later row (THE-3459).
+fn retain_in_bounds_damage(
+    damaged_rows: &mut Vec<(usize, usize, usize)>,
+    rows: usize,
+    cols: usize,
+) {
+    damaged_rows.retain_mut(|(row, left, right)| {
+        if *row >= rows || *left >= cols || *right < *left {
+            return false;
+        }
+        *right = (*right).min(cols - 1);
+        true
+    });
+}
+
+/// Filter damage and copy every retained span densely. Keeping filtering and
+/// copying in one production helper makes the row/cell offset contract testable.
+fn copy_damage_spans(
+    damaged_rows: &mut Vec<(usize, usize, usize)>,
+    rows: usize,
+    cols: usize,
+    cells: &mut Vec<SnapCell>,
+    mut cell_at: impl FnMut(usize, usize) -> SnapCell,
+) {
+    retain_in_bounds_damage(damaged_rows, rows, cols);
+    for &(row, left, right) in damaged_rows.iter() {
+        for col in left..=right {
+            cells.push(cell_at(row, col));
+        }
+    }
+}
+
 impl GridSnapshot {
     /// The cell at `(row, col)`, or `None` outside the snapshot's dimensions.
     #[inline]
@@ -779,19 +815,19 @@ impl PaneEmulator for AlacrittyEmulator {
         );
         self.snap_cursor_shape
             .store(pack_cursor_shape(term.cursor_style()), Ordering::Relaxed);
-        for &(row, left, right) in &out.damaged_rows {
-            let width = out.damaged_row_width((row, left, right));
-            if width == 0 {
-                continue;
-            }
-            for col in left..left + width {
+        copy_damage_spans(
+            &mut out.damaged_rows,
+            rows,
+            cols,
+            &mut out.cells,
+            |row, col| {
                 use alacritty_terminal::term::cell::Flags;
                 let point = alacritty_terminal::index::Point::new(
                     alacritty_terminal::index::Line(row as i32 - display_offset),
                     alacritty_terminal::index::Column(col),
                 );
                 let cell = &grid[point];
-                out.cells.push(SnapCell {
+                SnapCell {
                     ch: cell.c,
                     fg: conv_color(cell.fg),
                     bg: conv_color(cell.bg),
@@ -799,9 +835,9 @@ impl PaneEmulator for AlacrittyEmulator {
                     italic: cell.flags.contains(Flags::ITALIC),
                     underline: cell.flags.contains(Flags::UNDERLINE),
                     inverse: cell.flags.contains(Flags::INVERSE),
-                });
-            }
-        }
+                }
+            },
+        );
         true
     }
 
@@ -1171,6 +1207,60 @@ mod tests {
         );
         assert!(snap.cells.len() <= 2 * 200);
         assert!(snap.cells.len() < 60 * 200);
+    }
+
+    #[test]
+    fn out_of_bounds_damage_entries_are_dropped_or_clamped_before_cells_are_copied() {
+        // THE-3459: an out-of-range span used to stay in `damaged_rows` while its
+        // cells were skipped, so the compositor (which advances by
+        // `right - left + 1` per entry) read later rows from the wrong offset.
+        let mut damage = vec![
+            (0, 0, 3),  // in bounds: kept as-is
+            (9, 0, 3),  // row past the grid: dropped
+            (1, 7, 9),  // left past the last column: dropped
+            (1, 3, 2),  // inverted span: dropped
+            (2, 2, 50), // right past the last column: clamped
+            (3, 0, 0),  // single cell: kept
+        ];
+        retain_in_bounds_damage(&mut damage, 4, 6);
+        assert_eq!(damage, vec![(0, 0, 3), (2, 2, 5), (3, 0, 0)]);
+        // Every kept entry is a non-empty in-grid span, so the dense `cells`
+        // length the snapshot produces equals the compositor's offset walk.
+        let walk: usize = damage.iter().map(|&(_, l, r)| r - l + 1).sum();
+        assert_eq!(walk, 4 + 4 + 1);
+        assert!(damage.iter().all(|&(row, l, r)| row < 4 && l <= r && r < 6));
+    }
+
+    #[test]
+    fn damage_snapshot_cells_stay_dense_against_damaged_rows() {
+        let mut e = AlacrittyEmulator::new(5, 12, 0);
+        let mut snap = GridSnapshot::default();
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        e.advance(b"ab\r\ncd");
+        assert!(e.grid_damage_snapshot_into(&mut snap));
+        let walk: usize = snap.damaged_rows.iter().map(|&(_, l, r)| r - l + 1).sum();
+        assert_eq!(snap.cells.len(), walk);
+    }
+
+    #[test]
+    fn production_damage_copy_filters_invalid_spans_and_keeps_later_cells_aligned() {
+        let mut rows = vec![(9, 0, 1), (1, 8, 9), (2, 1, 2)];
+        let mut cells = Vec::new();
+        copy_damage_spans(&mut rows, 4, 6, &mut cells, |row, col| SnapCell {
+            ch: char::from_digit((row * 10 + col) as u32, 36).unwrap(),
+            fg: Default::default(),
+            bg: Default::default(),
+            bold: false,
+            italic: false,
+            underline: false,
+            inverse: false,
+        });
+
+        assert_eq!(rows, vec![(2, 1, 2)]);
+        assert_eq!(
+            cells.iter().map(|cell| cell.ch).collect::<Vec<_>>(),
+            vec!['l', 'm']
+        );
     }
 
     #[test]
