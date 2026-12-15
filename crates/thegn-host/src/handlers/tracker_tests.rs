@@ -967,3 +967,32 @@ fn move_on_merge_legacy_link_uses_the_sole_backend() {
         &["work"]
     );
 }
+
+/// HUNT-host-80: the selected cached issue still produces an alert when the
+/// worker's router has no configured tracker.
+#[test]
+fn self_assign_worker_toasts_for_a_selected_issue_without_a_tracker() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let router = thegn_svc::issue::IssueRouter::from_config(&IssuesConfig::default());
+    assert!(!router.is_configured());
+    let issue = thegn_core::issue::Issue {
+        id: "plugin:demo:1".into(),
+        provider: "plugin:demo".into(),
+        number: "1".into(),
+        ..Default::default()
+    };
+    let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+    let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    assert!(!self_assign_worker(&router, &issue, &refresh_tx, &waker));
+    match refresh_rx.try_recv() {
+        Ok(crate::hydrate::RefreshKind::Toast { message, priority }) => {
+            assert_eq!(priority, thegn_core::notification::Priority::Alert);
+            assert!(message.contains("Issue assignment failed"));
+            assert!(message.contains("no issue tracker is configured"));
+        }
+        other => panic!("expected an assignment alert toast, got {other:?}"),
+    }
+}

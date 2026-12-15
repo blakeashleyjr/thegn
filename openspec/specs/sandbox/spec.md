@@ -1602,6 +1602,12 @@ of the same name.
 - **WHEN** the user adds `dumbpipe:` or `dumbpipe:   `
 - **THEN** the add operation fails with a ticket error and persists no host
 
+#### Scenario: Add-host input rejects extra words
+
+- **WHEN** the user submits add-host input with words beyond `user@host[:port]`
+  or `dumbpipe:<ticket> <user>` in the wizard or Hosts panel
+- **THEN** the UI reports an input error and does not persist a host
+
 #### Scenario: Config shadows a DB-added host
 
 - **WHEN** a `[host.<name>]` exists in config.toml with the same name as a
