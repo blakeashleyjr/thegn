@@ -17,6 +17,8 @@
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::fmt;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -142,6 +144,29 @@ pub(crate) fn redacted_transport_error(
     };
     anyhow::anyhow!("{provider}: {method} provider endpoint {kind}")
 }
+
+/// HTTP status retained as structured data while preserving a useful message.
+/// The message may include a provider path; callers must use `status` rather
+/// than parsing the rendered error to classify the response.
+#[derive(Debug)]
+pub(crate) struct ProviderHttpStatusError {
+    pub(crate) status: reqwest::StatusCode,
+    message: String,
+}
+
+impl ProviderHttpStatusError {
+    pub(crate) fn new(message: String, status: reqwest::StatusCode) -> Self {
+        Self { status, message }
+    }
+}
+
+impl fmt::Display for ProviderHttpStatusError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} ({})", self.message, self.status)
+    }
+}
+
+impl StdError for ProviderHttpStatusError {}
 
 #[path = "provider_sessions.rs"]
 mod sessions;
@@ -3355,8 +3380,11 @@ impl SpritesProvider {
             .send()
             .await
             .map_err(|error| redacted_transport_error("sprites", "GET /fs/read", &error))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("sprites read {path} failed ({})", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(
+                ProviderHttpStatusError::new(format!("sprites read {path} failed"), status).into(),
+            );
         }
         response_bytes(resp, "sprites", "GET /fs/read", limit).await
     }
