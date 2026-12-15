@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 
+use super::controller::OWNERSHIP_CONFLICT_KEY;
 use super::{CONTROLLER_KEY, HOST_KEY, InventoryPage, MANAGED_KEY, MANAGED_VAL, VpsInstance};
 
 pub const DEFAULT_API_BASE: &str = "https://api.digitalocean.com/v2";
@@ -102,15 +103,37 @@ pub fn tags_from_labels(labels: &BTreeMap<String, String>) -> Vec<String> {
 
 /// Reconstruct the `managed-by`/`tg-host` label map from a Droplet's flat tags,
 /// so the reaper's label-based scoping works unchanged across vendors.
+///
+/// Flat tags, unlike Hetzner labels, can repeat a scope key. Two different
+/// `tg-host:`/`tg-ctl:` values are ambiguous ownership, so an internal conflict
+/// marker makes the resource foreign instead of letting whichever tag the API
+/// lists last win.
 pub fn labels_from_tags(tags: &[String]) -> BTreeMap<String, String> {
+    fn scope(labels: &mut BTreeMap<String, String>, key: &str, value: &str) -> bool {
+        match labels.get(key) {
+            Some(existing) if existing != value => {
+                labels.insert(key.to_string(), String::new());
+                true
+            }
+            Some(_) => false,
+            None => {
+                labels.insert(key.to_string(), value.to_string());
+                false
+            }
+        }
+    }
     let mut labels = BTreeMap::new();
     for t in tags {
         if t == MANAGED_TAG {
             labels.insert(MANAGED_KEY.to_string(), MANAGED_VAL.to_string());
         } else if let Some(host) = t.strip_prefix(HOST_TAG_PREFIX) {
-            labels.insert(HOST_KEY.to_string(), host.to_string());
+            if scope(&mut labels, HOST_KEY, host) {
+                labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
+            }
         } else if let Some(controller) = t.strip_prefix(CONTROLLER_TAG_PREFIX) {
-            labels.insert(CONTROLLER_KEY.to_string(), controller.to_string());
+            if scope(&mut labels, CONTROLLER_KEY, controller) {
+                labels.insert(OWNERSHIP_CONFLICT_KEY.to_string(), String::new());
+            }
         }
     }
     labels
@@ -614,6 +637,54 @@ mod tests {
             ]
         );
         assert_eq!(labels_from_tags(&tags), labels);
+    }
+
+    #[test]
+    fn conflicting_duplicate_scope_tags_never_classify_as_ours() {
+        use super::super::controller::{Ownership, classify_ownership};
+        let ours = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        for tags in [
+            vec![format!("tg-ctl:{other}"), format!("tg-ctl:{ours}")],
+            vec![format!("tg-ctl:{ours}"), format!("tg-ctl:{other}")],
+        ] {
+            let labels = labels_from_tags(&tags);
+            assert_eq!(
+                classify_ownership(&labels, ours, "h1"),
+                Ownership::Foreign,
+                "{tags:?}"
+            );
+        }
+        for tags in [
+            vec![
+                "tg-managed".to_string(),
+                format!("tg-ctl:{ours}"),
+                "tg-host:h2".to_string(),
+                "tg-host:h1".to_string(),
+            ],
+            vec![
+                "tg-managed".to_string(),
+                format!("tg-ctl:{ours}"),
+                "tg-host:h1".to_string(),
+                "tg-host:h2".to_string(),
+            ],
+        ] {
+            let labels = labels_from_tags(&tags);
+            assert_eq!(
+                classify_ownership(&labels, ours, "h1"),
+                Ownership::Foreign,
+                "{tags:?}"
+            );
+        }
+        let one_host = labels_from_tags(&[format!("tg-ctl:{ours}"), "tg-host:h2".to_string()]);
+        assert_eq!(
+            classify_ownership(&one_host, ours, "h1"),
+            Ownership::Ours,
+            "a single host tag keeps controller precedence"
+        );
+        // An exact repeat is not a conflict.
+        let repeated = labels_from_tags(&[format!("tg-ctl:{ours}"), format!("tg-ctl:{ours}")]);
+        assert_eq!(classify_ownership(&repeated, ours, "h1"), Ownership::Ours);
     }
 
     #[test]
