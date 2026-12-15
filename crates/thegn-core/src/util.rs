@@ -1132,13 +1132,64 @@ pub fn detached(program: &str) -> Command {
     c
 }
 
+/// The program [`git_cmd`] runs: `git` resolved against `PATH` once and
+/// spawned by absolute path. A bare `git` makes every spawn walk `PATH` in the
+/// child, one failed `execve` per entry ahead of git's (about 33 per spawn on
+/// a Nix profile). The answer is re-resolved when `PATH` changes or the
+/// resolved file disappears. Whenever the lookup could differ from the
+/// child's own (a relative or empty `PATH` entry first, no git found, not
+/// Unix), this is the bare `git` and the child searches as before.
+fn git_program() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        static RESOLVED: std::sync::Mutex<Option<(std::ffi::OsString, std::ffi::OsString)>> =
+            std::sync::Mutex::new(None);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut resolved = RESOLVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((for_path, program)) = resolved.as_ref()
+            && *for_path == path
+            && (program == "git" || Path::new(program).is_file())
+        {
+            return program.clone();
+        }
+        let program = resolve_git_program(&path);
+        *resolved = Some((path, program.clone()));
+        program
+    }
+    #[cfg(not(unix))]
+    {
+        std::ffi::OsString::from("git")
+    }
+}
+
+/// The first executable `git` on `path`, as an exec-style lookup would find
+/// it; bare `git` when the search reaches a relative entry or finds nothing.
+#[cfg(unix)]
+fn resolve_git_program(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in std::env::split_paths(path) {
+        if !dir.is_absolute() {
+            break;
+        }
+        let candidate = dir.join("git");
+        if std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return candidate.into_os_string();
+        }
+    }
+    std::ffi::OsString::from("git")
+}
+
 /// A `git -C <dir>` command with the parent's repo-targeting env scrubbed.
 /// When thegn (or its test suite, via a pre-commit hook) runs inside a git
 /// hook, git exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE — often as paths
 /// RELATIVE to the outer repo — which would mis-target these explicit `-C`
 /// invocations (`git worktree add` dies with "index file open failed").
 pub fn git_cmd(dir: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = Command::new(git_program());
     c.arg("-C").arg(dir);
     // THE-225: host-side Git never runs a repository-configured fsmonitor
     // program (a sandboxed worker can write the shared or per-worktree config).
@@ -3747,6 +3798,33 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["-C", "/tmp", "-c", "core.fsmonitor=false"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_program_resolves_the_first_executable_git_on_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let plain = scratch.path().join("plain");
+        let first = scratch.path().join("first");
+        let second = scratch.path().join("second");
+        for dir in [&plain, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        // Not executable: skipped, as exec would skip it.
+        std::fs::write(plain.join("git"), "").unwrap();
+        for dir in [&first, &second] {
+            std::fs::write(dir.join("git"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let path = std::env::join_paths([&plain, &first, &second]).unwrap();
+        assert_eq!(resolve_git_program(&path), first.join("git").into_os_string());
+        let relative_first = std::env::join_paths([Path::new("rel"), &first]).unwrap();
+        assert_eq!(resolve_git_program(&relative_first), "git");
+        let none = std::env::join_paths([&plain]).unwrap();
+        assert_eq!(resolve_git_program(&none), "git");
+        assert_eq!(resolve_git_program(std::ffi::OsStr::new("")), "git");
     }
 
     #[test]

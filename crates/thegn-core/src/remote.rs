@@ -2746,7 +2746,10 @@ mod tests {
 
         let local = GitLoc::from_db("/wt/x", None);
         let cmd = local.git_command_env(&[("GIT_EDITOR", ":")], &["rebase", "-i"]);
-        assert_eq!(cmd.get_program().to_string_lossy(), "git");
+        assert_eq!(
+            std::path::Path::new(cmd.get_program()).file_name(),
+            Some(std::ffi::OsStr::new("git"))
+        );
         assert!(
             cmd.get_envs()
                 .any(|(k, v)| k.to_string_lossy() == "GIT_EDITOR"
