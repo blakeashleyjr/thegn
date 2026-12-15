@@ -2469,8 +2469,16 @@ impl CiActionCtx<'_> {
         let tx = self.refresh_tx.clone();
         let waker = self.waker.clone();
         tokio::task::spawn_blocking(move || {
-            if let Ok(db) = thegn_core::db::Db::open() {
-                crate::ci_refresh::ci_autofix::authorize(&full, &db, &candidate);
+            let result = match thegn_core::db::Db::open() {
+                Ok(db) => crate::ci_refresh::ci_autofix::authorize(&full, &db, &candidate),
+                Err(error) => Err(format!("Could not open the state database: {error}")),
+            };
+            if let Some(status) = crate::ci_refresh::ci_autofix::authorization_status(result)
+                && tx
+                    .send(crate::hydrate::RefreshKind::PrActionStatus(status))
+                    .is_ok()
+            {
+                let _ = waker.wake();
             }
             if tx.send(RefreshKind::Model).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path

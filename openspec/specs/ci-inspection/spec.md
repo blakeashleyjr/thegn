@@ -364,6 +364,23 @@ MUST remain fully functional with no agent configured.
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 
+#### Scenario: Authorizing a suggestion whose cached log is gone
+
+- **WHEN** the user invokes a suggested fix after its cached log was dropped
+  or replaced (retention, a re-run attempt, or a provider-context purge)
+- **THEN** no candidate is claimed, no attempt is spent, no agent runs, and a
+  `needs_human` notification reports that the evidence is no longer current,
+  the stale evidence-ready action is retired, and the status line reports the
+  hold; in mode `off` nothing is recorded
+
+#### Scenario: Authorizing a suggestion when the state database fails
+
+- **WHEN** reading the cached log fails and the hold notification cannot be
+  written
+- **THEN** no candidate is claimed, no attempt is spent, and no agent runs;
+  the action reports the cache-read and notification-write failures in the
+  status line without relying on SQLite
+
 #### Scenario: A failure without a PR-queue row only notifies
 
 - **WHEN** `mode = "auto"` and a run fails for a worktree that has no PR-queue
