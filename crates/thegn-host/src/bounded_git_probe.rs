@@ -103,6 +103,10 @@ pub(crate) fn capture_capability_with_input(
             "capability capture exceeds its fixed safety policy",
         ));
     }
+    // Parallel test threads share the one process-wide slot; wait for it
+    // instead of failing with "capacity held" (see the lock's docs).
+    #[cfg(test)]
+    let _lane = capability_lane_test_lock();
     capture_output_with(
         command,
         input,
@@ -285,6 +289,59 @@ fn map_capture(
         stdout: run.stdout.bytes,
         stderr: run.stderr.bytes,
     })
+}
+
+/// Test-only serialization of the one-slot capability lane.
+///
+/// `capture_capability` refuses rather than queues when its single slot is
+/// taken, so tests in one `cargo test` binary that run a capability probe in
+/// parallel (devcontainer startup fixtures' `--version` probe on their owner
+/// threads, the probe cache, the capture tests) failed spuriously with
+/// "capability capacity held". nextest's process-per-test isolation hides
+/// this; plain `cargo test` threads do not. `capture_capability` takes it for
+/// each capture in test builds; a test that times a capture takes it first so
+/// the wait is not counted. Reentrant per thread so those two nest.
+#[cfg(test)]
+pub(crate) fn capability_lane_test_lock() -> CapabilityLaneTestLock {
+    let me = std::thread::current().id();
+    let (lock, changed) = &CAPABILITY_LANE_TEST_LOCK;
+    let mut owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &mut *owner {
+            None => {
+                *owner = Some((me, 1));
+                break;
+            }
+            Some((holder, depth)) if *holder == me => {
+                *depth += 1;
+                break;
+            }
+            Some(_) => owner = changed.wait(owner).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+    CapabilityLaneTestLock(())
+}
+#[cfg(test)]
+static CAPABILITY_LANE_TEST_LOCK: (
+    std::sync::Mutex<Option<(std::thread::ThreadId, usize)>>,
+    std::sync::Condvar,
+) = (std::sync::Mutex::new(None), std::sync::Condvar::new());
+#[cfg(test)]
+#[must_use = "the capability lane is released when this token drops"]
+pub(crate) struct CapabilityLaneTestLock(());
+#[cfg(test)]
+impl Drop for CapabilityLaneTestLock {
+    fn drop(&mut self) {
+        let (lock, changed) = &CAPABILITY_LANE_TEST_LOCK;
+        let mut owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, depth)) = &mut *owner {
+            *depth -= 1;
+            if *depth == 0 {
+                *owner = None;
+                changed.notify_all();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

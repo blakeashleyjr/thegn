@@ -886,20 +886,100 @@ pub fn have(cmd: &str) -> bool {
 /// Like `execvp`, a non-executable file of that name earlier on `PATH` is
 /// skipped (Unix): reporting it would name a program nobody can run and hide
 /// the real one further down.
+///
+/// Lossy for display and string-typed callers; anything that spawns the
+/// result should use [`which_pathbuf`], which keeps a non-UTF-8 `PATH`
+/// directory intact.
 pub fn which_path(cmd: &str) -> Option<String> {
+    which_pathbuf(cmd).map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Return the path of `cmd` found on `PATH` without any lossy conversion.
+///
+/// On Windows the bare name is not itself executable, so each `PATHEXT`
+/// extension is tried per directory (see [`executable_file_names`]).
+pub fn which_pathbuf(cmd: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
-    which_path_in(cmd, &paths)
+    let pathext = std::env::var_os("PATHEXT");
+    let names = executable_file_names(cmd, host_os() == HostOs::Windows, pathext.as_deref());
+    let cwd = std::env::current_dir().ok()?;
+    which_in_by(&paths, &names, is_executable_file).map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }
+    })
 }
 
 /// Pure form of [`which_path`] over an explicit `PATH` value.
+#[cfg(test)]
 fn which_path_in(cmd: &str, paths: &std::ffi::OsStr) -> Option<String> {
-    for dir in std::env::split_paths(paths) {
-        let p = dir.join(cmd);
-        if is_executable_file(&p) {
-            return Some(p.to_string_lossy().into_owned());
+    which_in_by(paths, &[OsString::from(cmd)], is_executable_file)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// First `<dir>/<name>` that is a file, directory-major like the OS search.
+#[cfg(test)]
+fn which_in(paths: &std::ffi::OsStr, names: &[OsString]) -> Option<PathBuf> {
+    which_in_by(paths, names, |path| path.is_file())
+}
+
+/// First `<dir>/<name>` accepted by `usable`, directory-major like the OS
+/// search. Like `execvp`, a non-executable file of that name earlier on
+/// `PATH` is skipped (Unix) when `usable` is [`is_executable_file`].
+fn which_in_by(
+    paths: &std::ffi::OsStr,
+    names: &[OsString],
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    std::env::split_paths(paths).find_map(|dir| {
+        names
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|path| usable(path))
+    })
+}
+
+/// `PATHEXT` used when Windows leaves it unset.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// The file names a `PATH` lookup of `cmd` tests in each directory, in order.
+///
+/// Off Windows this is `cmd` alone. On Windows it is `cmd` with each `PATHEXT`
+/// extension appended (npm installs `devcontainer.cmd`; the extensionless
+/// sibling is a POSIX shell shim Windows cannot spawn), preceded by `cmd`
+/// itself only when it already carries an extension. Every `PATH` lookup that
+/// must agree on one executable (the devcontainer probe cache key and the
+/// launch path) derives its candidates here.
+pub fn executable_file_names(
+    cmd: &str,
+    windows: bool,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Vec<OsString> {
+    if !windows {
+        return vec![OsString::from(cmd)];
+    }
+    let mut names = Vec::new();
+    if Path::new(cmd).extension().is_some() {
+        names.push(OsString::from(cmd));
+    }
+    let pathext = pathext
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    for ext in pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+    {
+        let mut name = OsString::from(cmd);
+        name.push(ext);
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
-    None
+    names
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1048,6 +1128,23 @@ where
             HOST_ENV_ALLOW_EXACT.contains(&k.as_str())
                 || HOST_ENV_ALLOW_PREFIX.iter().any(|p| k.starts_with(p))
                 || extra.iter().any(|e| e == k)
+        })
+        .collect()
+}
+
+/// OS-string counterpart to [`filter_host_env`] for child processes whose
+/// allowlisted values may contain non-UTF-8 bytes.
+pub fn filter_host_env_os<I>(vars: I, extra: &[String]) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                HOST_ENV_ALLOW_EXACT.contains(&key)
+                    || HOST_ENV_ALLOW_PREFIX.iter().any(|prefix| key.starts_with(prefix))
+                    || extra.iter().any(|allowed| allowed == key)
+            })
         })
         .collect()
 }
@@ -2662,6 +2759,64 @@ mod tests {
         second.join().unwrap();
         third.join().unwrap();
         map.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn executable_file_names_try_pathext_only_on_windows() {
+        assert_eq!(
+            executable_file_names("devcontainer", false, Some(".EXE;.CMD".as_ref())),
+            vec![OsString::from("devcontainer")]
+        );
+        // The extensionless npm shim is a POSIX script Windows cannot spawn,
+        // so a bare name is never a Windows candidate.
+        assert_eq!(
+            executable_file_names("devcontainer", true, Some(".EXE; .cmd ;;".as_ref())),
+            vec![
+                OsString::from("devcontainer.EXE"),
+                OsString::from("devcontainer.cmd")
+            ]
+        );
+        assert_eq!(
+            executable_file_names("devcontainer", true, None),
+            [".COM", ".EXE", ".BAT", ".CMD"]
+                .map(|ext| OsString::from(format!("devcontainer{ext}")))
+                .to_vec()
+        );
+        assert_eq!(
+            executable_file_names("git.exe", true, Some(".EXE".as_ref())),
+            vec![OsString::from("git.exe"), OsString::from("git.exe.EXE")]
+        );
+    }
+
+    #[test]
+    fn which_in_finds_the_windows_npm_cmd_shim() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        // The extensionless shim in an earlier directory must not win.
+        std::fs::write(first.path().join("devcontainer"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(second.path().join("devcontainer.cmd"), b"@echo off\n").unwrap();
+        let paths = std::env::join_paths([first.path(), second.path()]).unwrap();
+        // Spelled to match the file: Linux test filesystems are case-sensitive.
+        let names = executable_file_names("devcontainer", true, Some(".EXE;.cmd".as_ref()));
+        assert_eq!(
+            which_in(&paths, &names),
+            Some(second.path().join("devcontainer.cmd"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn which_in_keeps_a_non_utf8_path_directory_byte_exact() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(std::ffi::OsStr::from_bytes(b"bin-\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("devcontainer"), b"#!/bin/sh\n").unwrap();
+        let paths = std::env::join_paths([&dir]).unwrap();
+        let found = which_in(&paths, &executable_file_names("devcontainer", false, None))
+            .expect("non-UTF-8 PATH directory searched");
+        assert_eq!(found, dir.join("devcontainer"));
+        assert!(found.is_file(), "discovered path must stay spawnable");
     }
 
     #[test]

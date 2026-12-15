@@ -612,10 +612,27 @@ mod unix {
             clippy::disallowed_methods,
             reason = "test-only warm-up of a local fixture script, never on the event loop"
         )]
-        let warmed = std::process::Command::new(&script)
-            .arg("--version")
-            .output()
-            .unwrap();
+        let warm = || {
+            std::process::Command::new(&script)
+                .arg("--version")
+                .output()
+        };
+        // A sibling test thread's fork can inherit this script's just-closed
+        // write descriptor until that child execs, so the first exec may see
+        // ETXTBSY under parallel `cargo test`. Retry briefly; that window is
+        // over before any caller deadline below starts.
+        let busy_deadline = Instant::now() + Duration::from_secs(10);
+        let warmed = loop {
+            match warm() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < busy_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert!(warmed.status.success());
         let env = vec![
             ("FIXTURE_RELEASE".into(), release.display().to_string()),

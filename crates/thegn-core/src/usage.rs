@@ -24,7 +24,7 @@
 
 use crate::resource_alert;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Whether an account's usage is known, still being gathered, or couldn't be read.
 /// Mirrors orca's `loading` / `unavailable` bar states.
@@ -154,6 +154,55 @@ pub struct AccountUsage {
     pub home: Option<PathBuf>,
     /// Harness-reported cumulative token counters, when it publishes them.
     pub tokens: Option<TokenTotals>,
+}
+
+/// Whether `[usage] hidden` excludes `account`, matching an entry against the
+/// account label or its credential home.
+///
+/// Paths are compared after tilde expansion, canonicalization when possible,
+/// and lexical normalization as a fallback. Existing symlinked parents resolve
+/// to their target; unresolved paths still get stable lexical matching.
+pub fn account_hidden(hidden: &[String], account: &AccountUsage) -> bool {
+    account_hidden_in(hidden, account, &crate::util::home())
+}
+
+/// Pure form of [`account_hidden`] with `~` expanded against `home`.
+pub fn account_hidden_in(hidden: &[String], account: &AccountUsage, home: &Path) -> bool {
+    let account_home = account.home.as_deref().map(resolve_hidden_path);
+    hidden.iter().any(|entry| {
+        entry == &account.account_label
+            || sanitize_usage_label(entry) == account.account_label
+            || account_home.as_ref().is_some_and(|account_home| {
+                *account_home
+                    == resolve_hidden_path(Path::new(&crate::util::expand_tilde_in(entry, home)))
+            })
+    })
+}
+
+fn resolve_hidden_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_hidden_path(path))
+}
+
+/// Lexically normalize a path for `[usage] hidden` matching: drops repeated
+/// and trailing separators and `.` components, and folds `..` into its parent
+/// (a leading `..` on a relative path is kept; `..` at the root stays at root).
+pub fn normalize_hidden_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Result of matching one configured backend against discovered account usage.
@@ -1512,6 +1561,81 @@ pub fn parse_antigravity_quota(bytes: &[u8], now: i64) -> Option<AccountUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_home_entries_match_after_lexical_normalization() {
+        let home = Path::new("/home/u");
+        let account =
+            AccountUsage::unavailable("claude", "work", "offline").with_home("/home/u/.claude");
+        for entry in [
+            "~/.claude",
+            "~/.claude/",
+            "~/.claude//",
+            "~/./.claude",
+            "~/profiles/../.claude",
+            "/home/u/.claude/",
+            "work",
+        ] {
+            assert!(
+                account_hidden_in(&[entry.to_string()], &account, home),
+                "{entry} must hide the account"
+            );
+        }
+        for entry in ["~/.claude-other", "~/profiles/.claude", "/home/u", "Work"] {
+            assert!(
+                !account_hidden_in(&[entry.to_string()], &account, home),
+                "{entry} must not hide the account"
+            );
+        }
+        // The account side is normalized too.
+        let trailing =
+            AccountUsage::unavailable("claude", "w", "offline").with_home("/home/u/.claude/");
+        assert!(account_hidden_in(&["~/.claude".into()], &trailing, home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_home_entries_resolve_symlinked_parent_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let account_home = linked.join("work/.claude");
+        std::fs::create_dir_all(&account_home).unwrap();
+        let resolved_home = target.join("work/.claude");
+        let account = AccountUsage::unavailable("claude", "work", "offline")
+            .with_home(account_home);
+
+        assert!(account_hidden_in(
+            &[resolved_home.to_string_lossy().into_owned()],
+            &account,
+            root.path(),
+        ));
+        assert!(account_hidden_in(
+            &[linked.join("work/./.claude/").to_string_lossy().into_owned()],
+            &account,
+            root.path(),
+        ));
+    }
+
+    #[test]
+    fn normalize_hidden_path_keeps_root_and_leading_parent() {
+        assert_eq!(
+            normalize_hidden_path(Path::new("/../a/./b/")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("../a/..")),
+            PathBuf::from("..")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("a/b/../../..")),
+            PathBuf::from("..")
+        );
+    }
 
     fn last_good(label: &str, home: &str, pct: f32) -> AccountUsage {
         let mut account = AccountUsage::ok(

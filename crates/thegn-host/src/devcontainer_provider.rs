@@ -718,7 +718,7 @@ struct CliProvider {
 impl CliProvider {
     fn discover() -> Self {
         Self {
-            executable: thegn_core::util::which_path(CLI_NAME).map(PathBuf::from),
+            executable: thegn_core::util::which_pathbuf(CLI_NAME),
         }
     }
 
@@ -1184,12 +1184,22 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 /// pane processes, then append the effective local-env allowlist. The latter
 /// wins if a caller explicitly admits an infrastructure key with a different
 /// value.
-fn provider_env(allowlisted: &[(String, String)]) -> Vec<(String, String)> {
+fn provider_env(allowlisted: &[(String, String)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     // Do not use `host_base_env` here: its optional process-wide extras are
     // intended for ordinary panes, while raw devcontainer substitution is
     // constrained specifically by this sandbox's `env_passthrough` list.
-    let mut env = thegn_core::util::filter_host_env(std::env::vars(), &[]);
-    env.extend(allowlisted.iter().cloned());
+    provider_env_from(std::env::vars_os(), allowlisted)
+}
+
+fn provider_env_from<I>(
+    host_env: I,
+    allowlisted: &[(String, String)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut env = thegn_core::util::filter_host_env_os(host_env, &[]);
+    env.extend(allowlisted.iter().map(|(key, value)| (key.into(), value.into())));
     env
 }
 
@@ -1679,11 +1689,35 @@ mod tests {
         let env = provider_env(&[("DC_ALLOWED".into(), "yes".into())]);
         assert_eq!(
             env.iter()
-                .find(|(key, _)| key == "DC_ALLOWED")
-                .map(|(_, value)| value.as_str()),
+                .find(|(key, _)| key == std::ffi::OsStr::new("DC_ALLOWED"))
+                .and_then(|(_, value)| value.to_str()),
             Some("yes")
         );
-        assert!(!env.iter().any(|(key, _)| key == "DC_NOT_ALLOWLISTED"));
+        assert!(!env
+            .iter()
+            .any(|(key, _)| key == std::ffi::OsStr::new("DC_NOT_ALLOWLISTED")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_env_preserves_non_utf8_path_and_explicit_allowlist() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let path = std::ffi::OsString::from_vec(b"/tmp/bin-\xff".to_vec());
+        let env = provider_env_from(
+            [("PATH".into(), path.clone()), ("DC_SECRET".into(), "blocked".into())],
+            &[("DC_ALLOWED".into(), "yes".into())],
+        );
+        assert!(env.iter().any(|(key, value)| {
+            key == std::ffi::OsStr::new("PATH")
+                && value.as_os_str().as_bytes() == path.as_os_str().as_bytes()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            key == std::ffi::OsStr::new("DC_ALLOWED") && value == std::ffi::OsStr::new("yes")
+        }));
+        assert!(!env
+            .iter()
+            .any(|(key, _)| key == std::ffi::OsStr::new("DC_SECRET")));
     }
 
     #[cfg(unix)]

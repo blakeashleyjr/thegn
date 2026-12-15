@@ -16,17 +16,27 @@ impl Fixture {
         }
     }
     fn executable(&self) -> PathBuf {
-        self.dir.path().join(CLI_NAME)
+        #[cfg(windows)]
+        {
+            self.dir.path().join(format!("{CLI_NAME}.CMD"))
+        }
+        #[cfg(not(windows))]
+        {
+            self.dir.path().join(CLI_NAME)
+        }
     }
     fn install(&self) {
         std::fs::write(self.executable(), b"fixture executable identity").unwrap();
     }
     fn inputs(&self, revision: usize) -> Inputs {
+        let mut env = vec![
+            ("PATH".into(), self.dir.path().as_os_str().into()),
+            ("FIXTURE_REVISION".into(), revision.to_string().into()),
+        ];
+        #[cfg(windows)]
+        env.push(("PATHEXT".into(), ".CMD".into()));
         Inputs::from_snapshot(
-            vec![
-                ("PATH".into(), self.dir.path().as_os_str().into()),
-                ("FIXTURE_REVISION".into(), revision.to_string().into()),
-            ],
+            env,
             self.dir.path().into(),
         )
         .unwrap()
@@ -305,6 +315,42 @@ fn input_budgets_refuse_without_probe_or_truncated_environment() {
     );
     assert_eq!(report.state, ProbeState::Degraded);
     assert!(!report.reason.unwrap().contains("PRIVATE_SECRET"));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn relative_path_candidate_is_anchored_to_probe_cwd() {
+    let fixture = Fixture::new();
+    let bin = fixture.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let executable = bin.join(CLI_NAME);
+    std::fs::write(&executable, b"fixture executable identity").unwrap();
+    let pane_cwd = tempfile::tempdir().unwrap();
+    let inputs = Inputs::from_snapshot(
+        vec![("PATH".into(), "./bin".into())],
+        fixture.dir.path().into(),
+    )
+    .unwrap();
+    assert_eq!(inputs.key.executable.as_ref().unwrap().path, executable);
+    assert_ne!(inputs.key.cwd, pane_cwd.path());
+}
+
+#[test]
+#[cfg(windows)]
+fn oversized_pathext_refuses_before_candidate_search() {
+    let fixture = Fixture::new();
+    let extensions = (0..=MAX_CANDIDATES)
+        .map(|index| format!(".X{index}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let result = Inputs::from_snapshot(
+        vec![
+            ("PATH".into(), fixture.dir.path().as_os_str().into()),
+            ("PATHEXT".into(), extensions.into()),
+        ],
+        fixture.dir.path().into(),
+    );
+    assert!(result.is_err());
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
