@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use notify::{Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -279,23 +279,25 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Coverage>>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn publish(path: &Path, cov: &Arc<Coverage>) -> bool {
+fn publish(path: &Path, cov: &Arc<Coverage>) -> PublishOutcome {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    if cov.withdrawn.load(Ordering::SeqCst)
-        || reg
-            .get(path)
-            .is_some_and(|current| current.registration > cov.registration)
+    if reg
+        .get(path)
+        .is_some_and(|current| current.registration > cov.registration)
     {
-        return false;
+        return PublishOutcome::Stale;
+    }
+    if cov.withdrawn.load(Ordering::SeqCst) {
+        return PublishOutcome::Withdrawn;
     }
     cov.live.store(true, Ordering::SeqCst);
     // A withdrawal racing the store above (or seen during registration) wins.
     if cov.withdrawn.load(Ordering::SeqCst) {
         cov.live.store(false, Ordering::SeqCst);
-        return false;
+        return PublishOutcome::Withdrawn;
     }
     reg.insert(path.to_path_buf(), cov.clone());
-    true
+    PublishOutcome::Published
 }
 
 /// A point in a worktree's change history: equal prints mean no event and no
@@ -448,6 +450,34 @@ fn count_plan_watches(plan: &[crate::git_watch::WatchPlanEntry]) -> Option<usize
     Some(count)
 }
 
+fn plan_covers_path(plan: &[crate::git_watch::WatchPlanEntry], path: &Path) -> bool {
+    plan.iter().any(|entry| {
+        if entry.recursive {
+            path.starts_with(&entry.path)
+        } else {
+            path == entry.path.as_path()
+        }
+    })
+}
+
+fn internal_git_paths_covered(
+    plan: &[crate::git_watch::WatchPlanEntry],
+    roots: &[Option<&PathBuf>],
+    canonical_cwd: &Path,
+) -> bool {
+    roots.iter().flatten().all(|root| {
+        let canonical = crate::git_watch::watch_canonical(root);
+        if !canonical.starts_with(canonical_cwd) {
+            return true;
+        }
+        let logs = canonical.join("logs");
+        let refs = canonical.join("refs");
+        plan_covers_path(plan, &canonical)
+            && (!logs.is_dir() || plan_covers_path(plan, &logs))
+            && (!refs.is_dir() || plan_covers_path(plan, &refs))
+    })
+}
+
 /// No tracked file matches an ignore rule (`git ls-files -ci`). Any failure to
 /// establish that counts as "not established".
 fn no_tracked_ignored(cwd: &Path) -> bool {
@@ -488,6 +518,8 @@ pub(crate) struct RefreshSink {
     pub(crate) revive: Option<Reviver>,
 }
 
+pub(crate) type WatcherDelivery = (PathBuf, u64, RecommendedWatcher);
+
 /// Most re-registrations one binding of the watcher to a path will make after
 /// withdrawals. Reset by a retarget (fresh [`Reviver`]), so a tab switch still
 /// restores the budget; an overflow storm or unwatchable filesystem is bounded.
@@ -513,11 +545,11 @@ pub(crate) fn cancel_revives() {
 pub(crate) struct Reviver {
     attempts: Arc<AtomicU32>,
     epoch: u64,
-    wtx: tokio_mpsc::UnboundedSender<(PathBuf, RecommendedWatcher)>,
+    wtx: tokio_mpsc::UnboundedSender<WatcherDelivery>,
 }
 
 impl Reviver {
-    pub(crate) fn new(wtx: tokio_mpsc::UnboundedSender<(PathBuf, RecommendedWatcher)>) -> Self {
+    pub(crate) fn new(wtx: tokio_mpsc::UnboundedSender<WatcherDelivery>) -> Self {
         Self {
             attempts: Arc::new(AtomicU32::new(0)),
             epoch: REVIVE_EPOCH.load(Ordering::SeqCst),
@@ -563,9 +595,9 @@ impl Reviver {
                 wake: wake.clone(),
                 revive: Some(this.clone()),
             };
-            if let Some(nw) = build_diff_watcher(&cwd, sink)
+            if let Some((registration, nw)) = build_diff_watcher_ordered(&cwd, sink)
                 && REVIVE_EPOCH.load(Ordering::SeqCst) == this.epoch
-                && this.wtx.send((cwd, nw)).is_ok()
+                && this.wtx.send((cwd, registration, nw)).is_ok()
             {
                 wake();
             }
@@ -779,10 +811,278 @@ pub(crate) fn watcher_config() -> notify::Config {
     notify::Config::default().with_event_kinds(EventKindMask::CORE)
 }
 
+/// Minimum spacing between two sends of the same watcher request class.
+const REFRESH_THROTTLE: Duration = Duration::from_millis(500);
+
+/// What one refresh-triggering watcher event asks for beyond the model refresh.
+#[derive(Clone, Copy, Debug, Default)]
+struct EventKicks {
+    /// A branch/tag/packed-refs path moved.
+    ref_move: bool,
+    /// `HEAD` moved: the branch (and so the PR row) may have changed.
+    head_move: bool,
+    /// A remote-tracking ref moved: the local signature of a push or fetch.
+    remote_ref: bool,
+}
+
+impl EventKicks {
+    fn of(paths: &[PathBuf]) -> Self {
+        Self {
+            ref_move: paths.iter().any(|p| crate::git_watch::is_ref_move_path(p)),
+            head_move: paths.iter().any(|p| crate::git_watch::is_head_move_path(p)),
+            remote_ref: paths
+                .iter()
+                .any(|p| crate::git_watch::is_remote_ref_path(p)),
+        }
+    }
+}
+
+/// Per-class throttle for the watcher's refresh requests.
+///
+/// The model/loc/disk refresh and its `MainRefMoved` rider share one 500 ms
+/// window (a missed `MainRefMoved` is recovered from the ref generation on the
+/// loop's tick). The PR and remote-ref kicks each have their OWN window: a
+/// `git checkout` writes tree files (refresh sent) and then `HEAD` within
+/// 500 ms, and folding the `HEAD` event into the refresh window would drop the
+/// new branch's PR lookup until the slow ticker. Each class is still sent at
+/// most once per window, so a storm stays bounded.
+#[derive(Default)]
+struct EventThrottle {
+    refresh: Option<Instant>,
+    head: Option<Instant>,
+    remote: Option<Instant>,
+    pending_head: bool,
+    pending_remote: bool,
+    flush_scheduled: bool,
+}
+
+fn window_open(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) <= REFRESH_THROTTLE) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+pub(crate) fn registration_is_newer(current: Option<u64>, candidate: u64) -> bool {
+    current.is_none_or(|current| candidate > current)
+}
+
+pub(crate) fn accept_watcher_registration(current: &mut Option<u64>, candidate: u64) -> bool {
+    if !registration_is_newer(*current, candidate) {
+        return false;
+    }
+    *current = Some(candidate);
+    true
+}
+
+impl EventThrottle {
+    /// The requests to send, in order, for one refresh-triggering event at `now`.
+    fn plan(&mut self, now: Instant, kicks: EventKicks) -> Vec<RefreshKind> {
+        let mut out = Vec::new();
+        if window_open(&mut self.refresh, now) {
+            out.push(RefreshKind::Model);
+            out.push(RefreshKind::Loc { watch: true });
+            out.push(RefreshKind::Disk);
+            if kicks.ref_move {
+                out.push(RefreshKind::MainRefMoved);
+            }
+        }
+        self.pending_head |= kicks.head_move;
+        self.pending_remote |= kicks.remote_ref;
+        if self.pending_head && window_open(&mut self.head, now) {
+            out.push(RefreshKind::Pr);
+            self.pending_head = false;
+        }
+        if self.pending_remote && window_open(&mut self.remote, now) {
+            out.push(RefreshKind::Pr);
+            out.push(RefreshKind::Ci { force: false });
+            out.push(RefreshKind::PrQueue);
+            self.pending_remote = false;
+        }
+        out
+    }
+
+    fn schedule_pending_flush(&mut self) -> bool {
+        if (!self.pending_head && !self.pending_remote) || self.flush_scheduled {
+            return false;
+        }
+        self.flush_scheduled = true;
+        true
+    }
+
+    fn next_pending_delay(&self, now: Instant) -> Option<Duration> {
+        let delay_for = |last: Option<Instant>| {
+            last.map(|at| {
+                REFRESH_THROTTLE
+                    .saturating_sub(now.saturating_duration_since(at))
+                    .saturating_add(Duration::from_millis(1))
+            })
+            .unwrap_or_default()
+        };
+        [
+            self.pending_head.then(|| delay_for(self.head)),
+            self.pending_remote.then(|| delay_for(self.remote)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
+fn schedule_pending_kick_flush(
+    throttle: Arc<Mutex<EventThrottle>>,
+    coverage: Weak<Coverage>,
+    tx: tokio_mpsc::UnboundedSender<RefreshKind>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    // One short-lived worker per pending burst, not per filesystem event. The
+    // weak coverage reference cancels its delayed flush when this watcher drops.
+    let result = thegn_core::thread_name::try_spawn_named("thegn-kick", move || loop {
+        let delay = {
+            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(delay) = throttle.next_pending_delay(Instant::now()) else {
+                throttle.flush_scheduled = false;
+                return;
+            };
+            delay
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let Some(coverage) = coverage.upgrade() else {
+            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+            throttle.flush_scheduled = false;
+            return;
+        };
+        let _coverage = coverage;
+        let (kinds, pending) = {
+            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+            let kinds = throttle.plan(Instant::now(), EventKicks::default());
+            let pending = throttle.pending_head || throttle.pending_remote;
+            if !pending {
+                throttle.flush_scheduled = false;
+            }
+            (kinds, pending)
+        };
+        let mut sent = false;
+        for kind in kinds {
+            sent |= tx.send(kind).is_ok(); // best-effort: send: the consumer may be gone
+        }
+        if sent {
+            wake();
+        }
+        if !pending {
+            return;
+        }
+    });
+    if let Err(error) = result {
+        let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+        throttle.flush_scheduled = false;
+        tracing::debug!(target: "thegn::watch", %error, "could not schedule pending Git refresh kicks");
+    }
+}
+
+/// Why [`publish`] did or did not make a claim live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishOutcome {
+    Published,
+    /// A newer registration already owns the path: this watcher is obsolete.
+    Stale,
+    /// The claim was withdrawn (during registration or racing publication):
+    /// the watcher is current and still useful for refreshes, just unclaimed.
+    Withdrawn,
+}
+
+/// The canonical git dir / common dir roots that lie OUTSIDE the worktree, each
+/// once, paired with the path as git reported it. Both the watch-cap counting
+/// and the registration use this, so the two can never disagree about which
+/// roots are external — comparing canonical forms on both sides keeps a
+/// symlinked worktree path (`/home -> /var/home`, macOS `/tmp`) from treating
+/// the main checkout's own `.git` as external.
+fn external_git_roots(
+    git_dir: Option<&PathBuf>,
+    common_dir: Option<&PathBuf>,
+    canonical_cwd: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut seen = std::collections::HashSet::new();
+    [git_dir, common_dir]
+        .into_iter()
+        .flatten()
+        .filter_map(|root| {
+            let canonical = crate::git_watch::watch_canonical(root);
+            (!canonical.starts_with(canonical_cwd) && seen.insert(canonical.clone()))
+                .then(|| (root.clone(), canonical))
+        })
+        .collect()
+}
+
+/// Publish the claim for a fully registered watcher and kick the catch-up
+/// passes. A stale registration yields no watcher; a withdrawn claim keeps the
+/// watcher as refresh-only (like every other "no claim" reason) so the active
+/// worktree is not left with no watcher while the Reviver retries.
+fn publish_or_keep<W>(
+    watcher: W,
+    cwd: &Path,
+    cov: &Arc<Coverage>,
+    registration: u64,
+    kick_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
+    kick_wake: &(dyn Fn() + Send + Sync),
+) -> Option<W> {
+    match publish(cwd, cov) {
+        PublishOutcome::Stale => {
+            tracing::debug!(
+                target: "thegn::watch",
+                worktree = %cwd.display(),
+                registration,
+                "stale watcher registration was not published"
+            );
+            None
+        }
+        PublishOutcome::Withdrawn => {
+            tracing::debug!(
+                target: "thegn::watch",
+                worktree = %cwd.display(),
+                registration,
+                "claim withdrawn during registration; keeping a refresh-only watcher"
+            );
+            Some(watcher)
+        }
+        PublishOutcome::Published => {
+            // Registration completing is an EVENT: everything before it was seen
+            // by pre-watcher passes (startup heal, crawl, commit refresh) and
+            // anything that changed between those passes and now went
+            // unobserved. Ask for the catch-up passes once, now, through the same
+            // requests a real change sends (the loop's MainRefMoved arm + a model
+            // refresh whose crawl and commit-cache gates treat "first pass under
+            // a print" as due), instead of leaving them to the 20 s backstop. One
+            // wake, only because work was actually enqueued.
+            let sent_ref = kick_tx.send(RefreshKind::MainRefMoved).is_ok(); // best-effort: send: the consumer may be gone
+            let sent_model = kick_tx.send(RefreshKind::Model).is_ok(); // best-effort: send: the consumer may be gone
+            tracing::debug!(
+                target: "thegn::watch",
+                worktree = %cwd.display(),
+                "claim published; catch-up passes requested"
+            );
+            if sent_ref || sent_model {
+                kick_wake();
+            }
+            Some(watcher)
+        }
+    }
+}
+
 /// Build + register the diff fs-watcher for `cwd` (blocking: registration walks
 /// the tree and runs git commands — call it off the loop). `None` when no usable
 /// watcher could be attached or the directory-watch cap selects ticker fallback.
 pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<RecommendedWatcher> {
+    build_diff_watcher_ordered(cwd, sink).map(|(_, watcher)| watcher)
+}
+
+pub(crate) fn build_diff_watcher_ordered(
+    cwd: &Path,
+    sink: RefreshSink,
+) -> Option<(u64, RecommendedWatcher)> {
     let registration = NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst);
     let cwd = cwd.to_path_buf();
     let RefreshSink { tx, wake, revive } = sink;
@@ -804,9 +1104,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
         .map(|p| crate::git_watch::watch_canonical(&p))
         .collect();
 
-    let mut last_send = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
+    let throttle = Arc::new(Mutex::new(EventThrottle::default()));
     let wake = wake.clone();
     let roots = git_roots.clone();
     // Drop watcher events for every git ignore source: a change to an ignored
@@ -835,19 +1133,9 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     };
     // Account for the linked-worktree gitdir watches too: they sit outside the
     // worktree plan but consume the same process-wide inotify quota.
+    let external_roots = external_git_roots(git_dir.as_ref(), common_dir.as_ref(), &canonical_cwd);
     let mut external_watch_count = 0usize;
-    let mut external_roots = std::collections::HashSet::new();
-    for root in [git_dir.as_ref(), common_dir.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(|p| crate::git_watch::watch_canonical(p))
-    {
-        if root.starts_with(&canonical_cwd) {
-            continue;
-        }
-        if !external_roots.insert(root.clone()) {
-            continue;
-        }
+    for (_, root) in &external_roots {
         external_watch_count = external_watch_count.saturating_add(1);
         for child in [root.join("logs"), root.join("refs")] {
             if child.is_dir() {
@@ -930,6 +1218,10 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     let revive_cwd = cwd.clone();
     let revive_tx = tx.clone();
     let revive_wake = wake.clone();
+    let flush_throttle = throttle.clone();
+    let flush_coverage = Arc::downgrade(&cov);
+    let flush_tx = tx.clone();
+    let flush_wake = wake.clone();
     let new_watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             let was_withdrawn = guard.cov.withdrawn.load(Ordering::SeqCst);
@@ -965,57 +1257,39 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                             &rules.ignore,
                         )
                     }))
-                && last_send.elapsed() > Duration::from_millis(500)
             {
-                if tx.send(RefreshKind::Model).is_ok() {
+                // Model/Loc/Disk (+ MainRefMoved) share one window; the PR and
+                // remote-ref kicks (PR + CI + PR queue) have their own, so an
+                // event inside the refresh window still delivers them. See
+                // `EventThrottle`. `Loc { watch: true }` lets the scan bypass
+                // `[loc] scan_interval_secs` for the ACTIVE worktree (bounded by
+                // `watch_invalidate_secs`); `Ci` is non-forced so `[ci] ttl_secs`
+                // still bounds subprocess churn; `PrQueue` is inert when the
+                // queue is off.
+                let (kinds, schedule_flush) = {
+                    let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+                    let kinds = throttle.plan(Instant::now(), EventKicks::of(&ev.paths));
+                    let schedule_flush = throttle.schedule_pending_flush();
+                    (kinds, schedule_flush)
+                };
+                let mut sent = false;
+                for kind in kinds {
+                    if matches!(kind, RefreshKind::Disk) {
+                        crate::measure::disk::signal_change();
+                    }
+                    sent |= tx.send(kind).is_ok(); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                }
+                if sent {
                     wake();
                 }
-                // The tree just changed under the ACTIVE worktree, so its line
-                // count is the one that can actually be wrong. `watch: true`
-                // lets the scan bypass the long `[loc] scan_interval_secs` for
-                // that single path — bounded by `watch_invalidate_secs`, so a
-                // save storm still recounts at most once per window.
-                let _ = tx.send(RefreshKind::Loc { watch: true }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                crate::measure::disk::signal_change();
-                let _ = tx.send(RefreshKind::Disk); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                // A branch-ref move also kicks the guarded main-checkout self-heal
-                // so a checkout sitting on that branch fast-forwards its own tree
-                // (external `update-ref` / a fold-actor CAS land elsewhere) without
-                // waiting for a tab switch or restart.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| crate::git_watch::is_ref_move_path(p))
-                {
-                    let _ = tx.send(RefreshKind::MainRefMoved); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                if schedule_flush {
+                    schedule_pending_kick_flush(
+                        flush_throttle.clone(),
+                        flush_coverage.clone(),
+                        flush_tx.clone(),
+                        flush_wake.clone(),
+                    );
                 }
-                // A checkout changed the branch: the PR cache row is the OLD
-                // branch's, so look the new one up now.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| crate::git_watch::is_head_move_path(p))
-                {
-                    let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                }
-                // A remote-tracking ref moved — the local signature of a push
-                // (or fetch): kick the PR + CI caches now so the just-pushed
-                // branch's checks appear without waiting for the tickers.
-                // Non-forced, so `[ci] ttl_secs` still bounds subprocess churn.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| crate::git_watch::is_remote_ref_path(p))
-                {
-                    let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                    let _ = tx.send(RefreshKind::Ci { force: false }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                    // The PR queue cares about exactly this event: a push is
-                    // what unblocks a PR (or is the teammate the queue must not
-                    // race), so re-evaluate now rather than up to a minute later.
-                    // Inert when the queue is off — the pass finds no rows.
-                    let _ = tx.send(RefreshKind::PrQueue); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                }
-                last_send = Instant::now();
             }
         },
         watcher_config(),
@@ -1105,17 +1379,7 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     let mut external_ok = true;
     let mut private_refs: Option<PathBuf> = None;
     let mut private_refs_watched = false;
-    let mut registered_external_roots = std::collections::HashSet::new();
-    for root in [git_dir.as_ref(), common_dir.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        if root.starts_with(&cwd) {
-            continue;
-        }
-        if !registered_external_roots.insert(crate::git_watch::watch_canonical(root)) {
-            continue;
-        }
+    for (root, _) in &external_roots {
         external_ok &= nw.watch(root, RecursiveMode::NonRecursive).is_ok();
         // Reflog is best-effort (absent when `core.logAllRefUpdates` is off).
         let _ = nw.watch(&root.join("logs"), RecursiveMode::Recursive); // best-effort: watch registration: reflog may legitimately not exist; refs/ below is the state-bearing watch
@@ -1264,6 +1528,12 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
         Some("registration incomplete")
     } else if git_dir.is_none() || common_dir.is_none() {
         Some("git dirs unresolved")
+    } else if !internal_git_paths_covered(
+        &plan,
+        &[git_dir.as_ref(), common_dir.as_ref()],
+        &canonical_cwd,
+    ) {
+        Some("worktree plan omits Git state paths")
     } else if !plan_children_covered(&plan, &ignore_check) {
         Some("a directory appeared between the plan walk and registration")
     } else if crate::platform::fs_kind::unwatchable(&cwd)
@@ -1281,43 +1551,17 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     } else {
         None
     };
-    if let Some(reason) = unwatched_reason {
-        tracing::debug!(
-            target: "thegn::watch",
-            worktree = %cwd.display(),
-            reason,
-            "no change-generation claim"
-        );
-    } else {
-        if !publish(&cwd, &cov) {
-            tracing::debug!(
-                target: "thegn::watch",
-                worktree = %cwd.display(),
-                registration,
-                "stale or withdrawn watcher registration was not published"
-            );
-            return None;
-        }
-        // Registration completing is an EVENT: everything before it was seen by
-        // pre-watcher passes (startup heal, crawl, commit refresh) and anything
-        // that changed between those passes and now went unobserved. Ask for the
-        // catch-up passes once, now, through the same requests a real change
-        // sends (the loop's MainRefMoved arm + a model refresh whose crawl and
-        // commit-cache gates treat "first pass under a print" as due), instead
-        // of leaving them to the 20 s backstop. One wake, only because work was
-        // actually enqueued.
-        let sent_ref = kick_tx.send(RefreshKind::MainRefMoved).is_ok(); // best-effort: send: the consumer may be gone
-        let sent_model = kick_tx.send(RefreshKind::Model).is_ok(); // best-effort: send: the consumer may be gone
-        tracing::debug!(
-            target: "thegn::watch",
-            worktree = %cwd.display(),
-            "claim published; catch-up passes requested"
-        );
-        if sent_ref || sent_model {
-            kick_wake();
-        }
-    }
-    Some(nw)
+    let Some(reason) = unwatched_reason else {
+        return publish_or_keep(nw, &cwd, &cov, registration, &kick_tx, &*kick_wake)
+            .map(|watcher| (registration, watcher));
+    };
+    tracing::debug!(
+        target: "thegn::watch",
+        worktree = %cwd.display(),
+        reason,
+        "no change-generation claim"
+    );
+    Some((registration, nw))
 }
 
 #[cfg(test)]
@@ -1503,7 +1747,7 @@ mod tests {
         op();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if print(cwd).is_some_and(|p| p != before) {
+            if print(cwd).is_some_and(|p| p.generation != before.generation) {
                 return;
             }
             assert!(
@@ -1637,7 +1881,7 @@ mod tests {
         std::fs::create_dir_all(private_refs.join("worktree")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let rebuilt = loop {
-            if let Ok((path, watcher)) = wrx.try_recv() {
+            if let Ok((path, _registration, watcher)) = wrx.try_recv() {
                 assert_eq!(path, wt);
                 break watcher;
             }
@@ -1988,8 +2232,8 @@ mod tests {
         let newer = Arc::new(Coverage::new(
             NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
         ));
-        assert!(publish(&path, &newer));
-        assert!(!publish(&path, &older));
+        assert_eq!(publish(&path, &newer), PublishOutcome::Published);
+        assert_eq!(publish(&path, &older), PublishOutcome::Stale);
         assert_eq!(
             current_print(&path).map(|p| p.generation),
             Some(newer.generation.load(Ordering::SeqCst)),
@@ -2000,6 +2244,289 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&path);
+    }
+
+    /// THE-3445: a claim withdrawn during registration (not a stale one) still
+    /// yields a refresh-only watcher, so the active worktree is not left with
+    /// none while the Reviver retries. A stale registration still yields none.
+    #[test]
+    fn a_withdrawn_registration_keeps_a_refresh_only_watcher() {
+        let base = scratch("withdrawn-keeps");
+        let path = base.join("repo");
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w2 = wakes.clone();
+        let wake = move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+        };
+        let withdrawn = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        withdrawn.withdraw();
+        assert_eq!(
+            publish_or_keep("watcher", &path, &withdrawn, 0, &tx, &wake),
+            Some("watcher"),
+            "a withdrawn claim keeps the watcher for refreshes"
+        );
+        assert_eq!(current_print(&path), None, "but makes no claim");
+        assert!(rx.try_recv().is_err(), "and kicks no catch-up passes");
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        let older = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        let newer = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        assert_eq!(
+            publish_or_keep("newer", &path, &newer, 0, &tx, &wake),
+            Some("newer")
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "published => one kick");
+        // Stale wins over withdrawn: an obsolete build is dropped either way.
+        older.withdraw();
+        assert_eq!(
+            publish_or_keep("older", &path, &older, 0, &tx, &wake),
+            None,
+            "a stale registration returns no watcher"
+        );
+        newer.withdraw();
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+    }
+
+    #[test]
+    fn late_refresh_only_delivery_cannot_replace_a_newer_claim() {
+        let path = scratch("late-refresh-only").join("repo");
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let wake = || {};
+        let older = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        older.withdraw();
+        assert_eq!(
+            publish_or_keep("older refresh-only", &path, &older, 0, &tx, &wake),
+            Some("older refresh-only")
+        );
+        let newer = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        assert_eq!(
+            publish_or_keep("newer", &path, &newer, 0, &tx, &wake),
+            Some("newer")
+        );
+        let mut adopted = None;
+        assert!(accept_watcher_registration(
+            &mut adopted,
+            newer.registration
+        ));
+        assert!(!accept_watcher_registration(
+            &mut adopted,
+            older.registration
+        ));
+        drop(CoverGuard {
+            cov: older,
+            path: path.clone(),
+        });
+        assert_eq!(
+            current_print(&path).map(|print| print.generation),
+            Some(newer.generation.load(Ordering::SeqCst)),
+            "dropping the late refresh-only watcher preserves the newer claim"
+        );
+        newer.withdraw();
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+    }
+
+    /// THE-3445: with a symlinked worktree path, git reports the realpath git
+    /// dir; it is still the worktree's own `.git`, not an external root.
+    #[test]
+    fn a_symlinked_main_checkout_has_no_external_git_roots() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let base = scratch("symlinked-roots");
+        let r = repo(&base, "r", false);
+        let link = base.join("link");
+        crate::platform::test_symlink(&r, &link).unwrap();
+        let (git_dir, common_dir) = resolve_git_dirs(&link);
+        let git_dir = git_dir.expect("git dir");
+        assert!(
+            !git_dir.starts_with(&link),
+            "precondition: git reports the realpath ({})",
+            git_dir.display()
+        );
+        let canonical_cwd = crate::git_watch::watch_canonical(&link);
+        assert!(
+            external_git_roots(Some(&git_dir), common_dir.as_ref(), &canonical_cwd).is_empty(),
+            "the main checkout's .git must not be registered as an external root"
+        );
+        std::fs::write(r.join(".git/info/exclude"), "/.git/\n").unwrap();
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let _watcher = build_diff_watcher(
+            &link,
+            RefreshSink {
+                tx,
+                wake: Arc::new(|| {}),
+                revive: None,
+            },
+        )
+        .expect("registration still returns a refresh watcher");
+        assert_eq!(
+            current_print(&link),
+            None,
+            "a pruned .git tree cannot publish a coverage claim"
+        );
+        // A real linked worktree's gitdir is still external, and listed once.
+        let wt = base.join("wt");
+        git(
+            &r,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "side"],
+        );
+        let wt_link = base.join("wt-link");
+        crate::platform::test_symlink(&wt, &wt_link).unwrap();
+        let (g, c) = resolve_git_dirs(&wt_link);
+        let roots = external_git_roots(
+            g.as_ref(),
+            c.as_ref(),
+            &crate::git_watch::watch_canonical(&wt_link),
+        );
+        let canon: Vec<_> = roots.iter().map(|(_, c)| c.clone()).collect();
+        assert_eq!(
+            canon,
+            [r.join(".git/worktrees/wt"), r.join(".git")],
+            "private gitdir + common dir, each once"
+        );
+    }
+
+    fn kinds(v: &[RefreshKind]) -> Vec<String> {
+        v.iter().map(|k| format!("{k:?}")).collect()
+    }
+
+    /// THE-3445: a `HEAD` move inside the refresh window (a checkout writes the
+    /// tree first, then `HEAD`) still kicks the PR lookup, and a remote-ref move
+    /// right after another refresh still kicks PR + CI + PR queue; each class
+    /// stays throttled to one send per window.
+    #[test]
+    fn throttled_events_still_deliver_head_and_remote_ref_kicks() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut th = EventThrottle::default();
+        let tree = EventKicks::default();
+        let head = EventKicks {
+            head_move: true,
+            ..EventKicks::default()
+        };
+        let remote = EventKicks {
+            ref_move: true,
+            remote_ref: true,
+            ..EventKicks::default()
+        };
+        assert_eq!(
+            kinds(&th.plan(ms(0), tree)),
+            ["Model", "Loc { watch: true }", "Disk"]
+        );
+        assert_eq!(
+            kinds(&th.plan(ms(50), head)),
+            ["Pr"],
+            "HEAD inside the window"
+        );
+        assert!(
+            th.plan(ms(100), head).is_empty(),
+            "PR kick is throttled too"
+        );
+        assert_eq!(
+            kinds(&th.plan(ms(150), remote)),
+            ["Pr", "Ci { force: false }", "PrQueue"],
+            "remote-ref move inside the window"
+        );
+        assert!(th.plan(ms(200), remote).is_empty());
+        assert_eq!(
+            kinds(&th.plan(ms(800), tree)),
+            ["Pr", "Pr", "Ci { force: false }", "PrQueue"],
+            "the pending HEAD and remote-ref kicks flush after the burst"
+        );
+        // After the window everything flows again, in the original order.
+        assert_eq!(
+            kinds(&th.plan(
+                ms(1400),
+                EventKicks {
+                    ref_move: true,
+                    head_move: true,
+                    remote_ref: true,
+                }
+            )),
+            [
+                "Model",
+                "Loc { watch: true }",
+                "Disk",
+                "MainRefMoved",
+                "Pr",
+                "Pr",
+                "Ci { force: false }",
+                "PrQueue"
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_head_and_remote_kicks_flush_without_another_event() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let throttle = Arc::new(Mutex::new(EventThrottle::default()));
+        let head = EventKicks {
+            head_move: true,
+            ..EventKicks::default()
+        };
+        let remote = EventKicks {
+            remote_ref: true,
+            ..EventKicks::default()
+        };
+        {
+            let mut state = throttle.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.plan(ms(0), head).len(), 4);
+            assert_eq!(state.plan(ms(50), remote).len(), 3);
+            assert!(state.plan(ms(100), head).is_empty());
+            assert!(state.plan(ms(150), remote).is_empty());
+            assert!(state.schedule_pending_flush());
+        }
+        let coverage = Arc::new(Coverage::new(
+            NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst),
+        ));
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::SeqCst);
+        });
+        schedule_pending_kick_flush(
+            throttle,
+            Arc::downgrade(&coverage),
+            tx,
+            wake,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            while let Ok(kind) = rx.try_recv() {
+                got.push(format!("{kind:?}"));
+            }
+            assert!(Instant::now() < deadline, "pending kicks did not flush");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            got,
+            ["Pr", "Pr", "Ci { force: false }", "PrQueue"]
+        );
+        while wakes.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "flush did not wake the loop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 2, "one wake per class flush");
     }
 
     #[test]
@@ -2341,7 +2868,7 @@ mod tests {
         std::fs::write(r.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
         // The replacement watcher arrives over the adoption channel and vouches.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (path, _nw) = loop {
+        let (path, _registration, _nw) = loop {
             if let Ok(got) = wrx.try_recv() {
                 break got;
             }
@@ -2393,10 +2920,17 @@ mod tests {
         std::fs::write(r.join(".thegn/pipeline/T/2.md"), "another handoff\n").unwrap();
         std::fs::create_dir_all(r.join(".thegn/pipeline/U")).unwrap();
         std::thread::sleep(Duration::from_millis(600));
+        // Force the cross-test condition: the process-wide epoch changes while
+        // this worktree's watcher generation stays fixed (THE-3445).
+        let epoch_before = thegn_core::util::git_write_epoch();
+        thegn_core::util::note_git_write();
+        let after_epoch_bump = print(&r).expect("claim remains live");
+        assert_eq!(after_epoch_bump.generation, before.generation);
+        assert!(after_epoch_bump.write_epoch > epoch_before);
         assert_eq!(
-            print(&r),
-            Some(before),
-            "pipeline edits must not move the print"
+            Some(after_epoch_bump.generation),
+            Some(before.generation),
+            "pipeline edits and an unrelated epoch change must not move the generation"
         );
 
         advances(&r, "edit a.txt", || {

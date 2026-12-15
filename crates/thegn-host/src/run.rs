@@ -8923,11 +8923,12 @@ async fn event_loop<T: Terminal>(
     // instead of waiting for the periodic safety-net tick.
     let mut watched_worktree: Option<std::path::PathBuf> = None;
     let mut diff_watcher: Option<notify::RecommendedWatcher> = None;
+    let mut adopted_watcher_registration = None;
     // Finished watchers arrive here from the retarget threads (see
     // `retarget_diff_watcher`); the loop adopts the one matching the
     // currently-watched worktree and drops stale ones.
     let (watcher_tx, mut watcher_rx) =
-        tokio_mpsc::unbounded_channel::<(std::path::PathBuf, notify::RecommendedWatcher)>();
+        tokio_mpsc::unbounded_channel::<crate::diff_watch::WatcherDelivery>();
     retarget_diff_watcher(
         &session,
         &mut watched_worktree,
@@ -15783,9 +15784,14 @@ async fn event_loop<T: Terminal>(
 
         // Adopt freshly-registered diff watchers; drop stale ones (the user
         // switched worktrees again before the recursive registration finished).
-        while let Ok((path, nw)) = watcher_rx.try_recv() {
+        while let Ok((path, registration, nw)) = watcher_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Watcher);
-            if watched_worktree.as_deref() == Some(path.as_path()) {
+            if watched_worktree.as_deref() == Some(path.as_path())
+                && crate::diff_watch::accept_watcher_registration(
+                    &mut adopted_watcher_registration,
+                    registration,
+                )
+            {
                 if let Some(old) = diff_watcher.replace(nw) {
                     drop(thegn_core::thread_name::spawn_named(
                         "thegn-wdrop",
