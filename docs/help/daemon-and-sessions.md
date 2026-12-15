@@ -489,6 +489,13 @@ Windows client checks that the pipe's server runs as the same user before it
 sends a token. `[daemon] socket` must be an absolute UTF-8 path; the daemon
 refuses to start on a relative or non-UTF-8 value and names it.
 
+The receiving binary event decoder limits each event payload to 1 MiB.
+Truncated, malformed, and oversized binary messages close that client stream;
+an empty binary message has its own protocol error, and the decoder does not
+scan hostile bytes for a new frame boundary. This limit applies to binary
+event messages received by clients. HTTP JSON request bodies have a separate
+body limit and receive HTTP 413 when they exceed it.
+
 ## Lifetimes
 
 `[daemon] lease_grace_secs` decides how long a session's PTY stays warm

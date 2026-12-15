@@ -264,6 +264,33 @@ ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
 
+### Requirement: Receiving binary event frames are bounded
+
+The receiving binary event decoder SHALL reject any frame whose payload
+exceeds 1 MiB. A truncated, malformed, or oversized binary event message
+SHALL fail that stream without panicking or attempting to resynchronize at an
+attacker-chosen byte offset. This contract applies to binary event messages
+received by control clients, not to HTTP request bodies. HTTP endpoints enforce
+their separate body-size limit.
+
+#### Scenario: Oversized binary event message is rejected
+
+- **WHEN** a control client receives a binary event message declaring a
+  payload larger than 1 MiB
+- **THEN** the receiving decoder returns a typed protocol error and the
+  stream is discarded
+
+#### Scenario: Nonempty truncated binary event message is rejected
+
+- **WHEN** a complete-message decoder receives a nonempty binary message with
+  fewer bytes than the frame header or declared payload requires
+- **THEN** it returns a typed truncated-frame error
+
+#### Scenario: Empty binary event message is rejected
+
+- **WHEN** a complete-message decoder receives an empty binary message
+- **THEN** it returns the typed empty-message error
+
 ### Requirement: Control API drives a running instance
 
 The daemon SHALL expose a control API (HTTP/gRPC plus an SSE/WebSocket event
@@ -545,9 +572,9 @@ The control API SHALL expose `POST /v1/daemon/shutdown` (capability
 `daemon.shutdown`, admin scope) performing a graceful daemon shutdown, and
 `thegn daemon stop` SHALL drive it over the control socket, degrading with a
 clear message when no daemon is running. Local owner-protected unix-socket
-requests reach it through listener-level implicit admin (`[serve]
-local_admin`); v1 does not independently verify Unix peer credentials. TCP
-callers MUST present an admin-scoped token.
+requests reach it through implicit admin (`[serve] local_admin`) only when the
+listener's verified Unix peer effective UID matches the daemon's effective UID.
+TCP callers MUST present an admin-scoped token.
 
 #### Scenario: An operator stops the daemon from the CLI
 
