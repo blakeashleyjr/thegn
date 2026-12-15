@@ -1888,6 +1888,47 @@ fn env_halt_reason_halts_ssh_provider_on_connect_failure() {
 }
 
 #[test]
+fn env_halt_reason_overlay_parse_halt_honors_run_on_host() {
+    // Regression: a malformed repo `.thegn.toml` that selected a non-local env
+    // halts (failover ask). Choosing "Run on host" pins the worktree to the
+    // host; the respawn must then open a host pane, not re-raise the same halt
+    // forever (the other blocking halts already honor the pin).
+    with_temp_state("halt-overlay-run-on-host", || {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "env = \"m0p\"\n[[[not toml\n",
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(
+            "[env.m0p]\nplacement = \"provider\"\nfailover = \"ask\"\n[env.m0p.provider]\nprovider = \"machine0\"\n",
+        )
+        .unwrap();
+        let wt = std::env::temp_dir()
+            .join(format!("tg-halt-overlay-host-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let root = repo.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("app/m0p", &root, &wt, "tg/m0p", None, None)
+            .unwrap();
+
+        let halt = env_halt_reason(&cfg, &wt).expect("a dropped overlay selection halts");
+        assert!(halt.reason.contains("failed to parse"), "{}", halt.reason);
+        assert!(halt.ask);
+
+        request_force_host(&wt);
+        let after = env_halt_reason(&cfg, &wt);
+        clear_force_host(&wt);
+        assert!(
+            after.is_none(),
+            "run on host must not re-block: {:?}",
+            after.map(|h| h.reason)
+        );
+    });
+}
+
+#[test]
 fn env_halt_reason_halts_on_a_selected_env_with_no_table() {
     // Regression ("machine0 silently fell back to local bwrap"): a worktree pinned
     // to an env name that has NO `[env.<name>]` table resolves to a Local fallback,

@@ -1360,8 +1360,10 @@ back over the refresh channel and pulse the waker (no idle polling).
 
 - **WHEN** the user selects an env row in the System ▸ Environments section
 - **THEN** `enter` binds it to the current worktree, `t` tests it off-loop
-  (status reported via a toast), `x` removes the env and forgets its secret, and
-  `n` opens the wizard
+  (status reported via a toast), `x` removes the env and attempts to forget its
+  secret, and `n` opens the wizard. If secret removal fails or times out, a
+  toast says the secret may remain and shows a retry command; backend details
+  are available in System ▸ Logs.
 
 #### Scenario: Panel token status reflects the secret store
 
