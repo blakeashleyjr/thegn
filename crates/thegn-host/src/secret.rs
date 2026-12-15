@@ -622,9 +622,7 @@ pub fn forget_with_report(name: &str) -> ForgetReport {
 /// it is still owned by `name`. Kaneo logout uses this instead of deleting an
 /// account by name, which could remove a separately managed credential.
 pub(crate) fn forget_reference(reference: &str, name: &str) -> Result<()> {
-    if let Ok(mut memo) = presence_memo().lock() {
-        memo.clear();
-    }
+    clear_presence_memo();
     match SecretRef::parse(reference, BareAs::Literal) {
         SecretRef::File { path } => forget_file_reference(&path, name),
         SecretRef::Keyring { account } if account == name => {
@@ -646,9 +644,7 @@ pub(crate) fn forget_reference(reference: &str, name: &str) -> Result<()> {
         SecretRef::Keyring { .. } => {
             anyhow::bail!("Kaneo token reference has a different account")
         }
-        _ => anyhow::bail!(
-            "Kaneo token reference must name a broker file or keyring entry"
-        ),
+        _ => anyhow::bail!("Kaneo token reference must name a broker file or keyring entry"),
     }
 }
 

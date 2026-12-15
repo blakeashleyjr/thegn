@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Injectable so plugins can test credentials without a desktop secret service.
@@ -79,8 +79,7 @@ fn report_browser_wait(result: std::io::Result<std::process::ExitStatus>) {
 fn start_browser_reaper(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
 ) -> std::io::Result<std::sync::mpsc::SyncSender<Option<std::process::Child>>> {
-    let (reaper_tx, reaper_rx) =
-        std::sync::mpsc::sync_channel::<Option<std::process::Child>>(1);
+    let (reaper_tx, reaper_rx) = std::sync::mpsc::sync_channel::<Option<std::process::Child>>(1);
     spawn(Box::new(move || {
         if let Ok(Some(mut child)) = reaper_rx.recv() {
             report_browser_wait(child.wait());
@@ -198,18 +197,16 @@ impl PrivateState {
             || name.len() > 128
             || name == "."
             || name == ".."
-            || name
-                .chars()
-                .any(|c| {
-                    c == '/'
-                        || c == '\\'
-                        || c == ':'
-                        || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
-                        || c.is_control()
-                })
+            || name.chars().any(|c| {
+                c == '/'
+                    || c == '\\'
+                    || c == ':'
+                    || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+                    || c.is_control()
+            })
             || name
                 .get(..".secret.tmp-".len())
-                .map_or(false, |prefix| prefix.eq_ignore_ascii_case(".secret.tmp-"))
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".secret.tmp-"))
         {
             bail!("invalid private-state filename");
         }

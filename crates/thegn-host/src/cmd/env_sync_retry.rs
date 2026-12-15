@@ -45,10 +45,7 @@ pub fn run(json: bool) -> Result<()> {
                     display_text(&row.env),
                     display_text(&row.sandbox),
                     outcome_name(row.outcome).to_owned(),
-                    row.detail
-                        .as_deref()
-                        .map(display_text)
-                        .unwrap_or_default(),
+                    row.detail.as_deref().map(display_text).unwrap_or_default(),
                 ]
             })
             .collect::<Vec<_>>();
@@ -228,7 +225,8 @@ fn teardown_hint(row: &RetryRow) -> String {
                 "sandbox {sandbox} is kept; its worktree path contains terminal-sensitive ",
                 "characters; use the exact worktree path from `thegn env sync-retry --json` ",
                 "with `thegn env down`"
-            )
+            ),
+            sandbox = sandbox
         )
     } else {
         format!(

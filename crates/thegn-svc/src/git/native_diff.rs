@@ -724,14 +724,17 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         (Some(status_repo), status_route)
     };
     let status_source = status_repo.as_ref().map_or(repo, |status_repo| status_repo);
-    let iter = status_with_index(status_source, index.clone())
-        .context("gix status")?
-        // Like `tree_to_tree`: `git diff --numstat --no-renames` reports a
-        // rename as delete + add, so HEAD-vs-index must not pair them.
-        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
-        .untracked_files(gix::status::UntrackedFiles::None)
-        .into_iter(None)
-        .context("gix status iter")?;
+    let iter = status_with_index(
+        status_source,
+        gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()),
+    )
+    .context("gix status")?
+    // Like `tree_to_tree`: `git diff --numstat --no-renames` reports a
+    // rename as delete + add, so HEAD-vs-index must not pair them.
+    .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+    .untracked_files(gix::status::UntrackedFiles::None)
+    .into_iter(None)
+    .context("gix status iter")?;
     let mut status_paths: Vec<gix::bstr::BString> = Vec::new();
     for item in iter {
         let item = item.context("gix status item")?;
@@ -1666,24 +1669,31 @@ mod tests {
         repo.commit_file("same.txt", "one\ntwo\n", "same");
         let gr = gix::discover(&repo.dir).unwrap();
         let index = gr.index_or_empty().unwrap();
-        assert!(index
-            .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
-            .is_ok());
+        assert!(
+            index
+                .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+                .is_ok()
+        );
 
         // Replace the on-disk index after capture, as `git rm --cached` does.
         // Status and the later membership check must still see the same snapshot.
         repo.out(&["rm", "-q", "--cached", "same.txt"]);
 
-        let mut captured_status = status_with_index(&gr, index.clone())
-            .unwrap()
-            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
-            .untracked_files(gix::status::UntrackedFiles::None)
-            .into_iter(None)
-            .unwrap();
+        let mut captured_status = status_with_index(
+            &gr,
+            gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()),
+        )
+        .unwrap()
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .untracked_files(gix::status::UntrackedFiles::None)
+        .into_iter(None)
+        .unwrap();
         assert!(captured_status.next().is_none());
-        assert!(index
-            .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
-            .is_ok());
+        assert!(
+            index
+                .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+                .is_ok()
+        );
 
         let mut current_status = super::super::read_budget::budgeted_status(&gr)
             .unwrap()

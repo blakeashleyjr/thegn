@@ -71,7 +71,7 @@ fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
             println!("{id}");
         }
         Action::List { all, json, limit } => {
-            let filtered = list_rows(&db, all, limit)?;
+            let filtered = list_rows(db, all, limit)?;
             if json {
                 for n in filtered {
                     println!("{}", super::serialize_terminal_json(&n)?);
@@ -215,7 +215,11 @@ mod tests {
 
         assert!(run_with(&db, Action::DismissAll).is_err());
         let rows = db.get_all_notifications(10).unwrap();
-        assert_eq!(rows.len(), 2, "a failed single-statement delete rolls back all rows");
+        assert_eq!(
+            rows.len(),
+            2,
+            "a failed single-statement delete rolls back all rows"
+        );
     }
 
     #[test]

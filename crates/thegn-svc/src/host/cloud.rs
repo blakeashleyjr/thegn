@@ -580,7 +580,7 @@ mod tests {
         // Docs: `api_key_env` accepts a SecretRef. A `file:` ref must resolve
         // to the file's token, not be looked up as an env-var name.
         let dir = tempfile::tempdir().unwrap();
-        let token_file = dir.join("token");
+        let token_file = dir.path().join("token");
         // File secrets must be owner-only.
         thegn_core::fsperm::write_owner_only_new(&token_file, b"filetok\n").unwrap();
         let mock = mock_http(&[(200, r#"{"sprites":[]}"#)]);

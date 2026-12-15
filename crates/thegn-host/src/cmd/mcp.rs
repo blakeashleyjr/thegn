@@ -1554,9 +1554,7 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
                 let Some((key, _)) = part.split_once('=') else {
                     return part.to_string();
                 };
-                let key = key.trim_matches(|ch: char| {
-                    !ch.is_ascii_alphanumeric() && ch != '_'
-                });
+                let key = key.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
                 if !thegn_core::redact::is_sensitive(key) {
                     return part.to_string();
                 }
@@ -1595,9 +1593,7 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
             let mut key = Vec::new();
             let mut index = 0;
             while index < equal {
-                if ansi[start + index] == 0x1b
-                    && ansi.get(start + index + 1) == Some(&b'[')
-                {
+                if ansi[start + index] == 0x1b && ansi.get(start + index + 1) == Some(&b'[') {
                     index += 2;
                     while index < equal && !(b'@'..=b'~').contains(&ansi[start + index]) {
                         index += 1;
@@ -1922,9 +1918,7 @@ fn mcp_install_tool(
     source: &thegn_core::mcp::config::McpSource,
     name: &str,
 ) -> Result<thegn_core::managed_tool::ManagedTool> {
-    source
-        .validate_bin_name(name)
-        .map_err(anyhow::Error::msg)?;
+    source.validate_bin_name(name).map_err(anyhow::Error::msg)?;
     Ok(source.tool_for(name))
 }
 
@@ -1945,7 +1939,10 @@ fn install_mcp_source(
     let grants = Grants::new(srv.grants.clone());
     let action = source.install_action();
     if !grants.allows(&action) {
-        bail!("refusing to install `{name}`: {}", grants.deny_reason(&action));
+        bail!(
+            "refusing to install `{name}`: {}",
+            grants.deny_reason(&action)
+        );
     }
     install_tool(&tool)?;
     Ok(tool)
@@ -1971,8 +1968,8 @@ mod tests {
     use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
-    use super::issue_write_call;
     use super::install_mcp_source;
+    use super::issue_write_call;
 
     use super::open_spec_from_args;
     use super::redact_snapshot_credentials;
@@ -2010,7 +2007,10 @@ mod tests {
 
         let mut acquisitions = 0;
         let tool = install_mcp_source(&cfg, "git", |tool| {
-            assert!(tool.bin_path().ends_with("node_modules/.bin/mcp-server-git"));
+            assert!(
+                tool.bin_path()
+                    .ends_with("node_modules/.bin/mcp-server-git")
+            );
             assert!(tool.is_current_at(dir.path()));
             if !tool.is_current_at(dir.path()) {
                 acquisitions += 1;
@@ -2080,15 +2080,20 @@ mod tests {
             Ok(serde_json::json!({ "sessions": sessions_for_worktree(sessions.clone(), "/repo/current") }))
         })
         .with_worktree_scope(Some("/repo/current".to_string()));
-        let reply = router.call("sessions_list", &serde_json::json!({})).unwrap().unwrap();
-        let payload: serde_json::Value = serde_json::from_str(
-            reply["content"][0]["text"].as_str().unwrap(),
-        ).unwrap();
+        let reply = router
+            .call("sessions_list", &serde_json::json!({}))
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         let rows = payload["sessions"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["worktree"], "/repo/current");
         let rejected = router
-            .call("sessions_list", &serde_json::json!({"worktree":"/repo/other"}))
+            .call(
+                "sessions_list",
+                &serde_json::json!({"worktree":"/repo/other"}),
+            )
             .expect("known tool")
             .unwrap_err();
         assert_eq!(rejected.0, -32602);
@@ -2097,19 +2102,18 @@ mod tests {
     #[test]
     fn mcp_snapshot_redacts_credentials_in_text_and_ansi() {
         let original = "API_TOKEN=mcp-snapshot-secret".to_string();
-        let (text, ansi) = redact_snapshot_credentials(
-            original.clone(),
-            original.as_bytes().to_vec(),
-        );
-        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
-            Ok(serde_json::json!({
-                "text": text,
-                "ansi_b64": base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    ansi.clone(),
-                ),
-            }))
-        });
+        let (text, ansi) =
+            redact_snapshot_credentials(original.clone(), original.as_bytes().to_vec());
+        let router =
+            thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
+                Ok(serde_json::json!({
+                    "text": text,
+                    "ansi_b64": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        ansi.clone(),
+                    ),
+                }))
+            });
         let reply = router
             .call("sessions_snapshot", &serde_json::json!({"session":"s1"}))
             .unwrap()
@@ -2117,12 +2121,22 @@ mod tests {
         let encoded = reply["content"][0]["text"].as_str().unwrap();
         assert!(!encoded.contains("mcp-snapshot-secret"));
         let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
-        assert!(!payload["text"].as_str().unwrap().contains("mcp-snapshot-secret"));
+        assert!(
+            !payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
         let ansi = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             payload["ansi_b64"].as_str().unwrap(),
-        ).unwrap();
-        assert!(!String::from_utf8(ansi).unwrap().contains("mcp-snapshot-secret"));
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8(ansi)
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
     }
 
     #[test]
@@ -2990,6 +3004,7 @@ api_key = "mcp-token-sentinel-9e0"
                 alt_screen: false,
                 app_cursor: false,
                 bracketed_paste: false,
+                modify_other_keys: 0,
                 mouse: 0,
                 sgr_mouse: false,
                 title: String::new(),
@@ -2997,10 +3012,8 @@ api_key = "mcp-token-sentinel-9e0"
                 cells,
                 seq: 0,
             };
-            let (text, ansi) = redact_snapshot_credentials(
-                format!("{first}\n{second}"),
-                encode_ansi(&snapshot),
-            );
+            let (text, ansi) =
+                redact_snapshot_credentials(format!("{first}\n{second}"), encode_ansi(&snapshot));
             let ansi_b64 = base64::engine::general_purpose::STANDARD.encode(&ansi);
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(ansi_b64)
@@ -3008,7 +3021,10 @@ api_key = "mcp-token-sentinel-9e0"
             let decoded = String::from_utf8(decoded).unwrap();
             assert!(!text.contains("fixture"), "text leaked: {text}");
             assert!(!decoded.contains("fixture"), "ansi_b64 leaked: {decoded:?}");
-            assert!(decoded.contains("mode=fast"), "neighbor row lost: {decoded:?}");
+            assert!(
+                decoded.contains("mode=fast"),
+                "neighbor row lost: {decoded:?}"
+            );
         }
     }
 

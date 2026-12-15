@@ -103,7 +103,11 @@ impl std::fmt::Display for BackgroundCommitFailure {
                 f,
                 "git {command} {stream} exceeded its {limit} byte capture limit"
             ),
-            Self::OutputReadFailed { command, stream, error } => {
+            Self::OutputReadFailed {
+                command,
+                stream,
+                error,
+            } => {
                 write!(f, "git {command} {stream} read failed: {error}")
             }
             Self::LockUnavailable { lock_path, error } => {
@@ -339,7 +343,7 @@ fn run_with_deadline(
     let stdout = stdout_result?;
     let stderr = stderr_result?;
     let command = args.join(" ");
-    let is_commit = args.iter().any(|arg| *arg == "commit");
+    let is_commit = args.contains(&"commit");
     // A successful `git commit` has already advanced HEAD, and its stdout is
     // unused. Returning a capture error here makes snapshot_worktree restore
     // the old index against the new HEAD. commit-tree stdout is parsed as an
@@ -367,9 +371,9 @@ fn run_with_deadline(
         .into());
     }
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr.bytes);
+        let stderr_text = String::from_utf8_lossy(&stderr.bytes);
         let stdout_text = String::from_utf8_lossy(&stdout.bytes);
-        let detail = match (stderr.trim(), stdout_text.trim()) {
+        let detail = match (stderr_text.trim(), stdout_text.trim()) {
             ("", "") => String::new(),
             ("", output) => output.to_string(),
             (error, "") => error.to_string(),
@@ -433,9 +437,7 @@ fn successful_stdout(command: &str, is_commit: bool, capture: Capture) -> Result
         }
         .into());
     }
-    if !is_commit
-        && let Some(error) = capture.read_error
-    {
+    if !is_commit && let Some(error) = capture.read_error {
         return Err(BackgroundCommitFailure::OutputReadFailed {
             command: command.to_string(),
             stream: "stdout",
@@ -635,7 +637,10 @@ mod read_capped_tests {
             overflowed: false,
             read_error: Some("input/output error".into()),
         };
-        assert_eq!(successful_stdout("commit", true, capture.clone()).unwrap(), "partial");
+        assert_eq!(
+            successful_stdout("commit", true, capture.clone()).unwrap(),
+            "partial"
+        );
 
         let error = successful_stdout("commit-tree", false, capture).unwrap_err();
         assert!(matches!(
@@ -1044,7 +1049,9 @@ mod unix_tests {
         let worker_loc = loc.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let fixture_env = fixture_env.each_ref().map(|(key, value)| (*key, value.as_str()));
+            let fixture_env = fixture_env
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str()));
             let result = run_with_timeout(
                 &worker_loc,
                 &fixture_env,

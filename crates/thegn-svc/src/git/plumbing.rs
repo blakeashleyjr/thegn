@@ -1707,9 +1707,16 @@ mod tests {
         let linked = repo.dir.join("linked");
         git_in(
             &repo.dir,
-            &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().unwrap(),
+            ],
         );
-        for name in SEQUENCER_PSEUDO_REFS {
+        for name in super::SEQUENCER_PSEUDO_REFS {
             git_in(
                 &repo.dir,
                 &["update-ref", &format!("refs/heads/{name}"), &repo.head()],
@@ -1725,7 +1732,10 @@ mod tests {
             )
             .unwrap()
             .expect("dirty linked worktree should be snapshotted");
-        assert_eq!(tip, CliGit.rev_parse(&GitLoc::Local(linked), "HEAD").unwrap());
+        assert_eq!(
+            tip,
+            CliGit.rev_parse(&GitLoc::Local(linked), "HEAD").unwrap()
+        );
         assert_eq!(
             repo.out(&["rev-parse", "refs/heads/MERGE_HEAD"]),
             repo.head()
@@ -1790,7 +1800,10 @@ mod tests {
         let error = CliGit
             .snapshot_worktree(&repo.loc(), "snap mid-cherry-pick", false)
             .unwrap_err();
-        assert!(format!("{error:#}").contains("CHERRY_PICK_HEAD"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("CHERRY_PICK_HEAD"),
+            "{error:#}"
+        );
         assert_eq!(repo.head(), head_before);
         assert_eq!(repo.out(&["rev-parse", "CHERRY_PICK_HEAD"]), picked);
         assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt");

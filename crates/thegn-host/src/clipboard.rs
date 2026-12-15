@@ -510,6 +510,10 @@ fn capture_from(argv: &[&str], deadline: Instant, max_bytes: u64) -> Capture {
 /// Kill owned helper processes and wait only for a short cleanup window.
 /// Dropping the pipe releases this thread even if an escaped descendant kept
 /// another writer open; dropping `Child` after the bounded poll never blocks.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "wait only reaps a child the bounded poll already saw exit"
+)]
 fn cleanup_clipboard_child(child: &mut std::process::Child, group: &crate::platform::GroupHandle) {
     group.kill();
     drop(child.kill());

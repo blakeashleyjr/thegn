@@ -285,18 +285,22 @@ fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
         .worktrees()?
         .into_iter()
         .filter(|row| {
-            std::fs::canonicalize(&row.worktree)
-                .is_ok_and(|path| path == requested)
-                && std::fs::canonicalize(&row.repo_root)
-                    .is_ok_and(|path| path == repo_root)
+            std::fs::canonicalize(&row.worktree).is_ok_and(|path| path == requested)
+                && std::fs::canonicalize(&row.repo_root).is_ok_and(|path| path == repo_root)
         })
         .map(|row| PathBuf::from(row.worktree))
         .take(2)
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [key] => Ok(key.clone()),
-        [] => bail!("could not find a worktree registry row for {}", wt.display()),
-        _ => bail!("worktree path {} matches multiple registry rows", wt.display()),
+        [] => bail!(
+            "could not find a worktree registry row for {}",
+            wt.display()
+        ),
+        _ => bail!(
+            "worktree path {} matches multiple registry rows",
+            wt.display()
+        ),
     }
 }
 
@@ -552,6 +556,7 @@ fn is_main_checkout(worktree: &Path, root: &Path) -> bool {
 
 /// Persist the manual-land queue projection only for linked worktrees. A
 /// symlink or other alias of the main checkout must stay on the no-row path.
+#[allow(clippy::too_many_arguments)]
 fn record_manual_landed_row(
     worktree: &Path,
     root: &Path,

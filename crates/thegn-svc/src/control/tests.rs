@@ -502,7 +502,10 @@ impl ControlApi for FakeApi {
             self.attachment_senders.lock().unwrap().remove(&previous);
         }
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        if self.keep_attach_open.load(std::sync::atomic::Ordering::Relaxed) {
+        if self
+            .keep_attach_open
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             *self.attach_sender.lock().unwrap() = Some(tx.clone());
         }
         self.attachment_senders
@@ -974,8 +977,8 @@ async fn connect_event_stream(
 #[tokio::test]
 async fn revoking_pairing_closes_event_and_attach_streams_and_refuses_input() {
     use futures_util::StreamExt as _;
-    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
     use thegn_core::store::ControlStore as _;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
     let r = rig(false);
     r.api
@@ -1046,10 +1049,7 @@ async fn redeem_test_code(r: &Rig, code: &str) -> (String, String) {
             r#"{{"code":"{code}","label":"test client"}}"#
         )))
         .unwrap();
-    let response = router(r.state.clone())
-        .oneshot(pair_request)
-        .await
-        .unwrap();
+    let response = router(r.state.clone()).oneshot(pair_request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -1105,8 +1105,8 @@ async fn local_pair_revoke_management_publishes_revoked_frame_when_local_admin_i
 #[tokio::test]
 async fn attach_refuses_input_after_revoke_before_the_periodic_check() {
     use futures_util::{SinkExt as _, StreamExt as _};
-    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
     use thegn_core::store::ControlStore as _;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
     let r = rig(false);
     r.api
@@ -1149,7 +1149,12 @@ async fn attach_refuses_input_after_revoke_before_the_periodic_check() {
     })
     .await
     .expect("live input reaches API before revoke");
-    let before_revoke = r.api.calls().iter().filter(|call| *call == "send_input").count();
+    let before_revoke = r
+        .api
+        .calls()
+        .iter()
+        .filter(|call| *call == "send_input")
+        .count();
     assert_eq!(before_revoke, 1);
 
     tokio::time::pause();
@@ -1183,7 +1188,11 @@ async fn attach_refuses_input_after_revoke_before_the_periodic_check() {
     .expect("event frame closes before one-second fallback tick");
     assert_eq!(close.code, CloseCode::Policy);
     assert_eq!(
-        r.api.calls().iter().filter(|call| *call == "send_input").count(),
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| *call == "send_input")
+            .count(),
         before_revoke,
         "post-revocation input must not reach the API"
     );
@@ -1193,8 +1202,8 @@ async fn attach_refuses_input_after_revoke_before_the_periodic_check() {
 #[tokio::test]
 async fn backpressured_event_websocket_is_dropped_after_revocation() {
     use futures_util::StreamExt as _;
-    use tokio_tungstenite::tungstenite::Message;
     use thegn_core::store::ControlStore as _;
+    use tokio_tungstenite::tungstenite::Message;
 
     let r = rig(false);
     let minted = auth::mint(
@@ -1242,7 +1251,10 @@ async fn backpressured_event_websocket_is_dropped_after_revocation() {
         }
     })
     .await;
-    assert!(terminated.is_ok(), "backpressured stream must be torn down promptly");
+    assert!(
+        terminated.is_ok(),
+        "backpressured stream must be torn down promptly"
+    );
     server.abort();
 }
 
@@ -1332,13 +1344,18 @@ async fn authenticated_http_route_waits_for_store_without_blocking_executor() {
             .recv_timeout(std::time::Duration::from_secs(2))
             .is_ok()
     });
-    held_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
 
     let release = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         release_tx.send(()).unwrap();
     });
-    assert_eq!(call(&r, "GET", "/v1/me", Some(&bearer)).await, StatusCode::OK);
+    assert_eq!(
+        call(&r, "GET", "/v1/me", Some(&bearer)).await,
+        StatusCode::OK
+    );
     release.await.unwrap();
     assert!(
         holder.join().unwrap(),
@@ -2743,8 +2760,8 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
-    use futures_util::StreamExt as _;
     use super::grpc::{GrpcControl, proto};
+    use futures_util::StreamExt as _;
     use proto::control_server::Control;
     use thegn_core::store::ControlStore;
 
@@ -2878,7 +2895,10 @@ async fn sse_observer_terminates_when_pairing_expires() {
         }
     })
     .await;
-    assert!(ended.is_ok(), "expired SSE stream should terminate promptly");
+    assert!(
+        ended.is_ok(),
+        "expired SSE stream should terminate promptly"
+    );
 }
 
 #[tokio::test]
@@ -3003,7 +3023,10 @@ async fn event_websocket_skips_oversized_event_and_continues_on_same_socket() {
     let Message::Binary(bytes) = message else {
         panic!("expected the valid binary event, got {message:?}");
     };
-    assert_eq!(thegn_core::control_wire::EventDecoder::decode_message(&bytes), Ok(EventFrame::Sessions));
+    assert_eq!(
+        thegn_core::control_wire::EventDecoder::decode_message(&bytes),
+        Ok(EventFrame::Sessions)
+    );
 
     stream.close(None).await.unwrap();
     wait_for_active(&r.state.event_streams, 0).await;
@@ -3472,7 +3495,9 @@ async fn cancelled_pair_request_still_publishes_requested_after_redemption() {
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
     });
-    held_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
 
     let request = Request::builder()
         .method("POST")
@@ -3492,7 +3517,11 @@ async fn cancelled_pair_request_still_publishes_requested_after_redemption() {
 
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if r.api.calls().iter().any(|call| call == "publish_pairing:Requested") {
+            if r.api
+                .calls()
+                .iter()
+                .any(|call| call == "publish_pairing:Requested")
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -3913,12 +3942,16 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         );
     }
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &write, id.clone()).await.0,
+        post_json(&r, "/v1/workers/approve", &write, id.clone())
+            .await
+            .0,
         StatusCode::FORBIDDEN,
         "write scope cannot grant an approval"
     );
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &admin, id.clone()).await.0,
+        post_json(&r, "/v1/workers/approve", &admin, id.clone())
+            .await
+            .0,
         authorized,
         "operator scope reaches the approval boundary"
     );
@@ -6212,15 +6245,10 @@ async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
         .unwrap();
     let response = router(r.state.clone()).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let resource = audit_resource(
-        &captured.records(),
-        Verb::FolderAssign,
-        "unauthorized",
-    )
-    .expect("unauthorized audit resource");
+    let resource = audit_resource(&captured.records(), Verb::FolderAssign, "unauthorized")
+        .expect("unauthorized audit resource");
     assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
 }
-
 
 /// Lists one live and one exited session; records every spec `open` gets.
 #[derive(Default)]
@@ -6280,6 +6308,14 @@ impl ControlApi for SplitApi {
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         panic!("unexpected detach")
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
     }
     fn send_input<'a>(
         &'a self,
@@ -6433,6 +6469,7 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        input_idempotency: Default::default(),
     };
     let bearer = auth::mint(
         TokenKind::Control,
@@ -6456,10 +6493,7 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
     let response = router(state).oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        api.list_calls.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(api.list_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(
         *api.opened.lock().unwrap(),
         vec![OpenSpec {
@@ -6627,7 +6661,6 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
     }
 }
 
-
 #[cfg(feature = "control-grpc")]
 fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
     use thegn_core::store::ControlStore;
@@ -6693,7 +6726,12 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
     assert!(stream.next().await.is_some(), "the snapshot frame");
     drop(stream);
     assert!(
-        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await,
+        eventually(|| r
+            .api
+            .calls()
+            .iter()
+            .any(|c| c == "detach_attachment:c1:s1:1"))
+        .await,
         "idle attach stream did not detach its client and session: {:?}",
         r.api.calls()
     );
@@ -6726,7 +6764,12 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
     let mut replacement = grpc.attach(request()).await.unwrap().into_inner();
     assert!(replacement.next().await.is_some(), "replacement snapshot");
     assert!(
-        eventually(|| r.api.calls().iter().any(|c| c == "detach_attachment:c1:s1:1")).await
+        eventually(|| r
+            .api
+            .calls()
+            .iter()
+            .any(|c| c == "detach_attachment:c1:s1:1"))
+        .await
     );
 
     let delta = EventFrame::PaneDelta {
@@ -6735,16 +6778,14 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
         bytes: b"live".to_vec(),
     };
     let replacement_sender = r.api.attachment_senders.lock().unwrap()[&2].clone();
-    replacement_sender
-        .send(delta)
-        .await
-        .unwrap();
+    replacement_sender.send(delta).await.unwrap();
     assert!(
         replacement.next().await.is_some(),
         "replacement should receive a delta"
     );
     assert_eq!(
-        r.api.current_attachments
+        r.api
+            .current_attachments
             .lock()
             .unwrap()
             .get(&("s1".into(), "c1".into())),
@@ -6868,7 +6909,11 @@ async fn grpc_wait_rejects_an_unknown_condition_kind() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert_eq!(
-        r.api.calls().iter().filter(|c| c.starts_with("wait:")).count(),
+        r.api
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("wait:"))
+            .count(),
         1,
         "only the empty default should reach ControlApi::wait: {:?}",
         r.api.calls()

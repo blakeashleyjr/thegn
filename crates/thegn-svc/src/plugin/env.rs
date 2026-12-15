@@ -178,7 +178,9 @@ fn resolve_env_with(
         if key == INHERIT_AMBIENT_KEY {
             return Err(SpecProblem {
                 plugin: id.to_string(),
-                problem: format!("refused: env key {key:?} is reserved by the host; plugin not started"),
+                problem: format!(
+                    "refused: env key {key:?} is reserved by the host; plugin not started"
+                ),
             });
         }
         let reference = SecretRef::parse(raw, BareAs::Literal);
@@ -443,9 +445,9 @@ mod tests {
 
     #[test]
     fn non_utf8_allowlisted_values_pass_through_and_others_stay_out() {
-        let Some(home) =
-            super::platform::non_utf8_path_for_test(std::path::Path::new("/home/example-host"))
-        else {
+        let Some(home) = crate::plugin::platform::non_utf8_path_for_test(std::path::Path::new(
+            "/home/example-host",
+        )) else {
             return;
         };
         let home = home.into_os_string();

@@ -953,7 +953,11 @@ fn parse_branch_refs(out: &str) -> Result<Vec<BranchRef>> {
                 "malformed ref object id on row {}",
                 index + 1
             );
-            let date = fields.next().ok_or_else(malformed)?.parse::<i64>().unwrap_or(0);
+            let date = fields
+                .next()
+                .ok_or_else(malformed)?
+                .parse::<i64>()
+                .unwrap_or(0);
             let subject = fields.next().ok_or_else(malformed)?.to_string();
             Ok(BranchRef {
                 kind,
@@ -1015,7 +1019,11 @@ pub(super) fn run_with_env(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -
     // Route through the resident bridge when one is connected for this worktree
     // (no-op/None for local locs — see `bridge::for_loc`'s fast path).
     if let Some(b) = crate::bridge::for_loc(loc) {
-        return run_bridge(&b, loc, args, envs, true);
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        return run_bridge(&b, loc, args, &envs, true);
     }
     let guarded_args = read_argv(loc, args);
     let mut command = loc.git_command(&guarded_args);
@@ -4935,7 +4943,11 @@ mod tests {
         );
 
         let error = unborn_head_empty_tree(&loc).unwrap_err();
-        assert!(error.to_string().contains("HEAD probe failed with exit 255"));
+        assert!(
+            error
+                .to_string()
+                .contains("HEAD probe failed with exit 255")
+        );
     }
 
     #[test]
@@ -5413,7 +5425,10 @@ mod tests {
         testutil::git_in(&repo.dir, &["branch", "release"]);
         let release_tip = repo.head();
         repo.commit_file("a.txt", "2", "second");
-        testutil::git_in(&repo.dir, &["tag", "-a", "release", "-m", "annotated", "HEAD"]);
+        testutil::git_in(
+            &repo.dir,
+            &["tag", "-a", "release", "-m", "annotated", "HEAD"],
+        );
         testutil::git_in(
             &repo.dir,
             &["update-ref", "refs/remotes/origin/release", &release_tip],
@@ -5422,7 +5437,11 @@ mod tests {
         testutil::git_in(&repo.dir, &["config", "remote.origin.url", "."]);
         testutil::git_in(
             &repo.dir,
-            &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
         );
         testutil::git_in(&repo.dir, &["config", "branch.release.remote", "origin"]);
         testutil::git_in(
@@ -5448,7 +5467,10 @@ mod tests {
                 && reference.sha != release_tip
         }));
         let branches = CliGit.branches_full(&repo.loc()).unwrap();
-        let current = branches.iter().find(|branch| branch.name == "release").unwrap();
+        let current = branches
+            .iter()
+            .find(|branch| branch.name == "release")
+            .unwrap();
         assert!(current.is_head);
         assert_eq!(current.upstream.as_deref(), Some("origin/release"));
         assert_eq!(
@@ -5459,9 +5481,11 @@ mod tests {
 
     #[test]
     fn branch_ref_parser_rejects_oversized_fields_before_building_rows() {
-        let oversized = format!("refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n", "x".repeat(
-            thegn_core::gitrefs::MAX_GIT_FIELD_BYTES
-        ), "a".repeat(40));
+        let oversized = format!(
+            "refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n",
+            "x".repeat(thegn_core::gitrefs::MAX_GIT_FIELD_BYTES),
+            "a".repeat(40)
+        );
         assert!(parse_branch_refs(&oversized).is_err());
     }
 

@@ -1057,11 +1057,8 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
             // Refresh the cache the UI reads.
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
             if let Some(key) = key {
-                let _ = db.put_worktree_disk(
-                    &key,
-                    usage.total_bytes as i64,
-                    usage.target_bytes as i64,
-                );
+                let _ =
+                    db.put_worktree_disk(&key, usage.total_bytes as i64, usage.target_bytes as i64);
             }
             Some((path.to_string_lossy().into_owned(), branch, usage))
         })
@@ -1164,7 +1161,7 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         if !path.is_dir() {
             continue;
         }
-        if is_active_worktree(&path, active.as_deref()) {
+        if is_active_worktree(&path, active.as_deref().map(std::path::Path::as_os_str)) {
             outln!("skip (active worktree): {}", path.display());
             continue;
         }
@@ -1251,7 +1248,8 @@ fn known_worktree_key<'a>(
 /// Whether `path` is the active worktree named by `$THEGN_WORKTREE`, by
 /// filesystem identity rather than string spelling.
 fn is_active_worktree(path: &std::path::Path, active: Option<&std::ffi::OsStr>) -> bool {
-    active.is_some_and(|active| canonical_path(path) == canonical_path(std::path::Path::new(active)))
+    active
+        .is_some_and(|active| canonical_path(path) == canonical_path(std::path::Path::new(active)))
 }
 
 #[cfg(test)]
@@ -1293,7 +1291,10 @@ mod path_tests {
                 "symlinked spelling"
             );
         }
-        assert!(!is_active_worktree(temp.path(), Some(std::ffi::OsStr::new(&active))));
+        assert!(!is_active_worktree(
+            temp.path(),
+            Some(std::ffi::OsStr::new(&active))
+        ));
         assert!(!is_active_worktree(&wt, None), "no active worktree");
     }
 
@@ -1307,7 +1308,10 @@ mod path_tests {
         assert_eq!(known_worktree_key(&typed, [row.as_str()]), Some(row));
         // Unknown to the store: the canonical path, never the raw spelling.
         let canonical = wt.canonicalize().unwrap().to_string_lossy().into_owned();
-        assert_eq!(known_worktree_key(&typed, std::iter::empty()), Some(canonical));
+        assert_eq!(
+            known_worktree_key(&typed, std::iter::empty()),
+            Some(canonical)
+        );
     }
 
     #[test]
@@ -1602,7 +1606,12 @@ mod lane_tests {
         let report = report_for(&root, now);
         assert_eq!(report.lanes.len(), 2);
         assert!(report.lanes.iter().all(|lane| lane.lane == "a\u{FFFD}"));
-        assert!(report.lanes.iter().all(|lane| lane.eligibility == "eligible"));
+        assert!(
+            report
+                .lanes
+                .iter()
+                .all(|lane| lane.eligibility == "eligible")
+        );
 
         let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
 

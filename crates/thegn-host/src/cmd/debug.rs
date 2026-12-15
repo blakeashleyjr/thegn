@@ -91,12 +91,10 @@ fn run_with_exec(
             let selected = select_adapter(adapter)?;
             // Refuse an option-looking program before resolving or installing.
             if debug::program_refusal(&program).is_some() {
-                return Err(crate::public_refusal(
-                    concat!(
-                        "program names beginning with '-' are parsed as BugStalker options; ",
-                        "prefix a file path with './' to launch it"
-                    ),
-                ));
+                return Err(crate::public_refusal(concat!(
+                    "program names beginning with '-' are parsed as BugStalker options; ",
+                    "prefix a file path with './' to launch it"
+                )));
             }
             let (bin, bin_args) = ensure_bin(cfg)?;
             let adapter = debug::adapter_for(cfg);
@@ -201,12 +199,10 @@ fn exec_replace(argv: Vec<String>) -> Result<()> {
     cmd.args(args);
     // Keep the diagnostic useful while avoiding configured path details in CLI output.
     let _error = cmd.exec();
-    Err(crate::public_refusal(
-        concat!(
-            "failed to start the configured BugStalker debugger; ",
-            "check [managed_tools.bugstalker].path and retry."
-        ),
-    ))
+    Err(crate::public_refusal(concat!(
+        "failed to start the configured BugStalker debugger; ",
+        "check [managed_tools.bugstalker].path and retry."
+    )))
 }
 
 #[cfg(all(test, unix))]
@@ -225,7 +221,7 @@ fn exec_replace(_argv: Vec<String>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+mod parse_tests {
     use super::Action;
     use clap::Parser;
 
@@ -260,14 +256,19 @@ mod tests {
 
     #[test]
     fn dispatched_run_renders_the_option_looking_program_refusal() {
-        let parsed = Cli::try_parse_from(["debug", "run", "--", "--version"])
-            .expect("run parses");
+        let parsed = Cli::try_parse_from(["debug", "run", "--", "--version"]).expect("run parses");
         let error = super::run(&thegn_core::config::Config::default(), parsed.action)
             .expect_err("option-looking program is refused before tool resolution");
 
         let rendered = crate::user_error_message(&error);
-        assert!(rendered.contains("prefix a file path with './'"), "{rendered}");
-        assert!(!rendered.contains("Check the command options"), "{rendered}");
+        assert!(
+            rendered.contains("prefix a file path with './'"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Check the command options"),
+            "{rendered}"
+        );
     }
 }
 

@@ -204,12 +204,18 @@ fn cli_clean_skips_the_active_worktree() {
 
 #[cfg(unix)]
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary"
+)]
 fn cli_clean_keeps_non_utf8_filesystem_path_and_active_guard_lossless() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
     let fixture = Fixture::new();
-    let actual = fixture.path.join(OsString::from_vec(b"checkout-\xff".to_vec()));
+    let actual = fixture
+        .path
+        .join(OsString::from_vec(b"checkout-\xff".to_vec()));
     fs::create_dir_all(actual.join("target/debug")).unwrap();
     fs::write(actual.join("target/debug/artifact"), b"actual artifact").unwrap();
     let link = fixture.path.join("checkout-link");
@@ -293,8 +299,14 @@ fn cli_debug_reports_missing_configured_binary_through_public_error_path() {
         stderr.contains("failed to start the configured BugStalker debugger"),
         "{stderr}"
     );
-    assert!(stderr.contains("[managed_tools.bugstalker].path"), "{stderr}");
-    assert!(!stderr.contains("The command could not complete"), "{stderr}");
+    assert!(
+        stderr.contains("[managed_tools.bugstalker].path"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("The command could not complete"),
+        "{stderr}"
+    );
     assert!(
         !stderr.contains("/missing/build-host-1/bugstalker"),
         "configured path leaked: {stderr}"
@@ -302,6 +314,10 @@ fn cli_debug_reports_missing_configured_binary_through_public_error_path() {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary"
+)]
 fn cli_diff_stat_file_limits_summary_without_emitting_patch() {
     let fixture = Fixture::new();
     let git = find_on_path("git").expect("git for local repository fixture");

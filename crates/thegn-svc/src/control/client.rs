@@ -2105,26 +2105,15 @@ fn is_session_wait_route(method: &str, path: &str, http_origin: Option<&str>) ->
             Ok(url) => url.path().to_owned(),
             Err(_) => return false,
         },
-        None => path.split_once('?').map_or(path, |(path, _)| path).to_owned(),
+        None => path
+            .split_once('?')
+            .map_or(path, |(path, _)| path)
+            .to_owned(),
     };
     normalized_path
         .strip_prefix("/v1/sessions/")
         .and_then(|rest| rest.strip_suffix("/wait"))
         .is_some_and(|session| !session.is_empty() && !session.contains(['/', '?', '#']))
-}
-
-/// `/v1/sessions/{session}{suffix}` with `session` encoded as exactly one
-/// path segment, matching the catalog client's `routes::fill_path`. Empty and
-/// exact dot segments are refused: URL implementations normalize `..` even
-/// when the rest of the segment is encoded, so they could address a
-/// different route than the session one.
-fn session_path(session: &str, suffix: &str) -> Result<String> {
-    anyhow::ensure!(!session.is_empty(), "session id must not be empty");
-    anyhow::ensure!(
-        session != "." && session != "..",
-        "session id must not be a dot segment"
-    );
-    Ok(format!("/v1/sessions/{}{suffix}", percent_encode(session)))
 }
 
 fn with_repo_query(mut path: String, repo: Option<&str>) -> String {
@@ -3880,10 +3869,7 @@ mod tests {
                     assert!(n > 0, "client closed before sending request");
                     request.extend_from_slice(&chunk[..n]);
                     assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
-                    if let Some(end) = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                    {
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
                         break end + 4;
                     }
                 };
@@ -5019,7 +5005,14 @@ mod tests {
             token: "t".into(),
         });
         let result = client
-            .attach_opts("session/name?x", "client+&observer=true", 31, 97, true, false)
+            .attach_opts(
+                "session/name?x",
+                "client+&observer=true",
+                31,
+                97,
+                true,
+                false,
+            )
             .await;
         assert!(result.is_err());
         assert_eq!(
@@ -5106,11 +5099,7 @@ mod tests {
             "/v1/sessions/s1/wait",
             Some(origin)
         ));
-        assert!(is_session_wait_route(
-            "POST",
-            "/v1/sessions/s1/wait",
-            None
-        ));
+        assert!(is_session_wait_route("POST", "/v1/sessions/s1/wait", None));
         assert!(!is_session_wait_route(
             "post",
             "/v1/sessions/s1/wait",
@@ -5136,11 +5125,7 @@ mod tests {
             "/v1/sessions/../wait",
             Some(origin)
         ));
-        assert!(!is_session_wait_route(
-            "POST",
-            "/v1/sessions/../wait",
-            None
-        ));
+        assert!(!is_session_wait_route("POST", "/v1/sessions/../wait", None));
         // A session literally named `wait` is killed under the long deadline,
         // not an unbounded long-poll.
         let addr = raw_server(|stream| async move {
@@ -5173,13 +5158,11 @@ mod tests {
             let client = clients(addr)[usize::from(origin)]
                 .clone()
                 .with_limits(tiny_limits());
-            let err = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.call_raw(method, path, None),
-            )
-            .await
-            .expect("false wait-route match must keep a finite request deadline")
-            .unwrap_err();
+            let err =
+                tokio::time::timeout(Duration::from_secs(5), client.call_raw(method, path, None))
+                    .await
+                    .expect("false wait-route match must keep a finite request deadline")
+                    .unwrap_err();
             assert_eq!(bound_of(&err), Some(ControlBoundError::RequestTimeout));
         }
     }
@@ -5286,9 +5269,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_origin_unary_honours_configured_connect_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let _server = AbortOnDrop(tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.unwrap();

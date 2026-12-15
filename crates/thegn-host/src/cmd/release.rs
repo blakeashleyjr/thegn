@@ -178,8 +178,11 @@ fn resolve_from(root: &Path, from: &str) -> Result<String> {
     if from.is_empty() || from.starts_with('-') {
         bail!("--from `{from}` is not a ref");
     }
-    git_text(root, &["rev-parse", "--verify", &format!("{from}^{{commit}}")])
-        .with_context(|| format!("resolving --from {from}"))
+    git_text(
+        root,
+        &["rev-parse", "--verify", &format!("{from}^{{commit}}")],
+    )
+    .with_context(|| format!("resolving --from {from}"))
 }
 
 /// Refuse a `--from` the run cannot honour. The files are read from `--from`
@@ -314,8 +317,7 @@ fn stage_switch_replace(
 ) -> std::result::Result<(), anyhow::Error> {
     let staged = stage_release_files(root, files)?;
     switch()?;
-    replace_staged_release_files(staged)
-        .map_err(anyhow::Error::new)
+    replace_staged_release_files(staged).map_err(anyhow::Error::new)
 }
 
 fn stage_release_files(
@@ -374,7 +376,11 @@ fn replacement_refusal(branch: &str, created: bool, failure: anyhow::Error) -> a
         } else {
             format!("already replaced: {}", failure.replaced.join(", "))
         };
-        let branch_state = if created { "created and checked out" } else { "checked out" };
+        let branch_state = if created {
+            "created and checked out"
+        } else {
+            "checked out"
+        };
         return crate::public_refusal(format!(
             "release branch {branch} was {branch_state}; could not replace {}; {replaced}",
             failure.failed
@@ -489,9 +495,7 @@ mod tests {
         .unwrap_err();
         let refusal = replacement_refusal("tg/release-1.2.3", true, err);
         let diagnostic = crate::user_error_message(&refusal);
-        assert!(diagnostic.contains(
-            "release branch tg/release-1.2.3 was created and checked out"
-        ));
+        assert!(diagnostic.contains("release branch tg/release-1.2.3 was created and checked out"));
         assert!(diagnostic.contains("could not replace README.md"));
         assert!(diagnostic.contains("already replaced: Cargo.toml"));
         assert_eq!(
@@ -520,10 +524,7 @@ mod tests {
             "log"
         );
         if crate::platform::test_mode_bits_supported() {
-            assert_eq!(
-                thegn_core::fsperm::mode_bits(&readme).unwrap(),
-                Some(0o644)
-            );
+            assert_eq!(thegn_core::fsperm::mode_bits(&readme).unwrap(), Some(0o644));
         }
     }
 
@@ -543,7 +544,10 @@ mod tests {
     }
 
     #[test]
-    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
     fn show_reads_a_verified_commit_and_fails_outside_a_repo() {
         let t = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -621,7 +625,13 @@ mod tests {
         assert!(err.to_string().contains("not the current commit"), "{err}");
         // A ref naming the current commit, plain HEAD, or a new branch is fine.
         check_from(t.path(), &second_commit, "main", "main").unwrap();
-        check_from(t.path(), &resolve_from(t.path(), "HEAD").unwrap(), "main", "main").unwrap();
+        check_from(
+            t.path(),
+            &resolve_from(t.path(), "HEAD").unwrap(),
+            "main",
+            "main",
+        )
+        .unwrap();
         check_from(t.path(), &first_commit, "tg/release-x", "main").unwrap();
         // Option-shaped refs never reach git.
         let err = resolve_from(t.path(), "--output=x").unwrap_err();

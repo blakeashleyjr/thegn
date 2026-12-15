@@ -50,10 +50,12 @@ fn proc_read_to_string(path: &Path) -> io::Result<String> {
     #[cfg(test)]
     REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
         let mut reparent = reparent.borrow_mut();
-        if reparent.as_ref().is_some_and(|(watched, _, _)| watched == path) {
-            if let Some((_, destination, child)) = reparent.take() {
-                std::fs::write(destination, child).expect("fixture reparent write");
-            }
+        if reparent
+            .as_ref()
+            .is_some_and(|(watched, _, _)| watched == path)
+            && let Some((_, destination, child)) = reparent.take()
+        {
+            std::fs::write(destination, child).expect("fixture reparent write");
         }
     });
     Ok(contents)
@@ -349,8 +351,7 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         let Ok(stat) = proc_read_to_string(Path::new(&stat_path)) else {
             continue;
         };
-        if proc_stat_ppid_start(&stat)
-            .is_none_or(|(_, current_start)| current_start != start_time)
+        if proc_stat_ppid_start(&stat).is_none_or(|(_, current_start)| current_start != start_time)
         {
             continue;
         }
@@ -945,12 +946,12 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use std::fs;
+    use std::future::Future;
     use std::process::Stdio;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use std::future::Future;
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
@@ -1225,11 +1226,8 @@ mod tests {
         .unwrap();
         let sibling_children_read = sibling_children.clone();
         REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
-            *reparent.borrow_mut() = Some((
-                sibling_children_read,
-                sibling_children,
-                "664".to_owned(),
-            ));
+            *reparent.borrow_mut() =
+                Some((sibling_children_read, sibling_children, "664".to_owned()));
         });
         GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
 

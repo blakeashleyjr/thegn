@@ -184,7 +184,7 @@ mod tests {
     )]
     fn unassign_uses_the_stored_path_when_checkout_metadata_is_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let git = thegn_core::util::git_cmd(dir.path());
+        let mut git = thegn_core::util::git_cmd(dir.path());
         let output = git.args(["init", "-q"]).output().unwrap();
         assert!(output.status.success());
 

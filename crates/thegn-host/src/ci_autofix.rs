@@ -1950,7 +1950,7 @@ mod tests {
     #[test]
     fn authorize_reports_a_candidate_whose_cached_log_is_gone_or_replaced() {
         let fixture = Fixture::new();
-        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         let candidate = handoff.entry.candidate();
         let source_ref = candidate_ref_id(&candidate);
         handoff
@@ -1964,24 +1964,35 @@ mod tests {
             .unwrap();
 
         // Nothing cached for the candidate (retention or a context purge).
-        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
-            .unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
         assert!(status.contains("no longer current"));
         let notifications = handoff.db.get_unread_notifications().unwrap();
         assert_eq!(notifications.len(), 1);
         assert!(notifications[0].message.contains("no longer current"));
         assert_eq!(notifications[0].source_ref, source_ref);
-        assert!(!notifications[0].message.contains("CI log evidence is ready"));
+        assert!(
+            !notifications[0]
+                .message
+                .contains("CI log evidence is ready")
+        );
 
         // Reauthorizing the same missing candidate updates the same hold row.
-        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
-            .unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
         assert!(status.contains("no longer current"));
-        assert_eq!(handoff.db.get_all_notifications(usize::MAX).unwrap().len(), 1);
-        let notification = handoff.db.get_all_notifications(usize::MAX).unwrap().remove(0);
+        assert_eq!(
+            handoff.db.get_all_notifications(usize::MAX).unwrap().len(),
+            1
+        );
+        let notification = handoff
+            .db
+            .get_all_notifications(usize::MAX)
+            .unwrap()
+            .remove(0);
         handoff.db.mark_notification_read(notification.id).unwrap();
-        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
-            .unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
         assert!(status.contains("no longer current"));
         let notifications = handoff.db.get_all_notifications(usize::MAX).unwrap();
         assert_eq!(notifications.len(), 1);
@@ -1994,7 +2005,7 @@ mod tests {
         // A replacement attempt is an independent case and also retires the
         // evidence-ready action instead of leaving a stale `f` suggestion.
         let fixture = Fixture::new();
-        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let mut handoff = self::handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         let candidate = handoff.entry.candidate();
         handoff
             .db
@@ -2007,13 +2018,17 @@ mod tests {
             .unwrap();
         handoff.entry.attempt = Some(2);
         handoff.db.put_ci_log(&handoff.entry).unwrap();
-        let status = authorization_status(authorize(&handoff.config, &handoff.db, &candidate))
-            .unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
         assert!(status.contains("no longer current"));
         let notifications = handoff.db.get_unread_notifications().unwrap();
         assert_eq!(notifications.len(), 1);
         assert!(notifications[0].message.contains("no longer current"));
-        assert!(!notifications[0].message.contains("CI log evidence is ready"));
+        assert!(
+            !notifications[0]
+                .message
+                .contains("CI log evidence is ready")
+        );
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
         assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
@@ -2044,7 +2059,7 @@ mod tests {
             .unwrap();
         handoff
             .db
-            .conn()
+            .conn_for_test()
             .execute_batch(
                 "DROP TABLE ci_log_cache;
                  CREATE TRIGGER reject_ci_autofix_notification_update

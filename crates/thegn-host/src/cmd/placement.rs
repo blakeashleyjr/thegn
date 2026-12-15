@@ -80,7 +80,7 @@ fn budget_limit(value: &str) -> std::result::Result<f64, String> {
     let explicitly_zero = significand
         .bytes()
         .filter(|byte| byte.is_ascii_digit())
-        .all(|byte| *byte == b'0');
+        .all(|byte| byte == b'0');
     if !limit.is_finite() || limit < 0.0 || (limit == 0.0 && !explicitly_zero) {
         return Err("the cap must be a finite USD amount >= 0 (0 clears it)".into());
     }
@@ -463,7 +463,7 @@ fn events(limit: usize) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+mod explain_tests {
     use super::{budget_scope_configured, explain_filter};
     use thegn_core::config::Config;
 
@@ -513,9 +513,8 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
-mod tests {
+mod budget_parse_tests {
     use clap::Parser as _;
 
     fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {

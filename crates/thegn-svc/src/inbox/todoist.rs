@@ -86,7 +86,7 @@ impl TodoistBackend {
         // keeps the previous page's cursor after the final page.
         let mut more_pending = false;
         for _ in 0..MAX_PAGES {
-            let limit = max_items.max(1).min(PAGE_LIMIT - 1) + 1;
+            let limit = max_items.clamp(1, PAGE_LIMIT - 1) + 1;
             let mut query = vec![("query", self.filter.clone()), ("limit", limit.to_string())];
             if let Some(c) = &cursor {
                 query.push(("cursor", c.clone()));

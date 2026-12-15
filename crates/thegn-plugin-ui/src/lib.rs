@@ -502,21 +502,21 @@ impl UiEngine {
         let mut intents = Vec::new();
         let mut next = BTreeMap::new();
         for w in &widgets {
-            if let Widget::Text { id, text, .. } = w {
-                if let Some(viewport) = self.layout.get(id).copied() {
-                    let viewport = inner(viewport);
-                    if viewport.width > 0 && viewport.height > 0 {
-                        let lines = text
-                            .lines()
-                            .map(|line| Line::raw(line.to_string()))
-                            .collect::<Vec<_>>();
-                        let line_count = Paragraph::new(lines)
-                            .wrap(Wrap { trim: false })
-                            .line_count(viewport.width);
-                        let max_scroll = line_count.saturating_sub(viewport.height as usize);
-                        let scroll = self.scroll.entry(id.clone()).or_default();
-                        *scroll = (*scroll as usize).min(max_scroll) as u16;
-                    }
+            if let Widget::Text { id, text, .. } = w
+                && let Some(viewport) = self.layout.get(id).copied()
+            {
+                let viewport = inner(viewport);
+                if viewport.width > 0 && viewport.height > 0 {
+                    let lines = text
+                        .lines()
+                        .map(|line| Line::raw(line.to_string()))
+                        .collect::<Vec<_>>();
+                    let line_count = Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .line_count(viewport.width);
+                    let max_scroll = line_count.saturating_sub(viewport.height as usize);
+                    let scroll = self.scroll.entry(id.clone()).or_default();
+                    *scroll = (*scroll as usize).min(max_scroll) as u16;
                 }
             }
             if let Widget::Grid { id, .. } = w {

@@ -381,7 +381,10 @@ fn sprite_ssh_argv_inner(
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
-        format!("IdentityFile=\"{}\"", ssh_token_escape(&key.to_string_lossy())),
+        format!(
+            "IdentityFile=\"{}\"",
+            ssh_token_escape(&key.to_string_lossy())
+        ),
         "-p".into(),
         SPRITE_SSHD_PORT.to_string(),
         format!("{user}@sprite"),
@@ -413,6 +416,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a real process"
+    )]
     fn sshd_start_script_starts_sshd_when_none_is_running() {
         let has_pgrep = std::process::Command::new("sh")
             .args(["-c", "command -v pgrep"])
@@ -476,6 +483,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a real process"
+    )]
     fn openssh_selects_identity_file_under_percent_path() {
         let Ok(home) = tempfile::tempdir() else {
             return;

@@ -263,16 +263,6 @@ fn partial_update(
     }
 }
 
-/// The error for a status target that has no matching Jira transition and
-/// does not already hold. Nothing was posted, so status is unapplied.
-fn unavailable_status_error(applied: &[&'static str], error: IssueError) -> IssueError {
-    if applied.is_empty() {
-        error
-    } else {
-        partial_update(applied, &["status"], &[], error)
-    }
-}
-
 fn is_definitive_transition_rejection(error: &IssueError) -> bool {
     match error {
         IssueError::Auth(_) => true,

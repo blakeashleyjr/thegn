@@ -777,13 +777,13 @@ fn execute_at_with_db(
                         || msg.contains("no configured push destination")
                         || msg.contains("set-upstream")
                     {
-                        let branch = loc
-                            .git_text(&["symbolic-ref", "--quiet", "HEAD"])
-                            .map(|head| {
-                                head.strip_prefix("refs/heads/")
-                                    .unwrap_or_default()
-                                    .to_owned()
-                            });
+                        let branch =
+                            loc.git_text(&["symbolic-ref", "--quiet", "HEAD"])
+                                .map(|head| {
+                                    head.strip_prefix("refs/heads/")
+                                        .unwrap_or_default()
+                                        .to_owned()
+                                });
                         let remote = branch
                             .as_deref()
                             .map(|branch| branch_remote(loc, branch))
@@ -1119,7 +1119,10 @@ mod tests {
             ),
             GitOpResult::Ok(_)
         ));
-        assert_eq!(git_out(&dir, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]), "origin/v1");
+        assert_eq!(
+            git_out(&dir, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]),
+            "origin/v1"
+        );
     }
 
     #[test]
@@ -1245,7 +1248,7 @@ mod tests {
 
         assert!(
             matches!(
-                result,
+                &result,
                 GitOpResult::Err(message)
                 if message.contains("stash pop failed")
                         && message.contains("undo provenance not recorded")

@@ -190,9 +190,7 @@ fn profile_completion_input(
         if is_bash && words[i] == "--profile" && words.get(i + 1).is_some_and(|word| word == "=") {
             let value = words.get(i + 2).map(String::as_str).unwrap_or("");
             normalized.push(format!("--profile={value}"));
-            if current.is_some_and(|index| index == i + 1 || index == i + 2) {
-                normalized_current = Some(output_index);
-            } else if current.is_some_and(|index| index == i) {
+            if current.is_some_and(|index| index == i || index == i + 1 || index == i + 2) {
                 normalized_current = Some(output_index);
             }
             i += if i + 2 < words.len() { 3 } else { 2 };
@@ -470,10 +468,20 @@ mod tests {
             let (argv, current) = profile_completion_input(&argv, OsStr::new("zsh"), cursor);
             profile_from_completion_argv(&argv, current).map(str::to_owned)
         };
-        assert_eq!(reroot(&["thegn", "--", "thegn", "--profile", "wo"], Some(2)), None);
-        assert_eq!(reroot(&["thegn", "--", "thegn", "--profile=wo"], Some(1)), None);
         assert_eq!(
-            reroot(&["thegn", "--", "thegn", "--profile", "work", "wt"], Some(3)).as_deref(),
+            reroot(&["thegn", "--", "thegn", "--profile", "wo"], Some(2)),
+            None
+        );
+        assert_eq!(
+            reroot(&["thegn", "--", "thegn", "--profile=wo"], Some(1)),
+            None
+        );
+        assert_eq!(
+            reroot(
+                &["thegn", "--", "thegn", "--profile", "work", "wt"],
+                Some(3)
+            )
+            .as_deref(),
             Some("work")
         );
     }

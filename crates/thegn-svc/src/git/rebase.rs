@@ -30,8 +30,11 @@ use thegn_core::util::sh_quote;
 static TODO_SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(test)]
+type AmendRollbackHook = Option<Box<dyn FnMut(&GitLoc)>>;
+
+#[cfg(test)]
 thread_local! {
-    static AMEND_ROLLBACK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&GitLoc)>>> =
+    static AMEND_ROLLBACK_HOOK: std::cell::RefCell<AmendRollbackHook> =
         std::cell::RefCell::new(None);
 }
 
@@ -109,9 +112,7 @@ fn replace_local_pending_todo(path: &std::path::Path, expected: &[u8], bytes: &[
 }
 
 /// Re-read an already-resolved local todo path without following links.
-pub(super) fn read_local_pending_todo_for_path(
-    path: &std::path::Path,
-) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
     let file = match thegn_core::fsperm::open_regular_file_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2292,7 +2293,10 @@ mod tests {
         let head = r.head();
         let evil = "--exec=touch pwned";
 
-        assert!(op::revision(evil).is_err(), "branch operand must be rejected");
+        assert!(
+            op::revision(evil).is_err(),
+            "branch operand must be rejected"
+        );
         let error = CliGit.rebase_branch(&r.loc(), evil, &opts()).unwrap_err();
         assert!(error.to_string().contains("invalid revision"), "{error}");
         assert!(op::revision(evil).is_err(), "marked base must be rejected");

@@ -97,6 +97,7 @@ impl InputRouter {
         Ok(Attach { spawn_reader })
     }
 
+    #[cfg(test)]
     fn detach(&mut self) {
         self.sink = None;
     }
@@ -197,7 +198,7 @@ pub fn run(
         let hook_pump = pump.clone();
         let hook: ChangeHook = std::sync::Arc::new(move || hook_pump.post());
 
-        let result = (|| {
+        (|| {
             let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             let tile = build(hook)?;
 
@@ -212,8 +213,7 @@ pub fn run(
                 }
                 event_loop(tile, &mut term, &attachment.rx, &pump)
             })
-        })();
-        result
+        })()
     })
 }
 

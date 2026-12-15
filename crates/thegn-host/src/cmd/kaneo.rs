@@ -486,6 +486,7 @@ fn kaneo_instance_fence(base: &str) -> Result<std::fs::File> {
     let path = parent.join(format!("kaneo-auth-{:016x}.lock", hasher.finish()));
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&path)
         .with_context(|| format!("open Kaneo credential lock {}", path.display()))?;
@@ -524,12 +525,8 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
 /// the issue backend's typed secret resolver, including its literal, env, file,
 /// and keyring behavior.
 fn api_key_configured(key: &str) -> bool {
-    thegn_svc::secret::resolve(
-        key,
-        thegn_core::secretref::BareAs::Literal,
-        "issues:kaneo",
-    )
-    .is_some_and(|value| !value.trim().is_empty())
+    thegn_svc::secret::resolve(key, thegn_core::secretref::BareAs::Literal, "issues:kaneo")
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 /// Seconds since `fetched_at`, which `put_kaneo_token` stamps with
@@ -652,11 +649,13 @@ mod tests {
         let base = "https://kaneo.example";
         let reference = crate::secret::store_file(&token_account(base), "secret").unwrap();
         db.put_kaneo_token(base, &reference).unwrap();
-        let error =
-            logout_with(&db, base, |_, _| anyhow::bail!("deletion refused")).unwrap_err();
+        let error = logout_with(&db, base, |_, _| anyhow::bail!("deletion refused")).unwrap_err();
         assert!(error.to_string().contains("deletion refused"));
         assert_eq!(db.get_kaneo_token(base).unwrap().unwrap().0, reference);
-        assert_eq!(crate::secret::resolve(&reference).as_deref(), Some("secret"));
+        assert_eq!(
+            crate::secret::resolve(&reference).as_deref(),
+            Some("secret")
+        );
     }
 
     #[test]
@@ -664,11 +663,13 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().unwrap();
         let called = std::cell::Cell::new(false);
-        assert!(!logout_with(&db, "https://kaneo.example", |_, _| {
-            called.set(true);
-            Ok(())
-        })
-        .unwrap());
+        assert!(
+            !logout_with(&db, "https://kaneo.example", |_, _| {
+                called.set(true);
+                Ok(())
+            })
+            .unwrap()
+        );
         assert!(!called.get());
     }
 

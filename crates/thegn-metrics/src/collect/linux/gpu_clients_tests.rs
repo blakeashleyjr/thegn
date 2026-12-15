@@ -48,7 +48,8 @@ impl FdFs for FakeFdFs {
         Ok(state.start)
     }
     fn list_fds(&mut self, _pid: u32, out: &mut Vec<u32>) -> io::Result<()> {
-        let mut state = self.0
+        let mut state = self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.reads += 1;
@@ -61,7 +62,8 @@ impl FdFs for FakeFdFs {
         Ok(())
     }
     fn readlink(&mut self, _pid: u32, fd: u32, out: &mut [u8]) -> io::Result<usize> {
-        let state = self.0
+        let state = self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = state;
@@ -81,7 +83,7 @@ impl FdFs for FakeFdFs {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.reads += 1;
         let amount = state.busy_ns;
-        let client_id = state.replacement_client_id.unwrap_or(pid);
+        let client_id = state.replacement_client_id.unwrap_or(u64::from(pid));
         out.clear();
         if state.omit_identity {
             out.extend_from_slice(format!("drm-engine-gfx:\t{} ns\n", amount).as_bytes());
@@ -103,10 +105,9 @@ fn unchanged_client_after_first_six_hundred_fds_is_published_during_partial_resc
     std::fs::create_dir(&dri).unwrap();
     let fs = FakeFdFs::default();
     {
-        let mut state = fs
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state =
+            fs.0.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pids = vec![41];
         state.start = 900;
         state.descriptor_count = 702;
@@ -147,10 +148,9 @@ fn reused_fdinfo_identity_is_not_published_under_the_retained_client() {
     std::fs::create_dir(&dri).unwrap();
     let fs = FakeFdFs::default();
     {
-        let mut state = fs
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state =
+            fs.0.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pids = vec![41];
         state.start = 900;
         state.descriptor_count = 1202;

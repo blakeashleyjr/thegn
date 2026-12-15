@@ -310,7 +310,6 @@ mod tests {
         use axum::routing::post;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use thegn_core::seam::SeamError;
 
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&hits);
@@ -361,7 +360,7 @@ mod tests {
         use axum::routing::post;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use thegn_core::seam::SeamError;
+        use thegn_core::seam::{ErrorClass, SeamError};
 
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&hits);
@@ -389,7 +388,10 @@ mod tests {
             tags: Vec::new(),
         };
 
-        assert_eq!(p.publish(&msg).await.expect_err("408 must fail").class(), ErrorClass::Other);
+        assert_eq!(
+            p.publish(&msg).await.expect_err("408 must fail").class(),
+            ErrorClass::Other
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }

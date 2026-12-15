@@ -193,6 +193,7 @@ impl DetailOverlay {
     /// Replace the drilled CI view with the fully-fetched run: header + per-job
     /// headings, each job's steps as a table (first failure highlighted), and a
     /// failing-log tail. Clears `pending_ci` (the fetch is done).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_ci_detail(
         &mut self,
         run: &thegn_core::ci::CiRun,
@@ -602,7 +603,7 @@ mod tests {
         // While the first fetch is in flight, no repoll piles on.
         assert!(ov.live_ci_repoll().is_none());
         // A fill that's still running arms the live repoll…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
         ov.scroll = 3;
         let (again, origin) = ov.live_ci_repoll().expect("running run repolls");
         assert_eq!(again.id, "7");
@@ -615,14 +616,14 @@ mod tests {
             "pending re-armed"
         );
         // …a live re-fill of the same run preserves the scroll position…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
         assert_eq!(ov.scroll, 3);
         // …and a terminal fill stops the polling.
         let done = CiRun {
             state: CiState::Pass,
             ..running
         };
-        ov.set_ci_detail(&done, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&done, 0, vec![], None, vec![], None, None);
         assert!(
             ov.live_ci_repoll().is_none(),
             "terminal run stops repolling"
