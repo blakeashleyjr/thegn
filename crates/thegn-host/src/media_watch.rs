@@ -243,7 +243,16 @@ fn push_read_wait(
 /// A last-known-good badge may survive a short provider outage, but never
 /// longer than three poll periods or ten seconds, whichever is greater.
 fn stale_grace(period: std::time::Duration) -> std::time::Duration {
-    (period * 3).max(std::time::Duration::from_secs(10))
+    period
+        .saturating_mul(3)
+        .max(std::time::Duration::from_secs(10))
+}
+
+/// The `[media] poll_interval_secs` cadence. The permissive base-config loader
+/// keeps an out-of-range value (it only reports a diagnostic), so cap it here
+/// like every other cadence consumer instead of overflowing duration arithmetic.
+fn poll_period(secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(secs.clamp(1, thegn_core::time_policy::MAX_CADENCE_SECS))
 }
 
 #[derive(Default)]
@@ -308,6 +317,55 @@ fn failure_delivery(
         }
         None => None,
     }
+}
+
+/// Publish the stale clear at its deadline without waiting for another provider
+/// operation. Returns `false` only when the watcher receiver is gone.
+fn publish_stale_expiry(
+    tx: &SnapshotSender,
+    waker: &TerminalWaker,
+    generation: u64,
+    state: &mut WatchState,
+) -> bool {
+    let Some((snapshot, health)) = failure_delivery(state, tokio::time::Instant::now()) else {
+        return true;
+    };
+    let epoch = crate::media_ctl::MEDIA_DELIVERY_EPOCH.load(Ordering::Acquire);
+    !should_deliver(
+        state.last_sent.as_ref(),
+        state.last_epoch,
+        epoch,
+        snapshot.as_ref(),
+        state.last_health,
+        health,
+    ) || deliver(tx, waker, generation, state, snapshot, health, epoch).is_ok()
+}
+
+async fn reconnect_wait(
+    delay: std::time::Duration,
+    tx: &SnapshotSender,
+    waker: &TerminalWaker,
+    generation: u64,
+    state: &mut WatchState,
+) -> bool {
+    let started = tokio::time::Instant::now();
+    let expiry = state
+        .freshness
+        .until_expiry(started, state.grace);
+    if let Some(expiry) = expiry {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = stale_expiry(Some(expiry)) => {
+                if !publish_stale_expiry(tx, waker, generation, state) {
+                    return false;
+                }
+                tokio::time::sleep(delay.saturating_sub(started.elapsed())).await;
+            }
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+    }
+    true
 }
 
 fn deliver(
@@ -399,6 +457,16 @@ fn drain_ready_changes(
     (drained, false)
 }
 
+/// Resolves when the last-known-good grace runs out; never without a pending
+/// expiry. Every wait honours it, so the stale state ends at the documented
+/// grace rather than at the next (up to one period later) timer.
+async fn stale_expiry(expiry: Option<std::time::Duration>) {
+    match expiry {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_push_wake(
     watch: &mut (dyn thegn_media::MediaWatch + Send),
     active: bool,
@@ -406,22 +474,26 @@ async fn next_push_wake(
     safety: &mut tokio::time::Interval,
     probe: &mut tokio::time::Interval,
 ) -> bool {
-    if active && let Some(delay) = expiry {
+    if active {
         tokio::select! {
             changed = watch.changed() => changed,
-            _ = tokio::time::sleep(delay) => true,
-            _ = probe.tick() => true,
-        }
-    } else if active {
-        tokio::select! {
-            changed = watch.changed() => changed,
+            () = stale_expiry(expiry) => true,
             _ = probe.tick() => true,
         }
     } else {
         tokio::select! {
             changed = watch.changed() => changed,
+            () = stale_expiry(expiry) => true,
             _ = safety.tick() => true,
         }
+    }
+}
+
+/// The polling backends' wait: the next tick, or the stale-grace expiry.
+async fn next_poll_wake(ticker: &mut tokio::time::Interval, expiry: Option<std::time::Duration>) {
+    tokio::select! {
+        _ = ticker.tick() => {}
+        () = stale_expiry(expiry) => {}
     }
 }
 
@@ -487,7 +559,26 @@ async fn push_snapshot(
     was_showing: bool,
     state: &mut WatchState,
 ) -> Option<bool> {
-    let read = read_snapshot(client).await;
+    let expiry = state
+        .freshness
+        .until_expiry(tokio::time::Instant::now(), state.grace);
+    let read_future = read_snapshot(client);
+    tokio::pin!(read_future);
+    let mut currently_showing = was_showing;
+    let read = if let Some(expiry) = expiry {
+        tokio::select! {
+            read = &mut read_future => read,
+            () = stale_expiry(Some(expiry)) => {
+                if !publish_stale_expiry(tx, waker, generation, state) {
+                    return None;
+                }
+                currently_showing = false;
+                read_future.await
+            }
+        }
+    } else {
+        read_future.await
+    };
     let read_ok = read.is_ok();
     let (mut snap, mut health) = match read {
         Ok(snap) => {
@@ -503,7 +594,7 @@ async fn push_snapshot(
                 }
                 (snapshot, health)
             }
-            None => return Some(was_showing),
+            None => return Some(currently_showing),
         },
     };
     if should_confirm_flap(read_ok, was_showing, shows_badge(snap.as_ref())) {
@@ -528,7 +619,7 @@ async fn push_snapshot(
                     snap = snapshot;
                     health = failure_health;
                 }
-                None => return Some(was_showing),
+                None => return Some(currently_showing),
             },
         }
     }
@@ -584,7 +675,7 @@ async fn run_with<R, F>(
     R: FnMut() -> F + Send,
     F: std::future::Future<Output = Result<thegn_media::MediaClient, String>> + Send,
 {
-    let period = std::time::Duration::from_secs(cfg.poll_interval_secs.max(1));
+    let period = poll_period(cfg.poll_interval_secs);
     let max_backoff = std::time::Duration::from_secs(30);
     let mut backoff = std::time::Duration::from_secs(1);
     let grace = stale_grace(period);
@@ -672,7 +763,26 @@ async fn run_with<R, F>(
                             PUSH_READ_MIN_SPACING,
                         )
                     {
-                        tokio::time::sleep(wait).await;
+                        let expiry = state
+                            .freshness
+                            .until_expiry(tokio::time::Instant::now(), state.grace);
+                        if let Some(expiry) = expiry {
+                            let spacing_started = tokio::time::Instant::now();
+                            if tokio::time::timeout(wait, stale_expiry(Some(expiry)))
+                                .await
+                                .is_ok()
+                            {
+                                if !publish_stale_expiry(&tx, &waker, generation, &mut state) {
+                                    return;
+                                }
+                                tokio::time::sleep(
+                                    wait.saturating_sub(spacing_started.elapsed()),
+                                )
+                                .await;
+                            }
+                        } else {
+                            tokio::time::sleep(wait).await;
+                        }
                         let (coalesced_after_wait, ended_after_wait) =
                             drain_ready_changes(&mut *watch, PUSH_DRAIN_MAX);
                         coalesced += coalesced_after_wait;
@@ -698,7 +808,18 @@ async fn run_with<R, F>(
                 if stream_ended {
                     tracing::debug!(target: "thegn::media", "MPRIS signal stream ended; reconnecting");
                     backoff = backoff_after_stream(backoff, connected_at.elapsed());
-                    tokio::time::sleep(jittered(backoff, jitter_sample())).await;
+                    let reconnect_delay = jittered(backoff, jitter_sample());
+                    if !reconnect_wait(
+                        reconnect_delay,
+                        &tx,
+                        &waker,
+                        generation,
+                        &mut state,
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     backoff = (backoff * 2).min(max_backoff);
                     continue;
                 }
@@ -746,7 +867,10 @@ async fn poll_media(
     let mut ticker = interval(period);
     ticker.tick().await;
     loop {
-        ticker.tick().await;
+        let expiry = state
+            .freshness
+            .until_expiry(tokio::time::Instant::now(), state.grace);
+        next_poll_wake(&mut ticker, expiry).await;
         match push_snapshot(client, generation, tx, waker, *active, state).await {
             Some(next_active) => {
                 note_cleared(*active, next_active);
@@ -891,9 +1015,9 @@ mod tests {
         FlapAction, Freshness, MediaConfig, MediaHealth, MediaSnapshotDelivery, PUSH_DRAIN_MAX,
         PUSH_READ_MIN_SPACING, STREAM_STABILITY, WatchState, WatcherRegistry, WatcherStop,
         abort_and_join, backoff_after_stream, drain_ready_changes, drain_snapshots,
-        failure_delivery, flap_action, interval, jittered, join_stops, join_within, next_push_wake,
-        offer, push_read_wait, reset_probe_on_activation, run_with, should_confirm_flap,
-        should_deliver, stale_grace,
+        failure_delivery, flap_action, interval, jittered, join_stops, join_within, next_poll_wake,
+        next_push_wake, offer, poll_period, push_read_wait, reset_probe_on_activation, run_with,
+        should_confirm_flap, should_deliver, stale_grace,
     };
     use thegn_core::media::{LoopMode, MediaCaps, MediaSnapshot, MediaState, Playlist};
 
@@ -1783,6 +1907,217 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn inactive_push_wait_wakes_at_the_stale_grace_expiry() {
+        // A shown no-badge snapshot (a stopped player) can be Degraded; its
+        // stale marker must end at the grace, not at the next safety tick.
+        let mut watch = SilentWatch;
+        let mut safety = interval(std::time::Duration::from_secs(3));
+        safety.tick().await;
+        let mut probe = interval(STREAM_STABILITY);
+        probe.tick().await;
+        let started = tokio::time::Instant::now();
+        let expiry = Some(std::time::Duration::from_secs(1));
+        assert!(next_push_wake(&mut watch, false, expiry, &mut safety, &mut probe).await);
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_wait_wakes_at_the_stale_grace_expiry() {
+        let mut ticker = interval(std::time::Duration::from_secs(3));
+        ticker.tick().await;
+        let started = tokio::time::Instant::now();
+        next_poll_wake(&mut ticker, Some(std::time::Duration::from_secs(1))).await;
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(1)
+        );
+        // Without a pending expiry the ticker alone paces the poll.
+        next_poll_wake(&mut ticker, None).await;
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(3)
+        );
+    }
+
+    async fn assert_watcher_delivers_stale_expiry(push: bool) {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(run_with(
+            MediaConfig::default(),
+            1,
+            tx,
+            waker,
+            move || {
+                let reads = reads.clone();
+                async move {
+                    Ok(stale_loop_client(
+                        reads,
+                        push.then_some(silent_watch),
+                    ))
+                }
+            },
+        ));
+
+        let mut deliveries = Vec::new();
+        for _ in 0..3 {
+            tokio::time::timeout(std::time::Duration::from_secs(20), rx.changed())
+                .await
+                .expect("watcher should deliver each health transition")
+                .expect("watcher sender should remain open");
+            let at = tokio::time::Instant::now().duration_since(started);
+            let delivery = rx.borrow_and_update().clone().expect("delivery is present");
+            deliveries.push((at, delivery.health));
+        }
+        task.abort();
+
+        assert_eq!(deliveries[0].1, Some(MediaHealth::Fresh));
+        assert_eq!(deliveries[1].1, Some(MediaHealth::Degraded));
+        assert_eq!(deliveries[2].1, Some(MediaHealth::Unavailable));
+        assert_eq!(deliveries[1].0, std::time::Duration::from_secs(3));
+        assert_eq!(
+            deliveries[2].0,
+            std::time::Duration::from_secs(13),
+            "unavailable must be delivered at the 10 s grace deadline after the t=3 failure: {deliveries:?}"
+        );
+    }
+
+    fn silent_watch() -> Box<dyn thegn_media::MediaWatch + Send> {
+        Box::new(SilentWatch)
+    }
+
+    fn ended_watch() -> Box<dyn thegn_media::MediaWatch + Send> {
+        Box::new(EndedWatch)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_watcher_delivers_unavailable_while_provider_read_is_pending() {
+        assert_watcher_delivers_stale_expiry(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactive_push_watcher_delivers_unavailable_while_provider_read_is_pending() {
+        assert_watcher_delivers_stale_expiry(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_reconnect_wait_delivers_unavailable_at_stale_expiry() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(run_with(
+            MediaConfig::default(),
+            1,
+            tx,
+            waker,
+            move || {
+                let reads = reads.clone();
+                async move { Ok(stale_loop_client(reads, Some(ended_watch))) }
+            },
+        ));
+
+        let mut health = Vec::new();
+        for _ in 0..3 {
+            tokio::time::timeout(std::time::Duration::from_secs(20), rx.changed())
+                .await
+                .expect("watcher should deliver each health transition")
+                .expect("watcher sender should remain open");
+            health.push((
+                tokio::time::Instant::now().duration_since(started),
+                rx.borrow_and_update()
+                    .clone()
+                    .expect("delivery is present")
+                    .health,
+            ));
+        }
+        task.abort();
+
+        assert_eq!(health[0].1, Some(MediaHealth::Fresh));
+        assert_eq!(health[1].1, Some(MediaHealth::Degraded));
+        assert_eq!(health[2].1, Some(MediaHealth::Unavailable));
+        assert_eq!(
+            health[2].0 - health[1].0,
+            stale_grace(std::time::Duration::from_secs(3)),
+            "EOF reconnect backoff must not delay the stale clear: {health:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_wait_publishes_expiry_then_keeps_the_backoff_delay() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let mut state = WatchState {
+            freshness: Freshness {
+                failure_started: Some(started),
+                stale_cleared: false,
+            },
+            grace: std::time::Duration::from_secs(1),
+            last_sent: None,
+            last_health: MediaHealth::Fresh,
+            last_epoch: crate::media_ctl::MEDIA_DELIVERY_EPOCH
+                .load(std::sync::atomic::Ordering::Acquire)
+                .wrapping_sub(1),
+        };
+        let wait = super::reconnect_wait(
+            std::time::Duration::from_secs(3),
+            &tx,
+            &waker,
+            1,
+            &mut state,
+        );
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = &mut wait => panic!("the reconnect delay should continue after expiry"),
+            result = rx.changed() => result.expect("watcher sender should remain open"),
+        }
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            rx.borrow_and_update()
+                .as_ref()
+                .and_then(|delivery| delivery.health),
+            Some(MediaHealth::Unavailable)
+        );
+        assert!(wait.await);
+        assert_eq!(
+            tokio::time::Instant::now() - started,
+            std::time::Duration::from_secs(3),
+            "expiry publication must not shorten the reconnect cadence"
+        );
+    }
+
+    #[test]
+    fn out_of_range_poll_interval_is_capped_not_overflowed() {
+        let cap = std::time::Duration::from_secs(thegn_core::time_policy::MAX_CADENCE_SECS);
+        assert_eq!(poll_period(0), std::time::Duration::from_secs(1));
+        assert_eq!(poll_period(3), std::time::Duration::from_secs(3));
+        assert_eq!(poll_period(u64::MAX), cap);
+        assert_eq!(stale_grace(poll_period(u64::MAX)), cap * 3);
+        // Even an uncapped period saturates instead of panicking.
+        assert_eq!(
+            stale_grace(std::time::Duration::from_secs(u64::MAX)),
+            std::time::Duration::MAX
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn liveness_ended_stream_returns_false() {
         let mut watch = EndedWatch;
         let mut safety = interval(std::time::Duration::from_secs(3));
@@ -1825,7 +2160,8 @@ mod tests {
 
     struct LoopFake {
         reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        watch: fn() -> Box<dyn thegn_media::MediaWatch + Send>,
+        watch: Option<fn() -> Box<dyn thegn_media::MediaWatch + Send>>,
+        stale_sequence: bool,
     }
 
     impl thegn_media::MediaBackend for LoopFake {
@@ -1833,16 +2169,30 @@ mod tests {
             &self,
         ) -> futures::future::BoxFuture<'_, Result<Option<MediaState>, thegn_media::MediaError>>
         {
-            self.reads
+            let read = self
+                .reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Box::pin(async {
-                Ok(Some(MediaState {
-                    player: "fake".into(),
-                    title: "t".into(),
-                    state: thegn_core::media::PlaybackState::Playing,
-                    ..Default::default()
-                }))
-            })
+            if self.stale_sequence && read == 1 {
+                Box::pin(async {
+                    Err(thegn_media::MediaError::Unavailable("test outage".into()))
+                })
+            } else if self.stale_sequence && read > 1 {
+                Box::pin(std::future::pending())
+            } else {
+                let state = if self.stale_sequence {
+                    thegn_core::media::PlaybackState::Stopped
+                } else {
+                    thegn_core::media::PlaybackState::Playing
+                };
+                Box::pin(async move {
+                    Ok(Some(MediaState {
+                        player: "fake".into(),
+                        title: "t".into(),
+                        state,
+                        ..Default::default()
+                    }))
+                })
+            }
         }
 
         fn play_pause(
@@ -1904,7 +2254,7 @@ mod tests {
             '_,
             Result<Option<Box<dyn thegn_media::MediaWatch + Send>>, thegn_media::MediaError>,
         > {
-            Box::pin(async move { Ok(Some((self.watch)())) })
+            Box::pin(async move { Ok(self.watch.map(|watch| watch())) })
         }
 
         fn players(
@@ -1918,7 +2268,22 @@ mod tests {
         reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         watch: fn() -> Box<dyn thegn_media::MediaWatch + Send>,
     ) -> thegn_media::MediaClient {
-        Box::new(LoopFake { reads, watch })
+        Box::new(LoopFake {
+            reads,
+            watch: Some(watch),
+            stale_sequence: false,
+        })
+    }
+
+    fn stale_loop_client(
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        watch: Option<fn() -> Box<dyn thegn_media::MediaWatch + Send>>,
+    ) -> thegn_media::MediaClient {
+        Box::new(LoopFake {
+            reads,
+            watch,
+            stale_sequence: true,
+        })
     }
 
     #[test]
