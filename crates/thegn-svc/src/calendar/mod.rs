@@ -257,8 +257,6 @@ pub struct EventPage {
     /// Ids removed since the request cursor — only ever non-empty for a
     /// [`PageMode::Delta`].
     deleted: Vec<String>,
-    /// UIDs cancelled by iCalendar components, separate from DAV resource deletions.
-    cancelled: Vec<String>,
     /// Opaque resource hrefs parallel to events when supplied by the provider.
     event_hrefs: Vec<String>,
     /// Resource hrefs parallel to legacy UID tombstones.
@@ -498,96 +496,32 @@ impl EventPage {
         deleted: Vec<String>,
         sync_token: String,
     ) -> Result<Self, CalendarError> {
-        Self::from_meter_with_cancellations(meter, mode, events, deleted, Vec::new(), sync_token)
-    }
-
-    pub(crate) fn from_meter_with_cancellations(
-        meter: AdmissionMeter,
-        mode: PageMode,
-        events: Vec<CalEvent>,
-        deleted: Vec<String>,
-        cancelled: Vec<String>,
-        sync_token: String,
-    ) -> Result<Self, CalendarError> {
         Self::from_meter_with_hrefs(
             meter,
             mode,
             events,
             deleted,
-            cancelled,
             Vec::new(),
             Vec::new(),
             sync_token,
         )
     }
 
-    /// Constructor retaining DAV resource keys and UID-scoped iCalendar cancellations.
-    #[allow(clippy::too_many_arguments)]
+    /// CalDAV constructor retaining the provider resource key for every
+    /// admitted event and tombstone.
     pub(crate) fn from_meter_with_hrefs(
-        meter: AdmissionMeter,
-        mode: PageMode,
-        events: Vec<CalEvent>,
-        deleted: Vec<String>,
-        cancelled: Vec<String>,
-        event_hrefs: Vec<String>,
-        deleted_hrefs: Vec<String>,
-        sync_token: String,
-    ) -> Result<Self, CalendarError> {
-        Self::build_with_hrefs(
-            meter,
-            mode,
-            events,
-            deleted,
-            cancelled,
-            event_hrefs,
-            deleted_hrefs,
-            sync_token,
-            false,
-        )
-    }
-
-    /// Build a CalDAV page after the parser reserved retained href copies
-    /// before allocating them.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_meter_with_precharged_hrefs(
-        meter: AdmissionMeter,
-        mode: PageMode,
-        events: Vec<CalEvent>,
-        deleted: Vec<String>,
-        cancelled: Vec<String>,
-        event_hrefs: Vec<String>,
-        deleted_hrefs: Vec<String>,
-        sync_token: String,
-    ) -> Result<Self, CalendarError> {
-        Self::build_with_hrefs(
-            meter,
-            mode,
-            events,
-            deleted,
-            cancelled,
-            event_hrefs,
-            deleted_hrefs,
-            sync_token,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_with_hrefs(
         mut meter: AdmissionMeter,
         mode: PageMode,
         events: Vec<CalEvent>,
         deleted: Vec<String>,
-        cancelled: Vec<String>,
         event_hrefs: Vec<String>,
         deleted_hrefs: Vec<String>,
         sync_token: String,
-        hrefs_precharged: bool,
     ) -> Result<Self, CalendarError> {
         // Every event and deletion handed over must have been admitted through
         // this meter; a page is only as accounted as its lease.
         debug_assert!(
-            meter.records() >= events.len() + deleted.len() + cancelled.len(),
+            meter.records() >= events.len() + deleted.len(),
             "EventPage::from_meter given unadmitted data"
         );
         if mode == PageMode::Unchanged {
@@ -607,20 +541,14 @@ impl EventPage {
                 "resource hrefs do not match page rows".into(),
             ));
         }
-        if !hrefs_precharged {
-            for href in event_hrefs.iter().chain(&deleted_hrefs) {
-                meter.charge_retained(href.len())?;
-            }
-        }
-        for uid in &cancelled {
-            meter.charge_retained(uid.len())?;
+        for href in event_hrefs.iter().chain(&deleted_hrefs) {
+            meter.charge_retained(href.len())?;
         }
         meter.charge_retained(sync_token.len())?;
         Ok(EventPage {
             mode,
             events,
             deleted,
-            cancelled,
             event_hrefs,
             deleted_hrefs,
             event_etags: Vec::new(),
@@ -659,30 +587,6 @@ impl EventPage {
         sync_token: impl Into<String>,
         admission: &AccountAdmission,
     ) -> Result<Self, CalendarError> {
-        Self::try_new_with_hrefs_and_cancellations(
-            mode,
-            events,
-            deleted,
-            Vec::new(),
-            event_hrefs,
-            deleted_hrefs,
-            sync_token,
-            admission,
-        )
-    }
-
-    /// Admit an in-memory page with both UID cancellations and provider resource removals.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_new_with_hrefs_and_cancellations(
-        mode: PageMode,
-        events: Vec<CalEvent>,
-        deleted: Vec<String>,
-        cancelled: Vec<String>,
-        event_hrefs: Vec<String>,
-        deleted_hrefs: Vec<String>,
-        sync_token: impl Into<String>,
-        admission: &AccountAdmission,
-    ) -> Result<Self, CalendarError> {
         let mut meter = admission.meter();
         for event in &events {
             meter.admit_materialized(event)?;
@@ -690,15 +594,11 @@ impl EventPage {
         for deleted_id in &deleted {
             meter.admit_deletion(deleted_id.len())?;
         }
-        for uid in &cancelled {
-            meter.admit_deletion(uid.len())?;
-        }
         Self::from_meter_with_hrefs(
             meter,
             mode,
             events,
             deleted,
-            cancelled,
             event_hrefs,
             deleted_hrefs,
             sync_token.into(),
@@ -711,10 +611,6 @@ impl EventPage {
 
     pub fn deleted(&self) -> &[String] {
         &self.deleted
-    }
-
-    pub fn cancelled(&self) -> &[String] {
-        &self.cancelled
     }
 
     pub fn event_hrefs(&self) -> &[String] {

@@ -553,7 +553,6 @@ END:VCALENDAR";
     assert_eq!(report.cancellations().len(), 1);
     assert_eq!(report.cancellations()[0].uid, "cancelled");
     assert_eq!(report.cancellations()[0].sequence, Some(5));
-    assert_eq!(events[0].sequence, Some(2));
 }
 
 #[test]
@@ -609,23 +608,6 @@ BEGIN:VEVENT\nUID:s\nDTSTART:20261012T090000Z\nSUMMARY:second\nEND:VEVENT\n\
 END:VCALENDAR";
     let (events, _) = parse_report(input);
     assert_eq!(events.len(), 2);
-}
-
-#[test]
-fn equal_sequence_components_have_stable_order_when_reversed() {
-    let first = "BEGIN:VEVENT\nUID:s\nDTSTART:20261012T090000Z\nSUMMARY:first\nEND:VEVENT\n";
-    let second = "BEGIN:VEVENT\nUID:s\nDTSTART:20261012T090000Z\nSUMMARY:second\nEND:VEVENT\n";
-    let parse = |components: &str| {
-        parse_report(&format!("BEGIN:VCALENDAR\n{components}END:VCALENDAR"))
-            .0
-            .into_iter()
-            .map(|event| event.title)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        parse(&format!("{first}{second}")),
-        parse(&format!("{second}{first}"))
-    );
 }
 
 #[test]

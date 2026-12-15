@@ -974,31 +974,22 @@ fn apply_page_with_generation(
         .zip(page.deleted())
         .map(|(href, uid)| (href.clone(), uid.clone()))
         .collect();
-    let mut uid_tombstones = page.deleted().to_vec();
-    uid_tombstones.extend(page.cancelled().iter().cloned());
     let write = match page.mode() {
         PageMode::Unchanged => CalendarPageWrite::Unchanged,
         PageMode::Snapshot => CalendarPageWrite::Replace {
             rows: &rows,
             empty: EmptySnapshot::KeepCachedEvents,
-            cancellations: &[],
         },
         PageMode::Reset => CalendarPageWrite::Replace {
             rows: &rows,
             empty: EmptySnapshot::Believe,
-            cancellations: &[],
         },
         PageMode::Delta => CalendarPageWrite::Delta {
             rows: &rows,
             tombstones: if page.deleted_hrefs().is_empty() {
-                CalendarTombstones::Uids(&uid_tombstones)
-            } else if page.cancelled().is_empty() {
-                CalendarTombstones::Resources(&resources)
+                CalendarTombstones::Uids(page.deleted())
             } else {
-                CalendarTombstones::Mixed {
-                    uids: page.cancelled(),
-                    resources: &resources,
-                }
+                CalendarTombstones::Resources(&resources)
             },
         },
     };
@@ -1092,13 +1083,6 @@ fn row_of(e: &CalEvent, href: Option<&str>) -> CalendarRow {
             .map(|d| d.timestamp_millis())
             .unwrap_or(0)
     };
-    let json = if e.resource_id.as_deref() == href {
-        serde_json::to_string(e).unwrap_or_else(|_| "{}".into())
-    } else {
-        let mut cached_event = e.clone();
-        cached_event.resource_id = href.map(str::to_owned);
-        serde_json::to_string(&cached_event).unwrap_or_else(|_| "{}".into())
-    };
     CalendarRow {
         uid: e.uid.clone(),
         recurrence_key: e.recurrence_key(),
@@ -1106,9 +1090,8 @@ fn row_of(e: &CalEvent, href: Option<&str>) -> CalendarRow {
         start_ms: ms(&e.start),
         end_ms: ms(&e.end),
         recurring: e.recurrence.as_ref().is_some_and(|r| !r.is_empty()),
-        json,
+        json: serde_json::to_string(e).unwrap_or_else(|_| "{}".into()),
         href: href.map(str::to_string),
-        revision: e.sequence.map(i64::from),
     }
 }
 
@@ -1336,17 +1319,13 @@ pub(crate) fn spawn_reminder_check_with_generation(
             Err(_) => ReminderOutcome::Failed(CalendarViewError::CacheUnavailable),
             Ok(db) => match due_reminders(&db, &cfg, window) {
                 Ok(due) => {
-                    let mut failed_reminders = 0usize;
                     for r in &due.reminders {
                         // Fence at the notification boundary: in-flight DB
                         // work may finish, but replaced schedules never raise
                         // stale reminders.
-                        if crate::hydrate_schedule::generation_is_current(generation.as_ref())
-                            && crate::handlers::calendar::raise_reminder(r, &waker)
-                                == crate::handlers::calendar::ReminderClaim::Failed
-                            {
-                                failed_reminders += 1;
-                            }
+                        if crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
+                            crate::handlers::calendar::raise_reminder(r, &waker);
+                        }
                     }
                     if due.unsupported_leads > 0 {
                         tracing::warn!(
@@ -1355,9 +1334,7 @@ pub(crate) fn spawn_reminder_check_with_generation(
                             "cached calendar reminders exceed the supported 28-day lead"
                         );
                     }
-                    if failed_reminders > 0 {
-                        ReminderOutcome::Failed(CalendarViewError::CacheUnavailable)
-                    } else if due.skipped == 0 {
+                    if due.skipped == 0 {
                         ReminderOutcome::Complete
                     } else {
                         ReminderOutcome::Incomplete(CalendarViewError::MalformedCache(due.skips))

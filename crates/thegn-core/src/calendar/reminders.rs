@@ -48,11 +48,8 @@ pub fn max_lead_mins(events: &[CalEvent], default_reminders: &[super::Reminder])
 /// A reminder that should fire now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueReminder {
-    /// Canonical account/resource/series/recurrence identity from `CalEvent::id`.
+    /// `"<source>/<uid>"`.
     pub event_id: String,
-    /// Stable account identity for notification rules and outbound sources.
-    /// Provider resource paths remain confined to the internal firing key.
-    pub notification_source: String,
     pub title: String,
     pub location: String,
     pub url: String,
@@ -160,7 +157,6 @@ where
             if trigger > since && trigger <= now_ms {
                 out.push(DueReminder {
                     event_id: e.id().0,
-                    notification_source: e.source.as_str().to_owned(),
                     title: e.title.clone(),
                     location: e.location.clone(),
                     url: e.url.clone(),

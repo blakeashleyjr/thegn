@@ -210,7 +210,7 @@ mod db_open_memo;
 /// v81: shares.generation, the share run that owns the row (THE-340).
 /// v82: bind PR queue keys to forge/project and fence checkout rebinding.
 /// v83: claim and fence merge queue rows before a drain processes them.
-/// v84: calendar_events.resource_key and rid; key by account, resource, UID, and recurrence.
+/// v84: calendar_events.rid, the RECURRENCE-ID key; primary key (account, uid, rid).
 /// v85: agent_dispatches.override_*, the durable record of a forced set-status (THE-270).
 /// v86: agent_dispatches.retry_*, the durable run-fenced transport-retry budget (THE-239).
 /// v87: merge_queue.branch_ref/candidate_oid, the branch identity captured at enqueue (THE-230).
@@ -265,8 +265,7 @@ mod db_open_memo;
 /// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
 /// v131: indexes notification identity lookups used to deduplicate source events.
 /// v132: warm-pool quarantine diagnostics.
-/// v133: revision-scoped calendar event identities and cancellation fences (THE-479).
-pub const SCHEMA_VERSION: i64 = 133;
+pub const SCHEMA_VERSION: i64 = 132;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2294,42 +2293,19 @@ impl Db {
                     crate::db_migrate::verify_v129_schema(&conn)?;
                     crate::db_migrate::verify_v130_schema(&conn)?;
                     crate::db_migrate::verify_v132_schema(&conn)?;
-                    crate::db_migrate::verify_v133_schema(&conn)?;
                     Ok(())
                 };
-                let verified = if let Some(key) = verification_key {
-                    db_open_memo::verify_once(key, verify_schema)
+                if let Some(key) = verification_key {
+                    db_open_memo::verify_once(key, verify_schema)?;
                 } else {
-                    verify_schema()
-                };
-                match verified {
-                    Ok(()) => {
-                        return Ok(Db {
-                            conn,
-                            schema_mismatch: None,
-                            _slot: None,
-                        });
-                    }
-                    Err(error) if crate::db_migrate::verify_v84_schema(&conn).is_err() => {
-                        // The first v84 recurrence-key schema shipped with the
-                        // current cache version. Fall through to the idempotent
-                        // v84 repair so that it can add resource-scoped keys.
-                        tracing::debug!(
-                            target: "thegn::db",
-                            %error,
-                            "calendar cache schema needs its v84 resource-key repair"
-                        );
-                    }
-                    Err(error) => return Err(error),
+                    verify_schema()?;
                 }
             }
-            if ver > SCHEMA_VERSION {
-                return Ok(Db {
-                    conn,
-                    schema_mismatch: None,
-                    _slot: None,
-                });
-            }
+            return Ok(Db {
+                conn,
+                schema_mismatch: None,
+                _slot: None,
+            });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
         // next to it first (the schema is forward-only). A failed backup warns but
@@ -3083,7 +3059,6 @@ impl Db {
         crate::db_migrate::migrate_v129(&conn)?;
         crate::db_migrate::migrate_v130(&conn)?;
         crate::db_migrate::migrate_v132(&conn)?;
-        crate::db_migrate::migrate_v133(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3206,7 +3181,6 @@ impl Db {
             crate::db_migrate::verify_v129_schema(&conn)?;
             crate::db_migrate::verify_v130_schema(&conn)?;
             crate::db_migrate::verify_v132_schema(&conn)?;
-            crate::db_migrate::verify_v133_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

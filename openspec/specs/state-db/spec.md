@@ -453,17 +453,6 @@ One row per event, rather than one document per account, is required so that an
 incremental sync can apply a single deletion without refetching the account, and
 so a one-month query does not deserialize a year.
 
-Calendar cache identity SHALL include account, opaque provider resource key,
-series UID, and normalized recurrence ID, preserving independent resources,
-the master, and every detached occurrence as separate rows. Providers without a
-resource key SHALL use the empty resource key.
-Deleting a resource SHALL remove every component row mapped to that exact key;
-the key MUST NOT be inferred from the UID. When a schema migration cannot
-reconstruct resource identity, it SHALL preserve available rows and clear
-provider cursors so a full snapshot can repopulate the cache. The v84 cache
-rebuild SHALL retain known hrefs, add resource-scoped keys, and clear cursors
-because older caches may have already collapsed same-UID resources.
-
 Both tables are caches — the provider is the source of truth — so dropping them
 MUST be safe and MUST result only in a re-sync.
 
@@ -477,18 +466,6 @@ MUST be safe and MUST result only in a re-sync.
 
 - **WHEN** events are synced and thegn is restarted
 - **THEN** the calendar shows them without waiting for a new fetch
-
-#### Scenario: A CalDAV tombstone removes an opaque resource
-
-- **WHEN** a resource named `random-server-key.ics` contains one or more
-  components with unrelated UIDs and a later delta tombstones that exact href
-- **THEN** every cached component for that href is removed
-
-#### Scenario: A cache key gains recurrence identity
-
-- **WHEN** the cache is upgraded from a schema keyed only by account and UID
-- **THEN** prior rows remain readable as masters and the provider cursor is
-  cleared to require a full snapshot
 
 ### Requirement: A range query includes recurrence masters
 

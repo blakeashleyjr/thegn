@@ -66,9 +66,9 @@ pub use automation_rule::{AutomationRuleStore, LeadRuleLimitReached, LeadRuleRow
 pub use autopilot::{AutopilotStore, ClaimOutcome};
 pub use cache::CacheStore;
 pub use calendar::{
-    CalendarCancellation, CalendarCursor, CalendarDiagnosticCounts, CalendarDiagnosticsRow,
-    CalendarPageApplied, CalendarPageWrite, CalendarRow, CalendarStore, CalendarSyncRow,
-    CalendarTombstones, EmptySnapshot,
+    CalendarCursor, CalendarDiagnosticCounts, CalendarDiagnosticsRow, CalendarPageApplied,
+    CalendarPageWrite, CalendarRow, CalendarStore, CalendarSyncRow, CalendarTombstones,
+    EmptySnapshot,
 };
 pub use compute::{ComputeBudgetRow, ComputeLedgerStore, ComputeMeterRow};
 pub use control::{ControlStore, DaemonRow, LeaseRow, PairingRow};

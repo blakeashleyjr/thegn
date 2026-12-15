@@ -382,9 +382,6 @@ cancelled label or strike-through, but MUST NOT count toward markers, reminders,
 next-event, or busy time. A cancellation-only iCalendar component without
 `DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
 ordering.
-UID-scoped iCalendar cancellations in an incremental CalDAV page SHALL remain
-separate from explicit DAV resource deletions. A cancellation in a resource
-that also contains another event MUST NOT delete that unrelated event.
 
 The iCalendar parser SHALL retain each event's optional `SEQUENCE` and report
 effective cancellation records with the component UID, optional
@@ -418,21 +415,6 @@ series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
 - **THEN** each cancellation record remains in document order, and the series
   is removed once
 
-The cache SHALL retain provider revisions for event rows and cancellation
-fences, scoped by source/account, provider resource, UID and optional
-recurrence ID. A cancellation older than its cached row SHALL leave that row
-unchanged. A cancellation fence SHALL prevent replay of an older event from
-restoring the cancelled identity. Legacy cached rows without revisions SHALL
-remain readable with an explicit unknown revision. Missing provider sequence
-SHALL remain NULL in stored rows and fences while ordering like sequence zero;
-explicit zero ties with missing sequence, and any positive known sequence sorts
-newer. Full replacements SHALL compare matching identities against cached
-revisions before replacing them. A master cancellation applies to all cached
-recurrence components in its resource and UID scope, and its fence SHALL block
-older detached-instance replays. A store page SHALL be able to carry resource
-tombstones and revisioned cancellations together, and replacement snapshots
-MAY carry cancellations as well.
-
 #### Scenario: A tentative event is displayed
 
 - **WHEN** a tentative event appears in the selected day
@@ -444,77 +426,6 @@ MAY carry cancellations as well.
 - **WHEN** a full cancelled event appears in the selected day
 - **THEN** it remains labeled or struck through in the agenda, but is excluded
   from the marker, reminders, next-event, and busy-time views
-
-### Requirement: Series and recurrence instances have distinct event identities
-
-An iCalendar component's UID SHALL identify its logical series, and its
-optional `RECURRENCE-ID` SHALL identify the occurrence it overrides. The
-plugin event model SHALL accept and serialize `recurrence_id` as an optional
-field, with older events that omit it retaining their existing meaning.
-Host event IDs SHALL include the calendar source/account and the normalized
-provider resource when present and the normalized recurrence instance when
-present, so masters, their overrides, same-UID resources, and matching UIDs
-from separate accounts cannot collide. Identity fields SHALL be encoded
-unambiguously, and timed recurrence IDs SHALL retain accepted subsecond
-precision.
-
-During expansion, a detached override SHALL replace only the generated
-occurrence with the same normalized recurrence ID, including when its new
-start moves to another date. A cancelled detached override SHALL suppress
-only that generated occurrence. Windowed cache reads and ICS admission SHALL
-retain detached components when either the replacement span or original slot
-is relevant. Components with equal sequence and identity SHALL be ordered
-deterministically so snapshots and deltas select the same value. Component
-order SHALL NOT change parsed components or expanded calendar ordering.
-
-#### Scenario: An override moves across a query boundary
-
-- **WHEN** an occurrence in August moves to September
-- **THEN** an August query retains the override to suppress the original slot,
-  and a September query returns the moved occurrence
-
-#### Scenario: Same series UID exists in two CalDAV resources
-
-- **WHEN** two opaque resource hrefs in one account contain the same UID and
-  recurrence key
-- **THEN** updating or deleting one resource leaves the other resource's
-  cached component available
-
-#### Scenario: A recurring series has multiple detached components
-
-- **WHEN** one iCalendar resource contains a master and multiple components
-  with the same UID and distinct `RECURRENCE-ID` values
-- **THEN** each component remains independently addressable through parsing,
-  cache reload, query, and rendering
-
-#### Scenario: A plugin omits recurrence identity
-
-- **WHEN** an older plugin sends an event without `recurrence_id`
-- **THEN** the event deserializes as a series or one-off with its prior ID
-
-#### Scenario: A cancelled detached occurrence
-
-- **WHEN** a cancelled detached component has the same UID and recurrence ID
-  as one generated occurrence
-- **THEN** only that generated occurrence is omitted
-
-#### Scenario: An older cancellation arrives after a newer event
-
-- **WHEN** the cache has a newer revision for the same source, resource, UID
-  and recurrence ID
-- **THEN** the older cancellation leaves that event and unrelated cache rows
-  intact
-
-#### Scenario: An older event is replayed after cancellation
-
-- **WHEN** an older event revision arrives after its cancellation fence
-- **THEN** the event remains absent, while a newer revision may restore it
-
-#### Scenario: A cancellation shares a CalDAV resource with another event
-
-- **WHEN** a delta resource contains a cancellation-only component and an
-  unrelated live event
-- **THEN** the cancelled UID is removed while the live event remains cached
 
 ### Requirement: Reminders are raised through the notification system
 
@@ -530,21 +441,14 @@ cause a backlog of reminders to be raised at once.
 
 The firing identity MUST include the calendar source/account, series and
 recurrence instance, occurrence start, and trigger lead, independent of event
-text and inbox rows. The claim, any routed inbox row, and a durable delivery
-record MUST commit together or be represented by a recoverable outbox. Failed
-database operations MUST leave the firing retryable. Pending and completed
-claims MUST be retained for at least 30 days, longer than the maximum supported
-lead and catch-up window; pruning or dismissing inbox rows MUST NOT remove a
-claim. The outbox MUST persist a normalized automation event keyed by the
-canonical firing identity, including routes that suppress inbox recording.
-
-Each channel handoff MUST record progress for the exact claim generation.
-Before a handoff, a crash leaves that channel pending for recovery. After a
-handoff, recovery MUST NOT repeat an at-most-once channel; channels whose
-provider supports idempotency MAY retry at-least-once using the firing identity.
-The implementation MUST document which guarantee applies to desktop, sound,
-in-app toast, push, and automation delivery. A superseded schedule generation
-MUST NOT claim or publish a reminder.
+text and inbox rows. A durable claim MUST be committed before routing; a failed
+claim MUST suppress delivery. Claims are retained for 30 days, longer than the
+maximum supported lead and catch-up window. Delivery is at-most-once: a crash
+after claim commit can lose the reminder, and a crash during multi-channel
+delivery can leave only some channels notified. A committed claim is not
+retried, even when routing suppresses inbox recording. Claim, inbox insertion,
+automation submission, and transient channel delivery are not yet one
+recoverable transaction; adding a durable outbox is a follow-up requirement.
 
 The due check MUST NOT require its own timer and MUST NOT run at all when no
 account is configured or reminders are disabled.
@@ -561,32 +465,12 @@ account is configured or reminders are disabled.
   occurrence
 - **THEN** no duplicate notification is raised
 
-#### Scenario: Recovering a committed reminder after restart
+#### Scenario: A crash after claim commit
 
-- **WHEN** the process stops after committing the firing and its pending outbox
-  state but before a channel handoff
-- **THEN** startup recovery resumes the pending handoff without creating a
-  second firing or automation event
-
-#### Scenario: Crash around a channel handoff
-
-- **WHEN** the process stops immediately before or after an enabled channel
-  handoff
-- **THEN** recovery follows that channel's documented at-most-once or
-  idempotent at-least-once guarantee and records progress against the winning
-  claim generation
-
-#### Scenario: Inbox lifecycle does not clear reminder history
-
-- **WHEN** a reminder inbox row is dismissed or pruned
-- **THEN** its pending or completed firing claim remains available for recovery
-  or duplicate suppression
-
-#### Scenario: A crash before the durable firing commit
-
-- **WHEN** the process stops before the claim, inbox row, and pending delivery
-  state commit
-- **THEN** no completed claim blocks the firing, and a later check can retry it
+- **WHEN** the process stops after committing a reminder claim and before
+  completing routing or channel delivery
+- **THEN** a later check does not retry that reminder; delivery is at-most-once
+  and may be lost or partially delivered
 
 #### Scenario: Reminders are disabled
 
