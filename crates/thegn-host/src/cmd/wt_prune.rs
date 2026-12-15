@@ -1833,7 +1833,7 @@ mod tests {
         assert!(matches!(
             wt_prune::decide(&f),
             PruneDecision::Remove {
-                delete_branch: true
+                delete_branch: false
             }
         ));
 

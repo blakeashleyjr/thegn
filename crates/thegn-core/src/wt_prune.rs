@@ -86,7 +86,11 @@ pub fn status_dirty_path(status: &str, ignore_thegn_metadata: bool) -> Option<St
                 return Some(line.to_string());
             };
             let path = path.strip_prefix(' ').unwrap_or(path);
-            if ignore_thegn_metadata && code == "??" && path.starts_with(".thegn/") {
+            // Non-`-z` porcelain C-quotes control/non-ASCII paths.
+            if ignore_thegn_metadata
+                && code == "??"
+                && (path.starts_with(".thegn/") || path.starts_with("\".thegn/"))
+            {
                 None
             } else {
                 Some(path.to_string())
@@ -114,7 +118,7 @@ pub fn only_thegn_dirt(status: &str, ignore_thegn_metadata: bool) -> bool {
             return false;
         };
         let path = rest.strip_prefix(' ').unwrap_or(rest);
-        if !path.starts_with(".thegn/") {
+        if !(path.starts_with(".thegn/") || path.starts_with("\".thegn/")) {
             return false;
         }
         saw_change = true;
@@ -183,6 +187,8 @@ impl KeepReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneDecision {
     /// Remove the worktree; `delete_branch` also deletes its eligible branch.
+    /// [`decide`] never sets it: deleting branches is the caller's explicit
+    /// opt-in (`--delete-branch`), so the policy verdict leaves branches alone.
     Remove {
         delete_branch: bool,
     },
@@ -232,7 +238,7 @@ pub fn decide(f: &PruneFacts) -> PruneDecision {
         return PruneDecision::Keep(LiveSession);
     }
     PruneDecision::Remove {
-        delete_branch: true,
+        delete_branch: false,
     }
 }
 
@@ -297,12 +303,50 @@ mod tests {
     }
 
     #[test]
-    fn merged_clean_idle_is_removed_with_branch() {
+    fn merged_clean_idle_is_removed_without_branch() {
+        // Branch deletion is opt-in (`--delete-branch`); the policy verdict
+        // must not claim it, or the dry run prints `(and branch)` for a
+        // branch that is then kept.
+        let d = decide(&removable());
         assert_eq!(
-            decide(&removable()),
+            d,
             PruneDecision::Remove {
-                delete_branch: true
+                delete_branch: false
             }
+        );
+        assert_eq!(render("/w/a", &d), "remove /w/a");
+    }
+
+    #[test]
+    fn status_dirty_path_names_trimmed_first_worktree_change() {
+        // `git_text` trims the output, turning ` M src/lib.rs` into
+        // `M src/lib.rs`; the reported path must not include the status code.
+        assert_eq!(
+            status_dirty_path("M src/lib.rs\n?? notes.txt", true).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(status_dirty_path("D gone.txt", true).as_deref(), Some("gone.txt"));
+        // Untrimmed and staged shapes are unchanged.
+        assert_eq!(
+            status_dirty_path(" M src/lib.rs", true).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            status_dirty_path("M  staged.rs", true).as_deref(),
+            Some("staged.rs")
+        );
+        assert_eq!(status_dirty_path("MM both.rs", true).as_deref(), Some("both.rs"));
+    }
+
+    #[test]
+    fn status_dirty_path_ignores_quoted_untracked_thegn_metadata() {
+        // Git C-quotes non-ASCII and control bytes in porcelain v1 paths.
+        let status = "?? \".thegn/caf\\303\\251.json\"\n?? \".thegn/a\\tb\"";
+        assert_eq!(status_dirty_path(status, true), None);
+        // A quoted user file outside `.thegn/` is still dirty.
+        assert_eq!(
+            status_dirty_path("?? \"caf\\303\\251.txt\"", true).as_deref(),
+            Some("\"caf\\303\\251.txt\"")
         );
     }
 

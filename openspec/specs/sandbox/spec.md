@@ -1742,6 +1742,23 @@ the clamped repo base.
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
 
+### Requirement: Zone egress ceilings preserve only fully covered member rules
+
+When a zone ceiling narrows a member's non-empty `network_allow`, thegn SHALL
+keep a member rule only when a parsed zone rule covers the member rule's full
+host and port range. If every member rule is removed, the resulting policy
+SHALL deny all egress with a universal block rather than treating the empty
+allow list as unrestricted. This applies on launch paths that apply the zone
+clamp and use a backend that supports its deny-all policy; provider provisioning
+through `thegn env provision` currently skips the zone clamp.
+
+#### Scenario: A zone filters out every member rule
+
+- **WHEN** the member allows `example.com` and the zone ceiling allows only
+  `=example.com`
+- **THEN** the member rule is removed because it also allows subdomains, and the
+  effective policy has a universal block instead of an unrestricted allow list
+
 ### Requirement: Additive repo requests are trust-on-first-use gated
 
 The system SHALL gate additive sandbox requests from a repo overlay (extra
