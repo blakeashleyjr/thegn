@@ -1177,7 +1177,9 @@ impl DrawerRuntime {
             Ok(launch) => launch,
             Err(error) => {
                 thegn_core::msg::warn(&format!("drawer {}: {error}", request.occupant_id));
-                set_desired_key(&request.scope_key, None);
+                // Only close the slot when it still wants this occupant: a
+                // failed files prewarm must not clobber another selection.
+                clear_desired_if(&request.scope_key, &request.occupant_id);
                 if self
                     .visible
                     .as_ref()
@@ -1185,6 +1187,7 @@ impl DrawerRuntime {
                 {
                     self.visible = None;
                 }
+                self.reconcile(cfg, dir, panes, rect);
                 return;
             }
         };
@@ -1201,6 +1204,7 @@ impl DrawerRuntime {
             } else {
                 thegn_core::msg::warn(&format!("drawer {} failed to spawn", request.occupant_id));
                 set_desired_key(&request.scope_key, None);
+                self.reconcile(cfg, dir, panes, rect);
             }
         } else if cfg.drawer.pool_limit > 0
             && !self.pool.contains_key(&key)
@@ -1989,6 +1993,138 @@ mod tests {
         // A current request is processed, not dropped: its prewarm marker is
         // consumed (the stale-result test above shows a dropped one keeps it).
         assert!(!runtime.prewarming.contains(&key));
+    }
+
+    #[test]
+    fn failed_files_prewarm_keeps_a_different_desired_occupant() {
+        let _state = crate::testenv::IsolatedState::new();
+        let p = Path::new("/tmp/drawer-prewarm-fail-other");
+        let scope_key = drawer_scope_key(DrawerScope::Worktree, p);
+        // The user selected a configured tool for this worktree; its cold
+        // launch is still in flight when an unrelated files prewarm fails.
+        flags()
+            .lock()
+            .unwrap()
+            .set_key(&scope_key, Some("tool:local".into()));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            scope_key,
+            FILES_OCCUPANT_ID,
+            p,
+        );
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime
+            .prewarming
+            .insert(DrawerPoolKey::worktree(p, FILES_OCCUPANT_ID));
+        runtime.apply_result(
+            &thegn_core::config::Config::default(),
+            request,
+            Err("boom".into()),
+            p,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, p),
+            Some("tool:local".into()),
+            "a failed files prewarm must not close the selected tool"
+        );
+    }
+
+    #[test]
+    fn failed_worktree_launch_restores_pooled_global_drawer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let dir = worktree.path();
+        let cfg = thegn_core::config::Config {
+            tools: vec![
+                thegn_core::config::NamedCommand {
+                    backends: Vec::new(),
+                    name: "db".into(),
+                    command: "psql".into(),
+                    hints: Vec::new(),
+                    provider: None,
+                    harness: None,
+                    model: None,
+                    env: Default::default(),
+                    permissions: Vec::new(),
+                    resume: false,
+                    route_via_proxy: false,
+                    drawer_scope: Some(DrawerScope::Global),
+                    drawer_cwd: None,
+                },
+                thegn_core::config::NamedCommand {
+                    backends: Vec::new(),
+                    name: "local".into(),
+                    command: "atac".into(),
+                    hints: Vec::new(),
+                    provider: None,
+                    harness: None,
+                    model: None,
+                    env: Default::default(),
+                    permissions: Vec::new(),
+                    resume: false,
+                    route_via_proxy: false,
+                    drawer_scope: Some(DrawerScope::Worktree),
+                    drawer_cwd: Some("missing-cwd".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        set_desired_occupant(DrawerScope::Global, dir, Some("tool:db"));
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.visible = Some(VisibleDrawer {
+            key: DrawerPoolKey::global("tool:db"),
+            scope: DrawerScope::Global,
+            worktree: dir.to_path_buf(),
+            pane_id: 41,
+        });
+
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            "tool:local",
+            dir,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        ));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            "tool:local",
+            dir,
+        );
+        let result = resolve_registry_launch(&cfg, &request);
+        assert!(result.is_err(), "the configured drawer cwd is missing");
+        runtime.apply_result(
+            &cfg,
+            request,
+            result,
+            dir,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        assert_eq!(
+            runtime.visible.as_ref().map(|visible| &visible.key),
+            Some(&DrawerPoolKey::global("tool:db")),
+            "the pooled global occupant becomes visible after the worktree launch fails"
+        );
     }
 
     #[test]
