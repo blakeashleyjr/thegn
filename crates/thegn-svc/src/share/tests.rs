@@ -1,6 +1,6 @@
 use super::*;
 use thegn_core::config::{BoreConfig, FrpConfig, FrpProxyType, ShareConfig, ShareProviderKind};
-use thegn_core::share::build_share_spec;
+use thegn_core::share::{build_share_spec, label_for};
 
 fn spec_with(bore: BoreConfig, port: u16) -> ShareSpec {
     let cfg = ShareConfig {
@@ -864,6 +864,66 @@ fn frp_https_materializes_toml_and_derives_subdomain_url() {
     assert!(toml.contains("localPort = 3000"));
     assert!(toml.contains("subdomain = \"app-feat-3000\""));
     assert!(!toml.contains("auth.token")); // unset token → omitted
+}
+
+#[test]
+fn frp_default_web_subdomain_fits_for_a_long_worktree_name() {
+    let worktree = format!("/wt/{}", "a".repeat(70));
+    let label = label_for(&worktree);
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plan = process_plan(&frp_spec(frp, &label, 3000));
+
+    let endpoint = plan
+        .url_rule
+        .fixed()
+        .map(|endpoint| endpoint.canonical())
+        .expect("fixed FRP endpoint");
+    assert!(endpoint.starts_with("https://"));
+    assert!(endpoint.ends_with(".share.example.com"));
+    assert!(plan.files[0].contents.expose().contains(&format!(
+        "subdomain = \"{label}-3000\""
+    )));
+    assert!(format!("{label}-3000").len() <= 63);
+}
+
+#[test]
+fn frp_generated_worktree_names_and_endpoints_keep_repaired_identities() {
+    let shared_prefix = "feature-".repeat(12);
+    let long_first = format!("/wt/{shared_prefix}one");
+    let long_second = format!("/wt/{shared_prefix}two");
+    let worktrees: [&str; 4] = ["/wt/日本語", "/wt/中文", &long_first, &long_second];
+    let frp = FrpConfig {
+        server_addr: "frps.example.com".into(),
+        subdomain_host: "share.example.com".into(),
+        token: String::new(),
+        ..FrpConfig::default()
+    };
+    let plans: Vec<_> = worktrees
+        .iter()
+        .map(|worktree| {
+            let label = label_for(*worktree);
+            let plan = process_plan(&frp_spec(frp.clone(), &label, 3000));
+            let endpoint = plan
+                .url_rule
+                .fixed()
+                .map(|endpoint| endpoint.canonical())
+                .expect("fixed FRP endpoint");
+            let document = plan.files[0].contents.expose().to_string();
+            (label, endpoint, document)
+        })
+        .collect();
+
+    assert_ne!(plans[0].0, plans[1].0);
+    assert_ne!(plans[0].1, plans[1].1);
+    assert_ne!(plans[0].2, plans[1].2);
+    assert_ne!(plans[2].0, plans[3].0);
+    assert_ne!(plans[2].1, plans[3].1);
+    assert_ne!(plans[2].2, plans[3].2);
 }
 
 #[test]
