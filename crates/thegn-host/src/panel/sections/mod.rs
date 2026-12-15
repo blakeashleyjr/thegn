@@ -349,7 +349,12 @@ pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
             }
         };
         let end = if end == 0 { chunk.len() } else { end };
-        out.push(rest[..end].trim_end().to_string());
+        let line = rest[..end].trim_end();
+        // A leading whitespace-only chunk is only a wrap boundary, not a
+        // display line. Keep indentation above when the full line fits.
+        if !line.is_empty() {
+            out.push(line.to_string());
+        }
         rest = rest[end..].trim_start();
         if out.len() >= 12 {
             break;
@@ -703,9 +708,22 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
             if specs.is_empty() {
                 vec![seg(g2(), "none")]
             } else {
-                let running = runs.values().filter(|r| r.running).count();
-                let failed = runs
-                    .values()
+                // Only the configured tasks: the loop-owned run records
+                // outlive a worktree switch or a removed `[[tasks]]` entry,
+                // and the body lists specs, so a stale record must not light
+                // the chip (or count past the `/N` denominator).
+                let mut seen = std::collections::HashSet::new();
+                let current: Vec<_> = specs
+                    .iter()
+                    .filter_map(|spec| {
+                        seen.insert(spec.name.as_str())
+                            .then(|| runs.get(&spec.name))
+                            .flatten()
+                    })
+                    .collect();
+                let running = current.iter().filter(|r| r.running).count();
+                let failed = current
+                    .iter()
                     .filter(|r| !r.running && r.exit_code != 0)
                     .count();
                 if running > 0 {
@@ -910,8 +928,11 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                         seg(g(), String::new())
                     },
                 ]
-            } else {
+            } else if warnings > 0 {
                 vec![seg(hue(Hue::Amber), format!("⚠ {warnings}"))]
+            } else {
+                // Info/hint only: nothing to warn about, but not clean either.
+                vec![seg(g(), n.to_string())]
             }
         }
         Section::Symbols => {
@@ -1013,7 +1034,8 @@ fn truncate_summary(s: &str, max: usize) -> String {
 }
 
 fn compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
+    // Promote at the rounding edge: 999_950 rounds to "1000.0k" otherwise.
+    if n >= 999_950 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
@@ -1830,6 +1852,96 @@ mod spec {
         m.panel.stash_count = 3;
         assert!(m.panel.stashes.is_empty());
         assert_eq!(seg_text(&summary(Section::Stash, &m)), "3");
+    }
+
+    #[test]
+    fn problems_summary_with_only_info_and_hints_is_not_a_zero_warning() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = FrameModel::default();
+        let diag = |severity| crate::panel::DiagnosticItem {
+            file: "src/lib.rs".into(),
+            line: 1,
+            col: None,
+            severity,
+            message: "note".into(),
+            source: "cargo clippy".into(),
+            code: None,
+        };
+        m.panel.diagnostics = vec![
+            diag(crate::panel::Severity::Info),
+            diag(crate::panel::Severity::Hint),
+        ];
+        let s = seg_text(&summary(Section::Problems, &m));
+        assert!(!s.contains('⚠'), "{s:?}");
+        assert_eq!(s, "2");
+
+        m.panel
+            .diagnostics
+            .push(diag(crate::panel::Severity::Warning));
+        assert_eq!(seg_text(&summary(Section::Problems, &m)), "⚠ 1");
+    }
+
+    #[test]
+    fn jobs_summary_ignores_run_records_for_unconfigured_tasks() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let stale = |name: &str, running: bool, exit_code: i32| crate::panel::TaskRunRecord {
+            name: name.into(),
+            exit_code,
+            duration_ms: 1,
+            finished_at: 1,
+            output_tail: String::new(),
+            running,
+            end: Default::default(),
+        };
+        // Records left behind by another worktree's (or a removed) task.
+        m.panel
+            .task_last_runs
+            .insert("lint".into(), stale("lint", true, 0));
+        m.panel
+            .task_last_runs
+            .insert("deploy".into(), stale("deploy", false, 1));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "1");
+
+        m.panel
+            .task_last_runs
+            .insert("build".into(), stale("build", false, 2));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "✗ 1/1");
+    }
+
+    #[test]
+    fn compact_count_promotes_at_the_rounding_edge() {
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_000), "1.0k");
+        assert_eq!(compact_count(999_949), "999.9k");
+        assert_eq!(compact_count(999_950), "1.0M");
+        assert_eq!(compact_count(999_999), "1.0M");
+        assert_eq!(compact_count(1_240_000), "1.2M");
+    }
+
+    #[test]
+    fn wrap_text_skips_whitespace_only_wrap_chunk() {
+        let out = wrap_text("  alphabet", 8);
+        assert!(out.iter().all(|line| !line.is_empty()), "{out:?}");
+        assert_eq!(out, vec!["alphabet".to_string()]);
+    }
+
+    #[test]
+    fn wrap_text_preserves_indentation_when_line_fits() {
+        assert_eq!(wrap_text("  short", 8), vec!["  short".to_string()]);
+        assert_eq!(wrap_text("   ", 8), vec!["   ".to_string()]);
+    }
+
+    #[test]
+    fn jobs_summary_counts_duplicate_specs_once_per_run_record() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let duplicate = m.panel.task_specs[0].clone();
+        m.panel.task_specs.push(duplicate);
+        if let Some(run) = m.panel.task_last_runs.get_mut("build") {
+            run.running = true;
+        }
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "… 1/2");
     }
 
     #[test]
