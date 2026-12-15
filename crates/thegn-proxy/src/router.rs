@@ -18,7 +18,7 @@ use thegn_core::proxy::cost::{PriceTable, Usage, cost_usd};
 use thegn_core::proxy::creds::provider_base;
 use thegn_core::proxy::transform;
 use thegn_core::proxy::usage_order::usage_order;
-use thegn_core::store::{ModelProxyRequestRow, ModelProxyStore};
+use thegn_core::store::{ModelProxyRequestRow, ModelProxyStore, NotificationStore};
 use thegn_core::usage::{DEFAULT_CRIT_PERCENT, DEFAULT_WARN_PERCENT};
 
 use crate::anthropic_stream::AnthropicSink;
@@ -933,6 +933,13 @@ fn finalize_closure(
                 .iter()
                 .map(|signal| signal.as_str())
                 .collect();
+            deliver_tool_signal(
+                &state.db,
+                identity.worktree().as_deref().unwrap_or(""),
+                &route_name,
+                &signals,
+                suppressed,
+            );
             tracing::warn!(
                 target: "thegn::proxy::tool_signal",
                 worktree = identity.worktree(),
@@ -942,6 +949,37 @@ fn finalize_closure(
                 "completed tool proposal flagged for review"
             );
         }
+    }
+}
+
+/// Writes the bounded review signal into the host notification inbox. The
+/// persisted fields intentionally contain only worktree, route, categories,
+/// and the limiter's suppression count.
+fn deliver_tool_signal(
+    db: &crate::shared::SharedDb,
+    worktree: &str,
+    route: &str,
+    signals: &[&str],
+    suppressed: u64,
+) {
+    let message = format!(
+        "Model proposal review flag: route={route}; categories={}; suppressed_previous_window={suppressed}",
+        signals.join(",")
+    );
+    match db.lock() {
+        Ok(db) => {
+            if let Err(error) = db.put_notification(
+                "log_error",
+                "model-proxy-tool-signal",
+                &message,
+                worktree,
+            ) {
+                tracing::warn!(%error, "could not deliver model-proxy review signal to notification inbox");
+            }
+        }
+        Err(_) => tracing::warn!(
+            "could not deliver model-proxy review signal: notification database lock poisoned"
+        ),
     }
 }
 
@@ -1209,6 +1247,51 @@ mod tests {
         assert_eq!(window.permit(start), None);
         assert_eq!(window.permit(start), None);
         assert_eq!(window.permit(start + SignalLogWindow::PERIOD), Some(2));
+    }
+
+    #[test]
+    fn delivered_tool_signal_contains_only_bounded_metadata_and_suppression() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let start = Instant::now();
+        let mut window = SignalLogWindow {
+            started: start,
+            emitted: 0,
+            suppressed: 0,
+        };
+        let categories = ["unknown_arguments"];
+        for _ in 0..SignalLogWindow::MAX_EVENTS {
+            if let Some(suppressed) = window.permit(start) {
+                deliver_tool_signal(
+                    &db,
+                    "/work/build-host-1",
+                    "review",
+                    &categories,
+                    suppressed,
+                );
+            }
+        }
+        assert_eq!(window.permit(start), None);
+        assert_eq!(window.permit(start), None);
+        if let Some(suppressed) = window.permit(start + SignalLogWindow::PERIOD) {
+            deliver_tool_signal(
+                &db,
+                "/work/build-host-1",
+                "review",
+                &categories,
+                suppressed,
+            );
+        }
+
+        let rows = db.lock().unwrap().get_unread_notifications().unwrap();
+        assert_eq!(rows.len(), usize::from(SignalLogWindow::MAX_EVENTS) + 1);
+        let latest = &rows[0];
+        assert_eq!(latest.worktree_path, "/work/build-host-1");
+        assert_eq!(latest.source_ref, "model-proxy-tool-signal");
+        assert!(latest.message.contains("route=review"));
+        assert!(latest.message.contains("categories=unknown_arguments"));
+        assert!(latest.message.contains("suppressed_previous_window=2"));
+        assert!(!latest.message.contains("rm -rf /"));
+        assert!(!latest.message.contains("sensitive-payload"));
     }
 
     fn proxy_state(relay: crate::relay::RelayConfig) -> SharedState {
