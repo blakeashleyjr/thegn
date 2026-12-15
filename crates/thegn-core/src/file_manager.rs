@@ -788,6 +788,18 @@ mod tests {
     }
 
     #[test]
+    fn drawer_control_skips_a_malformed_message_before_a_valid_one() {
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;\x07\x1b]5379;close\x07"),
+            Some(DrawerCmd::Close)
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;bogus\x1b\\x\x1b]5379;editor;/a\x07"),
+            Some(DrawerCmd::Editor("/a".into()))
+        );
+    }
+
+    #[test]
     fn errors_classify() {
         assert_eq!(
             FileManagerError::Unsupported("x").class(),
