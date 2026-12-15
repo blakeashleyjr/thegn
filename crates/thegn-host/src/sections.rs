@@ -583,11 +583,19 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
         .unwrap_or(0);
     let mut colw = vec![0usize; ncol];
     for (i, h) in t.header.iter().enumerate() {
-        colw[i] = colw[i].max(crate::seg::cells(h));
+        let h = crate::chrome_text::chrome_safe_text(h);
+        colw[i] = colw[i].max(crate::seg::cells(&h));
     }
     for row in &t.rows {
         for (i, c) in row.iter().enumerate() {
-            colw[i] = colw[i].max(c.width());
+            let width = match c {
+                Cell::Text(text, _) => {
+                    let text = crate::chrome_text::chrome_safe_text(text);
+                    crate::seg::cells(&text)
+                }
+                Cell::Bar(..) => c.width(),
+            };
+            colw[i] = colw[i].max(width);
         }
     }
     colw
@@ -624,7 +632,8 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             segs.push(seg(Tok::Slot(S::Ghost), " "));
         }
         for (i, h) in t.header.iter().enumerate() {
-            segs.push(seg(Tok::Slot(S::Ghost), format!("{:<w$} ", h, w = colw[i])));
+            let h = crate::chrome_text::chrome_safe_text(h);
+            segs.push(seg(Tok::Slot(S::Ghost), pad_cells(&h, colw[i])));
         }
         put_line(surface, clip, x, y, w, &Line::segs(segs), panel());
         y += 1;
@@ -646,7 +655,8 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             let cw = colw[i];
             match cell {
                 Cell::Text(s, tone) => {
-                    segs.push(seg(*tone, format!("{s:<cw$} ")));
+                    let s = crate::chrome_text::chrome_safe_text(s);
+                    segs.push(seg(*tone, pad_cells(&s, cw)));
                 }
                 Cell::Bar(frac, bw, tone) => {
                     // Through the caps chokepoint, so the ASCII fallback
@@ -672,6 +682,18 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
     }
 }
 
+/// `s` padded to `cw` display cells plus the one-space column gap. Column
+/// widths are display widths (`seg::cells`), so the padding must be too: a
+/// `{:<N}` format width counts chars and over-pads wide glyphs (CJK, emoji),
+/// pushing every later column out of line.
+fn pad_cells(s: &str, cw: usize) -> String {
+    let fill = cw.saturating_sub(seg::cells(s)) + 1;
+    let mut out = String::with_capacity(s.len() + fill);
+    out.push_str(s);
+    out.extend(std::iter::repeat_n(' ', fill));
+    out
+}
+
 /// Paint a stack of sections: walk them top → bottom from a `scroll`-shifted
 /// origin. Rows outside `inner` are dropped by [`put_line`], so the stack clips
 /// cleanly at both edges.
@@ -690,4 +712,59 @@ pub(crate) fn render_stack(surface: &mut Surface, inner: Rect, scroll: usize, se
 /// measure its viewport against.
 pub(crate) fn stack_height(secs: &[Section]) -> usize {
     secs.iter().map(Section::height).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_at(surface: &Surface, x: usize, y: usize, width: usize) -> String {
+        surface.screen_lines()[y]
+            .visible_cells()
+            .filter(|cell| cell.cell_index() >= x && cell.cell_index() < x + width)
+            .map(|cell| cell.str().to_owned())
+            .collect()
+    }
+
+    /// THE-3442: column widths are display widths, so a wide-glyph cell must
+    /// be padded by cells, not chars — otherwise the next column drifts right.
+    #[test]
+    fn table_pads_wide_glyph_cells_by_display_width() {
+        let text = |s: &str| Cell::Text(s.into(), Tok::Slot(S::Text));
+        let table = Section::Table(TableSection {
+            header: vec!["path".into(), "state".into()],
+            rows: vec![
+                vec![text("/src/世界世界"), text("END")],
+                vec![text("/src/abcdefgh"), text("END")],
+            ],
+            sel: None,
+        });
+        let mut surface = Surface::new(40, 3);
+        draw_section(&mut surface, Rect::full(40, 3), 0, 0, 40, &table);
+        // Both path cells are 13 cells wide, so column 2 starts at cell 14 on
+        // the header and on every body row.
+        assert_eq!(text_at(&surface, 14, 0, 5), "state");
+        assert_eq!(text_at(&surface, 14, 1, 3), "END");
+        assert_eq!(text_at(&surface, 14, 2, 3), "END");
+    }
+
+    /// Fleet paths can reach this renderer with format controls still present.
+    /// Widths and padding must use the replacement text that `seg` paints.
+    #[test]
+    fn table_positions_columns_by_sanitized_text_width() {
+        let text = |s: &str| Cell::Text(s.into(), Tok::Slot(S::Text));
+        let table = Section::Table(TableSection {
+            header: vec!["path".into(), "state".into()],
+            rows: vec![
+                vec![text("a\u{200b}"), text("FIRST")],
+                vec![text("ab"), text("SECOND")],
+            ],
+            sel: None,
+        });
+        let mut surface = Surface::new(24, 3);
+        draw_section(&mut surface, Rect::full(24, 3), 0, 0, 24, &table);
+
+        assert_eq!(text_at(&surface, 3, 1, 5), "FIRST");
+        assert_eq!(text_at(&surface, 3, 2, 6), "SECOND");
+    }
 }

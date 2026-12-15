@@ -524,6 +524,10 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
+    /// The Info popup's per-open ticket: a worker's report lands only on the
+    /// popup it was spawned for, so a stale report for an earlier open with the
+    /// same title cannot replace a fresh one. `None` outside the Info popup.
+    info_ticket: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1703,6 +1707,7 @@ fn graph(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     }
 }
 
@@ -1727,6 +1732,7 @@ fn keyval(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     }
 }
 
@@ -1745,6 +1751,7 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     }
 }
 
@@ -1795,6 +1802,7 @@ fn sections_detail(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1828,6 +1836,7 @@ fn list(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
     }
 }
 
