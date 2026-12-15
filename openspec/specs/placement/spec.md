@@ -342,6 +342,18 @@ per-sprite USD value is unavailable.
 - **THEN** the time left before `max_lifetime_secs` counts from the later of
   the two, as `env reap` and the lifetime reaper age it
 
+#### Scenario: Partial Sprites usage window is a lower bound
+
+- **WHEN** the Sprites usage API marks any of the account usage windows
+  (today, month to date, recent) as `partial`
+- **THEN** the account-usage spend is still priced from the readings, but the
+  masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
+  "sprites usage: partial window: lower bound" total, `thegn fleet cost`
+  appends "partial usage window (lower bound)" to its sprites line, and the
+  JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
+  partial hourly lower bound down to cents and keeps a zero-valued partial
+  reading visible, even when the fleet has no rows
+
 #### Scenario: Fleet list hides down records by default
 
 - **WHEN** the fleet contains down records and the user runs `fleet list`

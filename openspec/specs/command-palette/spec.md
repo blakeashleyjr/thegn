@@ -115,6 +115,15 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 - **WHEN** the user edits the content query while the previous query's search is still walking the tree
 - **THEN** the previous search is cancelled and stops walking, and only the current query's matches are shown
 
+#### Scenario: Open a result with a non-UTF-8 path
+
+- **WHEN** a Files or Content result has a path that is not valid UTF-8,
+  including a git-ignored Files result
+- **THEN** selection and editor launch preserve the exact OS path bytes while
+  the palette may display a lossy replacement-character label
+- **AND** distinct paths with the same display label retain separate file
+  frecency identities
+
 ### Requirement: Bounded file provider work
 
 File search SHALL run outside the event loop. If a focused-worktree file query

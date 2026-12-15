@@ -22,7 +22,7 @@
 //! channel owned by `PaletteSession`. `search_gen` increments on every
 //! keystroke; stale results are silently discarded by generation comparison.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thegn_svc::lsp::CancelToken;
 
@@ -222,12 +222,14 @@ pub struct FileIndex {
 #[allow(dead_code)]
 pub struct FileMatch {
     pub path: Arc<str>,
+    pub rel_path: PathBuf,
     pub score: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct ContentMatch {
     pub path: String,
+    pub rel_path: PathBuf,
     pub line_no: u64,
     pub line_text: String,
 }
@@ -660,12 +662,12 @@ impl PaletteSession {
                 .async_results
                 .files
                 .get(self.selected)
-                .map(|m| format!("open-file:{}:1", m.path)),
+                .map(|_| "open-file-selected:1".to_string()),
             PaletteMode::Content => self
                 .async_results
                 .content
                 .get(self.selected)
-                .map(|m| format!("open-file:{}:{}", m.path, m.line_no)),
+                .map(|m| format!("open-file-selected:{}", m.line_no)),
             PaletteMode::Git => self
                 .async_results
                 .git
@@ -698,6 +700,24 @@ impl PaletteSession {
                 // inert rows.
                 (!m.path.is_empty()).then(|| format!("open-file:{}:{}", m.path, m.line))
             }),
+        }
+    }
+
+    /// Exact selected file target for Files and Content modes. The display
+    /// string can be lossy, so dispatch uses the retained OS path instead.
+    pub(crate) fn selected_file(&self) -> Option<(&Path, u64)> {
+        match self.mode {
+            PaletteMode::Files => self
+                .async_results
+                .files
+                .get(self.selected)
+                .map(|m| (m.rel_path.as_path(), 1)),
+            PaletteMode::Content => self
+                .async_results
+                .content
+                .get(self.selected)
+                .map(|m| (m.rel_path.as_path(), m.line_no)),
+            _ => None,
         }
     }
 
@@ -1441,6 +1461,7 @@ pub(crate) fn spawn_file_search_cancellable(
                 .into_iter()
                 .map(|hit| FileMatch {
                     path: hit.path.into(),
+                    rel_path: hit.rel_path,
                     score: hit.score,
                 })
                 .collect()
@@ -1627,6 +1648,7 @@ pub(crate) fn spawn_content_search(
             .skip(published)
             .map(|hit| ContentMatch {
                 path: hit.path,
+                rel_path: hit.rel_path,
                 line_no: hit.line_no,
                 line_text: hit.line_text,
             })
@@ -2683,9 +2705,11 @@ mod tests {
         s.mode = PaletteMode::Files;
         s.async_results.files.push(FileMatch {
             path: "src/main.rs".into(),
+            rel_path: PathBuf::from("src/main.rs"),
             score: 100,
         });
-        assert_eq!(s.selected_key(), Some("open-file:src/main.rs:1".into()));
+        assert_eq!(s.selected_key(), Some("open-file-selected:1".into()));
+        assert_eq!(s.selected_file(), Some((Path::new("src/main.rs"), 1)));
     }
 
     #[test]
@@ -2694,10 +2718,64 @@ mod tests {
         s.mode = PaletteMode::Content;
         s.async_results.content.push(ContentMatch {
             path: "src/lib.rs".into(),
+            rel_path: PathBuf::from("src/lib.rs"),
             line_no: 42,
             line_text: "let x = 1;".into(),
         });
-        assert_eq!(s.selected_key(), Some("open-file:src/lib.rs:42".into()));
+        assert_eq!(s.selected_key(), Some("open-file-selected:42".into()));
+        assert_eq!(s.selected_file(), Some((Path::new("src/lib.rs"), 42)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_non_utf8_file_and_content_rows_keep_distinct_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let exact = PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.txt".to_vec()));
+        let collision = PathBuf::from("caf\u{FFFD}.txt");
+
+        let mut files = PaletteSession::new(vec![]);
+        files.mode = PaletteMode::Files;
+        files.async_results.files.push(FileMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: exact.clone(),
+            score: 2,
+        });
+        files.async_results.files.push(FileMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: collision.clone(),
+            score: 1,
+        });
+        assert_eq!(files.selected_key(), Some("open-file-selected:1".into()));
+        assert_eq!(files.selected_file(), Some((exact.as_path(), 1)));
+        let launched = thegn_core::editor::EditorTarget::file(
+            "/work/tree",
+            files.selected_file().unwrap().0,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(launched.relative_file(), Some(exact.as_path()));
+        files.move_down();
+        assert_eq!(files.selected_file(), Some((collision.as_path(), 1)));
+
+        let mut content = PaletteSession::new(vec![]);
+        content.mode = PaletteMode::Content;
+        content.async_results.content.push(ContentMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: exact.clone(),
+            line_no: 8,
+            line_text: "needle".into(),
+        });
+        assert_eq!(content.selected_key(), Some("open-file-selected:8".into()));
+        assert_eq!(content.selected_file(), Some((exact.as_path(), 8)));
+        let launched = thegn_core::editor::EditorTarget::file(
+            "/work/tree",
+            content.selected_file().unwrap().0,
+            Some(8),
+            None,
+        )
+        .unwrap();
+        assert_eq!(launched.relative_file(), Some(exact.as_path()));
     }
 
     #[test]
@@ -2746,6 +2824,7 @@ mod tests {
                 sg,
                 matches: vec![FileMatch {
                     path: "src/run.rs".into(),
+                    rel_path: PathBuf::from("src/run.rs"),
                     score: 10,
                 }],
             })
@@ -2819,6 +2898,7 @@ mod tests {
                 sg: old_generation,
                 matches: vec![FileMatch {
                     path: "src/previous.rs".into(),
+                    rel_path: PathBuf::from("src/previous.rs"),
                     score: 1,
                 }],
             })

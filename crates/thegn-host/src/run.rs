@@ -25063,7 +25063,52 @@ async fn event_loop<T: Terminal>(
                                     }
                                 });
                                 // --- new: file/git/symbol dispatch prefixes ---
-                                if let Some(payload) = key.strip_prefix("open-file:") {
+                                if let Some(line_str) = key.strip_prefix("open-file-selected:") {
+                                    let worktree_root = active_tab_path(&session);
+                                    if let (Some(rel_path), Ok(line_no)) = (
+                                        p.selected_file().map(|(path, _)| path.to_path_buf()),
+                                        line_str.parse::<u64>(),
+                                    ) {
+                                        if p.mode == crate::search_everywhere::PaletteMode::Files {
+                                            let (_, q) =
+                                                crate::search_everywhere::PaletteMode::parse(
+                                                    &p.raw_query,
+                                                );
+                                            let query = q.to_string();
+                                            let root_for_record = worktree_root.clone();
+                                            let path_for_record = rel_path.clone();
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                crate::fff_backend::record_open(
+                                                    &root_for_record,
+                                                    &query,
+                                                    std::path::Path::new(&path_for_record),
+                                                );
+                                            }));
+                                        }
+                                        match crate::ide_handoff::dispatch_active_path(
+                                            &session,
+                                            &rel_path,
+                                            Some(line_no as usize),
+                                            None,
+                                            "search palette",
+                                            crate::ide_handoff::PanePlacement::Split(focused),
+                                            &current_config,
+                                            &ide_handoff_tx,
+                                            &waker,
+                                        ) {
+                                            Ok(()) => {
+                                                model.status = format!(
+                                                    "Opening {}:{line_no} in IDE…",
+                                                    rel_path.display()
+                                                )
+                                            }
+                                            Err(error) => model.status = error,
+                                        }
+                                    }
+                                    palette = None;
+                                    dirty = true;
+                                    continue;
+                                } else if let Some(payload) = key.strip_prefix("open-file:") {
                                     // "open-file:{rel_path}:{line_no}"
                                     let worktree_root = active_tab_path(&session);
                                     if let Some((rel_path, line_str)) = payload.rsplit_once(':') {
@@ -25085,7 +25130,7 @@ async fn event_loop<T: Terminal>(
                                                 crate::fff_backend::record_open(
                                                     &root_for_record,
                                                     &query,
-                                                    &path_for_record,
+                                                    std::path::Path::new(&path_for_record),
                                                 );
                                             }));
                                         }

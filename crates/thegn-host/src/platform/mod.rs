@@ -1089,6 +1089,21 @@ pub(crate) fn write_state_file(path: &std::path::Path, value: &str) {
     }
 }
 
+/// A file name that is not valid UTF-8 (`caf\xe9.txt`), where the OS allows
+/// one: Unix names are arbitrary bytes; Windows and others carry only Unicode.
+#[cfg(test)]
+pub(crate) fn test_non_utf8_file_name() -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(b"caf\xe9.txt").to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_symlink_supported() -> bool {
     cfg!(unix)
