@@ -961,6 +961,33 @@ receive the exit code the tombstone holds.
 - **THEN** the wait resolves with the session's exit code, whichever condition
   was being waited on
 
+### Requirement: The status modal shows only live sessions and preserves probe age
+
+The daemon status modal SHALL omit exited-session tombstones from its session
+table and live, attached, and warm counts. When a cached session roster is at
+least 15 seconds old, its summary SHALL be amber and include its age even when
+the roster has no live rows. Attached-client totals SHALL display the full sum
+of the roster's individual counts without 32-bit overflow. Non-zero lease-grace
+and idle-exit policies below one minute SHALL display seconds rather than `0m`.
+
+#### Scenario: A stale roster containing only tombstones has no session table
+
+- **WHEN** the modal reopens with a cached roster containing only exited
+  sessions and its probe is still pending after 15 seconds
+- **THEN** the sessions summary says `none · as of N ago` in amber and no
+  session table is shown
+
+#### Scenario: Large attachment totals remain accurate
+
+- **WHEN** two live sessions each report `u32::MAX` attached clients
+- **THEN** the modal displays their combined total without wrapping
+
+#### Scenario: Sub-minute daemon policies remain visible
+
+- **WHEN** lease grace and idle exit are configured to distinct non-zero
+  durations below one minute
+- **THEN** both policy cells show their respective duration in seconds
+
 ### Requirement: Issue and dispatch orchestration are catalog capabilities
 
 thegn SHALL expose orchestration operations as capability-catalog rows

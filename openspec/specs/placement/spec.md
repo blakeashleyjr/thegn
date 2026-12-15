@@ -352,6 +352,12 @@ per-sprite USD value is unavailable.
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
 
+#### Scenario: The Fleet popup accounts for missing rows beyond its table cap
+
+- **WHEN** the Fleet popup has more missing recorded environments than fit in
+  its visible table
+- **THEN** it shows the capped rows and a `+N more` line for every omitted row
+
 ### Requirement: Sprites fleet budgets use complete recent account usage
 
 thegn SHALL include Sprites account usage in the fleet cost report and the
