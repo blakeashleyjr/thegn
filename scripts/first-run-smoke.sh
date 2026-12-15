@@ -94,7 +94,7 @@ if ! "$TIMEOUT" 30s bash -c 'source "$0"; pty_run_welcome_quit_to "$1" "$2"' \
   exit 1
 fi
 
-if ! grep -Fq 'thegn welcome tour' "$LOG"; then
+if ! pty_welcome_visible "$LOG"; then
   echo "first-run smoke: clean launch did not show onboarding" >&2
   tail -80 "$LOG" >&2 || true
   exit 1
