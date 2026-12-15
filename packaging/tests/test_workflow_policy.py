@@ -357,7 +357,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "    with open(os.environ['MUTATION_LOG'], 'a') as log: log.write(value + '\\n')\n"
                 "if args[0] == 'api' and any('releases?per_page=100' in x for x in args):\n"
                 "    release = state.get('release')\n"
-                "    if release: print(f\"{release['tag']}\\t{str(not release['draft']).lower()}\")\n"
+                "    if release: print(f\"{release['tag']}\\t{str(release['draft']).lower()}\")\n"
                 "elif args[:2] == ['release', 'create']:\n"
                 "    mutation('create ' + ' '.join(args[2:]))\n"
                 "    state['release'] = {'id': 77, 'tag': args[2], 'draft': True, 'notes': '', 'assets': []}\n"
@@ -366,7 +366,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "    release = state['release']\n"
                 "    if '--jq' in args:\n"
                 "        field = args[args.index('--jq') + 1]\n"
-                "        key = field.removeprefix('.')\n"
+                "        key = {'isDraft': 'draft', 'databaseId': 'id'}.get(field.removeprefix('.'), field.removeprefix('.'))\n"
                 "        print(str(release.get(key, False)).lower() if isinstance(release.get(key), bool) else release[key])\n"
                 "    elif 'assets' in args[args.index('--json') + 1].split(','):\n"
                 "        print(json.dumps({'isDraft': release['draft'], 'assets': release['assets']}))\n"
@@ -412,18 +412,18 @@ class WorkflowPolicyTests(unittest.TestCase):
                     cwd=ROOT, env=env, check=False, capture_output=True, text=True,
                 )
 
-            (root / "first.tar.gz").write_bytes(b"first generation")
-            (root / "second.tar.gz").write_bytes(b"second generation")
+            (root / "thegn-first.tar.gz").write_bytes(b"first generation")
+            (root / "thegn-second.tar.gz").write_bytes(b"second generation")
             (root / "thegn-v1.2.3-release.json").write_bytes(b"run 100")
             state_path.write_text("{}", encoding="utf-8")
             self.assertEqual(0, run_create().returncode)
-            self.assertEqual(0, run_upload(root / "first.tar.gz", root / "thegn-v1.2.3-release.json").returncode)
+            self.assertEqual(0, run_upload(root / "thegn-first.tar.gz", root / "thegn-v1.2.3-release.json").returncode)
             # Reordered retry sees the already uploaded bytes and adds only the missing asset.
-            self.assertEqual(0, run_upload(root / "second.tar.gz", root / "first.tar.gz").returncode)
+            self.assertEqual(0, run_upload(root / "thegn-second.tar.gz", root / "thegn-first.tar.gz").returncode)
             mutations = log_path.read_text(encoding="utf-8").splitlines()
             upload_mutations = [entry for entry in mutations if entry.startswith("upload ")]
             self.assertEqual(2, len(upload_mutations))
-            self.assertEqual("upload second.tar.gz", upload_mutations[-1])
+            self.assertEqual("upload thegn-second.tar.gz", upload_mutations[-1])
 
             # A different run cannot append assets when its generation record conflicts.
             competitor_record = root / "thegn-v1.2.3-release.json"
@@ -451,7 +451,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             before = log_path.read_text(encoding="utf-8")
             create = run_create()
             self.assertNotEqual(0, create.returncode)
-            upload = run_upload(root / "first.tar.gz")
+            upload = run_upload(root / "thegn-first.tar.gz")
             self.assertNotEqual(0, upload.returncode)
             self.assertEqual(before, log_path.read_text(encoding="utf-8"))
             self.assertEqual(published, json.loads(state_path.read_text()))

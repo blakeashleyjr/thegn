@@ -358,7 +358,7 @@ trap cleanup EXIT
 if ((batteries)); then
   verified_input_dir="$(mktemp -d "${TMPDIR:-/tmp}/thegn-macos-release.XXXXXXXX")"
   expected_source="$(git -C "$here/../.." rev-parse HEAD)"
-  if ! python3 "$here/../release.py" stage-verified-binary --tag "$release_tag" \
+  if ! python3 "$here/../release.py" stage-manifest-binary --tag "$release_tag" \
     --target "$release_target" --assets-dir "$release_assets" \
     --release-manifest "$release_manifest" --repository blakeashleyjr/thegn \
     --server-url https://github.com --source "$expected_source" \
