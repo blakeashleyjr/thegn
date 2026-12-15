@@ -7,7 +7,7 @@
 //! selection is pure and unit-tested. A single latest-wins worker owns helper
 //! lifetimes and cancellation so a hung tool cannot accumulate resources.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -24,6 +24,8 @@ const HELPER_EXIT_BUDGET: Duration = Duration::from_secs(5);
 /// Whole-copy ceiling across all fallback candidates.
 const OPERATION_BUDGET: Duration = Duration::from_secs(10);
 const PASTE_OPERATION_BUDGET: Duration = Duration::from_secs(2);
+/// Whole image-read ceiling across all candidates.
+const IMAGE_READ_OPERATION_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
@@ -146,6 +148,11 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
             .unwrap_or_else(|e| e.into_inner())
             .upgrade()
         {
+            // The refused value is still the latest request: an older pending
+            // or in-flight copy must not land afterwards and report success
+            // for text the user has already replaced.
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            supersede(&mut state);
             record_outcome(&inner, CopyOutcome::Failed);
         }
         return Err(CopyError::PayloadTooLarge { bytes: bytes.len() });
@@ -166,12 +173,19 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
     if state.shutdown {
         return Err(CopyError::NotStarted);
     }
-    if let Some(cancelled) = &state.current {
-        cancelled.store(true, Ordering::Release);
-    }
+    supersede(&mut state);
     state.pending = Some(job);
     inner.wake.notify_one();
     Ok(())
+}
+
+/// Drop the pending copy and cancel the in-flight helper: a newer request
+/// (accepted or refused) replaces both.
+fn supersede(state: &mut WorkerState) {
+    state.pending = None;
+    if let Some(cancelled) = &state.current {
+        cancelled.store(true, Ordering::Release);
+    }
 }
 
 /// Drain the latest completed result on the UI loop. Results contain no
@@ -209,19 +223,22 @@ fn worker_loop(inner: Arc<ClipboardInner>) {
             job
         };
         let succeeded = run_job(&job, Instant::now());
-        let cancelled = job.cancelled.load(Ordering::Acquire);
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.current = None;
-        if !cancelled && !state.shutdown {
-            record_outcome(
-                &inner,
-                if succeeded {
-                    CopyOutcome::Succeeded
-                } else {
-                    CopyOutcome::Failed
-                },
-            );
-        }
+        finish_job(&inner, &job, succeeded);
+    }
+}
+
+fn finish_job(inner: &ClipboardInner, job: &CopyJob, succeeded: bool) {
+    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.current = None;
+    if !job.cancelled.load(Ordering::Acquire) && !state.shutdown {
+        record_outcome(
+            inner,
+            if succeeded {
+                CopyOutcome::Succeeded
+            } else {
+                CopyOutcome::Failed
+            },
+        );
     }
 }
 
@@ -285,15 +302,7 @@ pub fn paste_candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> {
 pub fn paste() -> Option<String> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let deadline = Instant::now() + PASTE_OPERATION_BUDGET;
-    for argv in paste_candidates(std::env::consts::OS, wayland) {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        if let Some(out) = read_from(&argv, deadline) {
-            return Some(out);
-        }
-    }
-    None
+    read_from_candidates(&paste_candidates(std::env::consts::OS, wayland), deadline)
 }
 
 /// Ordered clipboard-**image**-read argv candidates for `(os, wayland)`, each of
@@ -337,45 +346,92 @@ pub fn image_read_candidates(os: &str, wayland: bool) -> Vec<Vec<&'static str>> 
     }
 }
 
+/// Result of one clipboard image read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageRead {
+    /// The first tool that produced output, at most `max_bytes` long.
+    Png(Vec<u8>),
+    /// A tool produced more than `max_bytes`; it was killed and nothing more
+    /// was read.
+    TooLarge,
+    /// No tool is installed, the clipboard holds no image, or every tool
+    /// failed.
+    Missing,
+    /// The clipboard helper did not finish within the shared read budget.
+    Timeout,
+}
+
 /// Read a clipboard **image** as PNG bytes, trying each candidate tool until one
-/// produces non-empty output. `None` when no tool is installed or the clipboard
-/// holds no image. Off-loop only (an image read plus the subsequent transfer is
-/// not acceptable on the event loop) — called from the `paste_image` worker.
-pub fn read_image() -> Option<Vec<u8>> {
+/// produces non-empty output. The read is bounded in both time
+/// (a fixed budget across all candidates) and size: a tool
+/// that writes more than `max_bytes` is killed and reported as
+/// [`ImageRead::TooLarge`] instead of being buffered whole. Off-loop only (an
+/// image read plus the subsequent transfer is not acceptable on the event
+/// loop) — called from the `paste_image` worker.
+pub fn read_image(max_bytes: u64) -> ImageRead {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let deadline = Instant::now() + IMAGE_READ_OPERATION_BUDGET;
     for argv in image_read_candidates(std::env::consts::OS, wayland) {
-        if let Some(bytes) = read_image_from(&argv) {
-            return Some(bytes);
+        if Instant::now() >= deadline {
+            return ImageRead::Timeout;
+        }
+        match read_image_from(&argv, deadline, max_bytes) {
+            ImageRead::Missing => {}
+            found => return found,
+        }
+    }
+    ImageRead::Missing
+}
+
+/// Spawn one image-read tool and capture its stdout as **raw bytes** (not
+/// lossy-UTF-8 like `read_from`, since PNG is binary). `Missing` if it can't
+/// spawn, exits non-zero, or yields nothing; `Timeout` if it misses `deadline`.
+fn read_image_from(argv: &[&str], deadline: Instant, max_bytes: u64) -> ImageRead {
+    match capture_from(argv, deadline, max_bytes) {
+        Capture::Bytes(bytes) if !bytes.is_empty() => ImageRead::Png(bytes),
+        Capture::TooLarge => ImageRead::TooLarge,
+        Capture::Timeout => ImageRead::Timeout,
+        Capture::Bytes(_) | Capture::Miss => ImageRead::Missing,
+    }
+}
+
+/// Spawn one read tool and capture its stdout as a `String`. `None` if it can't
+/// spawn, exits non-zero, or yields no output.
+fn read_from(argv: &[&str], deadline: Instant) -> Option<String> {
+    let Capture::Bytes(bytes) = capture_from(argv, deadline, MAX_PAYLOAD_BYTES as u64) else {
+        return None;
+    };
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn read_from_candidates(candidates: &[Vec<&str>], deadline: Instant) -> Option<String> {
+    for argv in candidates {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(output) = read_from(argv, deadline) {
+            return Some(output);
         }
     }
     None
 }
 
-/// Spawn one image-read tool and capture its stdout as **raw bytes** (not
-/// lossy-UTF-8 like [`read_from`], since PNG is binary). `None` if it can't
-/// spawn, exits non-zero, or yields nothing.
-// off-loop: only called from the paste_image worker (spawn_blocking), never the
-// event loop — an image read + transfer is far past the ms budget a keypress has.
-#[expect(clippy::disallowed_methods)]
-fn read_image_from(argv: &[&str]) -> Option<Vec<u8>> {
-    let (cmd, args) = argv.split_first()?;
-    let out = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
-        return None;
-    }
-    Some(out.stdout)
+enum Capture {
+    Bytes(Vec<u8>),
+    TooLarge,
+    Timeout,
+    Miss,
 }
 
-/// Spawn one read tool and capture its stdout as a `String`. `None` if it can't
-/// spawn, exits non-zero, or yields no output.
+/// Run one clipboard read helper in its own process group and capture at most
+/// `max_bytes` of stdout before `deadline`. Reads are polled on this thread so
+/// cleanup never joins a reader blocked by an escaped descendant.
 #[expect(clippy::disallowed_methods)]
-fn read_from(argv: &[&str], deadline: Instant) -> Option<String> {
-    let (cmd, args) = argv.split_first()?;
+fn capture_from(argv: &[&str], deadline: Instant, max_bytes: u64) -> Capture {
+    let Some((cmd, args)) = argv.split_first() else {
+        return Capture::Miss;
+    };
     let mut command = Command::new(cmd);
     command
         .args(args)
@@ -383,61 +439,91 @@ fn read_from(argv: &[&str], deadline: Instant) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok((mut child, group)) = crate::platform::spawn_clipboard_helper(&mut command) else {
-        return None;
+        return Capture::Miss;
     };
-    let Some(stdout) = child.stdout.take() else {
-        group.kill();
-        drop(child.kill());
-        drop(child.wait());
-        return None;
+    let Some(mut stdout) = child.stdout.take() else {
+        cleanup_clipboard_child(&mut child, &group);
+        return Capture::Miss;
     };
-    let (output_tx, output_rx) = std::sync::mpsc::sync_channel(1);
-    let reader = thegn_core::thread_name::spawn_named("thegn-clip-read", move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take((MAX_PAYLOAD_BYTES + 1) as u64)
-            .read_to_end(&mut bytes);
-        drop(output_tx.send(result.map(|_| bytes)));
-    });
-    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel(1);
-    let waiter = thegn_core::thread_name::spawn_named("thegn-clip-wait", move || {
-        drop(exit_tx.send(child.wait()));
-    });
-    let status = match exit_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(status)) => status,
-        _ => {
-            group.kill();
-            drop(exit_rx.recv_timeout(Duration::from_millis(250)));
-            drop(waiter.join());
-            drop(output_rx.recv_timeout(Duration::from_millis(250)));
-            drop(reader.join());
-            return None;
-        }
-    };
-    drop(waiter.join());
-    if !status.success() {
-        group.kill();
-        drop(reader.join());
-        return None;
+    if crate::platform::gate_pipe_nonblocking(&stdout).is_err() {
+        cleanup_clipboard_child(&mut child, &group);
+        return Capture::Miss;
     }
-    let bytes = match output_rx.recv_timeout(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250)),
-    ) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(_) => {
-            group.kill();
-            drop(reader.join());
-            return None;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut eof = false;
+    let mut child_succeeded = false;
+    loop {
+        if Instant::now() >= deadline {
+            cleanup_clipboard_child(&mut child, &group);
+            return Capture::Timeout;
         }
-    };
-    if bytes.len() > MAX_PAYLOAD_BYTES {
-        group.kill();
-        return None;
+        if !eof {
+            let remaining = max_bytes.saturating_sub(bytes.len() as u64);
+            let read_len = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+            match crate::platform::gate_pipe_read(&mut stdout, &mut buffer[..read_len]) {
+                Ok(0) => eof = true,
+                Ok(count) => {
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if bytes.len() as u64 > max_bytes {
+                        cleanup_clipboard_child(&mut child, &group);
+                        return Capture::TooLarge;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    cleanup_clipboard_child(&mut child, &group);
+                    return Capture::Miss;
+                }
+            }
+        }
+        if !child_succeeded {
+            match crate::platform::gate_child_exited(&mut child) {
+                Ok(true) => {
+                    let Ok(status) = child.wait() else {
+                        group.kill();
+                        return Capture::Miss;
+                    };
+                    if !status.success() {
+                        // A failed preferred helper may leave a descendant holding
+                        // stdout; do not let that delay the next fallback.
+                        group.kill();
+                        return Capture::Miss;
+                    }
+                    child_succeeded = true;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    cleanup_clipboard_child(&mut child, &group);
+                    return Capture::Miss;
+                }
+            }
+        }
+        if child_succeeded && eof {
+            return Capture::Bytes(bytes);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Kill owned helper processes and wait only for a short cleanup window.
+/// Dropping the pipe releases this thread even if an escaped descendant kept
+/// another writer open; dropping `Child` after the bounded poll never blocks.
+fn cleanup_clipboard_child(child: &mut std::process::Child, group: &crate::platform::GroupHandle) {
+    group.kill();
+    drop(child.kill());
+    let cleanup_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < cleanup_deadline {
+        match crate::platform::gate_child_exited(child) {
+            Ok(true) => {
+                drop(child.wait());
+                return;
+            }
+            Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return,
+        }
+    }
 }
 
 fn run_job(job: &CopyJob, started: Instant) -> bool {
@@ -790,16 +876,135 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn read_image_from_captures_raw_stdout_and_rejects_failures() {
+        let deadline = || Instant::now() + OPERATION_BUDGET;
         // A tool that emits bytes and exits zero yields those exact bytes …
         assert_eq!(
-            read_image_from(&["printf", "\\211PNG"]).as_deref(),
-            Some(&b"\x89PNG"[..])
+            read_image_from(&["printf", "\\211PNG"], deadline(), 1024),
+            ImageRead::Png(b"\x89PNG".to_vec())
         );
         // … a non-zero exit is skipped …
-        assert_eq!(read_image_from(&["false"]), None);
+        assert_eq!(
+            read_image_from(&["false"], deadline(), 1024),
+            ImageRead::Missing
+        );
         // … empty output is treated as "no image" …
-        assert_eq!(read_image_from(&["true"]), None);
+        assert_eq!(
+            read_image_from(&["true"], deadline(), 1024),
+            ImageRead::Missing
+        );
         // … and an unspawnable tool is a miss, not a panic.
-        assert_eq!(read_image_from(&["definitely-not-a-real-binary-xyz"]), None);
+        assert_eq!(
+            read_image_from(&["definitely-not-a-real-binary-xyz"], deadline(), 1024),
+            ImageRead::Missing
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_clipboard_image_helper_is_killed_at_its_deadline() {
+        let started = Instant::now();
+        assert_eq!(
+            read_image_from(
+                &["sh", "-c", "sleep 30"],
+                started + Duration::from_millis(500),
+                1024,
+            ),
+            ImageRead::Missing
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn oversized_clipboard_image_is_refused_without_buffering_it_whole() {
+        let started = Instant::now();
+        // An endless producer: an unbounded reader never returns.
+        assert_eq!(
+            read_image_from(
+                &["sh", "-c", "exec cat /dev/zero"],
+                started + Duration::from_secs(5),
+                4096,
+            ),
+            ImageRead::TooLarge
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Exactly at the cap is still accepted.
+        assert_eq!(
+            read_image_from(
+                &["sh", "-c", "head -c 4096 /dev/zero"],
+                started + OPERATION_BUDGET,
+                4096
+            ),
+            ImageRead::Png(vec![0; 4096])
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refused_oversized_copy_cancels_the_in_flight_copy() {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut clipboard = Clipboard::start(waker);
+        // Model an older copy whose helper is still running.
+        let in_flight = Arc::new(AtomicBool::new(false));
+        clipboard.inner.state.lock().unwrap().current = Some(Arc::clone(&in_flight));
+        let old_job = CopyJob {
+            payload: Arc::from(&b"older copy"[..]),
+            cancelled: Arc::clone(&in_flight),
+        };
+
+        let huge = "x".repeat(MAX_PAYLOAD_BYTES + 1);
+        assert!(matches!(
+            copy(&huge),
+            Err(CopyError::PayloadTooLarge { .. })
+        ));
+
+        assert!(
+            in_flight.load(Ordering::Acquire),
+            "an older copy must not land after a newer copy was refused"
+        );
+        // Model the old helper succeeding after the refusal has published.
+        // Completion must recheck cancellation while holding the supersession lock.
+        finish_job(&clipboard.inner, &old_job, true);
+        assert_eq!(poll_outcome(), Some(CopyOutcome::Failed));
+        clipboard.shutdown();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_read_helper_advances_while_its_descendant_holds_stdout() {
+        let candidates = vec![
+            vec!["sh", "-c", "sleep 30 & exit 7"],
+            vec!["printf", "fallback"],
+        ];
+        assert_eq!(
+            read_from_candidates(&candidates, Instant::now() + Duration::from_secs(2)),
+            Some("fallback".to_string())
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn clipboard_read_deadline_returns_even_when_escaped_descendant_holds_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("descendant.pid");
+        let script = format!(
+            "setsid sh -c 'exec sleep 30' & echo $! > {}; exit 0",
+            marker.display()
+        );
+        let started = Instant::now();
+        assert_eq!(
+            read_image_from(
+                &["sh", "-c", &script],
+                started + Duration::from_millis(150),
+                1024,
+            ),
+            ImageRead::Timeout
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        if let Ok(pid) = std::fs::read_to_string(&marker)
+            && let Ok(pid) = pid.trim().parse::<i32>()
+        {
+            crate::platform::GroupHandle::from_pid(pid).kill();
+        }
     }
 }
