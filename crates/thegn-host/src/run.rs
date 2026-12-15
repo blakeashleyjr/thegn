@@ -1951,6 +1951,30 @@ impl SidebarState {
     }
 }
 
+/// Apply the mode cycle shared by the keyboard binding and sidebar mouse
+/// controls. A mouse hit temporarily moves focus into the sidebar for its
+/// geometry; `focus_before_click` restores the zone that owned focus before
+/// that hit, except when hiding a focused sidebar as the keyboard path does.
+pub(crate) fn cycle_sidebar_mode(
+    sb: &mut SidebarState,
+    focus: &mut crate::focus::FocusState,
+    focus_before_click: crate::focus::Zone,
+    cols: usize,
+) -> (bool, usize) {
+    sb.mode = sb.mode.cycle();
+    let want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+    if !want_sidebar && focus_before_click == crate::focus::Zone::Sidebar {
+        focus.zone = crate::focus::Zone::Center;
+        sb.focused = false;
+    } else {
+        focus.zone = focus_before_click;
+        sb.focused = focus_before_click == crate::focus::Zone::Sidebar;
+    }
+    let sidebar_cols = sb.effective_cols(cols);
+    sb.persist("sidebar_mode", sb.mode.as_key());
+    (want_sidebar, sidebar_cols)
+}
+
 /// Project the loop-owned plugin row store onto the current sidebar rows.
 /// This is called only after plugin damage or a model swap, never from a
 /// timer, so an idle session cannot acquire a new wake source.
@@ -21048,6 +21072,7 @@ async fn event_loop<T: Terminal>(
                         // click now resolves against the same `build_sidebar` pass
                         // the renderer actually painted, so two-tier rows map to the
                         // right index.
+                        let focus_before_click = focus.zone;
                         focus.zone = crate::focus::Zone::Sidebar;
                         match crate::handlers::sidebar_mouse::on_left_press(
                             &mut sidebar_mouse_ui,
@@ -21061,6 +21086,20 @@ async fn event_loop<T: Terminal>(
                             std::time::Instant::now(),
                         ) {
                             crate::handlers::sidebar_mouse::PressOut::Consumed => {}
+                            crate::handlers::sidebar_mouse::PressOut::CycleMode => {
+                                // The header mode chip / rail glyph: the same
+                                // full → rail → hidden cycle as
+                                // `Action::ToggleSidebar`.
+                                (want_sidebar, sidebar_cols) = cycle_sidebar_mode(
+                                    &mut sb,
+                                    &mut focus,
+                                    focus_before_click,
+                                    cols,
+                                );
+                                chrome = recompute_chrome!();
+                                sb.sync(&mut model);
+                                need_relayout = true;
+                            }
                             crate::handlers::sidebar_mouse::PressOut::Activate {
                                 target,
                                 force_center,
@@ -30099,16 +30138,14 @@ async fn event_loop<T: Terminal>(
                                 // Cycle Full → Rail → Hidden. The rail keeps
                                 // ambient activity visible; Hidden reclaims the
                                 // columns for the center.
-                                sb.mode = sb.mode.cycle();
-                                want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
-                                sidebar_cols = sb.effective_cols(cols);
-                                sb.persist("sidebar_mode", sb.mode.as_key());
+                                let focus_before_action = focus.zone;
+                                (want_sidebar, sidebar_cols) = cycle_sidebar_mode(
+                                    &mut sb,
+                                    &mut focus,
+                                    focus_before_action,
+                                    cols,
+                                );
                                 chrome = recompute_chrome!();
-                                // Only the Hidden leg surrenders keyboard focus.
-                                if !want_sidebar && focus.sidebar() {
-                                    focus.zone = crate::focus::Zone::Center;
-                                    sb.focused = false;
-                                }
                                 sb.sync(&mut model);
                                 need_relayout = true;
                             }

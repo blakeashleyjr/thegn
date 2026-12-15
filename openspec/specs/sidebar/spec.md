@@ -911,6 +911,9 @@ MUST reuse the keyboard reorder/file machinery (persisted positions,
 computed-sort→Manual flip, home anchoring; cross-workspace drops are
 invalid). Mouse reporting MUST be enabled only when the outer terminal
 supports it, and every mouse gesture MUST have a keyboard equivalent.
+Clicking the full-mode chip or rail glyph SHALL cycle full → rail → hidden
+like the keyboard toggle, while preserving the pre-click focus zone except
+that hiding a sidebar that owned focus SHALL return focus to the center.
 
 #### Scenario: Mouse selection repaints a quiet terminal
 

@@ -2278,6 +2278,26 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
 }
 
 #[test]
+fn sidebar_width_nudge_safely_clamps_a_huge_restored_width() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state_home = std::env::temp_dir().join(format!("tg-host-whuge-{}", std::process::id()));
+    // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
+    let _xdg = XdgGuard::set(&state_home);
+    crate::layout::set_window_cols(80);
+
+    let mut sb = SidebarState::default();
+    sb.width = Some(usize::MAX);
+    let nudged = sb.adjust_width(2);
+    let width = sb.width;
+
+    crate::layout::set_window_cols(0);
+    // SAFETY: test is single-threaded.
+    let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup
+    assert_eq!(nudged, 40);
+    assert_eq!(width, Some(40));
+}
+
+#[test]
 fn configured_sidebar_width_and_wide_ratio_drive_effective_cols() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut sb = SidebarState::default();

@@ -509,14 +509,15 @@ pub fn compute_full_bars(
 
     // Clamp the surface widths so the center keeps ≥ 1 column after the
     // 1-col separators between sidebar|center and center|panel are reserved.
-    // No upper cap here: the fine-nudge path (`<` / `>`) is already clamped to
-    // SIDEBAR_MAX_WIDTH before it is stored, and the Wide expand intentionally
-    // asks for ~half the window. The `used()` shrink loop below trades width
-    // back so the center keeps its mandatory column.
+    // Bound restored or otherwise stale widths to the available terminal
+    // columns before the shrink loop. Fine nudges and drags are clamped too,
+    // but persisted values can come from older builds or manual edits.
     let mut left = if show_sidebar {
         // The full panel floors at SIDEBAR_MIN_WIDTH; the rail keeps its slim
         // RAIL_COLS (the user-facing nudge min is enforced before storage).
-        sidebar_cols.max(if rail { RAIL_COLS } else { SIDEBAR_MIN_WIDTH })
+        sidebar_cols
+            .max(if rail { RAIL_COLS } else { SIDEBAR_MIN_WIDTH })
+            .min(cols)
     } else {
         0
     };
@@ -536,10 +537,14 @@ pub fn compute_full_bars(
     } else {
         0
     };
-    let used = |l: usize, r: usize| {
-        l + r + usize::from(l > 0) + usize::from(r > 0) + 1 // + min center
+    let over_budget = |l: usize, r: usize| {
+        l.checked_add(r)
+            .and_then(|used| used.checked_add(usize::from(l > 0)))
+            .and_then(|used| used.checked_add(usize::from(r > 0)))
+            .and_then(|used| used.checked_add(1)) // + min center
+            .is_none_or(|used| used > cols)
     };
-    while used(left, right) > cols && (left > 0 || right > 0) {
+    while over_budget(left, right) && (left > 0 || right > 0) {
         if right >= left && right > 0 {
             right = right.saturating_sub(1);
         } else if left > 0 {
