@@ -57,9 +57,9 @@ cargo bench -p thegn-svc --bench git_hot -- diff_operations \
 
 No paired timing or panel-refresh results are available yet. The required quiet
 machine run has not been performed. The earlier Mac build bridge attempt failed
-before shipping the worktree, so it produced no measurements. See
-[`audits/dependency-audit-2026-09-15.md`](audits/dependency-audit-2026-09-15.md)
-for the dated run status and remaining decision gate.
+before shipping the worktree, so it produced no measurements. The dated run
+status and remaining decision gate are recorded in the private dependency audit
+of 2026-09-15.
 
 ### Recommendation
 
