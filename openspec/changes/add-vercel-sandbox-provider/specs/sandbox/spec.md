@@ -28,7 +28,9 @@ dotfiles, atuin or home-closure steps. The create body MUST NOT carry secrets.
 
 thegn SHALL extend a Vercel session timeout only from a live `vercel-exec`
 bridge process, capped by the lifetime ceiling, and MUST NOT run any timer or
-wake source otherwise. A 4xx on extend SHALL stop extending with one warning.
+wake source otherwise. If extend reports the session gone (HTTP 404 or 410), a
+running exec SHALL end with that error. Other 4xx responses SHALL stop extending
+with one warning.
 
 #### Scenario: Idle sandbox stops
 
@@ -62,6 +64,9 @@ unambiguous.
   differ by team or project
 - **THEN** the automatic reaper quarantines the provider kind before provider
   access or ledger changes, and does not apply the lifetime ceiling
+If `createdAt` is absent or nonpositive, age is unknown: terminal resume is
+allowed, and the reaper skips lifetime enforcement because it cannot establish
+that the ceiling has been reached.
 
 #### Scenario: Expired sandbox keeps its work
 

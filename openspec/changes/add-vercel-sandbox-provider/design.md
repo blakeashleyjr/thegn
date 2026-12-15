@@ -20,7 +20,8 @@ bridge, reverse tunnels and the native pane path, none of which exist here.
 
 Created with a 30 minute timeout. While a bridge is live, every 5 minutes, if
 under 10 minutes remain, extend by 15 minutes, capped by the thegn lifetime
-ceiling. A 4xx on extend means the plan ceiling: stop extending, warn once.
+ceiling. A 404 or 410 on extend means the session is gone and ends a running
+exec with an error. Other 4xx responses stop extending and warn once.
 
 ## Credential-free transfer
 
@@ -36,6 +37,8 @@ chokepoint and lives only in a redacted client field.
 `max_lifetime_secs = 0` means 24 h for vercel. At the ceiling the reaper stops
 the session and marks the ledger record `expired`; it deletes at ceiling plus
 `VERCEL_DELETE_GRACE_SECS` (7 days), or at once when the worktree is gone.
+An absent or nonpositive `createdAt` means the sandbox age is unknown: terminal
+resume is allowed, and the reaper skips lifetime enforcement.
 
 ## Out of scope
 

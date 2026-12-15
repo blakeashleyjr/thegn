@@ -338,7 +338,8 @@ impl CommandVoiceProvider {
         }
         let (out, err) = workers.join(written, output, error)?;
         if !status.success() {
-            let detail = String::from_utf8_lossy(&err).trim().to_string();
+            let detail =
+                failure_detail_tail(String::from_utf8_lossy(&err).trim(), FAILURE_DETAIL_MAX);
             return Err(VoiceError::Failed(if detail.is_empty() {
                 format!("transcriber exited with {status}")
             } else {
@@ -485,6 +486,23 @@ fn shutdown_error(context: &str, terminated: bool, settled: bool) -> VoiceError 
     }
 }
 
+/// Most stderr bytes a transcriber failure carries into `VoiceError::Failed`
+/// (it reaches the status line and logs).
+const FAILURE_DETAIL_MAX: usize = 512;
+
+/// The last `max` bytes of `text`, cut forward to a char boundary and marked
+/// with a leading `…` when anything was dropped.
+fn failure_detail_tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
+}
+
 fn read_capped(reader: &mut impl Read, cap: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     reader
@@ -592,6 +610,33 @@ mod tests {
             CommandVoiceProvider::new(cfg(&["sh", "-c", "cat >/dev/null; printf ' hello '"]));
         let wav = b"RIFF0000WAVE";
         assert_eq!(provider.transcribe_push_to_talk(wav).unwrap(), " hello ");
+    }
+
+    /// A transcriber that floods stderr before failing must not put all of it
+    /// into the status line: the detail keeps only the tail.
+    #[test]
+    fn failure_detail_keeps_only_a_bounded_stderr_tail() {
+        let provider = CommandVoiceProvider::new(cfg(&[
+            "sh",
+            "-c",
+            "cat >/dev/null; head -c 65536 /dev/zero | tr '\\0' x >&2; printf 'TAIL' >&2; exit 3",
+        ]));
+        let wav = b"RIFF0000WAVE";
+        let VoiceError::Failed(detail) = provider.transcribe_push_to_talk(wav).unwrap_err() else {
+            panic!("expected a transcriber failure");
+        };
+        assert!(detail.len() <= FAILURE_DETAIL_MAX + 4, "{}", detail.len());
+        assert!(detail.ends_with("TAIL"), "{detail}");
+    }
+
+    #[test]
+    fn failure_detail_tail_cuts_on_a_char_boundary() {
+        assert_eq!(failure_detail_tail("short", 512), "short");
+        // The 512-byte cutoff lands on the continuation byte of 'é'.
+        let text = format!("{}é{}", "a".repeat(688), "z".repeat(511));
+        assert!(!text.is_char_boundary(text.len() - 512));
+        let tail = failure_detail_tail(&text, 512);
+        assert_eq!(tail, format!("…{}", "z".repeat(511)));
     }
 
     #[test]
