@@ -171,6 +171,13 @@ matching.
 - **WHEN** the overlay opens over a pane that has printed output
 - **THEN** its most recent lines are listed before the user types anything
 
+#### Scenario: Output after a progress redraw returns to the live line
+
+- **WHEN** output moves the cursor up to redraw history lines and then moves
+  down to the live line before completing another line
+- **THEN** each completed output line is appended to history once, without
+  replacing an earlier line or losing partial text when cursor-down is clamped
+
 #### Scenario: Recent query is recalled
 
 - **WHEN** the user reopens terminal search and presses `Ctrl+r`

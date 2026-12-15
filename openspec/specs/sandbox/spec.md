@@ -1571,6 +1571,19 @@ of the same name.
   transport
 - **AND** its SSH command includes `-J user@mac`
 
+#### Scenario: IPv6 host targets
+
+- **WHEN** the user adds `user@fe80::1` or `user@[2001:db8::7]:2222`
+- **THEN** an unbracketed IPv6 literal is the whole host on port 22, and a
+  bracketed literal takes the port after `]:`; bracketed spelling is retained
+  for the SSH destination and file-transfer operands use brackets before
+  appending `:path`
+
+#### Scenario: Empty dumbpipe ticket is rejected before persistence
+
+- **WHEN** the user adds `dumbpipe:` or `dumbpipe:   `
+- **THEN** the add operation fails with a ticket error and persists no host
+
 #### Scenario: Config shadows a DB-added host
 
 - **WHEN** a `[host.<name>]` exists in config.toml with the same name as a
