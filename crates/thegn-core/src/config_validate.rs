@@ -507,14 +507,20 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
         if let Some(git) = &profile.sandbox.git
             && let Some(patterns) = &git.deny_refs
         {
-            check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+            check(
+                &format!("{}.sandbox.git.deny_refs", join_key("profiles", name)),
+                patterns,
+            );
         }
     }
     for (name, env) in &cfg.env {
         if let Some(git) = &env.sandbox.git
             && let Some(patterns) = &git.deny_refs
         {
-            check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+            check(
+                &format!("{}.sandbox.git.deny_refs", join_key("env", name)),
+                patterns,
+            );
         }
     }
     invalid
@@ -535,11 +541,11 @@ fn source_location(body: &str, offset: usize) -> String {
 /// distinguishes repeated array elements.
 fn locate_diagnostic(body: &str, message: String) -> String {
     let diagnostic = message
-        .split_once("config would be rejected on load: ")
-        .map_or(message.as_str(), |(_, detail)| {
+        .strip_prefix("config would be rejected on load: ")
+        .map_or(message.as_str(), |detail| {
             detail.split_once("; ").map_or(detail, |(_, raw)| raw)
         });
-    let Some((path, _)) = diagnostic.split_once(": ") else {
+    let Some((path, _)) = split_diagnostic_path(diagnostic) else {
         return message;
     };
     let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
@@ -597,10 +603,30 @@ fn locate_compat_diagnostic(body: &str, message: String) -> String {
     format!("{message} ({})", source_location(body, offset))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DiagnosticPathPart<'a> {
-    Key(&'a str),
+    Key(std::borrow::Cow<'a, str>),
     Index(usize),
+}
+
+/// Split a diagnostic into its rendered path and the rest at the first `": "`
+/// that is not inside a quoted key (see `join_key`).
+pub(crate) fn split_diagnostic_path(diagnostic: &str) -> Option<(&str, &str)> {
+    let bytes = diagnostic.as_bytes();
+    let mut in_quotes = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if in_quotes => index += 1,
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes && bytes.get(index + 1) == Some(&b' ') => {
+                return Some((&diagnostic[..index], &diagnostic[index + 2..]));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
@@ -610,16 +636,42 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
+            b'"' if start == index => {
+                // Quoted key written by `join_key`: a TOML basic string with
+                // only `\"` and `\\` escapes.
+                let mut key = String::new();
+                let mut chars = path[index + 1..].char_indices();
+                let close = loop {
+                    let (offset, ch) = chars.next()?;
+                    match ch {
+                        '\\' => key.push(chars.next()?.1),
+                        '"' => break index + 1 + offset,
+                        _ => key.push(ch),
+                    }
+                };
+                parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Owned(key)));
+                index = close + 1;
+                match bytes.get(index) {
+                    None | Some(b'[') => {}
+                    Some(b'.') => index += 1,
+                    Some(_) => return None,
+                }
+                start = index;
+            }
             b'.' => {
                 if start < index {
-                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                    parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+                        &path[start..index],
+                    )));
                 }
                 index += 1;
                 start = index;
             }
             b'[' => {
                 if start < index {
-                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                    parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+                        &path[start..index],
+                    )));
                 }
                 let close = path[index + 1..].find(']')? + index + 1;
                 parts.push(DiagnosticPathPart::Index(
@@ -635,7 +687,9 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
         }
     }
     if start < bytes.len() {
-        parts.push(DiagnosticPathPart::Key(&path[start..]));
+        parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+            &path[start..],
+        )));
     }
     Some(parts)
 }
@@ -851,12 +905,18 @@ fn validate_normalized(body: &str) -> Vec<String> {
         let schema_errors = &errs[before_schema..];
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": unknown key"))
+            .filter(|message| {
+                split_diagnostic_path(message)
+                    .is_some_and(|(_, detail)| detail.starts_with("unknown key"))
+            })
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": expected "))
+            .filter(|message| {
+                split_diagnostic_path(message)
+                    .is_some_and(|(_, detail)| detail.starts_with("expected "))
+            })
             .cloned()
             .collect();
         errs.truncate(before_schema);
@@ -1013,14 +1073,12 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(cfg.jobs.validate("jobs", &cfg.env));
     for (slug, ws) in &cfg.workspace {
-        batch!(
-            ws.autopilot
-                .validate(&format!("workspace.{slug}.autopilot")),
-        );
-        batch!(
-            ws.jobs
-                .validate(&format!("workspace.{slug}.jobs"), &cfg.env),
-        );
+        batch!(ws
+            .autopilot
+            .validate(&format!("{}.autopilot", join_key("project", slug))),);
+        batch!(ws
+            .jobs
+            .validate(&format!("{}.jobs", join_key("project", slug)), &cfg.env),);
     }
     // `[[presets]]` semantic checks (empty preset, template `preset`
     // exclusivity) — strings to the schema, so only checkable post-parse.
@@ -1627,7 +1685,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let p = &ws.pr_queue;
         if let Some(c) = p.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.pr_queue.agent_command"),
+                &format!("{}.pr_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1635,7 +1693,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(c) = ws.autopilot.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.autopilot.agent_command"),
+                &format!("{}.autopilot.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1648,7 +1706,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         ] {
             if let Some(t) = template.as_deref() {
                 check(
-                    &format!("workspace.{slug}.pr_queue.prompts.{name}"),
+                    &format!(
+                        "{}.pr_queue.prompts.{name}",
+                        join_key("project", slug)
+                    ),
                     t,
                     kind.prompt_vars(),
                     false,
@@ -1659,7 +1720,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let o = &ws.merge_queue;
         if let Some(c) = o.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.agent_command"),
+                &format!("{}.merge_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1667,7 +1728,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.conflict.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.prompts.conflict"),
+                &format!(
+                    "{}.merge_queue.prompts.conflict",
+                    join_key("project", slug)
+                ),
                 t,
                 TaskKind::MergeConflict.prompt_vars(),
                 false,
@@ -1675,7 +1739,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.gate_failure.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.prompts.gate_failure"),
+                &format!(
+                    "{}.merge_queue.prompts.gate_failure",
+                    join_key("project", slug)
+                ),
                 t,
                 TaskKind::GateFailure.prompt_vars(),
                 false,
@@ -1683,7 +1750,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.land_message.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.land_message"),
+                &format!("{}.merge_queue.land_message", join_key("project", slug)),
                 t,
                 LAND_MESSAGE_VARS,
                 false,
@@ -2091,10 +2158,28 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Dotted key join; arrays use bracket form (`pins[0].location`).
+/// Dotted key join; arrays use bracket form (`pins[0].location`). A key that
+/// contains a path separator (`.`, `[`, `]`, `:`), a quote or a backslash, or
+/// is empty, is rendered as a TOML basic string (`env."a.b".host`) so the path
+/// stays unambiguous and `diagnostic_path_parts` can split it back.
 fn join_key(path: &str, key: &str) -> String {
+    let needs_quotes = key.is_empty() || key.contains(['.', '[', ']', ':', '"', '\\']);
+    let key = if needs_quotes {
+        let mut quoted = String::with_capacity(key.len() + 2);
+        quoted.push('"');
+        for ch in key.chars() {
+            if matches!(ch, '"' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        std::borrow::Cow::Owned(quoted)
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    };
     if path.is_empty() {
-        key.to_string()
+        key.into_owned()
     } else {
         format!("{path}.{key}")
     }
@@ -3009,6 +3094,104 @@ template = "image:registry.example/dev:1"
                 "{invalid:?}"
             );
         }
+    }
+
+    /// THE-3451: a map key containing `.` or `: ` is quoted in the rendered
+    /// path, so the diagnostic still names the key unambiguously and keeps
+    /// its TOML location.
+    #[test]
+    fn map_keys_with_separators_keep_their_location() {
+        assert_eq!(
+            validate_str("[env.\"a.b\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"a.b\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str("[env.\"x: y\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"x: y\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str(
+                "[env.\"config would be rejected on load: example\"]\nhots = \"box\"\n"
+            ),
+            vec![
+                "env.\"config would be rejected on load: example\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str("[env.\"q\\\"[0]\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"q\\\"[0]\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// THE-3451: semantic errors for per-project tables name the canonical
+    /// `project.<slug>` key (as the schema, docs and mounts warnings do), not
+    /// the legacy `workspace.<slug>` spelling, whichever the user wrote.
+    #[test]
+    fn per_project_semantic_errors_use_the_project_prefix() {
+        let errs = validate_str("[project.x.autopilot]\nmax_concurrent = 0\n");
+        assert_eq!(
+            errs,
+            vec![
+                "project.x.autopilot.max_concurrent: must be at least 1 (line 2, column 18)"
+                    .to_string()
+            ]
+        );
+        let errs = validate_str("[project.x.pr_queue]\nagent_command = \"run {nope}\"\n");
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("project.x.pr_queue.agent_command:")),
+            "{errs:?}"
+        );
+        assert!(errs.iter().all(|e| !e.contains("workspace.x")), "{errs:?}");
+
+        let errs = validate_str("[project.'q\"r'.autopilot]\nmax_concurrent = 0\n");
+        assert!(
+            errs.iter().any(|error| {
+                error.contains("project.\"q\\\"r\".autopilot.max_concurrent")
+                    && error.contains("(line 2, column 18)")
+            }),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn load_rejection_detail_uses_the_delimiter_after_quoted_keys() {
+        let errors = validate_str(
+            "[env.\"x: expected y\"]\nhoss = \"box\"\nhost = 42\n",
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("env.\"x: expected y\".host: expected string")
+                    && error.contains("(line 3, column 8)")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_path_parts_reads_quoted_keys() {
+        let parts = diagnostic_path_parts("env.\"a.b\".list[2].\"x\\\"y\"").unwrap();
+        let rendered: Vec<String> = parts
+            .iter()
+            .map(|part| match part {
+                DiagnosticPathPart::Key(key) => format!("k:{key}"),
+                DiagnosticPathPart::Index(index) => format!("i:{index}"),
+            })
+            .collect();
+        assert_eq!(rendered, ["k:env", "k:a.b", "k:list", "i:2", "k:x\"y"]);
+        assert_eq!(join_key("env", "plain-name_1"), "env.plain-name_1");
+        assert_eq!(join_key("env", "a.b"), "env.\"a.b\"");
+        assert_eq!(join_key("", "x: y"), "\"x: y\"");
     }
 
     #[test]
