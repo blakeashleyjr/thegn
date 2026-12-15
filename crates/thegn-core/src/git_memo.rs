@@ -977,11 +977,15 @@ pub fn base_refs_print(dir: &Path) -> Option<BaseRefsPrint> {
     })
 }
 
-/// A bounded path -> (fingerprint, value) memo; the oldest entry is evicted.
+/// A bounded path -> (fingerprint, value) memo; the least recently used entry
+/// is evicted. A hit refreshes its entry, so a working set that cycles through
+/// the same paths every pass keeps hitting as long as it fits; a FIFO memo
+/// smaller than such a cycle misses on every call.
 pub struct Memo<V: Clone> {
     cap: usize,
-    map: HashMap<PathBuf, (Fingerprint, V)>,
-    order: VecDeque<PathBuf>,
+    /// path -> (fingerprint, value, last-use tick).
+    map: HashMap<PathBuf, (Fingerprint, V, u64)>,
+    tick: u64,
 }
 
 impl<V: Clone> Memo<V> {
@@ -989,27 +993,41 @@ impl<V: Clone> Memo<V> {
         Self {
             cap: cap.max(1),
             map: HashMap::new(),
-            order: VecDeque::new(),
+            tick: 0,
         }
     }
 
-    pub fn get(&self, path: &Path, fp: &Fingerprint) -> Option<V> {
-        self.map
-            .get(path)
-            .filter(|(f, _)| f == fp)
-            .map(|(_, v)| v.clone())
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    pub fn get(&mut self, path: &Path, fp: &Fingerprint) -> Option<V> {
+        let tick = self.next_tick();
+        let (f, v, used) = self.map.get_mut(path)?;
+        if f != fp {
+            return None;
+        }
+        *used = tick;
+        Some(v.clone())
     }
 
     pub fn put(&mut self, path: &Path, fp: Fingerprint, v: V) {
-        if self.map.insert(path.to_path_buf(), (fp, v)).is_none() {
-            self.order.push_back(path.to_path_buf());
-            while self.map.len() > self.cap {
-                match self.order.pop_front() {
-                    Some(old) => {
-                        self.map.remove(&old);
-                    }
-                    None => break,
-                }
+        let tick = self.next_tick();
+        if self
+            .map
+            .insert(path.to_path_buf(), (fp, v, tick))
+            .is_none()
+            && self.map.len() > self.cap
+        {
+            // One O(cap) scan per eviction, never per hit.
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(p, _)| p.clone());
+            if let Some(oldest) = oldest {
+                self.map.remove(&oldest);
             }
         }
     }
@@ -1063,8 +1081,8 @@ pub fn memoised_checked<V: Clone>(
         return compute().0;
     };
     {
-        let guard = memo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = guard.as_ref().and_then(|m| m.get(dir, &fp)) {
+        let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = guard.as_mut().and_then(|m| m.get(dir, &fp)) {
             return v;
         }
     }
@@ -1199,8 +1217,8 @@ fn origin_url_checked(
         return compute().0;
     };
     {
-        let guard = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = guard.as_ref().and_then(|memo| memo.get(dir, &fp)) {
+        let mut guard = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = guard.as_mut().and_then(|memo| memo.get(dir, &fp)) {
             return value;
         }
     }
@@ -2148,6 +2166,23 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A hit refreshes its entry: a cyclic working set that fits the cap keeps
+    /// hitting, and the entry evicted is the one used least recently, not the
+    /// one inserted first.
+    #[test]
+    fn memo_evicts_the_least_recently_used_entry() {
+        let mut m: Memo<u32> = Memo::new(2);
+        let fp = Fingerprint::Missing;
+        m.put(Path::new("/a"), fp.clone(), 1);
+        m.put(Path::new("/b"), fp.clone(), 2);
+        assert_eq!(m.get(Path::new("/a"), &fp), Some(1));
+        m.put(Path::new("/c"), fp.clone(), 3);
+        assert_eq!(m.get(Path::new("/b"), &fp), None, "/b was least recent");
+        assert_eq!(m.get(Path::new("/a"), &fp), Some(1));
+        assert_eq!(m.get(Path::new("/c"), &fp), Some(3));
+        assert_eq!(m.len(), 2);
     }
 
     #[test]
