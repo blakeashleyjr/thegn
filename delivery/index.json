@@ -1386,7 +1386,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Bounds proc.list inputs, outbound queues and batch body sizing; adds process relay exit fencing, explicit refresh fallback for oversized filesystem events, and generic exec parameter redaction. Remote Mac verification remains pending. Open: cancellable writer teardown and duplex half-close regressions, generation reuse/relay-cap regression, contention-driven dispatch/admission fairness, 20-second admission versus client deadline, client process credits, native-provider limits and cross-process saturation measurement."
+      "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
     },
     {
       "change": "bound-client-runtime-workers",
