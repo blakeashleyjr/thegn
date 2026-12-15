@@ -32,10 +32,10 @@ const PULL_IN_PROGRESS: &str = "a pull may be running in another thegn process";
 const PULL_ON_CLOSE: &str = "pull-back runs when the worktree closes";
 
 pub fn run(json: bool) -> Result<()> {
-    let rows = retry_failed()?;
+    let (rows, rejected) = retry_failed()?;
 
     if json {
-        super::emit_json(&serde_json::json!({ "rows": rows }))?;
+        super::emit_json(&serde_json::json!({ "rows": rows, "rejected": rejected }))?;
     } else if !rows.is_empty() {
         let table_rows = rows
             .iter()
@@ -57,6 +57,11 @@ pub fn run(json: bool) -> Result<()> {
             outln!("{}", teardown_hint(row));
         }
     }
+    if !json {
+        for diagnostic in &rejected {
+            outln!("sync journal entry retained: {diagnostic}");
+        }
+    }
 
     let failed = rows
         .iter()
@@ -69,11 +74,11 @@ pub fn run(json: bool) -> Result<()> {
 }
 
 /// Retry every failed pull-back once (the `env sync-retry` core). Never destroys a sandbox.
-pub(crate) fn retry_failed() -> Result<Vec<RetryRow>> {
+pub(crate) fn retry_failed() -> Result<(Vec<RetryRow>, Vec<String>)> {
     let dir = thegn_svc::sync_journal::dir();
-    let entries = thegn_svc::sync_journal::list_at(&dir)?;
-    Ok(retry_with(
-        entries,
+    let listing = thegn_svc::sync_journal::list_at(&dir)?;
+    let rows = retry_with(
+        listing.entries,
         &|path| Path::new(path).is_dir(),
         &mut |path| match thegn_svc::sync_journal::load_at(&dir, path) {
             Ok(Some(entry)) if matches!(entry.state, SyncState::Failed { .. }) => {
@@ -88,7 +93,8 @@ pub(crate) fn retry_failed() -> Result<Vec<RetryRow>> {
             }
             Err(error) => Err(format!("journal entry unreadable: {error:#}")),
         },
-    ))
+    );
+    Ok((rows, listing.rejected))
 }
 
 /// One toast line: "pull-backs: N pulled, M still failing, K skipped" or "no failed pull-backs".
@@ -119,13 +125,22 @@ pub(crate) fn spawn_retry(
 ) {
     tokio::task::spawn_blocking(move || {
         let (message, priority) = match retry_failed() {
-            Ok(rows) => {
+            Ok((rows, rejected)) => {
                 let priority = if rows.iter().any(|row| row.outcome == RetryOutcome::Failed) {
                     thegn_core::notification::Priority::Alert
                 } else {
                     thegn_core::notification::Priority::Info
                 };
-                (summary_line(&rows), priority)
+                let message = if rejected.is_empty() {
+                    summary_line(&rows)
+                } else {
+                    format!(
+                        "{}; {} journal file(s) rejected",
+                        summary_line(&rows),
+                        rejected.len()
+                    )
+                };
+                (message, priority)
             }
             Err(error) => {
                 let first_line = format!("{error:#}")

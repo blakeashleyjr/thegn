@@ -219,7 +219,10 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> Option<
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
     let (journal, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
-        Ok(journal) => (journal, None),
+        Ok(listing) => (
+            listing.entries,
+            (!listing.rejected.is_empty()).then(|| listing.rejected.join("; ")),
+        ),
         Err(error) => (Vec::new(), Some(clean(&error.to_string()))),
     };
     let mut rows = json_with(
@@ -239,7 +242,7 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
             }
         }
         rows.push(serde_json::json!({
-            "warning": "sync journal unavailable",
+            "warning": "sync journal contains rejected entries",
             "sync_journal_error": error,
         }));
     }
