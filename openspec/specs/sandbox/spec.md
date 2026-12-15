@@ -415,6 +415,19 @@ remain outside the fingerprint.
   home root than the current launch
 - **THEN** the policy fingerprint differs and the container is recreated
 
+### Requirement: Fallback subprocess readers distinguish read errors from EOF
+
+The fallback subprocess reader SHALL report a non-interrupted read error as
+terminal completion for that stream without reporting EOF. During reader grace,
+the fallback supervisor SHALL stop counting a failed stream toward the grace
+wait; completion of other piped streams continues to determine the wait.
+
+#### Scenario: A fallback pipe reader fails
+
+- **WHEN** a fallback reader encounters a non-interrupted read error
+- **THEN** that stream stops contributing to the reader-grace wait and its
+  capture does not report EOF
+
 ### Requirement: Projection transports have bounded process ownership
 
 SSHFS mount and unmount commands and remote sync transports SHALL run through
