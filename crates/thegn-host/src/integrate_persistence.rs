@@ -93,9 +93,7 @@ pub(crate) fn run_selected_fold(
     )
 }
 
-pub(super) fn acquire_selected_fold_mutation(
-    repo_root: &Path,
-) -> Result<thegn_core::util::MutationTxn> {
+fn acquire_selected_fold_mutation(repo_root: &Path) -> Result<thegn_core::util::MutationTxn> {
     const TOTAL_WAIT: Duration = Duration::from_secs(120);
     const RETRY_WAIT: Duration = Duration::from_millis(100);
 
@@ -111,16 +109,7 @@ pub(super) fn acquire_selected_fold_mutation(
             "timed out waiting 120 seconds for repository mutation transaction"
         );
         match thegn_core::util::begin_git_mutation(repo_root, remaining.min(RETRY_WAIT)) {
-            Ok(guard) => {
-                // Cancellation can arrive while the bounded lock attempt is
-                // blocked. Do not let a successful acquisition proceed into
-                // observations, snapshots, or gate mutations in that case.
-                anyhow::ensure!(
-                    !crate::fold_cancel::requested(),
-                    "selected fold cancelled while acquiring repository mutation transaction"
-                );
-                return Ok(guard);
-            }
+            Ok(guard) => return Ok(guard),
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error.into()),
         }

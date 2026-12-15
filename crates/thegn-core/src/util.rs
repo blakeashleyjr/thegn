@@ -1999,18 +1999,6 @@ pub fn begin_git_mutation(worktree: &Path, wait: Duration) -> std::io::Result<Mu
         Some(lock) => lock,
         None => {
             let lock = std::rc::Rc::new(try_lock_git_mutations_within(worktree, wait)?);
-            // The pathname can be redirected while the lock is being opened.
-            // Re-resolve after acquisition and fail closed if the checkout now
-            // names another common directory; never register the original key
-            // while retaining a lock reached through a replacement path.
-            let acquired_key = git_lock_key(worktree)?;
-            if acquired_key != key {
-                drop(lock);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Git common-directory identity changed while acquiring mutation transaction",
-                ));
-            }
             GIT_MUTATION_TXNS
                 .with_borrow_mut(|txns| txns.push((key.clone(), 1, std::rc::Rc::clone(&lock))));
             lock
