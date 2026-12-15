@@ -140,6 +140,19 @@ const GH_DEADLINE_TABLE: &[GhDeadlineRule] = &[
         deadline: GH_READ_TIMEOUT,
         cap: GH_READ_OUTPUT_CAP,
     },
+    // Issue writes before the `issue` read catch-all: a 30s read deadline
+    // would kill a slow create/comment that GitHub may still apply, reporting
+    // a failure the user retries into a duplicate.
+    GhDeadlineRule {
+        command: &["issue", "create"],
+        deadline: GH_MUTATION_TIMEOUT,
+        cap: GH_MUTATION_OUTPUT_CAP,
+    },
+    GhDeadlineRule {
+        command: &["issue", "comment"],
+        deadline: GH_MUTATION_TIMEOUT,
+        cap: GH_MUTATION_OUTPUT_CAP,
+    },
     GhDeadlineRule {
         command: &["issue"],
         deadline: GH_READ_TIMEOUT,
@@ -279,7 +292,16 @@ fn gh_bounded(
     };
     let run = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match run.end {
-        thegn_proc::End::Spawn(error) => Err(spawn_err(error)),
+        thegn_proc::End::Spawn(error) => Err(match loc {
+            // A missing cwd also fails the spawn with ENOENT; that is a
+            // vanished worktree, not an absent `gh`.
+            GitLoc::Local(path)
+                if error.kind() == std::io::ErrorKind::NotFound && !path.is_dir() =>
+            {
+                GhError::Other(format!("worktree directory is missing: {}", path.display()))
+            }
+            _ => spawn_err(error),
+        }),
         thegn_proc::End::TimedOut => Err(GhError::Other(format!(
             "gh {} timed out after {}s",
             args.first().copied().unwrap_or("command"),
@@ -327,6 +349,41 @@ fn whoami_with_timeout(loc: &GitLoc, timeout: Duration) -> Result<String, GhErro
     )
 }
 
+/// `gh api <rest>`, pinned to the selected GitHub forge's origin host.
+///
+/// Unlike `gh pr …`, `gh api` never reads the worktree's remote: without
+/// `--hostname` it targets `GH_HOST` or github.com, so an enterprise
+/// worktree's reads would miss and its writes could land on a same-named
+/// github.com repository. The default forge accepts only github.com; an
+/// Enterprise forge accepts only a recognized non-public origin. Always
+/// passing the hostname prevents ambient GH_HOST from changing the target.
+fn api_args(loc: &GitLoc, rest: &[&str], enterprise: bool) -> Result<Vec<String>, GhError> {
+    let identity = origin_identity(loc)?;
+    let public = identity.host.eq_ignore_ascii_case("github.com");
+    if public == enterprise {
+        return Err(GhError::NotConfigured(
+            "origin authority does not match the selected GitHub forge".into(),
+        ));
+    }
+    let mut args = vec!["api".to_owned()];
+    if rest.first() == Some(&"graphql") {
+        args.push("graphql".to_owned());
+        args.extend(["--hostname".to_owned(), identity.host]);
+        args.extend(rest[1..].iter().map(|arg| (*arg).to_owned()));
+        return Ok(args);
+    }
+    args.extend(["--hostname".to_owned(), identity.host]);
+    args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    Ok(args)
+}
+
+/// `gh_out` for an `api` call built by `api_args`.
+fn gh_api_out(loc: &GitLoc, rest: &[&str], enterprise: bool) -> Result<String, GhError> {
+    let args = api_args(loc, rest, enterprise)?;
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_out(loc, &argv)
+}
+
 /// Run `gh <args>` for its exit code (output discarded). Errors classified.
 pub fn gh_run(loc: &GitLoc, args: &[&str]) -> Result<(), GhError> {
     let (deadline, cap) = deadline_for(args);
@@ -347,7 +404,16 @@ pub(crate) fn spawn_err(e: std::io::Error) -> GhError {
 pub(crate) fn classify(stderr: &str) -> GhError {
     // Shell-shaped "not found" only — a bare "not found" also matches gh's REST
     // `Not Found (HTTP 404)`, so the NotInstalled patterns must be specific.
-    if stderr.contains("command not found")
+    // A remote `cd <worktree> && gh …` whose `cd` failed (bash: "cd: <path>: no
+    // such file or directory", dash: "cd: can't cd to <path>") never ran gh:
+    // the worktree is gone, so report the shell's message rather than
+    // NotInstalled.
+    if stderr.lines().any(|line| {
+        (line.starts_with("bash:") || line.starts_with("sh:") || line.starts_with("dash:"))
+            && line.contains(": cd: ")
+    }) {
+        GhError::Other(stderr.trim().to_string())
+    } else if stderr.contains("command not found")
         || stderr.contains("no such file or directory")
         // A shell's "gh: not found" means the binary is missing — but gh's own
         // REST error "Not Found (HTTP 404)" also contains ": not found", so only
@@ -822,8 +888,6 @@ mod deadline_tests {
             ["run", "view"].as_slice(),
             ["issue", "list"].as_slice(),
             ["issue", "view"].as_slice(),
-            ["issue", "create"].as_slice(),
-            ["issue", "comment"].as_slice(),
             ["api", "notifications"].as_slice(),
             ["api", "user", "--method", "GET"].as_slice(),
             [
@@ -873,6 +937,8 @@ mod deadline_tests {
             ["pr", "comment"].as_slice(),
             ["run", "rerun"].as_slice(),
             ["workflow", "run"].as_slice(),
+            ["issue", "create"].as_slice(),
+            ["issue", "comment", "7"].as_slice(),
             ["api", "graphql", "-f", "query=mutation"].as_slice(),
             [
                 "api",
@@ -1055,6 +1121,44 @@ mod bounded_probe_tests {
     }
 
     #[test]
+    fn whoami_deadline_does_not_wait_for_origin_lookup() {
+        if !crate::testenv::require_or_skip("Unix shell process fixture", !cfg!(windows)) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let fake_git = bin.path().join("git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\nprintf '%s\\n' called > \"$FAKE_GIT_LOG\"\nexec sleep 10\n",
+        )
+        .unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' viewer\n").unwrap();
+        if crate::fsperm::make_executable_for_test(&fake_git).is_err()
+            || crate::fsperm::make_executable_for_test(&gh).is_err()
+        {
+            return;
+        }
+        let git_log = bin.path().join("git-calls").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GIT_LOG", &git_log)],
+        );
+        let started = Instant::now();
+        assert_eq!(
+            whoami_with_timeout(
+                &GitLoc::Local(worktree.path().to_path_buf()),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            "viewer"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!std::path::Path::new(&git_log).exists());
+    }
+
+    #[test]
     fn bounded_gh_probe_rejects_successful_leader_with_live_child() {
         if !crate::testenv::require_or_skip("Unix shell process-group fixture", !cfg!(windows)) {
             return;
@@ -1084,6 +1188,49 @@ mod bounded_probe_tests {
     }
 
     #[test]
+    fn missing_local_worktree_is_not_reported_as_gh_not_installed() {
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 0\n").unwrap();
+        if crate::fsperm::set_mode_for_test(&gh, 0o755).is_err() {
+            return;
+        }
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", bin.path().display(), old_path.to_string_lossy());
+        let _env = crate::testenv::EnvGuard::set(&[("PATH", &path)]);
+        let gone = bin.path().join("removed-worktree");
+        let error = gh_bounded(
+            &GitLoc::Local(gone.clone()),
+            &["pr", "list"],
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            GhError::Other(format!("worktree directory is missing: {}", gone.display()))
+        );
+    }
+
+    #[test]
+    fn remote_cd_failure_is_not_reported_as_gh_not_installed() {
+        for stderr in [
+            "bash: line 1: cd: /r/wt: no such file or directory",
+            "sh: 1: cd: can't cd to /r/wt",
+        ] {
+            assert_eq!(super::classify(stderr), GhError::Other(stderr.into()));
+        }
+        assert_eq!(
+            super::classify("bash: line 1: gh: command not found"),
+            GhError::NotInstalled
+        );
+        assert_eq!(
+            super::classify("ssh: Could not resolve hostname buildcd: Name or service not known"),
+            GhError::Offline
+        );
+    }
+
+    #[test]
     fn bounded_gh_probe_maps_spawn_failure() {
         let worktree = tempfile::tempdir().unwrap();
         let empty_path = tempfile::tempdir().unwrap();
@@ -1100,13 +1247,166 @@ mod bounded_probe_tests {
     }
 }
 
+#[cfg(test)]
+mod api_host_tests {
+    use super::{add_line_comment_for, review_threads_for, whoami_with_timeout};
+    use crate::remote::GitLoc;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn repo_with_origin(dir: &Path, origin: &str) {
+        for args in [
+            ["init", "-q"].as_slice(),
+            ["remote", "add", "origin", origin].as_slice(),
+        ] {
+            let status = crate::util::git_cmd(dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        }
+    }
+
+    /// Run the api helpers against a fake `gh` and return its logged argv.
+    fn api_argv(origin: &str, enterprise: bool) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$FAKE_GH_LOG\"\nprintf '%s\\n' '{}'\n",
+        )
+        .unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return None;
+        }
+        let log = bin.path().join("args").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GH_LOG", &log), ("GH_HOST", "ambient.example")],
+        );
+        repo_with_origin(dir.path(), origin);
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        review_threads_for(&loc, "org", "repo", 7, enterprise).unwrap();
+        add_line_comment_for(
+            &loc,
+            "org",
+            "repo",
+            7,
+            "abc",
+            "src/lib.rs",
+            3,
+            "note",
+            enterprise,
+        )
+        .unwrap();
+        whoami_with_timeout(&loc, Duration::from_secs(10)).unwrap();
+        Some(std::fs::read_to_string(&log).unwrap())
+    }
+
+    #[test]
+    fn enterprise_origin_pins_repository_api_calls_to_its_host() {
+        let Some(log) = api_argv("git@example-host:org/repo.git", true) else {
+            return;
+        };
+        let calls = log.matches("api\n").count();
+        assert_eq!(calls, 3, "{log}");
+        assert_eq!(
+            log.matches("api\ngraphql\n--hostname\nexample-host\n")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(
+            log.contains("api\n--hostname\nexample-host\n-X\nPOST\n"),
+            "{log}"
+        );
+        assert!(log.contains("api\nuser\n--jq\n.login\n"), "{log}");
+    }
+
+    #[test]
+    fn public_origin_overrides_ambient_gh_host_for_repository_requests() {
+        let Some(log) = api_argv("https://github.com/org/repo.git", false) else {
+            return;
+        };
+        assert_eq!(log.matches("api\n").count(), 3, "{log}");
+        assert_eq!(log.matches("--hostname\ngithub.com\n").count(), 2, "{log}");
+        assert!(!log.contains("ambient.example"), "{log}");
+        assert!(log.contains("api\nuser\n--jq\n.login\n"), "{log}");
+    }
+
+    #[test]
+    fn unconfigured_origin_cannot_select_authenticated_api_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\nprintf '%s\\n' called >> \"$FAKE_GH_LOG\"\n",
+        )
+        .unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let log = bin.path().join("calls").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GH_LOG", &log), ("GH_HOST", "ambient.example")],
+        );
+        repo_with_origin(dir.path(), "git@unconfigured-host:org/repo.git");
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let error = add_line_comment(
+            &loc,
+            "org",
+            "repo",
+            7,
+            "abc",
+            "src/lib.rs",
+            3,
+            "note",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, super::GhError::NotConfigured(_)));
+        assert!(!std::path::Path::new(&log).exists());
+    }
+
+    #[test]
+    fn api_builder_keeps_graphql_query_and_mutation_deadlines() {
+        use super::{
+            GH_MUTATION_OUTPUT_CAP, GH_MUTATION_TIMEOUT, GH_READ_OUTPUT_CAP, GH_READ_TIMEOUT,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(bin.path(), &[]);
+        repo_with_origin(dir.path(), "git@example-host:org/repo.git");
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        for (query, expected) in [
+            (
+                "query= query { viewer { login } }",
+                (GH_READ_TIMEOUT, GH_READ_OUTPUT_CAP),
+            ),
+            (
+                "query=mutation { update { ok } }",
+                (GH_MUTATION_TIMEOUT, GH_MUTATION_OUTPUT_CAP),
+            ),
+        ] {
+            let args = super::api_args(&loc, &["graphql", "-f", query], true).unwrap();
+            let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(super::deadline_for(&argv), expected, "{argv:?}");
+        }
+    }
+}
+
 /// Fetch the viewer's GitHub notification threads (`gh api notifications` —
 /// unread, participating). The caller filters to @mentions for this repo via
-/// [`parse_mention_notifications`]. Subprocess seam; throttled by the caller.
+/// `parse_mention_notifications`. Subprocess seam; throttled by the caller.
 pub fn fetch_gh_notifications(loc: &GitLoc) -> Result<String, GhError> {
-    gh_out(
+    fetch_gh_notifications_for(loc, false)
+}
+
+fn fetch_gh_notifications_for(loc: &GitLoc, enterprise: bool) -> Result<String, GhError> {
+    gh_api_out(
         loc,
-        &["api", "notifications?participating=true&per_page=50"],
+        &["notifications?participating=true&per_page=50"],
+        enterprise,
     )
 }
 
@@ -1118,16 +1418,27 @@ pub fn review_threads(
     repo: &str,
     number: u64,
 ) -> Result<Vec<ReviewThreadRow>, GhError> {
+    review_threads_for(loc, owner, repo, number, false)
+}
+
+fn review_threads_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    enterprise: bool,
+) -> Result<Vec<ReviewThreadRow>, GhError> {
     let num = number.to_string();
     let owner_arg = format!("owner={owner}");
     let name_arg = format!("name={repo}");
     let num_arg = format!("number={num}");
     let query_arg = format!("query={THREADS_QUERY}");
-    let json = gh_out(
+    let json = gh_api_out(
         loc,
         &[
-            "api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
+            "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
         ],
+        enterprise,
     )?;
     Ok(parse_review_threads(&json))
 }
@@ -1360,16 +1671,27 @@ pub fn conversation(
     repo: &str,
     number: u64,
 ) -> Result<PrConversation, GhError> {
+    conversation_for(loc, owner, repo, number, false)
+}
+
+fn conversation_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    enterprise: bool,
+) -> Result<PrConversation, GhError> {
     let num = number.to_string();
     let owner_arg = format!("owner={owner}");
     let name_arg = format!("name={repo}");
     let num_arg = format!("number={num}");
     let query_arg = format!("query={CONVERSATION_QUERY}");
-    let json = gh_out(
+    let json = gh_api_out(
         loc,
         &[
-            "api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
+            "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
         ],
+        enterprise,
     )?;
     let v: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| GhError::Other(format!("parse error: {e}")))?;
@@ -1431,15 +1753,24 @@ const MAX_REVIEW_RESOLVE_REPLY_CHARS: usize = 4 * 1024;
 /// Reply to an existing review thread via the GraphQL mutation (the CLI has no
 /// thread-reply verb). `thread_id` is the review-thread node id.
 pub fn reply_to_thread(loc: &GitLoc, thread_id: &str, body: &str) -> Result<(), GhError> {
+    reply_to_thread_for(loc, thread_id, body, false)
+}
+
+fn reply_to_thread_for(
+    loc: &GitLoc,
+    thread_id: &str,
+    body: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let query_arg = format!("query={THREAD_REPLY_MUTATION}");
     let id_arg = format!("threadId={thread_id}");
     let body_arg = format!("body={body}");
-    gh_run(
+    gh_api_out(
         loc,
-        &[
-            "api", "graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg,
-        ],
+        &["graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 /// Reply to and resolve one GitHub review thread in a single GraphQL request.
@@ -1450,6 +1781,15 @@ pub fn resolve_review_thread(
     thread_id: &str,
     bounded_reply: &str,
 ) -> Result<(), GhError> {
+    resolve_review_thread_for(loc, thread_id, bounded_reply, false)
+}
+
+fn resolve_review_thread_for(
+    loc: &GitLoc,
+    thread_id: &str,
+    bounded_reply: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let reply: String = bounded_reply
         .chars()
         .filter(|character| !matches!(*character as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f))
@@ -1458,12 +1798,12 @@ pub fn resolve_review_thread(
     let query_arg = format!("query={THREAD_REPLY_RESOLVE_MUTATION}");
     let id_arg = format!("threadId={thread_id}");
     let body_arg = format!("body={reply}");
-    gh_run(
+    gh_api_out(
         loc,
-        &[
-            "api", "graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg,
-        ],
+        &["graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 /// Post an inline review comment on a specific new-side line via the REST API
@@ -1480,15 +1820,29 @@ pub fn add_line_comment(
     line: u64,
     body: &str,
 ) -> Result<(), GhError> {
+    add_line_comment_for(loc, owner, repo, number, commit_id, path, line, body, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_line_comment_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    commit_id: &str,
+    path: &str,
+    line: u64,
+    body: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let endpoint = format!("repos/{owner}/{repo}/pulls/{number}/comments");
     let body_arg = format!("body={body}");
     let commit_arg = format!("commit_id={commit_id}");
     let path_arg = format!("path={path}");
     let line_arg = format!("line={line}");
-    gh_run(
+    gh_api_out(
         loc,
         &[
-            "api",
             "-X",
             "POST",
             &endpoint,
@@ -1503,7 +1857,9 @@ pub fn add_line_comment(
             "-f",
             "side=RIGHT",
         ],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 fn run_list_args(branch: &str) -> Vec<String> {
@@ -1707,7 +2063,7 @@ impl Forge for GithubCli {
         repo: &RepoRef,
         number: u64,
     ) -> Result<Vec<ReviewThreadRow>, GhError> {
-        review_threads(loc, &repo.owner, &repo.repo, number)
+        review_threads_for(loc, &repo.owner, &repo.repo, number, self.enterprise)
     }
     fn conversation(
         &self,
@@ -1715,7 +2071,7 @@ impl Forge for GithubCli {
         repo: &RepoRef,
         number: u64,
     ) -> Result<PrConversation, GhError> {
-        conversation(loc, &repo.owner, &repo.repo, number)
+        conversation_for(loc, &repo.owner, &repo.repo, number, self.enterprise)
     }
     fn reviews_json(&self, loc: &GitLoc) -> Result<String, GhError> {
         reviews(loc)
@@ -1793,13 +2149,17 @@ impl Forge for GithubCli {
             (PrRef::Current, None) => submit_review(loc, state, body),
             (PrRef::Number(number), Some(head)) => {
                 let identity = origin_identity(loc)?;
+                if identity.host.eq_ignore_ascii_case("github.com") == self.enterprise {
+                    return Err(GhError::NotConfigured(
+                        "origin authority does not match the selected GitHub forge".into(),
+                    ));
+                }
                 let repo = self.repo_ref(loc).ok_or_else(|| {
                     GhError::Other(
                         "could not resolve the PR's repository; nothing was submitted".into(),
                     )
                 })?;
-                let host = (!identity.host.eq_ignore_ascii_case("github.com"))
-                    .then_some(identity.host.as_str());
+                let host = Some(identity.host.as_str());
                 let args = review_api_args(&repo, host, number, head, state, body)?;
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 gh_run(loc, &args)
@@ -1813,7 +2173,7 @@ impl Forge for GithubCli {
         }
     }
     fn reply_thread(&self, loc: &GitLoc, thread_id: &str, body: &str) -> Result<(), GhError> {
-        reply_to_thread(loc, thread_id, body)
+        reply_to_thread_for(loc, thread_id, body, self.enterprise)
     }
     fn resolve_review_thread(
         &self,
@@ -1821,10 +2181,10 @@ impl Forge for GithubCli {
         thread_id: &str,
         bounded_reply: &str,
     ) -> Result<(), GhError> {
-        resolve_review_thread(loc, thread_id, bounded_reply)
+        resolve_review_thread_for(loc, thread_id, bounded_reply, self.enterprise)
     }
     fn add_line_comment(&self, loc: &GitLoc, c: LineComment<'_>) -> Result<(), GhError> {
-        add_line_comment(
+        add_line_comment_for(
             loc,
             &c.repo.owner,
             &c.repo.repo,
@@ -1833,6 +2193,7 @@ impl Forge for GithubCli {
             c.path,
             c.line,
             c.body,
+            self.enterprise,
         )
     }
     fn rerun_failed(&self, loc: &GitLoc, pr: PrRef) -> Result<u32, GhError> {
@@ -1873,7 +2234,7 @@ impl Forge for GithubCli {
         )
     }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, GhError> {
-        let json = fetch_gh_notifications(loc)?;
+        let json = fetch_gh_notifications_for(loc, self.enterprise)?;
         parse_mention_notifications(&json, &repo.nwo())
     }
     fn open_in_browser(&self, loc: &GitLoc, branch: Option<&str>) -> Result<(), GhError> {
@@ -2259,15 +2620,25 @@ mod review_args_tests {
             repo: "r".into(),
         };
         for (host, state, body, event) in [
-            (None, ReviewState::Approve, None, "APPROVE"),
-            (None, ReviewState::Approve, Some("looks good"), "APPROVE"),
+            (Some("github.com"), ReviewState::Approve, None, "APPROVE"),
             (
-                None,
+                Some("github.com"),
+                ReviewState::Approve,
+                Some("looks good"),
+                "APPROVE",
+            ),
+            (
+                Some("github.com"),
                 ReviewState::RequestChanges,
                 Some("please revise"),
                 "REQUEST_CHANGES",
             ),
-            (None, ReviewState::Comment, Some("note"), "COMMENT"),
+            (
+                Some("github.com"),
+                ReviewState::Comment,
+                Some("note"),
+                "COMMENT",
+            ),
             (Some("ghe.example"), ReviewState::Approve, None, "APPROVE"),
         ] {
             let mut expected = vec!["api".to_owned()];
@@ -2302,19 +2673,50 @@ mod review_args_tests {
         };
         for head in ["", "1234567", "0123456789abcdef0123456789abcdef0123456g"] {
             assert!(matches!(
-                review_api_args(&repo, None, 7, head, ReviewState::Approve, None),
+                review_api_args(
+                    &repo,
+                    Some("github.com"),
+                    7,
+                    head,
+                    ReviewState::Approve,
+                    None
+                ),
                 Err(ForgeError::Other(_))
             ));
         }
         assert!(matches!(
-            review_api_args(&repo, None, 0, HEAD, ReviewState::Approve, None),
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                0,
+                HEAD,
+                ReviewState::Approve,
+                None
+            ),
             Err(ForgeError::Other(_))
         ));
         assert!(matches!(
-            review_api_args(&repo, None, 7, HEAD, ReviewState::Comment, None),
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                7,
+                HEAD,
+                ReviewState::Comment,
+                None
+            ),
             Err(ForgeError::Other(_))
         ));
-        assert!(review_api_args(&repo, None, 7, HEAD, ReviewState::Comment, Some("   ")).is_ok());
+        assert!(
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                7,
+                HEAD,
+                ReviewState::Comment,
+                Some("   ")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
