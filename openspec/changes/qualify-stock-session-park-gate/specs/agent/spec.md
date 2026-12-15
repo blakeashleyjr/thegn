@@ -29,29 +29,6 @@ block parking. A stop signal or idle timer alone MUST NOT establish safety.
   unsupported, or the checkpoint is unverified
 - **THEN** the park policy returns the corresponding blocker
 
-### Requirement: Native session identity matches the effective launch
-
-For an agent launch with a selected backend, Thegn SHALL derive native
-identity, the retained recovery recipe, and the launched command from the same
-effective backend. Thegn SHALL assign a fresh native identity only when the
-configured invocation can accept the identity option without changing its
-existing command semantics. Exact-session recovery SHALL preserve the selected
-native identity and apply the current launch policy before delivering input.
-
-#### Scenario: Backend selection changes the native harness
-
-- **WHEN** a launch selects a backend whose harness differs from its agent
-  role's default harness
-- **THEN** the assigned identity, retained recipe, and launched command all
-  identify the selected backend's harness
-
-#### Scenario: Configured interactive command cannot accept an identity option
-
-- **WHEN** an interactive command already uses `--continue` or an argument
-  separator that would consume an appended identity option
-- **THEN** Thegn preserves the configured command and does not record a fresh
-  native identity for it
-
 ### Requirement: Codex park support is qualified per launch mode
 
 Thegn SHALL treat Codex TUI, Codex exec, and Codex app-server park/wake as

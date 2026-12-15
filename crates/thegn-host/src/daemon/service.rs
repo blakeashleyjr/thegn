@@ -2427,22 +2427,16 @@ impl DaemonService {
                             .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
                         let cfg = fresh.as_ref().unwrap_or(&snapshot);
                         super::agent_open::ensure_configured_agent(cfg, &launch.agent)?;
-                        let effective_cfg = super::agent_open::config_for_launch(cfg, &launch)?;
                         // Assign BEFORE the recipe so it records the minted id,
                         // never the untrusted caller value.
                         let assigned =
-                            super::agent_open::assign_native_session_id(
-                                cfg,
-                                &mut launch,
-                                || {
-                                    let mut b = [0u8; 16];
-                                    // No entropy means no assigned id: the launch is
-                                    // cold-restartable, never given a guessable one.
-                                    getrandom::fill(&mut b).ok().map(|()| b)
-                                },
-                            );
-                        let recipe =
-                            super::fork::agent_recipe(&effective_cfg, &launch, &spec2);
+                            super::agent_open::assign_native_session_id(cfg, &mut launch, || {
+                                let mut b = [0u8; 16];
+                                // No entropy means no assigned id: the launch is
+                                // cold-restartable, never given a guessable one.
+                                getrandom::fill(&mut b).ok().map(|()| b)
+                            });
+                        let recipe = super::fork::agent_recipe(cfg, &launch, &spec2);
                         let resolved =
                             super::agent_open::resolve(cfg, &db, &spec2, &launch, branch)?;
                         Ok((recipe, Some(resolved), assigned))
