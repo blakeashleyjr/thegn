@@ -92,8 +92,59 @@ A developer leaves a Claude Code or Codex tab idle, returns to the same tab and 
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code interactive    | Bind the native session ID to this launch. Treat `Stop` as a candidate. Another hook can continue the turn. Confirm hooks have settled, the prompt is idle and no owned work is outstanding.                 | Reattach the original terminal slot and use `claude --resume <id>` against the verified session store and intended cwd. Optionally compare a VM restore.                        |
 | Claude Code one-shot print | The process exits, its result and persisted session ID are captured, and the transcript can reopen. A persistence-disabled run is ineligible.                                                                | The next authorized input starts `claude -p --resume <id>`. The completed process has already released its memory.                                                              |
-| Codex app-server           | Bind the terminal to the exact thread and turn. Inspect the status on `turn/completed`, unresolved server requests and live tools. Interrupted or failed work with an uncertain effect needs reconciliation. | Reinitialize the transport, use `thread/resume` on the exact ID, verify the last turn and then admit new input. Shared app-server shutdown requires every owner to be eligible. |
-| Codex TUI or exec          | Prove a native ID for this launch and qualify the mode separately. Test two sessions in the same cwd. Keep ambiguous unmanaged tabs awake.                                                                   | Use `codex resume <id>` interactively or `codex exec resume <id> <input>` for a headless next turn. Preserve the approved launch profile and terminal slot.                     |
+| Codex app-server           | **Unsupported.** No terminal-to-thread/turn binding, request/tool inventory, admission drain, or shared-owner shutdown protocol is wired. The usage client is disposable and must not be treated as a park transport. | **Unsupported.** Transport reinitialization, exact `thread/resume`, last-turn verification and no-resubmit reconciliation are not implemented.                                   |
+| Codex TUI                  | **Unsupported.** No launch-time native ID assignment or managed exact-thread capture is wired. Ambiguous unmanaged tabs remain awake.                                                                          | **Unsupported.** Exact-ID resume has not been qualified in the original terminal with the approved cwd and permission profile.                                                 |
+| Codex exec                 | **Unsupported.** The generic `codex exec` launch has no bound native thread/turn receipt or lost-acknowledgement recovery.                                                                                    | **Unsupported.** Exact-thread headless continuation and no-automatic-resubmit behavior have not been qualified.                                                                |
+
+Codex park/wake remains unsupported in every mode until each row has its own
+passing pinned qualification. In particular, a session transcript match is not
+proof of ownership: only a launch-bound exact ID or an explicit user selection
+can identify the session. The app-server row also requires independent
+ownership evidence before a shared server can be stopped. The separate Codex
+capabilities already present in the harness (session discovery and generic
+resume) do not imply park/wake support.
+
+**Pinned Codex qualification record (2026-12-11).** This is an environment
+record, not a passing mode qualification. The installed binary reports
+`codex-cli 0.174.0`; the host reports Linux `7.3.8` x86_64. The working
+directory was the issue worktree root (`.`).
+The agent command had no TTY (`test -t 0` was false), no pane/session identifier
+was exposed, and `TERM=xterm-ghostty` was inherited. No Codex permission profile
+was pinned or launched; the surrounding lane environment reports unrestricted
+filesystem access and approval policy `never`, which is not evidence of a
+Codex CLI profile. No test thread or turn IDs were created or observed.
+
+- **Codex TUI — unsupported, unrun.** The installed CLI version and host are
+  recorded above. There was no terminal pane, controlled same-cwd pair of
+  threads, permission profile, or exact thread/turn ID. This prevents checking
+  launch binding, idle state, PID reuse, ambiguous transcript matching,
+  input during drain, approvals, independent work, disk restart, a unique next
+  turn, and continued usability of the other thread.
+- **Codex exec — unsupported, unrun separately from TUI.** The installed CLI
+  version and host are recorded above, but no controlled headless invocation,
+  permission profile, exact thread/turn ID, or result receipt was available.
+  This prevents checking exact-thread continuation, interrupted or failed
+  turns, lost result acknowledgement, and no automatic resubmission after
+  restart.
+- **Codex app-server — unsupported, unrun.** No disposable app-server or
+  controlled threads were running, so no terminal status or outstanding
+  requests were captured. No transport reconnect/initialize, exact-thread
+  resume, or last-turn read was attempted because there was no observed thread
+  ID. Input admission, shared-server ownership, same-cwd thread usability,
+  restart recovery, and no-resubmit behavior remain unverified. The pinned
+  protocol record must capture `threadId`, `turnId`, and terminal `status` from
+  `TurnCompletedNotification`, track outstanding request IDs through
+  `ServerRequestResolvedNotification`, then resume and read by `threadId`
+  before admitting input. See the [v0.174.0 resume schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadResumeParams.json),
+  [thread-read schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadReadParams.json),
+  [turn-completed schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/TurnCompletedNotification.json),
+  and [request-resolved schema](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ServerRequestResolvedNotification.json).
+
+No mode passed the qualification. In particular, no disk-restart next turn,
+same-cwd second-thread check, shared-server usability check, or local-client
+memory/shared-daemon allocation measurement was available. The source inventory
+below explains implementation gaps; it is not a substitute for these runtime
+results.
 
 Anthropic documents hook continuation and configurable session persistence. OpenAI documents persistent threads, resume and terminal turn notifications. These interfaces establish the native restart baseline. Whole-VM restoration and interactive terminal fidelity require their own tests on pinned versions. [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [Claude CLI reference](https://code.claude.com/docs/en/cli-reference) · [OpenAI Codex app-server](https://learn.chatgpt.com/docs/app-server)
 
