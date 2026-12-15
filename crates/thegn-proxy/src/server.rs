@@ -443,6 +443,7 @@ mod tests {
         };
         let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
         let state = crate::state::AppState::new(config, db, 0);
+        let client = state.client.clone();
         let (_, reason) = thegn_core::proxy::classify::classify_response(
             401,
             br#"{"error":"Bearer private-fixture"}"#,
@@ -456,7 +457,9 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app(state)).await.unwrap();
         });
-        let body = reqwest::get(format!("http://{address}/healthz"))
+        let body = client
+            .get(format!("http://{address}/healthz"))
+            .send()
             .await
             .unwrap()
             .text()

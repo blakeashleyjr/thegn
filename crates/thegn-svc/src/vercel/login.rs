@@ -372,9 +372,7 @@ async fn ensure_login_with(
     if let Err(e) = ops.write_targz(name, &dir, targz).await {
         let cleanup = discard(ops, name, &dir).await;
         let context = match &cleanup {
-            Ok(()) => {
-                "vercel: uploading the login failed; directory removal confirmed".to_string()
-            }
+            Ok(()) => "vercel: uploading the login failed; directory removal confirmed".to_string(),
             Err(cleanup) => format!(
                 "vercel: uploading the login failed; directory removal could not be confirmed: {cleanup:#}"
             ),
@@ -776,7 +774,10 @@ mod tests {
         let bad = format!("700 {DIR}\n755 {DIR}/codex\n600 {DIR}/codex/auth.json\n");
         let ops = FakeOps::with_execs(vec![Ok((0, "tmpfs".into())), Ok((0, bad))]);
         let err = run(&ops).await.expect_err("mismatch refuses");
-        assert!(format!("{err:#}").contains("removed it"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("directory removal confirmed"),
+            "{err:#}"
+        );
         let last = ops.calls().last().cloned().unwrap();
         assert_eq!(last, format!("exec rm rm -rf -- {DIR}"));
     }
