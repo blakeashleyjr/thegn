@@ -29,7 +29,8 @@ use thegn_core::toolchain::MiseInject;
 use thegn_core::toolchain_activation::{
     ActivationLayer, ActivationPlan, ActivationPolicy, ConfigSetIdentity, DetectedToolchainFiles,
     ProviderAnswer, ProviderContext, ProviderProbe, ProviderState, ToolchainProvider,
-    compose_activation, config_set_identity, config_set_identity_from_bytes, mise_env_request,
+    compose_activation, config_set_identity_with_mise_env,
+    config_set_identity_from_bytes_with_mise_env, mise_env_request,
 };
 use thegn_proc::{End, GroupState, Leader, Limits, Stream, Which};
 
@@ -53,6 +54,8 @@ struct CachedActivation {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedRemote {
     key: String,
+    #[serde(default)]
+    mise_env: Vec<String>,
     /// The probe is name-only output from `DETECT_PROBE_SCRIPT`; it contains
     /// no target file contents or resolved environment values.
     probe: String,
@@ -176,13 +179,30 @@ fn pulse_refresh() {
     }
 }
 
-fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
-    let detected = thegn_core::envplan::detect_with_mise_env(
-        worktree,
+fn selected_mise_env() -> Result<Vec<String>, String> {
+    thegn_core::toolchain_activation::parse_mise_env_selection(
         std::env::var("MISE_ENV").ok().as_deref(),
     )
+    .map_err(|_| "MISE_ENV contains an unsupported profile selector".to_string())
+}
+
+fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
+    let raw_mise_env = std::env::var("MISE_ENV").ok();
+    let mise_env =
+        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref()).ok();
+    let detected = thegn_core::envplan::detect_with_mise_env(
+        worktree,
+        raw_mise_env.as_deref(),
+    )
     .toolchain_files;
-    let identity = config_set_identity(&worktree.to_string_lossy(), worktree, &detected);
+    let identity = mise_env.as_ref().and_then(|mise_env| {
+        config_set_identity_with_mise_env(
+            &worktree.to_string_lossy(),
+            worktree,
+            &detected,
+            mise_env,
+        )
+    });
     (detected, identity)
 }
 
@@ -259,9 +279,13 @@ fn resolve_remote_cache_sync(
     if !ok {
         return Err("remote toolchain detection failed".into());
     }
+    if !thegn_core::envplan::mise_env_probe_is_valid(&probe) {
+        return Err("remote MISE_ENV contains an unsupported profile selector".into());
+    }
+    let mise_env = selected_mise_env()?;
     let requirements = thegn_core::envplan::detect_from_probe(&probe);
     let binary = remote_binary_available(loc);
-    let identity = remote_identity(loc, worktree, &requirements.toolchain_files);
+    let identity = remote_identity(loc, worktree, &requirements.toolchain_files, &mise_env);
     let allowed = approved_identity(identity.as_ref(), &approved);
     let desired = policy(cfg, allowed);
     let layer = if binary && allowed && desired == ActivationPolicy::Environment {
@@ -296,6 +320,7 @@ fn resolve_remote_cache_sync(
         loc,
         &CachedRemote {
             key,
+            mise_env,
             probe,
             identity,
             binary,
@@ -443,6 +468,7 @@ fn remote_identity(
     loc: &GitLoc,
     worktree_identity: &str,
     detected: &DetectedToolchainFiles,
+    mise_env: &[String],
 ) -> Option<ConfigSetIdentity> {
     let mut contents = detected
         .all_files()
@@ -452,7 +478,7 @@ fn remote_identity(
     if let Some(lock) = remote_file(loc, "mise.lock") {
         contents.push(("mise.lock".into(), lock));
     }
-    config_set_identity_from_bytes(worktree_identity, &contents)
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, &contents, mise_env)
 }
 
 fn approved_identity(identity: Option<&ConfigSetIdentity>, approved: &[String]) -> bool {
@@ -481,6 +507,7 @@ d="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims"
 }
 
 fn remote_env(loc: &GitLoc) -> Result<ActivationLayer, String> {
+    selected_mise_env()?;
     let output = r#"
 env -i \
   PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}" \
@@ -516,7 +543,9 @@ fn read_remote_cache(worktree: &str, loc: &GitLoc) -> Option<CachedRemote> {
     }
     let raw = std::fs::read_to_string(path).ok()?;
     let cached = serde_json::from_str::<CachedRemote>(&raw).ok()?;
-    (cached.key == remote_cache_key(worktree, loc)).then_some(cached)
+    let mise_env = selected_mise_env().ok()?;
+    (cached.key == remote_cache_key(worktree, loc) && cached.mise_env == mise_env)
+        .then_some(cached)
 }
 
 fn write_remote_cache(worktree: &str, loc: &GitLoc, cached: &CachedRemote) -> Result<(), String> {
@@ -585,6 +614,7 @@ pub(crate) fn detect_on_target(
     container: &str,
     target_worktree: &str,
 ) -> Result<(EnvRequirements, Option<String>), String> {
+    let mise_env = selected_mise_env()?;
     let script = format!(
         "cd {} 2>/dev/null && {}",
         thegn_core::util::sh_quote(target_worktree),
@@ -594,6 +624,9 @@ pub(crate) fn detect_on_target(
     let requirements = ok
         .then(|| thegn_core::envplan::detect_from_probe(&output))
         .ok_or_else(|| "target toolchain detection failed".to_string())?;
+    if !thegn_core::envplan::mise_env_probe_is_valid(&output) {
+        return Err("target MISE_ENV contains an unsupported profile selector".into());
+    }
     let mut contents = requirements
         .toolchain_files
         .all_files()
@@ -611,7 +644,11 @@ pub(crate) fn detect_on_target(
         contents.push(("mise.lock".into(), lock));
     }
     let identity = contents.and_then(|contents| {
-        thegn_core::toolchain_activation::config_set_identity_from_bytes(target_worktree, &contents)
+        thegn_core::toolchain_activation::config_set_identity_from_bytes_with_mise_env(
+            target_worktree,
+            &contents,
+            &mise_env,
+        )
     });
     Ok((requirements, identity.map(|identity| identity.hash)))
 }
@@ -639,6 +676,7 @@ fn target_identity(
     target_worktree: &str,
     worktree_identity: &str,
     detected: &DetectedToolchainFiles,
+    mise_env: &[String],
 ) -> Option<ConfigSetIdentity> {
     let mut contents = detected
         .all_files()
@@ -653,7 +691,7 @@ fn target_identity(
     if let Some(lock) = target_file(runner, container, target_worktree, "mise.lock") {
         contents.push(("mise.lock".into(), lock));
     }
-    config_set_identity_from_bytes(worktree_identity, &contents)
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, &contents, mise_env)
 }
 
 /// Run the provider-owned install inside the selected target. This is the
@@ -671,12 +709,14 @@ pub(crate) fn install_on_target(
     if cfg.toolchain.mise.inject == MiseInject::Off {
         return Err("toolchain activation is off ([toolchain.mise] inject = \"off\")".into());
     }
+    let mise_env = selected_mise_env()?;
     let Some(identity) = target_identity(
         runner,
         container,
         target_worktree,
         worktree_identity,
         &requirements.toolchain_files,
+        &mise_env,
     ) else {
         return Err("target toolchain config changed or could not be read; install refused".into());
     };
@@ -733,6 +773,7 @@ pub(crate) fn install(cfg: &Config, worktree: &Path, repo_root: &Path) -> Result
     if cfg.toolchain.mise.inject == MiseInject::Off {
         return Err("toolchain activation is off ([toolchain.mise] inject = \"off\")".into());
     }
+    selected_mise_env()?;
     let (detected, identity) = config_set(worktree);
     if detected.is_empty() {
         return Err("no declared worktree toolchain found".into());
@@ -863,6 +904,7 @@ fn parse_env_output(raw: &str) -> Option<ActivationLayer> {
 }
 
 fn run_env(worktree: &Path) -> Result<String, String> {
+    selected_mise_env()?;
     let mut command = Command::new("mise");
     command
         .args(["env", "-s", "json"])
@@ -1010,9 +1052,13 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
         if !ok {
             return Err("remote toolchain detection failed".into());
         }
+        if !thegn_core::envplan::mise_env_probe_is_valid(&probe) {
+            return Err("remote MISE_ENV contains an unsupported profile selector".into());
+        }
+        let mise_env = selected_mise_env()?;
         let requirements = thegn_core::envplan::detect_from_probe(&probe);
         let binary = remote_binary_available(loc);
-        let identity = remote_identity(loc, worktree, &requirements.toolchain_files);
+        let identity = remote_identity(loc, worktree, &requirements.toolchain_files, &mise_env);
         let allowed = approved_identity(identity.as_ref(), &approved);
         let desired = policy(cfg, allowed);
         let layer = if binary && allowed && desired == ActivationPolicy::Environment {
@@ -1044,6 +1090,7 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
         };
         let cached = CachedRemote {
             key: key.clone(),
+            mise_env: mise_env.clone(),
             probe,
             identity,
             binary,
@@ -1058,6 +1105,7 @@ fn resolve_remote_cache(cfg: &Config, worktree: &str, loc: &GitLoc, approved: Ve
     if let Err(reason) = result {
         let cached = CachedRemote {
             key: key.clone(),
+            mise_env: Vec::new(),
             probe: String::new(),
             identity: None,
             binary: false,
@@ -1202,13 +1250,19 @@ pub(crate) fn activation_for_launch(
     // registry placeholder on this host). Never inspect that host path to
     // derive a mise trust decision; the remote target must provide its own
     // detection/identity through the provider boundary.
-    let approved = pending_request(cfg, Path::new(worktree), repo_root, &approved).is_none();
+    let raw_mise_env = std::env::var("MISE_ENV").ok();
+    let mise_env =
+        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
+    let approved = mise_env.is_ok()
+        && pending_request(cfg, Path::new(worktree), repo_root, &approved).is_none();
     let requirements = thegn_core::envplan::detect_with_mise_env(
         Path::new(worktree),
-        std::env::var("MISE_ENV").ok().as_deref(),
+        raw_mise_env.as_deref(),
     );
     let detected = requirements.toolchain_files.clone();
-    let identity = config_set_identity(worktree, Path::new(worktree), &detected);
+    let identity = mise_env.as_ref().ok().and_then(|mise_env| {
+        config_set_identity_with_mise_env(worktree, Path::new(worktree), &detected, mise_env)
+    });
     let desired = policy(cfg, approved);
     let cached = identity.as_ref().and_then(read_cache);
     if desired == ActivationPolicy::Environment
@@ -1310,19 +1364,23 @@ pub(crate) fn status(
             missing_tools: cached.missing_tools,
         };
     }
-    let requirements = thegn_core::envplan::detect_with_mise_env(
-        worktree,
-        std::env::var("MISE_ENV").ok().as_deref(),
-    );
-    let identity = config_set_identity(
-        &worktree.to_string_lossy(),
-        worktree,
-        &requirements.toolchain_files,
-    );
+    let raw_mise_env = std::env::var("MISE_ENV").ok();
+    let mise_env =
+        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
+    let requirements = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref());
+    let identity = mise_env.ok().and_then(|mise_env| {
+        config_set_identity_with_mise_env(
+            &worktree.to_string_lossy(),
+            worktree,
+            &requirements.toolchain_files,
+            &mise_env,
+        )
+    });
     let approved = db
         .map(|db| approvals_for(Some(db), repo_root))
         .unwrap_or_default();
-    let pending = pending_request(cfg, worktree, repo_root, &approved).is_some();
+    let pending = selected_mise_env().is_err()
+        || pending_request(cfg, worktree, repo_root, &approved).is_some();
     let mode = cfg.toolchain.mise.inject.as_str().to_string();
     let cached = identity.as_ref().and_then(read_cache_record);
     let state = if requirements.toolchain_files.is_empty()
@@ -1490,8 +1548,13 @@ mod tests {
         let loc = GitLoc::Local(dir.path().to_path_buf());
         let requirements = remote_requirements(&loc).unwrap();
         assert_eq!(requirements.toolchain_files.all_files(), vec!["mise.toml"]);
-        let identity = remote_identity(&loc, "host-placeholder", &requirements.toolchain_files)
-            .expect("target files should produce an identity");
+        let identity = remote_identity(
+            &loc,
+            "host-placeholder",
+            &requirements.toolchain_files,
+            &[],
+        )
+        .expect("target files should produce an identity");
         assert_eq!(identity.files, vec!["mise.toml"]);
         assert!(!identity.hash.is_empty());
     }
