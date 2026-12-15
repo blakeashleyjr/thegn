@@ -202,6 +202,18 @@ emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
 
+Human-readable output from `thegn automations runs` and `thegn autopilot status`
+SHALL neutralize terminal control characters in provider- or tracker-sourced
+fields before displaying them. Their `--json` output SHALL preserve the
+machine-readable field values without applying display escaping.
+
+#### Scenario: Untrusted human output cannot control the terminal
+
+- **WHEN** an automation run or autopilot issue field contains terminal control
+  characters
+- **THEN** human output displays escaped, inert text without executing controls
+- **AND** JSON output retains the original field value
+
 #### Scenario: JSON is parseable
 
 - **WHEN** `thegn wt list --json` runs

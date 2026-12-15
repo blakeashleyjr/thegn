@@ -74,31 +74,70 @@ pub(crate) fn status_from(cfg: &Config, start: &Path, json: bool) -> Result<()> 
         thegn_core::outln!("no autopilot runs");
         return Ok(());
     }
-    for run in runs {
-        let pr = run
-            .pr_number
-            .map(|n| format!(" PR #{n}"))
-            .unwrap_or_default();
-        let reason = run
-            .reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default();
-        thegn_core::outln!(
-            "{} {} {} attempt {}{}{}",
-            run.key.provider,
-            run.key.issue_id,
-            run.state.as_str(),
-            run.attempt,
-            pr,
-            reason
-        );
+    for run in &runs {
+        thegn_core::outln!("{}", run_line(run));
     }
     Ok(())
 }
 
+/// One human status line. Issue ids and reasons come from tracker providers
+/// and provider error text, so every field is made terminal-inert.
+fn run_line(run: &thegn_core::autopilot::AutopilotSummary) -> String {
+    let text = |s: &str| thegn_core::terminal_text::display_text(s).into_owned();
+    let pr = run
+        .pr_number
+        .map(|n| format!(" PR #{n}"))
+        .unwrap_or_default();
+    let reason = run
+        .reason
+        .as_deref()
+        .map(|r| format!(" — {}", text(r)))
+        .unwrap_or_default();
+    format!(
+        "{} {} {} attempt {}{}{}",
+        text(&run.key.provider),
+        text(&run.key.issue_id),
+        run.state.as_str(),
+        run.attempt,
+        pr,
+        reason
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use thegn_core::autopilot::{AutopilotIssueKey, AutopilotState, AutopilotSummary};
+
+    #[test]
+    fn status_line_makes_provider_text_inert() {
+        let run = AutopilotSummary {
+            id: 1,
+            key: AutopilotIssueKey::new("plugin\u{1b}[2J", "acct", "ISS-1\u{9d}"),
+            repo_root: "/r".into(),
+            worktree: None,
+            branch: None,
+            base_branch: None,
+            state: AutopilotState::NeedsHuman,
+            attempt: 2,
+            dispatch_id: None,
+            pr_number: Some(7),
+            pr_head: None,
+            pr_url: None,
+            created_at: 0,
+            updated_at: 0,
+            claimed_at: None,
+            finished_at: None,
+            reason: Some("tracker error: \u{1b}]52;c;SGVsbG8=\u{7}\nnext\u{202e}".into()),
+        };
+        let line = super::run_line(&run);
+        for bad in ['\u{1b}', '\u{7}', '\u{9d}', '\n', '\u{202e}'] {
+            assert!(!line.contains(bad), "{line:?} contains {bad:?}");
+        }
+        assert!(line.contains("ISS-1"));
+        assert!(line.contains("attempt 2 PR #7"));
+        assert!(line.contains("tracker error:"));
+    }
+
     #[test]
     fn status_output_is_bounded_by_the_store_limit() {
         // The command's 100-row bound is intentionally a literal contract;

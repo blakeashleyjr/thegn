@@ -59,8 +59,10 @@ PR. The host validates the clean, on-branch, commit-ahead result before the
 host pushes a new branch and opens the PR.
 
 `thegn autopilot status [--repo PATH] [--json]` is a read-only, bounded audit
-view. Once opened, the existing PR queue owns review, CI, conflict, approval,
-and merge policy. Only an observed queue transition to `merged` closes the
+view. Human output makes terminal controls in tracker-sourced text inert;
+`--json` preserves the machine-readable values. Once opened, the existing PR
+queue owns review, CI, conflict, approval, and merge policy. Only an observed
+queue transition to `merged` closes the
 autopilot run; optional Done synchronization uses the configured tracker seam.
 Failures remain parked for a human with a bounded reason and do not trigger a
 second attempt automatically.

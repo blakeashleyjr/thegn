@@ -621,6 +621,34 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Exclusively create an owner-only file while preventing other processes
+/// from opening it for reading until the returned handle closes. Windows
+/// allows rename sharing but denies read and write sharing during the brief
+/// interval in which the inherited DACL is replaced.
+pub fn create_owner_only_exclusive_unreadable(
+    path: &Path,
+) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE);
+        let file = options.open(path)?;
+        if let Err(error) = restrict_to_owner(path) {
+            return Err(error);
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        create_owner_only_exclusive(path)
+    }
+}
+
 #[cfg(unix)]
 fn cleanup_path_if_same(path: &Path, file: std::fs::File) {
     use std::os::unix::fs::MetadataExt;
