@@ -869,17 +869,23 @@ pub fn parse_ics_window_reported(
                 let related = line.param("RELATED").map(str::to_ascii_uppercase);
                 match related.as_deref() {
                     None | Some("START") => {
+                        b.reminder_supplied = true;
                         if let Some(mins) = parse_trigger_minutes(&line.value) {
                             meter.charge_event(ENTRY_OVERHEAD, 1)?;
                             b.reminders.push(Reminder {
                                 minutes_before: mins,
                             });
+                        } else {
+                            meter.charge_event(ENTRY_OVERHEAD, 1)?;
                         }
                     }
                     Some("END") => {
+                        b.reminder_supplied = true;
                         if let Some(mins) = parse_trigger_minutes(&line.value) {
                             meter.charge_event(ENTRY_OVERHEAD, 1)?;
                             b.end_reminders.push(mins);
+                        } else {
+                            meter.charge_event(ENTRY_OVERHEAD, 1)?;
                         }
                     }
                     Some(_) => {}
@@ -1193,48 +1199,14 @@ fn prescan_timezones(
 /// `-PT15M` / `-PT1H` / `-P1D` → minutes before. A positive (after-start)
 /// trigger has no meaning for a reminder here and is dropped.
 pub fn parse_trigger_minutes(v: &str) -> Option<u32> {
-    let t = v.trim().to_ascii_uppercase();
-    let neg = t.starts_with('-');
-    if !neg {
+    let duration = parse_duration(v)?;
+    let seconds = duration.num_seconds();
+    if seconds >= 0 {
         return None;
     }
-    let body = t.trim_start_matches(['-', '+']).trim_start_matches('P');
-    let (date_part, time_part) = match body.split_once('T') {
-        Some((d, t)) => (d, t),
-        None => (body, ""),
-    };
-    let mut mins: u32 = 0;
-    let mut num = String::new();
-    for c in date_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u32 = num.parse().unwrap_or(0);
-            num.clear();
-            match c {
-                'W' => mins += n * 7 * 24 * 60,
-                'D' => mins += n * 24 * 60,
-                _ => {}
-            }
-        }
-    }
-    num.clear();
-    for c in time_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u32 = num.parse().unwrap_or(0);
-            num.clear();
-            match c {
-                'H' => mins += n * 60,
-                'M' => mins += n,
-                // Sub-minute reminder lead times round to "now".
-                'S' => {}
-                _ => {}
-            }
-        }
-    }
-    Some(mins)
+    // Sub-minute reminder lead times round down to "now". The checked shared
+    // duration parser rejects malformed forms such as `-P` and preserves `S`.
+    u32::try_from(seconds.checked_neg()? / 60).ok()
 }
 
 /// Accumulates one VEVENT's properties.
@@ -1256,6 +1228,7 @@ struct Builder {
     rdates: Vec<EventTime>,
     exdates: Vec<EventTime>,
     reminders: Vec<Reminder>,
+    reminder_supplied: bool,
     end_reminders: Vec<u32>,
     organizer: String,
     categories: String,
@@ -1492,12 +1465,14 @@ impl Builder {
             }
             "ORGANIZER" => {
                 meter.charge_event(text, 0)?;
-                self.organizer = line
-                    .value
-                    .trim()
-                    .strip_prefix("mailto:")
-                    .unwrap_or(&line.value)
-                    .to_string()
+                // URI schemes are case-insensitive: Exchange emits `MAILTO:`.
+                let value = line.value.trim();
+                self.organizer = match value.get(..7) {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => {
+                        value[7..].to_string()
+                    }
+                    _ => line.value.clone(),
+                }
             }
             "STATUS" => {
                 self.status = match line.value.trim().to_ascii_uppercase().as_str() {
@@ -1694,6 +1669,14 @@ impl Builder {
                     self.reminders.push(Reminder { minutes_before });
                 }
             }
+        }
+        if self.reminder_supplied && self.reminders.is_empty() {
+            // Keep an explicit but unsupported source alarm distinct from no
+            // alarm, so configured defaults cannot replace it. The scheduler
+            // ignores leads beyond its supported horizon.
+            self.reminders.push(Reminder {
+                minutes_before: super::reminders::MAX_LEAD_MINS + 1,
+            });
         }
         e.reminders = self.reminders;
         e.updated_at_ms = self.last_modified.or(self.dtstamp).unwrap_or(0);
