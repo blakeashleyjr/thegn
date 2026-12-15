@@ -367,6 +367,80 @@ fn space_freezes_the_view_and_stops_paying_for_samples() {
 }
 
 #[test]
+fn a_keystroke_on_a_frozen_board_does_not_pull_in_the_live_roster() {
+    // The loop's roster keeps moving under a frozen board (dirty-signal
+    // samples still land), and the loop rebuilds after every board key with
+    // that live roster. A frozen view must keep the rows it froze on.
+    let (mut b, h) = open_board();
+    ch(&mut b, ' ');
+    let mut live = full_roster();
+    live.rows.push(d(9, Some("review"), Some(2)));
+    live.stale = Some(crate::monitor_pipeline::RosterStale {
+        last_good_ms: Some(NOW_MS - 12_000),
+        error: "database is locked".into(),
+    });
+    ch(&mut b, 'j');
+    b.rebuild_after_key(&live, &config(), &ctx_at(&h, Rect::full(140, 40)));
+    assert!(
+        b.locate(9).is_none(),
+        "a frozen board grew a row from the live roster"
+    );
+    assert!(b.stale.is_none(), "the frozen view's freshness moved too");
+    // Unfreezing shows the current truth.
+    ch(&mut b, ' ');
+    b.rebuild_after_key(&live, &config(), &ctx_at(&h, Rect::full(140, 40)));
+    assert!(b.locate(9).is_some());
+}
+
+#[test]
+fn a_click_on_the_frame_right_of_the_body_selects_nothing() {
+    let r = roster(vec![
+        d(1, Some("architect"), None),
+        d(2, Some("code"), Some(1)),
+        d(4, Some("review"), Some(2)),
+    ]);
+    let (mut b, _h) = open_on(Rect::full(142, 40), &r);
+    assert_eq!(b.board.mode, layout::Mode::Columns);
+    let boxr = b.box_rect(b.screen).expect("a box fits");
+    let inner = b.inner_rect().expect("a box fits");
+    let y = inner.y + view::RAIL_ROWS;
+    let before = (b.col, b.cursor);
+    // The right pad cell and the right border are frame, not the last column.
+    for x in [inner.x + inner.cols, boxr.x + boxr.cols - 1] {
+        assert_eq!(b.handle_click(x, y), BoardOutcome::Pending);
+        assert_eq!((b.col, b.cursor), before, "click at x={x} selected a row");
+    }
+    // The spare gutter after the last column is also outside the hit map.
+    let past_last = inner.x + 3 * b.board.col_w;
+    if past_last < inner.x + inner.cols {
+        assert_eq!(b.handle_click(past_last, y), BoardOutcome::Pending);
+        assert_eq!((b.col, b.cursor), before);
+    }
+    // A press inside the last column still selects its row.
+    let x = inner.x + 2 * b.board.col_w + 1;
+    assert_eq!(b.handle_click(x, y), BoardOutcome::Pending);
+    assert_eq!((b.col, b.cursor), (2, Some(4)));
+}
+
+#[test]
+fn resizing_a_frozen_board_reflows_the_hit_map() {
+    let (mut b, _h) = open_board();
+    ch(&mut b, ' ');
+    let old_right_border = b.box_rect(b.screen).unwrap().x + b.box_rect(b.screen).unwrap().cols - 1;
+    assert_eq!(old_right_border, 136);
+
+    b.reflow(Rect::full(100, 40), &config());
+
+    let boxr = b.box_rect(b.screen).unwrap();
+    assert_eq!(boxr.x + boxr.cols - 1, 98);
+    let inner = b.inner_rect().unwrap();
+    let y = inner.y + view::RAIL_ROWS;
+    let before = (b.col, b.cursor);
+    assert_eq!(b.handle_click(98, y), BoardOutcome::Pending);
+    assert_eq!((b.col, b.cursor), before);
+}
+
+#[test]
 fn x_hides_finished_rows_without_lying_about_the_stage_count() {
     let mut done = d(3, Some("code"), Some(2));
     done.status = AgentDispatchStatus::Done;
@@ -488,6 +562,25 @@ fn a_stale_roster_keeps_its_rows_and_says_how_old_they_are() {
     let t = render_text(&b, 140, 40);
     assert!(t.contains("stale 12s"), "{t}");
     assert!(t.contains("architect"), "rows survive a failed sample");
+}
+
+#[test]
+fn a_frozen_stale_label_does_not_creep_on_keystrokes() {
+    let (mut b, h) = open_board();
+    let mut r = full_roster();
+    r.stale = Some(crate::monitor_pipeline::RosterStale {
+        last_good_ms: Some(NOW_MS - 12_000),
+        error: "database is locked".into(),
+    });
+    assert!(b.refresh(&r, &config(), &ctx_at(&h, Rect::full(140, 40))));
+    ch(&mut b, ' ');
+    // A minute later the user walks the frozen board.
+    let mut later = ctx_at(&h, Rect::full(140, 40));
+    later.now_ms = NOW_MS + 60_000;
+    ch(&mut b, 'j');
+    b.rebuild_after_key(&r, &config(), &later);
+    let t = render_text(&b, 140, 40);
+    assert!(t.contains("stale 12s"), "{t}");
 }
 
 #[test]

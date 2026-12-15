@@ -52,13 +52,25 @@ pub(crate) fn run(cmd: &mut Command, timeout_secs: u64, cancel: &AtomicBool) -> 
     if truncated {
         text.push_str("[earlier output truncated]\n");
     }
-    text.push_str(&String::from_utf8_lossy(&run.stdout.bytes));
-    text.push_str(&String::from_utf8_lossy(&run.stderr.bytes));
+    text.push_str(&join_output(&run.stdout.bytes, &run.stderr.bytes));
     ValidationRun {
         end: end_of(&run.outcome),
         text,
         truncated,
     }
+}
+
+/// Stdout then stderr, lossily decoded. A stdout tail with no trailing newline
+/// gets one, so its last line and stderr's first never fuse into one line
+/// (`ok 3 testserror: …`) in the report a reviewer reads.
+#[cfg(unix)]
+fn join_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    if !text.is_empty() && !stderr.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
 }
 
 /// No bounded group runner off unix: refuse, never run on the host.
@@ -92,9 +104,35 @@ fn end_of(outcome: &crate::agent_run::bounded::AgentRunOutcome) -> ValidationEnd
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{ValidationEnd, end_of};
+    use super::{ValidationEnd, end_of, join_output, run};
     use crate::agent_run::bounded::AgentRunOutcome;
     use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn run_keeps_unterminated_stdout_separate_from_stderr() {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'out tail'; printf 'err line\\n' >&2"]);
+
+        let result = run(&mut cmd, 5, &cancel);
+
+        assert_eq!(result.end, ValidationEnd::Exited(Some(0)));
+        assert_eq!(result.text, "out tail\nerr line\n");
+    }
+
+    #[test]
+    fn stdout_and_stderr_never_fuse_into_one_line() {
+        assert_eq!(
+            join_output(b"ok 3 tests", b"error: boom\n"),
+            "ok 3 tests\nerror: boom\n"
+        );
+        // Already newline-terminated, or one side empty: nothing is added.
+        assert_eq!(join_output(b"ok\n", b"err"), "ok\nerr");
+        assert_eq!(join_output(b"ok", b""), "ok");
+        assert_eq!(join_output(b"", b"err"), "err");
+    }
 
     #[test]
     fn bounded_outcomes_map_to_portable_ends() {

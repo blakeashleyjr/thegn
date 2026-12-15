@@ -8913,6 +8913,9 @@ async fn event_loop<T: Terminal>(
                     // must fit the new viewport without consuming new data.
                     m.reflow_geometry(Rect::full(cols, rows));
                 }
+                if let Some(b) = board.as_mut() {
+                    b.reflow(Rect::full(cols, rows), keymap.config());
+                }
                 // A Wide sidebar tracks the new window width, and the
                 // nudge/drag ceiling (~half the window) moves with it.
                 layout::set_window_cols(cols);
