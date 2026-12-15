@@ -30,6 +30,12 @@ warning.
 
 The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory and resolving a relative `cwd` against that directory, never against the host's working directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.
 
+Plugin IDs SHALL be 1 to 64 ASCII bytes using `[A-Za-z0-9._-]` and SHALL NOT
+be `.` or `..`. `thegn plugin check` SHALL report these invalid IDs, while
+runtime admission refuses only the invalid plugin and permits valid siblings
+to start. Untrusted plugins SHALL receive allowlisted ambient environment
+values as OS strings, preserving non-UTF-8 values.
+
 An enabled plugin is capability-gated when its manifest declares any
 non-surface capability or any scope. The host SHALL refuse to run an enabled
 gated plugin unless its user-config `[[plugins]]` entry sets

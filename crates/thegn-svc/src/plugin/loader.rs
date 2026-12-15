@@ -167,13 +167,19 @@ pub fn clamp_sub_floor_intervals(plugin: &mut LoadedPlugin) -> Vec<(String, u64)
 }
 
 impl AdmittedPluginSet {
-    /// Return negotiated plugins only when all set-wide and enabled-plugin
-    /// validation passed. Disabled and untrusted plugins remain non-startable.
+    /// Return negotiated plugins when set-wide validation passed. Invalid dot
+    /// IDs are refused individually; disabled and untrusted plugins remain
+    /// non-startable.
     pub fn startable(&self) -> Result<Vec<(&LoadedPlugin, &NegotiatedManifest)>, Vec<SpecProblem>> {
         let mut problems = self.set_problems.clone();
         for admitted in &self.plugins {
             if let PluginDecision::Invalid(invalid) = &admitted.decision {
-                problems.extend(invalid.iter().cloned());
+                // Dot IDs are reported by `plugin check` and refused as
+                // individual plugins; they must not prevent valid siblings
+                // from starting.
+                if !matches!(admitted.plugin.spec.manifest.id.as_str(), "." | "..") {
+                    problems.extend(invalid.iter().cloned());
+                }
             }
         }
         if !problems.is_empty() {
@@ -660,13 +666,19 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     if let Some(problem) = directory_cwd_problem(p) {
         push(problem);
     }
+
+    // The id names the plugin's private state directory (`plugins/<id>`), so
+    // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
+    // here too rather than passing `plugin check` and never starting.
     if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || id == "."
+        || id == ".."
     {
         push(format!(
-            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-]"
+            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
     }
     if !(MIN_PLUGIN_TIMEOUT_SECS..=MAX_PLUGIN_TIMEOUT_SECS).contains(&p.spec.timeout_secs) {
@@ -1078,6 +1090,8 @@ mod tests {
             "white space",
             "control\u{7}",
             "é",
+            ".",
+            "..",
             overlong.as_str(),
         ] {
             let loaded = LoadedPlugin {
@@ -1103,6 +1117,31 @@ mod tests {
                 .iter()
                 .any(|problem| problem.problem.contains("plugin id must be"))
         );
+    }
+
+    #[test]
+    fn dot_id_is_reported_without_blocking_a_valid_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            plugins: vec![
+                spec(".", vec!["true".into()]),
+                spec("hello", vec!["true".into()]),
+            ],
+            ..Default::default()
+        };
+
+        let problems = check_specs(&cfg, tmp.path());
+        assert!(problems.iter().any(|problem| {
+            problem.plugin == "." && problem.problem.contains("plugin id must be")
+        }));
+
+        let admitted = admit(&cfg, tmp.path());
+        let startable = admitted.startable().unwrap();
+        assert_eq!(startable.len(), 1);
+        assert_eq!(startable[0].0.spec.manifest.id.as_str(), "hello");
+        assert!(admitted.problems().iter().any(|problem| {
+            problem.plugin == "." && problem.problem.contains("plugin id must be")
+        }));
     }
 
     #[test]
