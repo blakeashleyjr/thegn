@@ -625,6 +625,9 @@ fn config_path_from(
 /// trimmed, and a leading `#` required). `None` if malformed.
 fn parse_hex(s: &str) -> Option<Rgb> {
     let h = s.trim().strip_prefix('#')?;
+    if !h.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     match h.len() {
         3 if h.is_ascii() => {
             let mut chars = h.chars();
@@ -843,6 +846,19 @@ mod tests {
             }]
         );
         assert!(!l.is_faithful());
+    }
+
+    #[test]
+    fn signed_hex_color_falls_back_and_is_reported() {
+        let l = Theme::from_config_str("[theme.colors]\nbg0 = \"#+12345\"\n");
+        assert_eq!(l.theme.bg0, Theme::prism().bg0);
+        assert_eq!(
+            l.issues,
+            vec![ThemeIssue::InvalidColor {
+                field: "colors.bg0",
+                value: "#+12345".into(),
+            }]
+        );
     }
 
     #[test]
