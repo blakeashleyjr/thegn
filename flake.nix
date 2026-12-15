@@ -236,9 +236,12 @@
         # this Linux box without a cross C toolchain (check never links). The
         # `windows` crate cross-checks fine on -gnu — no -msvc target needed.
         # This is the cross-platform regression gate.
+        # wasm32 is for `just check-wasm`: the crates shared with the graphical
+        # client (thegn-proto, …) must typecheck for a browser.
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
+          "wasm32-unknown-unknown"
         ];
       };
       # Trimmed Linux-only toolchain for the `sprite-full` devShell. Same stable
@@ -977,7 +980,7 @@
         LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
         packages = with pkgs;
           [
-            # rust toolchain (clippy/rustfmt/rust-analyzer + wasm32-wasip1 target)
+            # rust toolchain (clippy/rustfmt/rust-analyzer + darwin/windows/wasm32 check targets)
             rustToolchain
             # `cargo-1.96`: the pinned MSRV toolchain behind `just check-msrv`
             msrvCargo

@@ -22,7 +22,7 @@ unit.
 - [ ] P2 (THE-3201) establish the landing and compatibility policy.
 
 ### A — shared API and transport
-- [ ] A1 (THE-3202) enforce shared-crate boundaries and wasm coverage.
+- [x] A1 (THE-3202) enforce shared-crate boundaries and wasm coverage.
 - [ ] A2a (THE-3203) move protocol modules into `thegn-proto` with core re-exports.
 - [ ] A2b (THE-3204) move remaining shared theme, terminal and control DTOs.
 - [ ] A2c (THE-3205) complete shared protocol extraction and ratchets.
@@ -122,10 +122,12 @@ a daemon restart is required after a schema migration.
       `shared_crates_are_wasm_clean` forbids a database, parser grammars,
       process and OS-call crates, an async runtime, and the non-portable
       workspace crates as direct dependencies of a shared crate. `[lints]
-workspace = true` is already enforced for every member. (done on parity `cf3435a3d2`; lands in A1).
+workspace = true` is already enforced for every member; hook landed in A1 with
+      an empty `PORTABLE_CRATES`, crates join in A2a+. (done on parity `cf3435a3d2`; lands in A1).
 - [ ] 1.3 `wasm32-unknown-unknown` in the flake toolchain targets and a
-      `just check-wasm` recipe, called from `check-cross`; `thegn-proto` also
-      joins the macOS/Windows leaf list. (Skips loudly without the target.) (done on parity `cf3435a3d2`; lands in A1/A2a).
+      `just check-wasm` recipe, called from `check-cross`; the target and empty
+      recipe land in A1. `thegn-proto` joins the wasm and macOS/Windows leaf
+      lists in A2a. (Skips loudly without the target.) (done on parity `cf3435a3d2`; lands in A1/A2a).
 - [ ] 1.4 `thegn-proto` is in the coverage recipe's crate list, in the same
       change as 1.1, so moved code never leaves the 95% gate. (done on parity `cf3435a3d2`; lands in A1/A2a).
 - [ ] 1.5 Verify `docs/api/control-v1.json` and the schema test are

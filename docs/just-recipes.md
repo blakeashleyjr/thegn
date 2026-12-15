@@ -83,29 +83,30 @@ instead? This compiles on this machine. [y/N]`; non-interactive runs refuse, and
 
 Anything that compiles runs on the Mac (see the guard note below).
 
-| Recipe                  | Params  | Purpose                                                                                                                 | Heavy | Status  |
-| ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------- | ----- | ------- |
-| `build`                 |         | Debug build of the whole workspace, plus `cargo check -p thegn-host --features dev`.                                    | Mac   | OK      |
-| `quick`                 | `[pkg]` | Inner loop: clippy on lib/bin only, optionally one crate.                                                               | Mac   | OK      |
-| `check-cross`           |         | Typecheck macOS and Windows targets; each leg skips loudly without its toolchain.                                       | Mac   | OK      |
-| `check-features`        |         | Every named cargo feature alone and together, plus iroh clippy/tests.                                                   | Mac   | OK      |
-| `check-msrv`            |         | `cargo-1.96 check --workspace --locked` (flake MSRV toolchain).                                                         | Mac   | OK      |
-| `doc-check`             |         | Rustdoc with `-D warnings --document-private-items`.                                                                    | Mac   | OK      |
-| `build-profiling`       |         | Debug host with the `profiling` feature.                                                                                | Mac   | OK      |
-| `release`               |         | Release build of the workspace. Despite the name it is only a build, not the release process (see `release-artifacts`). | Mac   | UNCLEAR |
-| `release-profiling`     |         | Release host with `profiling` (SIGUSR2 flamegraphs), sccache wrapper disabled.                                          | Mac   | OK      |
-| `build-musl`            |         | Static x86_64-musl `thegn` (the Sprites bridge binary) via cargo.                                                       | Mac   | OK      |
-| `bridge`                |         | Build the musl bridge with nix and install it as `thegn-musl` next to the debug and release binaries.                   | Mac   | OK      |
-| `host`                  | `*args` | Build, then run the debug host with args.                                                                               | Mac   | DUP     |
-| `completions`           |         | Generate shell completions for `thegn` and `tg` into target/completions.                                                | Mac   | OK      |
-| `nix-build`             |         | Build the Nix package (`./result`).                                                                                     | Mac   | OK      |
-| `nix-build-full`        |         | Full default install: host plus musl bridge (two release compiles). Run before a release.                               | Mac   | OK      |
-| `path`                  |         | Print the Nix store path without creating `./result`.                                                                   | light | OK      |
-| `flake-check`           |         | `nix flake check`.                                                                                                      | Mac   | OK      |
-| `clean`                 |         | `cargo clean` and remove result links.                                                                                  | light | OK      |
-| `clean-aux`             |         | Remove the auxiliary target subtrees (coverage, cross, doc) but keep debug/release.                                     | light | OK      |
-| `cargo-provenance`      | `*args` | Read-only report of the cargo target dir's provenance (toolchain, sccache, dep-info).                                   | light | OK      |
-| `test-cargo-provenance` |         | Hermetic fixture test for that report (Python and Bash).                                                                | light | OK      |
+| Recipe                  | Params  | Purpose                                                                                                                                         | Heavy | Status  |
+| ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----- | ------- |
+| `build`                 |         | Debug build of the whole workspace, plus `cargo check -p thegn-host --features dev`.                                                            | Mac   | OK      |
+| `quick`                 | `[pkg]` | Inner loop: clippy on lib/bin only, optionally one crate.                                                                                       | Mac   | OK      |
+| `check-cross`           |         | Typecheck macOS, Windows and wasm32 targets; each leg skips loudly without its toolchain.                                                       | Mac   | OK      |
+| `check-wasm`            |         | Typecheck the shared client crates for wasm32-unknown-unknown (list empty until A2a); skips loudly without the target. Called by `check-cross`. | Mac   | OK      |
+| `check-features`        |         | Every named cargo feature alone and together, plus iroh clippy/tests.                                                                           | Mac   | OK      |
+| `check-msrv`            |         | `cargo-1.96 check --workspace --locked` (flake MSRV toolchain).                                                                                 | Mac   | OK      |
+| `doc-check`             |         | Rustdoc with `-D warnings --document-private-items`.                                                                                            | Mac   | OK      |
+| `build-profiling`       |         | Debug host with the `profiling` feature.                                                                                                        | Mac   | OK      |
+| `release`               |         | Release build of the workspace. Despite the name it is only a build, not the release process (see `release-artifacts`).                         | Mac   | UNCLEAR |
+| `release-profiling`     |         | Release host with `profiling` (SIGUSR2 flamegraphs), sccache wrapper disabled.                                                                  | Mac   | OK      |
+| `build-musl`            |         | Static x86_64-musl `thegn` (the Sprites bridge binary) via cargo.                                                                               | Mac   | OK      |
+| `bridge`                |         | Build the musl bridge with nix and install it as `thegn-musl` next to the debug and release binaries.                                           | Mac   | OK      |
+| `host`                  | `*args` | Build, then run the debug host with args.                                                                                                       | Mac   | DUP     |
+| `completions`           |         | Generate shell completions for `thegn` and `tg` into target/completions.                                                                        | Mac   | OK      |
+| `nix-build`             |         | Build the Nix package (`./result`).                                                                                                             | Mac   | OK      |
+| `nix-build-full`        |         | Full default install: host plus musl bridge (two release compiles). Run before a release.                                                       | Mac   | OK      |
+| `path`                  |         | Print the Nix store path without creating `./result`.                                                                                           | light | OK      |
+| `flake-check`           |         | `nix flake check`.                                                                                                                              | Mac   | OK      |
+| `clean`                 |         | `cargo clean` and remove result links.                                                                                                          | light | OK      |
+| `clean-aux`             |         | Remove the auxiliary target subtrees (coverage, cross, doc) but keep debug/release.                                                             | light | OK      |
+| `cargo-provenance`      | `*args` | Read-only report of the cargo target dir's provenance (toolchain, sccache, dep-info).                                                           | light | OK      |
+| `test-cargo-provenance` |         | Hermetic fixture test for that report (Python and Bash).                                                                                        | light | OK      |
 
 ## Dev instance and running thegn
 
