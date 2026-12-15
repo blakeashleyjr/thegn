@@ -1080,6 +1080,8 @@ pub enum GitMsg {
     MarkBase,
     ToggleDiffMark,
     CheckoutSel,
+    /// Open the read-only working-tree diff against the selected branch ref.
+    CompareWorktree,
     ResetMenu,
     // branches
     Pull,
@@ -1161,6 +1163,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
         GitView::Branches => vec![
             k("space", "checkout", GitMsg::CheckoutSel),
             k("enter", "log", GitMsg::Drill),
+            k("W", "compare worktree", GitMsg::CompareWorktree),
             k("n", "new branch", GitMsg::NewBranch),
             k("d", "delete", GitMsg::DeleteSel),
             k("r", "rebase onto", GitMsg::RebaseOntoSel),
@@ -1679,6 +1682,7 @@ fn needs_full(msg: &GitMsg) -> bool {
         msg,
         GitMsg::EnterInteractive
             | GitMsg::MarkBase
+            | GitMsg::CompareWorktree
             | GitMsg::ToggleDiffMark
             | GitMsg::OpenMenu(MenuKind::Bisect)
             | GitMsg::OpenMenu(MenuKind::Patch)
@@ -1868,6 +1872,7 @@ impl GitMsg {
             GitMsg::ToggleDiffMark => "diff mark",
             GitMsg::ResetMenu => "reset menu",
             GitMsg::CheckoutSel => "checkout",
+            GitMsg::CompareWorktree => "compare worktree",
             GitMsg::DeleteSel => "delete",
             GitMsg::RebaseOntoSel => "rebase onto",
             GitMsg::FastForward => "fast-forward",
@@ -3440,6 +3445,9 @@ mod tests {
     #[test]
     fn branch_keys_name_head_operations_and_open_new_branch_input() {
         let keys = context_keys(GitView::Branches);
+        assert!(keys.iter().any(|key| {
+            key.chord == "W" && key.msg == GitMsg::CompareWorktree
+        }));
         assert!(
             keys.iter()
                 .any(|key| key.chord == "n" && key.msg == GitMsg::NewBranch)

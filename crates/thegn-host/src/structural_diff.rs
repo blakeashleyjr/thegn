@@ -115,7 +115,15 @@ pub fn capture(
     difft: &str,
     opts: &CaptureOpts,
 ) -> Result<Vec<StyledLine>> {
-    let mut args: Vec<&str> = vec!["diff", target];
+    let mut args: Vec<&str> = vec![
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "-c",
+        "diff.external=",
+        "diff",
+        "--no-textconv",
+        target,
+    ];
     if let Some(f) = file {
         args.push("--");
         args.push(f);
@@ -607,6 +615,11 @@ mod tests {
                 );
             }
         }
+        let source = std::fs::read_to_string(&own_path).unwrap();
+        assert!(source.contains("diff.autoRefreshIndex=false"));
+        assert!(source.contains("diff.external="));
+        assert!(source.contains("\"--no-textconv\""));
+        assert!(source.contains("(\"GIT_EXTERNAL_DIFF\", difft)"));
         assert_eq!(
             capture_callers.as_slice(),
             std::slice::from_ref(&actions_path)

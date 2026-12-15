@@ -4411,6 +4411,8 @@ enum GitAfter {
     /// conflict-file resolution — the user resolves markers, saves, then
     /// stages the file normally).
     OpenEditor(String),
+    /// Open the read-only diff viewer against a selected branch ref.
+    OpenBranchDiff { name: String, tip: String },
     /// Write this text to the system clipboard (OSC 52) from the loop body.
     Clipboard(String),
 }
@@ -5522,6 +5524,15 @@ fn handle_git_msg(
                 }
             }
         },
+        GitMsg::CompareWorktree => {
+            if panel_ui.git.focus == GitView::Branches
+                && let Some((name, tip)) =
+                    crate::panel::gitfull::selected_branch(panel_ui, &model.panel)
+            {
+                return GitAfter::OpenBranchDiff { name, tip };
+            }
+            model.status = "select a branch to compare".into();
+        }
         GitMsg::ResetMenu => {
             let (sha, short) = match panel_ui.git.focus {
                 GitView::Files => ("HEAD".to_string(), "HEAD".to_string()),
@@ -24130,6 +24141,9 @@ async fn event_loop<T: Terminal>(
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
                                 }
+                                GitAfter::OpenBranchDiff { .. } => {
+                                    model.status = "branch comparison is unavailable here".into();
+                                }
                                 terminal @ GitAfter::Terminal { .. } => {
                                     queue_terminal_launch(
                                         terminal,
@@ -24213,6 +24227,10 @@ async fn event_loop<T: Terminal>(
                                         }
                                         refresh_tab_model(&mut model, &session, &mut sb);
                                         need_relayout = true;
+                                    }
+                                    GitAfter::OpenBranchDiff { .. } => {
+                                        model.status =
+                                            "branch comparison is unavailable here".into();
                                     }
                                     terminal @ GitAfter::Terminal { .. } => {
                                         queue_terminal_launch(
@@ -25940,6 +25958,17 @@ async fn event_loop<T: Terminal>(
                             }
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
+                        }
+                        GitAfter::OpenBranchDiff { name, tip } => {
+                            diff_view = Some(crate::actions::open_diff_view_against_ref(
+                                keymap.config(),
+                                name,
+                                tip,
+                                &session,
+                                &mut diff_view_gen,
+                                &diff_view_tx,
+                                &waker,
+                            ));
                         }
                     }
                     if widen_for_drill(&mut panel_ui) {
