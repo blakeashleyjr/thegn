@@ -207,11 +207,11 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
         path: path.to_path_buf(),
         error: error.to_string(),
     };
-    let anchor = util::xdg_state_home();
+    let anchor = util::xdg_state_home().join("thegn");
     std::fs::create_dir_all(&anchor).map_err(|error| unsafe_path(&path, error))?;
     let parent = crate::fsperm::ensure_private_dir_beneath(
         &anchor,
-        &Path::new("thegn/accounts").join(provider_id),
+        &Path::new("accounts").join(provider_id),
     )
     .map_err(|error| unsafe_path(&path, error))?;
     // The exclusive mkdir is the claim: it fails with AlreadyExists for a
@@ -223,7 +223,7 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
         }
         Err(error) => return Err(unsafe_path(&path, error)),
     }
-    let rel = Path::new("thegn/accounts")
+    let rel = Path::new("accounts")
         .join(provider_id)
         .join(home_component(name));
     let private = match crate::fsperm::ensure_private_dir_beneath(&anchor, &rel) {
@@ -256,7 +256,7 @@ fn ensure_managed_home_claiming(
             provider: provider_id.to_owned(),
         });
     }
-    let anchor = util::xdg_state_home();
+    let anchor = util::xdg_state_home().join("thegn");
     let anchor_error = |error: std::io::Error| AccountHomeError::UnsafePath {
         path: anchor.clone(),
         error: error.to_string(),
@@ -265,7 +265,7 @@ fn ensure_managed_home_claiming(
     if discover_legacy_owners {
         migrate_legacy_home(provider_id, name, legacy_aliases)?;
     }
-    let rel = Path::new("thegn/accounts")
+    let rel = Path::new("accounts")
         .join(provider_id)
         .join(home_component(name));
     let private = crate::fsperm::ensure_private_dir_beneath(&anchor, &rel).map_err(|error| {
@@ -292,8 +292,8 @@ fn migrate_legacy_home(
         return Ok(());
     }
 
-    let anchor = util::xdg_state_home();
-    let provider_rel = Path::new("thegn/accounts").join(provider_id);
+    let anchor = util::xdg_state_home().join("thegn");
+    let provider_rel = Path::new("accounts").join(provider_id);
     let provider_dir =
         crate::fsperm::ensure_private_dir_beneath(&anchor, &provider_rel).map_err(|error| {
             AccountHomeError::UnsafePath {

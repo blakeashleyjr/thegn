@@ -400,7 +400,7 @@ mod tests {
             let mut cfg = Config::default();
             overlay.apply(&mut cfg);
             let full = errors_for_config(&cfg);
-            assert_eq!(direct.len(), if invalid { 12 } else { 0 });
+            assert_eq!(direct.len(), if invalid { 13 } else { 0 });
             assert_eq!(direct.len(), full.len());
         }
         for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0] {

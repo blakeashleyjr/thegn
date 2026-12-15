@@ -1930,7 +1930,8 @@ mod tests {
         std::fs::write(&path, original.as_bytes()).unwrap();
 
         let error = write_theme(&dir, &theme("night")).unwrap_err();
-        assert!(error.contains("already exists"), "{error}");
+        // Independent theme IDs (THE-511-S3) refuse on the ID check first.
+        assert!(error.contains("it was not overwritten"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     }
 

@@ -336,9 +336,7 @@ fn parse_bytes(s: &str) -> Option<u64> {
         c if c.is_ascii_digit() => (s, 1),
         _ => return None,
     };
-    if !num
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '.')
+    if !num.chars().all(|c| c.is_ascii_digit() || c == '.')
         || !num.chars().any(|c| c.is_ascii_digit())
     {
         return None;
@@ -1278,8 +1276,13 @@ impl Config {
                 // Worker routing defaults do not start provider work on their own.
                 Feature::CloudWorkers => {
                     let env_count = self.env.len();
-                    self.env
-                        .retain(|_, env| env.placement != crate::config::PlacementMode::AgentOnly);
+                    // A claude-cloud env is agent-only whatever its placement
+                    // says (see `build_env_placement`), so it is clamped too.
+                    self.env.retain(|_, env| {
+                        env.placement != crate::config::PlacementMode::AgentOnly
+                            && crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+                                != crate::config_env_tables::EnvProviderKind::ClaudeCloud
+                    });
                     self.env.len() != env_count
                 }
             };
@@ -4015,8 +4018,8 @@ mod tests {
     fn stable_clamp_preserves_explicit_lead_preview() {
         use crate::channel::Channel;
 
-        let mut cfg: Config = toml::from_str("[lead]\npreview = true\n")
-            .expect("Lead preview config parses");
+        let mut cfg: Config =
+            toml::from_str("[lead]\npreview = true\n").expect("Lead preview config parses");
         assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
         assert!(cfg.lead.as_ref().is_some_and(|lead| lead.preview));
     }
@@ -4253,14 +4256,18 @@ mod tests {
                 "{key} missing from summary"
             );
         }
-        assert!(denied
-            .pending
-            .iter()
-            .any(|request| request.key == "sandbox.init_script"));
-        assert!(!denied
-            .events
-            .iter()
-            .any(|event| event.key == "sandbox.init_script"));
+        assert!(
+            denied
+                .pending
+                .iter()
+                .any(|request| request.key == "sandbox.init_script")
+        );
+        assert!(
+            !denied
+                .events
+                .iter()
+                .any(|event| event.key == "sandbox.init_script")
+        );
         // Once approved, no deny event is emitted.
         let approvals =
             Approvals::from_canonical(denied.pending.iter().map(GatedRequest::canonical));
@@ -4304,9 +4311,11 @@ mod tests {
         let mut events = Vec::new();
         let kept = clamp_limits(&exponent, &trusted, &mut events, TrustLevel::Repo);
         assert_eq!(kept.memory.as_deref(), Some("4g"));
-        assert!(crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
-            .iter()
-            .any(|arg| arg == "MemoryMax=4G"));
+        assert!(
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
+                .iter()
+                .any(|arg| arg == "MemoryMax=4G")
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].key, "sandbox.limits.memory");
         assert!(events[0].reason.contains("unparseable"));
@@ -4341,7 +4350,12 @@ mod tests {
             ..SandboxLimits::default()
         };
         let mut events = Vec::new();
-        let kept = clamp_limits(&byte_request, &trusted_percent, &mut events, TrustLevel::Repo);
+        let kept = clamp_limits(
+            &byte_request,
+            &trusted_percent,
+            &mut events,
+            TrustLevel::Repo,
+        );
         assert_eq!(kept.memory_total.as_deref(), Some("75%"));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].key, "sandbox.limits.memory_total");

@@ -2484,9 +2484,7 @@ fn lock_prompt_shared(file: std::fs::File) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn lock_prompt_exclusive(
-    file: &std::fs::File,
-) -> Result<(), std::fs::TryLockError> {
+fn lock_prompt_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
     #[cfg(all(test, unix))]
     if take_prompt_lock_fault(PromptLockFault::Exclusive) {
         return Err(std::fs::TryLockError::Error(std::io::Error::other(
@@ -3906,20 +3904,20 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        const TEST_PATH: &str = "agent_run::tests::credential_free_run_starts_with_non_utf8_inherited_environment";
+        const TEST_PATH: &str =
+            "agent_run::tests::credential_free_run_starts_with_non_utf8_inherited_environment";
         const CHILD_MARKER: &str = "THEGN_CREDENTIAL_FREE_ENV_CHILD";
         if std::env::var_os(CHILD_MARKER).is_none() {
             let mut raw_path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin".into());
             raw_path.push(OsString::from_vec(b":/tmp/\xff-bin".to_vec()));
-            let output = std::process::Command::new(
-                std::env::current_exe().expect("test executable path"),
-            )
-            .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
-            .env(CHILD_MARKER, "1")
-            .env("PATH", raw_path)
-            .env("GH_TOKEN", "must-not-reach-agent")
-            .output()
-            .expect("re-exec isolated credential-free environment test");
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                    .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
+                    .env(CHILD_MARKER, "1")
+                    .env("PATH", raw_path)
+                    .env("GH_TOKEN", "must-not-reach-agent")
+                    .output()
+                    .expect("re-exec isolated credential-free environment test");
             assert!(
                 output.status.success(),
                 "isolated test failed\nstdout:\n{}\nstderr:\n{}",
@@ -3933,7 +3931,8 @@ mod tests {
         let vars = vars();
         let task = AgentTaskRun {
             worktree: worktree.path().to_str().expect("temporary path is UTF-8"),
-            command_template: "test -z \"${GH_TOKEN+x}\" && printf started > agent-started",
+            // `{...}` is template syntax, so test the value rather than `${VAR+x}`.
+            command_template: "test -z \"$GH_TOKEN\" && printf started > agent-started",
             credential_free: true,
             ..task(TaskKind::MergeConflict, &vars)
         };

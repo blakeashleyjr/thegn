@@ -272,7 +272,9 @@ pub(crate) fn integrate_sandbox_agents(
     let mut done = std::collections::BTreeSet::new();
     for agent in agents {
         let agent_kind = agent.trim();
-        let Some(lay) = layout(agent_kind) else { continue };
+        let Some(lay) = layout(agent_kind) else {
+            continue;
+        };
         if !done.insert(lay.skills) {
             continue;
         }
@@ -360,11 +362,7 @@ mod tests {
         assert!(layout("gemini").is_none());
         assert_eq!(
             layout("pi").unwrap().mcp,
-            Some((
-                ".pi/agent/mcp.json",
-                WireFormat::Json,
-                &["mcpServers"][..]
-            ))
+            Some((".pi/agent/mcp.json", WireFormat::Json, &["mcpServers"][..]))
         );
         let (rel, format, container) = layout("hermes").unwrap().mcp.unwrap();
         assert_eq!(
@@ -406,11 +404,8 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let link = dir.path().join("dangling");
         let missing = dir.path().join("nowhere");
-        if !crate::platform::private_fs::symlink_for_test(
-            &missing.to_string_lossy(),
-            &link,
-        )
-        .unwrap()
+        if !crate::platform::private_fs::symlink_for_test(&missing.to_string_lossy(), &link)
+            .unwrap()
         {
             return;
         }
@@ -521,14 +516,22 @@ mod tests {
 
         let first_bytes = first.as_bytes();
         assert_eq!(pi_settings_update(Some(first_bytes)).unwrap(), None);
-        for invalid in [&b""[..], &b" \n\t"[..], &b" { invalid bytes"[..], &[0xff][..]] {
+        for invalid in [
+            &b""[..],
+            &b" \n\t"[..],
+            &b" { invalid bytes"[..],
+            &[0xff][..],
+        ] {
             assert!(pi_settings_update(Some(invalid)).is_err());
         }
     }
 
     #[test]
     fn sandbox_pi_settings_path_resolves_override_like_pi() {
-        let env = vec![("PI_CODING_AGENT_DIR".to_string(), "~/pi-profile".to_string())];
+        let env = vec![(
+            "PI_CODING_AGENT_DIR".to_string(),
+            "~/pi-profile".to_string(),
+        )];
         assert_eq!(
             sandbox_pi_settings_path("/home/sandbox", "/repo", &env),
             "/home/sandbox/pi-profile/mcp.json"
@@ -580,7 +583,11 @@ mod tests {
             .unwrap();
         assert!(!fixed.contains("thegn"), "{fixed}");
         let foreign = "{\"mcpServers\":{\"thegn\":{\"command\":\"mine\"}}}";
-        assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], foreign).is_err());
+        // A foreign `thegn` entry (no marker) is never removed.
+        assert_eq!(
+            without_thegn_settings(WireFormat::Json, &["mcpServers"], foreign),
+            Ok(None)
+        );
         assert!(without_thegn_settings(WireFormat::Json, &["mcpServers"], "{ nope").is_err());
     }
 

@@ -1347,7 +1347,7 @@ mod tests {
                 "Retry, inspect, drain and provision",
                 "Adopt, the daily loop and release",
                 "Removing and releasing provider sandboxes",
-                "Build and test jobs on a Sprite",
+                "Build and test jobs on a Sprite or SSH builder",
                 "Interactive remote panes",
                 "Terminal identity",
                 "Close versus quit",

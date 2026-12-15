@@ -405,14 +405,21 @@ fn valid_branch(worktree: &Path, branch: &str) -> bool {
 }
 
 fn bundle_prerequisites_match(output: &str, expected: &str) -> bool {
-    let Some((_, after)) = output.split_once("prerequisite commits:") else {
+    // Git words this section as "prerequisite commits:" or, in current
+    // releases, "The bundle requires this ref:" / "requires these N refs:".
+    let Some(after) = output.lines().position(|line| {
+        line.contains("prerequisite commits:")
+            || line.starts_with("The bundle requires this ref")
+            || line.starts_with("The bundle requires these")
+    }) else {
         return false;
     };
-    let prerequisites: Vec<&str> = after
+    let prerequisites: Vec<&str> = output
         .lines()
+        .skip(after + 1)
         .take_while(|line| !line.trim().starts_with("The bundle"))
-        .map(str::trim)
-        .filter(|line| valid_oid(line))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|oid| valid_oid(oid))
         .collect();
     prerequisites.len() == 1 && prerequisites[0].eq_ignore_ascii_case(expected)
 }

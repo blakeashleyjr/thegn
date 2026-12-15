@@ -38,10 +38,11 @@ fn pr_file_viewed_round_trips_and_is_scoped_by_worktree_and_pr() {
     );
     db.clear_pr_file_viewed("/worktrees/one", 17, None)
         .expect("clear PR state");
-    assert!(db
-        .get_pr_files_viewed("/worktrees/one", 17)
-        .expect("read after clearing PR")
-        .is_empty());
+    assert!(
+        db.get_pr_files_viewed("/worktrees/one", 17)
+            .expect("read after clearing PR")
+            .is_empty()
+    );
     assert_eq!(
         db.get_pr_files_viewed("/worktrees/two", 17)
             .expect("other worktree remains after clearing PR"),
@@ -80,12 +81,13 @@ fn v124_file_database_migrates_pr_file_views_and_preserves_existing_rows() {
         .query_row("SELECT value FROM preserved_state", [], |row| row.get(0))
         .expect("read existing row");
 
-    assert_eq!(version, 125);
+    assert_eq!(version, crate::db::SCHEMA_VERSION);
     assert_eq!(preserved, "kept");
-    assert!(db
-        .get_pr_files_viewed("/worktrees/one", 17)
-        .expect("read new viewed-state table")
-        .is_empty());
+    assert!(
+        db.get_pr_files_viewed("/worktrees/one", 17)
+            .expect("read new viewed-state table")
+            .is_empty()
+    );
 }
 
 #[test]

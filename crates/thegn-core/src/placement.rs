@@ -1228,8 +1228,10 @@ mod tests {
             );
             assert!(p.is_provider(), "{kind}: provider placement expected");
             if let Some(reason) = p.transport_refusal() {
+                // Agent-only kinds (claude-cloud) refuse every pane transport.
                 assert!(
-                    reason.to_string().contains("no remote exec transport"),
+                    matches!(reason, TransportRefusal::AgentOnly { .. })
+                        || reason.to_string().contains("no remote exec transport"),
                     "{kind}: {reason}"
                 );
                 continue;

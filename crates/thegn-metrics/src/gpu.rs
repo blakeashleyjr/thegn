@@ -262,11 +262,13 @@ mod tests {
     #[test]
     fn parse_nvidia_uses_busy_second_row_when_first_is_unavailable_or_idle() {
         let unavailable = parse_nvidia("[N/A], 1, 2, 3, 4\n42, 512, 4096, 55, 60").unwrap();
+        // Rows aggregate across GPUs (HUNT-metrics-7): the busiest utilization,
+        // and memory summed over every row that reports it.
         assert_eq!(unavailable.util_pct, Some(42));
-        assert_eq!(unavailable.mem_mib, Some((512, 4096)));
+        assert_eq!(unavailable.mem_mib, Some((513, 4098)));
 
         let busy = parse_nvidia("0, 1024, 4096, 40, 20\n73, 2048, 8192, 61, 90").unwrap();
         assert_eq!(busy.util_pct, Some(73));
-        assert_eq!(busy.mem_mib, Some((2048, 8192)));
+        assert_eq!(busy.mem_mib, Some((3072, 12288)));
     }
 }

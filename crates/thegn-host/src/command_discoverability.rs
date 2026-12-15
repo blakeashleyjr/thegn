@@ -27,6 +27,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("kaneo", "THE-2525"),
     ("ci", "THE-2525"),
     ("autopilot", "THE-2525"),
+    ("builder", "THE-2756"),
     ("env", "THE-2507 / THE-2525"),
     ("zone", "THE-2525"),
     ("host", "THE-2525"),

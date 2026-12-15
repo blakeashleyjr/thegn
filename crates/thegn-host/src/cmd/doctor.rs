@@ -11320,24 +11320,18 @@ args = ["--verbose"]
         let json = provider_cache_json_with(&cfg, Some(&present));
         assert_eq!(json["sprites"]["signer"], "thegn-0123456789abcdef-1");
         assert_eq!(json["sprites"]["signer_state"], "present");
-        assert!(
-            json["sprites"]["scope"]
-                .as_str()
-                .unwrap()
-                .contains("installation-signed paths")
-        );
-        assert!(
-            json["sprites"]["closure_scope"]
-                .as_str()
-                .unwrap()
-                .contains("no per-worktree")
-        );
-        assert!(
-            json["sprites"]["sharing_scope"]
-                .as_str()
-                .unwrap()
-                .contains("checkpoints")
-        );
+        // Scopes are reported only when the cache is effective (bridge present).
+        let scoped = |field: &str, needle: &str| {
+            let value = json["sprites"][field].as_str().unwrap();
+            if bridge {
+                assert!(value.contains(needle), "{field}: {value}");
+            } else {
+                assert_eq!(value, "disabled", "{field}");
+            }
+        };
+        scoped("scope", "installation-signed paths");
+        scoped("closure_scope", "no per-worktree");
+        scoped("sharing_scope", "checkpoints");
         assert_eq!(
             json["sprites"]["verification"],
             if bridge {
@@ -11408,7 +11402,7 @@ args = ["--verbose"]
                 &InstallKeyStatus::Missing,
                 crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
-            .contains("none yet")
+            .contains("signer: none ")
         );
         let invalid = signer_line(
             &InstallKeyStatus::Invalid("x".repeat(500)),
@@ -11451,7 +11445,9 @@ args = ["--verbose"]
                 };
                 let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge, true);
                 let line = signer_line(status, plan);
-                assert!(line.contains(if host_cache {
+                // The closure scope follows the effective plan (cache on, bridge
+                // present), so a host without the bridge reports it disabled.
+                assert!(line.contains(if plan.effective {
                     "closure: installation-signed paths"
                 } else {
                     "closure: disabled"
@@ -11471,7 +11467,7 @@ args = ["--verbose"]
                 assert!(row.get("require_sigs").is_some());
                 assert_eq!(
                     row["scope"],
-                    if host_cache {
+                    if plan.effective {
                         crate::nix_signing::HOST_CACHE_SCOPE
                     } else {
                         "disabled"

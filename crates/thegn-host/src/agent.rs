@@ -2929,7 +2929,14 @@ mod native_pane_credential_tests {
             "WORK_PROVIDER_TOKEN",
             &[Category::Passthrough],
         ));
-        assert_eq!(passthrough.env.len(), 1);
+        // Passthrough carries the whole host env (GitHub token and, with the
+        // model grant, the model key) but never NIX_CONFIG or an account export.
+        let keys: Vec<&str> = passthrough
+            .env
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["GH_TOKEN", "ANTHROPIC_API_KEY"]);
         assert!(passthrough.account_exports.is_empty());
 
         let nix_config = payload(grant_for(

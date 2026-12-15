@@ -607,7 +607,7 @@ fn native_summary_carries_slice_scopes_from_the_injected_slice() {
 }
 
 #[test]
-fn corrupt_rss_page_count_saturates_instead_of_overflowing() {
+fn corrupt_rss_page_count_never_overflows() {
     let mut fs = FakeProcFs::new();
     fs.insert(
         31,
@@ -639,7 +639,8 @@ fn corrupt_rss_page_count_saturates_instead_of_overflowing() {
         .iter()
         .find(|row| row.pid == 31)
         .expect("process row");
-    assert_eq!(row.rss_bytes, u64::MAX);
+    // HUNT-metrics-4: an overflowing RSS is unknown, shown as 0 in the row.
+    assert_eq!(row.rss_bytes, 0);
     let summary = sample.summary.as_ref().expect("native summary");
     assert_eq!(summary.owners.other.rss_bytes, None);
 }

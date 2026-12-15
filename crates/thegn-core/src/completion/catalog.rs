@@ -720,6 +720,8 @@ pub const CATALOG: &[Slot] = &[
     // `env create name` is deliberately absent: it names a NEW env, so
     // completing the existing ones would be actively misleading.
     slot("agent run", "env", SourceKind::Env),
+    slot("builder admit", "env", SourceKind::Env),
+    slot("builder status", "env", SourceKind::Env),
     slot("env adopt", "env", SourceKind::Env),
     slot("env deprovision", "env", SourceKind::Env),
     slot("env rm", "name", SourceKind::Env),

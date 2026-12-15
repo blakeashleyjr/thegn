@@ -1502,7 +1502,8 @@ impl ControlClient {
         let mut path = String::from("/v1/issues");
         let mut params: Vec<String> = Vec::new();
         if !filter.statuses.is_empty() {
-            let csv = filter.statuses
+            let csv = filter
+                .statuses
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
@@ -3839,10 +3840,7 @@ mod tests {
                     assert!(n > 0, "client closed before sending request");
                     request.extend_from_slice(&chunk[..n]);
                     assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
-                    if let Some(end) = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                    {
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
                         break end + 4;
                     }
                 };
@@ -3982,7 +3980,7 @@ mod tests {
             ),
             (
                 "/v1/issues",
-                br#"{"issues":[]}"#.as_slice(),
+                br#"{"issues":[],"complete":true,"incomplete":[]}"#.as_slice(),
                 br#"{}"#.as_slice(),
             ),
             (
@@ -5074,9 +5072,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_origin_unary_honours_configured_connect_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let _server = AbortOnDrop(tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.unwrap();

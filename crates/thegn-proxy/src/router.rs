@@ -1628,7 +1628,7 @@ mod tests {
             1,
             "one audit row per successful streaming request"
         );
-        assert_eq!(rows[0].outcome, "ok");
+        assert_eq!(rows[0].outcome, "ok_stream");
         assert_eq!(rows[0].backend, "openai-good");
     }
 

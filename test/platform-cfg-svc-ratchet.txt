@@ -76,3 +76,6 @@ git/mod.rs
 # snapshot/fs.rs (dint-2 integration, THE-442): private-directory and single-link file
 # checks read Unix mode bits; move behind thegn_core::fsperm.
 snapshot/fs.rs
+# TEST-ONLY cfg (fint-2 integration, THE-439-S3/THE-439-S1-S1): unix registry-file
+# mode fixtures; no production cfg.
+vps/registry.rs

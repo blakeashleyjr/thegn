@@ -773,7 +773,9 @@ fn sync_worktree_uncached(
                 "bundle".into(),
                 "create".into(),
                 "-".into(),
-                generation.into(),
+                // A bundle needs a ref (a bare object ID makes git refuse an
+                // empty bundle); promotion re-checks HEAD against `generation`.
+                "HEAD".into(),
             ],
             &format!("set -C; cat > {}.bundle", q(&dir)),
             secs(600),

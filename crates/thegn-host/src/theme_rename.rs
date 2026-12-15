@@ -319,7 +319,8 @@ mod tests {
 
         let error = rename_theme(dir, "Old Name", "Taken", None).unwrap_err();
 
-        assert!(error.contains("already exists on disk"), "{error}");
+        // Independent theme IDs (THE-511-S3) refuse on the ID check first.
+        assert!(error.contains("it was not overwritten"), "{error}");
         assert!(error.ends_with("(nothing was written)"));
         assert_eq!(std::fs::read(dir.join("old-name.toml")).unwrap(), old_bytes);
         assert_eq!(std::fs::read(dir.join("taken.toml")).unwrap(), taken_bytes);

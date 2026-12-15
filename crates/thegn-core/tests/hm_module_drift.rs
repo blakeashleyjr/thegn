@@ -48,6 +48,10 @@ const OMITTED: &[(&str, &str)] = &[
         "per-medium network glyph table is not exposed",
     ),
     ("metrics", "metrics export is not exposed"),
+    (
+        "worktree",
+        "idle worktree auto-suspend is pending runtime work; not exposed",
+    ),
     ("update", "release-check preference is not exposed"),
     ("apps", "app ordering is not exposed"),
     ("bars", "status bar configuration is not exposed"),

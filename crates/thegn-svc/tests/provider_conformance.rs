@@ -935,13 +935,8 @@ async fn machine0_passes_the_conformance_suite() {
         missing: MISSING.into(),
         ..Fixture::default()
     };
-    fake.script(
-        "vm_get_by_name",
-        ScriptedMcpResponse::Result(serde_json::json!({
-            "error": "not_found",
-            "message": "VM not found"
-        })),
-    );
+    // The fake answers not_found itself once the VM is destroyed; a scripted
+    // not_found here would be consumed by the first destroy's lookup.
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
@@ -1006,13 +1001,19 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
         provider.list().await.unwrap(),
         vec!["tg-machine0-failed".to_string()]
     );
-    let pending = registry::dir()
-        .join(registry::MACHINE0_PENDING_DIR)
-        .join("tg-machine0-failed.json");
-    assert!(
-        pending.is_file(),
-        "ambiguous create must retain its reservation"
-    );
+    // Reservations are scoped by provider account: `<scope>--<name>.json`.
+    let pending_dir = registry::dir().join(registry::MACHINE0_PENDING_DIR);
+    let retained = std::fs::read_dir(&pending_dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with("--tg-machine0-failed.json")
+            })
+        })
+        .unwrap_or(false);
+    assert!(retained, "ambiguous create must retain its reservation");
 }
 
 #[tokio::test]

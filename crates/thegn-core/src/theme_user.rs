@@ -272,7 +272,12 @@ mod tests {
             .join("\n");
         let legacy = UserTheme::from_toml(&legacy).unwrap();
         assert!(legacy.meta.id.is_none());
-        assert_eq!(legacy.id(), theme.id());
+        // New identities are independent of the name (THE-511-S3); a legacy
+        // file without an ID reads as the name-derived migration ID.
+        assert_eq!(
+            legacy.id(),
+            crate::theme_identity::ThemeId::for_name("paperback")
+        );
     }
 
     #[test]

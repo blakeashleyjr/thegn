@@ -65,6 +65,13 @@ fn read_host_setup_script(
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
+        // A directory (e.g. bare `~`) is reported, never shipped as `sh <dir>`.
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "setup script is a directory",
+            ));
+        }
         Ok(_) => {}
     }
     match select_dotfile_source(path, canonical_home) {

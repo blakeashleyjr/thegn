@@ -64,7 +64,10 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         }
         case!(Command::Pr { .. }, ["pr", "status"]);
         case!(Command::Voice { .. }, ["voice", "status"]);
-        case!(Command::Worker { .. }, ["worker", "status", "--json", "fixture"]);
+        case!(
+            Command::Worker { .. },
+            ["worker", "status", "--json", "fixture"]
+        );
         case!(Command::Issue { .. }, ["issue", "list"]);
         case!(Command::Kaneo { .. }, ["kaneo", "status"]);
         case!(Command::Dispatch { .. }, ["dispatch", "list"]);
@@ -121,12 +124,20 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         );
         case!(Command::Mcp { .. }, ["mcp", "list"]);
         assert_eq!(
-            classify(parse(&["mcp", "serve", "--scopes", "read"]).command.as_ref()),
+            classify(
+                parse(&["mcp", "serve", "--scopes", "read"])
+                    .command
+                    .as_ref()
+            ),
             CommandIntent::Configured,
             "without configuration, the flag alone cannot establish the effective ceiling"
         );
         assert_eq!(
-            classify(parse(&["mcp", "serve", "--scopes", "read,write"]).command.as_ref()),
+            classify(
+                parse(&["mcp", "serve", "--scopes", "read,write"])
+                    .command
+                    .as_ref()
+            ),
             CommandIntent::Configured
         );
         case!(Command::Agent { .. }, ["agent", "list"]);
@@ -161,11 +172,14 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
 
 #[test]
 fn mcp_serve_default_scope_is_read_only() {
-    let cfg = thegn_core::config::Config::default();
-    assert_eq!(
-        classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
-        CommandIntent::StateReadOnly
-    );
+    // Config::default() is large; debug builds overflow the test stack.
+    on_big_stack(|| {
+        let cfg = thegn_core::config::Config::default();
+        assert_eq!(
+            classify_with_config(parse(&["mcp", "serve"]).command.as_ref(), &cfg, "default"),
+            CommandIntent::StateReadOnly
+        );
+    });
 }
 
 #[test]
@@ -199,39 +213,45 @@ fn mcp_serve_scope_respects_global_ceiling() {
 
 #[test]
 fn mcp_serve_scope_respects_profile_ceiling() {
-    let mut profile_ceiling = thegn_core::config::Config::default();
-    let mut profile = thegn_core::config::ProfileConfig::default();
-    profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
-    profile_ceiling
-        .profiles
-        .insert("reader".to_string(), profile);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read,write"])
-                .command
-                .as_ref(),
-            &profile_ceiling,
-            "reader",
-        ),
-        CommandIntent::StateReadOnly
-    );
+    // Config::default() is large; debug builds overflow the test stack.
+    on_big_stack(|| {
+        let mut profile_ceiling = thegn_core::config::Config::default();
+        let mut profile = thegn_core::config::ProfileConfig::default();
+        profile.mcp_serve.scopes = Some(vec!["read".to_string()]);
+        profile_ceiling
+            .profiles
+            .insert("reader".to_string(), profile);
+        assert_eq!(
+            classify_with_config(
+                parse(&["mcp", "serve", "--scopes", "read,write"])
+                    .command
+                    .as_ref(),
+                &profile_ceiling,
+                "reader",
+            ),
+            CommandIntent::StateReadOnly
+        );
+    });
 }
 
 #[test]
 fn mcp_serve_read_flag_narrows_write_ceiling() {
-    let mut write_ceiling = thegn_core::config::Config::default();
-    write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
-    assert_eq!(
-        classify_with_config(
-            parse(&["mcp", "serve", "--scopes", "read"])
-                .command
-                .as_ref(),
-            &write_ceiling,
-            "default",
-        ),
-        CommandIntent::StateReadOnly,
-        "the effective grant is read-only after the flag narrows the configured ceiling"
-    );
+    // Config::default() is large; debug builds overflow the test stack.
+    on_big_stack(|| {
+        let mut write_ceiling = thegn_core::config::Config::default();
+        write_ceiling.mcp.serve.scopes = Some(vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(
+            classify_with_config(
+                parse(&["mcp", "serve", "--scopes", "read"])
+                    .command
+                    .as_ref(),
+                &write_ceiling,
+                "default",
+            ),
+            CommandIntent::StateReadOnly,
+            "the effective grant is read-only after the flag narrows the configured ceiling"
+        );
+    });
 }
 
 #[test]
