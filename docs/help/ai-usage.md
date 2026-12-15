@@ -473,6 +473,6 @@ A Lead token is confined whatever its scopes. In short:
 The full list is in [[sandboxing]].
 
 To debug the wiring, `thegn mcp wire --lead` writes `mcp.json` and prints its
-path without starting anything. Because it mints a new token, a Lead that is
-already running must be reopened. `thegn mcp wire --lead --remove` deletes the
-file and revokes every Lead token.
+path without starting anything. It rotates only the bare `lead` pairing;
+already-running tab Leads keep working. `thegn mcp wire --lead --remove` deletes
+the file and revokes every Lead token.
