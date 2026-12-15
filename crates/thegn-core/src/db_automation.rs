@@ -844,6 +844,35 @@ mod tests {
     }
 
     #[test]
+    fn budget_usage_exempts_only_a_proposed_pipeline_start() {
+        // `propose` gates `pipeline.start` alone; `autopilot.run`,
+        // `sessions.open` and `lead.wake` run regardless, so their `propose`
+        // rows must still hold spawns (and an in-flight pickup a lane).
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut pickup = run("auto", "pickup", now - 30);
+        pickup.action_cap = "autopilot.run".into();
+        pickup.autonomy = Some("propose".into());
+        db.start_automation_run(&pickup).unwrap();
+        for cap in ["sessions.open", "lead.wake"] {
+            let mut r = run("auto", &format!("done-{cap}"), now - 60);
+            r.action_cap = cap.into();
+            r.autonomy = Some("propose".into());
+            let id = db.start_automation_run(&r).unwrap();
+            db.finish_automation_run(id, "succeeded", None, None, now)
+                .unwrap();
+        }
+        let mut proposed = run("auto", "proposed-start", now - 30);
+        proposed.action_cap = "pipeline.start".into();
+        proposed.autonomy = Some("propose".into());
+        db.start_automation_run(&proposed).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1, "the in-flight autopilot pickup");
+        assert_eq!(usage.spawns_24h, 3, "all but the proposed pipeline.start");
+    }
+
+    #[test]
     fn active_dispatch_tokens_match_is_active() {
         use crate::issue::AgentDispatchStatus as S;
         let all = [
