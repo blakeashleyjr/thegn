@@ -180,11 +180,17 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                     .map(|v| v as u64);
             }
             "loadavg" => {
-                let v: Vec<f64> = rest
+                let values: Option<Vec<f64>> = rest
                     .split_whitespace()
-                    .filter_map(|x| x.parse().ok())
+                    .map(|x| {
+                        x.parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                    })
                     .collect();
-                s.load = (v.len() == 3).then(|| [v[0], v[1], v[2]]);
+                s.load = values.and_then(|v| {
+                    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+                });
             }
             "cpus" => s.cpus = rest.parse().ok(),
             "MemTotal:" => s.mem_total_kib = kib_field(rest),
@@ -767,6 +773,22 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
         assert_eq!(s, HealthSample::default());
         assert!(parse_probe("sh: not found\n").is_err());
         assert!(parse_probe("").is_err());
+    }
+
+    #[test]
+    fn non_finite_or_negative_load_is_refused() {
+        // `f64::from_str` accepts `NaN`, `inf` and signs; a load average is
+        // never any of those, so the whole triple is dropped like other
+        // malformed facts (psi already filters non-finite values).
+        for line in [
+            "loadavg NaN 0.5 0.25",
+            "loadavg inf 0.5 0.25",
+            "loadavg -1 0.5 0.25",
+            "loadavg NaN 0.5 0.25 0.125",
+        ] {
+            let s = parse_probe(&format!("thegn-health v1\n{line}\n")).unwrap();
+            assert_eq!(s.load, None, "{line}");
+        }
     }
 
     #[test]

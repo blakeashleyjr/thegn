@@ -663,7 +663,7 @@ fn body_cell(
             Some((_, pct, avail, total)) => (
                 format!(
                     "{pct}% {}",
-                    remote_health::gb(avail * 1024).replace(" GB", "G")
+                    remote_health::gb(avail.saturating_mul(1024)).replace(" GB", "G")
                 ),
                 tone_for(t.disk(pct, avail, total)),
             ),
@@ -949,6 +949,27 @@ mod tests {
         assert!(
             text.contains("safe\u{fffd}[31mname\u{fffd}tail"),
             "{text:?}"
+        );
+    }
+
+    #[test]
+
+    fn huge_disk_free_figure_from_a_probe_renders_without_overflow() {
+        // The mount columns come verbatim from the sandbox's `df`: a value
+        // whose bytes overflow u64 must saturate before formatting.
+        let t = Thresholds::default();
+        let mut s = sample(0.1, 10, 10);
+        s.mounts = vec![DiskMount {
+            mount: "/".into(),
+            total_kib: u64::MAX,
+            used_kib: 0,
+            avail_kib: u64::MAX / 1024 + 1,
+        }];
+        let rows = vec![row("a", RowState::Run, Some(s))];
+        let disk = body_cell(Column::Disk, &rows[0], &t, NOW, Severity::Ok).0;
+        assert_eq!(
+            disk,
+            format!("0% {}", remote_health::gb(u64::MAX).replace(" GB", "G"))
         );
     }
 
