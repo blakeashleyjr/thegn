@@ -1032,6 +1032,13 @@ the shared registry lock so they cannot observe an in-progress migration.
 - **THEN** a reaper pass quarantines it for reconciliation and does not delete
   it
 
+#### Scenario: Explicit destroy refuses a foreign ledger record
+
+- **WHEN** an explicit VPS destroy targets a name whose readable ledger record
+  belongs to another provider kind or provider account
+- **THEN** the destroy is refused before any vendor deletion, and the ledger
+  record and its managed SSH custody are preserved
+
 #### Scenario: Legacy host labels are quarantined
 
 - **WHEN** a provider instance has the legacy `tg-host` label but no controller
