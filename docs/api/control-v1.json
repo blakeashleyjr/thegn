@@ -2622,7 +2622,7 @@
             "string",
             "null"
           ],
-          "description": "Opaque cursor returned by the previous page.",
+          "description": "Opaque cursor returned by the previous `issues.list` page.",
           "default": null
         },
         "repo": {
