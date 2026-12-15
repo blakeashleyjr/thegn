@@ -926,12 +926,11 @@
         '';
       };
 
-      # Lean shell for CI jobs that only build + test (today: the macOS gate).
+      # Lean shell for the macOS build/test and release flood gates.
       # The full devShell pulls openspec, whose `pnpm install` was OOM-killed on
       # the 7 GB macOS runner — that failure is the whole reason the macOS job
       # was disabled, and it was building a tool the job never invokes. This
-      # carries only what `just build` and `just test` actually use, so the job
-      # both passes and gets cheaper. Keep it in sync with those two recipes.
+      # includes the tools used by the build, test, and release flood recipes.
       devShells.ci = pkgs.mkShell {
         LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
         packages =
@@ -944,6 +943,9 @@
             (pkgs.python3.withPackages (ps: [ps.pyyaml]))
             # The iroh-relay `check.sh` selftest in that suite drives curl.
             pkgs.curl
+            # The perf harness uses associative arrays and a portable timeout.
+            pkgs.bashInteractive
+            pkgs.coreutils
             # Native SQLite/ring build scripts and optional Linux ALSA probing.
             pkgs.pkg-config
           ]

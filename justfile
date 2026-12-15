@@ -285,6 +285,10 @@ build-profiling:
 release:
     cargo build --workspace --release
 
+# Release host binary for the opt-in cross-platform flood budget gate.
+release-host:
+    cargo build -p thegn-host --release --bin thegn
+
 # Build a static x86_64-linux-musl `thegn` — the resident bridge binary pushed
 # into Firecracker provider envs (Sprites). Self-contained (musl + bundled
 # sqlite + rustls, no openssl) so it runs in a bare microVM. Needs the musl
@@ -451,6 +455,21 @@ test-net-trace:
 perf-flood *args: release _perf-guard
     bash test/perf/flood.sh {{args}}
 
+# Four-pane release flood gate: 100 individual quiet-pane replies, p99 <= 50 ms,
+# and no failed output frames while one other pane floods.
+perf-flood-gate: release-host _perf-guard test-perf-flood-budget
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash test/perf/flood.sh --bin target/release/thegn --mode many-panes --panes 4 --floods 1 --worktrees 2 \
+      --switches 0 --tab-switches 0 --enforce-budget
+
+# Fast regression test for the flood gate's latency, sample-count, and frame-drop decisions.
+test-perf-flood-budget:
+    bash test/perf/lib/test_flood_budget.sh
+    bash test/perf/lib/test_flood_echo_wait.sh
+    bash test/perf/lib/test_harness_assumptions.sh
+    python3 -B -m unittest discover -s test/perf/lib -p test_flood_echo.py
+
 # Workspace-switch (T3) latency: registers several fixture repos as
 # workspaces, then bursts Shift+Alt+Down around the ring and reads
 # switch_ws_p99/render_full_p99 from the perf rollup (A/B only — advisory).
@@ -493,7 +512,7 @@ perf: bench bench-idle bench-micro
     @echo "perf: startup + idle + micro complete"
 
 # Cheap hermetic regression checks for perf harness internals.
-perf-selftest:
+perf-selftest: test-perf-flood-budget
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
     bash test/perf/idle-cpu-selftest.sh

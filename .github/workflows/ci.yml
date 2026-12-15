@@ -5,9 +5,10 @@ name: ci
 # OWNER MUST APPROVE THE CI SPEND BEFORE THIS MERGES.
 # Triggers and jobs:
 #   pull_request = fmt, lint, test, smoke.
-#   schedule and workflow_dispatch = all non-extras jobs.
+#   schedule and workflow_dispatch = all non-extras jobs; nightly also runs
+#     the x86/macOS release flood budget gate.
 #   workflow_dispatch with extras = also e2e, macos, windows,
-#     windows-artifact-smoke.
+#     windows-artifact-smoke, and the release flood gate.
 #
 # Measured on the run for 4c3fe2bc: ~101 billable minutes per push, with ~55
 # fixed minutes of overhead (11 jobs x ~5 min for nix install and the full dev
@@ -46,6 +47,8 @@ name: ci
 #    (`just sandbox-userns-e2e`, test/userns-e2e.d/); dispatch/nightly only.
 #  - sandbox-e2e-full (Tier-2 podman suites): not part of `just ci` either;
 #    the Tier-1 db test (no container runtime needed) DOES run here.
+#  - perf-flood: a four-pane release input-latency and failed-frame budget on
+#    x86_64 Linux + Apple silicon, nightly or dispatch with `extras: true`.
 #  - macos: the aarch64-darwin build + unit tests. Opt-in per run (`extras:
 #    true`) like windows/e2e — 10x runner cost. The openspec OOM that had it
 #    hard-disabled is fixed (it runs on the lean `devShells.ci` now).
@@ -70,7 +73,7 @@ on:
   workflow_dispatch:
     inputs:
       extras:
-        description: "Also run the expensive opt-in jobs (windows, e2e, macos). Costs extra."
+        description: "Also run the opt-in jobs (windows, e2e, macOS, release flood perf). Costs extra."
         type: boolean
         default: false
 permissions:
@@ -215,6 +218,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just term-check
+  perf-flood:
+    # Nightly/dispatch release latency gate on x86_64 and Apple silicon.
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extras) }} # yamllint disable-line rule:line-length
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          cache-lane: perf-flood
+          gc-max-store-size: 8G
+      - name: run four-pane release flood budget
+        run: nix develop .#ci --command just perf-flood-gate
   check-cross:
     # heavy: dispatch + nightly only; never on a pull request (see the header)
     if: |-
