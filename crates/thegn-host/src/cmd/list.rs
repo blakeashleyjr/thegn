@@ -11,7 +11,9 @@ use thegn_core::store::WorkspaceStore;
 use thegn_core::{outln, repo, theme, util};
 
 fn is_managed(path: &str, branch: &str, cfg: &Config) -> bool {
-    path.starts_with(&cfg.worktrees_dir)
+    // Component-wise: `~/.thegn/worktrees` must not claim a sibling
+    // `~/.thegn/worktrees-old/x` the way a string prefix did.
+    Path::new(path).starts_with(&cfg.worktrees_dir)
         || path.contains("/.worktrees/")
         || branch.starts_with(&cfg.branch_prefix)
 }
@@ -301,13 +303,41 @@ pub(crate) fn run_with_db(cfg: &Config, json: bool, db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{age_label, count_pair, dirty_count, parse_left_right};
+    use super::{age_label, count_pair, dirty_count, is_managed, parse_left_right};
     use std::path::Path;
 
     #[test]
     fn zero_created_at_is_rendered_as_unknown_age() {
         assert_eq!(age_label(0), "?");
         assert_eq!(age_label(-1), "?");
+    }
+
+    #[test]
+    fn is_managed_matches_worktrees_dir_by_path_component() {
+        let cfg = thegn_core::config::Config {
+            worktrees_dir: "/home/build-host-1/.thegn/worktrees".into(),
+            branch_prefix: "tg/".into(),
+            ..Default::default()
+        };
+        assert!(is_managed(
+            "/home/build-host-1/.thegn/worktrees/repo/x",
+            "feature",
+            &cfg
+        ));
+        assert!(is_managed(
+            "/home/build-host-1/.thegn/worktrees",
+            "feature",
+            &cfg
+        ));
+        // A sibling directory sharing the string prefix is not managed.
+        assert!(!is_managed(
+            "/home/build-host-1/.thegn/worktrees-old/repo/x",
+            "feature",
+            &cfg
+        ));
+        // The other two signals still apply.
+        assert!(is_managed("/src/repo/.worktrees/x", "feature", &cfg));
+        assert!(is_managed("/elsewhere/x", "tg/feature", &cfg));
     }
 
     #[test]

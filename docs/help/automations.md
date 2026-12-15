@@ -310,6 +310,9 @@ started:
 - it cancels in-flight executor validations;
 - it prints what it stopped.
 
+If the dispatch roster cannot be read, pause warns that other automation
+sessions may still be running.
+
 `--keep-sessions` sets the flag but leaves running sessions alone. The Lead
 tab itself stays open: it is your chat. A headless Lead turn (a `lead.wake`
 with no tab open) cannot be cancelled yet; it ends at its own timeout, and
