@@ -612,6 +612,15 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
 - **THEN** each worktree's interactive process uses its own configured backend
   independently
 
+#### Scenario: Configured zone membership cannot be read
+
+- **WHEN** at least one `[zone.*]` policy is configured and launch cannot read
+  the worktree's zone membership from the state database
+- **THEN** pane launch and uncontained queue-agent dispatch are held with a
+  zone-membership diagnostic rather than running without the zone policy
+- **AND** when no `[zone.*]` policy is configured, membership need not be read
+  and this guard does not block launch
+
 ### Requirement: Shared .git/config is mounted read-only inside the sandbox
 
 A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted read-only while objects, refs, index, and the per-worktree `worktrees/<name>/config` stay writable, so commits work but no sandboxed process can pollute the shared config.

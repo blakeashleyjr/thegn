@@ -1061,6 +1061,35 @@ impl WorkspaceStore for Db {
         Ok(())
     }
 
+    fn rename_folder_if_available(&self, folder_id: i64, new_name: &str) -> Result<bool> {
+        let want = new_name.trim();
+        self.transaction_immediate(|db| {
+            let Some(repo_path) = db
+                .conn()
+                .query_row(
+                    "SELECT repo_path FROM folders WHERE folder_id = ?1",
+                    [folder_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            let conflict = db.folders_for_workspace(&repo_path)?.iter().any(|folder| {
+                folder.folder_id != folder_id
+                    && folder.name.trim().eq_ignore_ascii_case(want)
+            });
+            if conflict {
+                return Ok(false);
+            }
+            db.conn().execute(
+                "UPDATE folders SET name = ?1 WHERE folder_id = ?2",
+                params![want, folder_id],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Persist the folder order within a workspace (see the trait docs). The
     /// `repo_path` predicate keeps a stale/foreign id from renumbering another
     /// workspace's folders.
@@ -1114,8 +1143,19 @@ impl WorkspaceStore for Db {
         workspace_name: &str,
         workspace_kind: &str,
     ) -> Result<i64> {
+        self.ensure_folder_with_outcome(repo_path, name, workspace_name, workspace_kind)
+            .map(|(id, _created)| id)
+    }
+
+    fn ensure_folder_with_outcome(
+        &self,
+        repo_path: &str,
+        name: &str,
+        workspace_name: &str,
+        workspace_kind: &str,
+    ) -> Result<(i64, bool)> {
         let want = name.trim();
-        self.transaction(|db| {
+        self.transaction_immediate(|db| {
             // A failed tombstone read propagates through `?`: uncertainty must
             // never be treated as permission to resurrect a removed workspace.
             if db.workspace_tombstoned(repo_path)? {
@@ -1134,10 +1174,10 @@ impl WorkspaceStore for Db {
             )?;
             for folder in db.folders_for_workspace(repo_path)? {
                 if folder.name.trim().eq_ignore_ascii_case(want) {
-                    return Ok(folder.folder_id);
+                    return Ok((folder.folder_id, false));
                 }
             }
-            db.create_folder(repo_path, want)
+            db.create_folder(repo_path, want).map(|id| (id, true))
         })
     }
 

@@ -3424,7 +3424,13 @@ pub(crate) fn build_model(
         &selected,
     );
     if selection_error.is_none() {
-        crate::handlers::repo_trust::apply_zone(db, &app_cfg, &active_path, &mut active_env);
+        // Display only: an unreadable zone leaves the chips un-zoned, and the
+        // launch path refuses on the same read.
+        if let Err(error) =
+            crate::handlers::repo_trust::apply_zone(db, &app_cfg, &active_path, &mut active_env)
+        {
+            tracing::warn!(target: "thegn::config_trust", "{error:#}");
+        }
     }
     // A provider env whose CONTENT resolved local has degraded to the host
     // (provider unavailable + `failover`, or a stale remote location healed back
