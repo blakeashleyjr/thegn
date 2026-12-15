@@ -34,8 +34,8 @@ pub fn transport(backend: Backend) -> Box<dyn ContainerEvents> {
     })
 }
 
-/// The `podman events` argv for `kind` — verbatim from the pre-seam host
-/// module (`sandbox_events.rs:76-85, 146-156`).
+/// The `podman events` argv for `kind`. Network events omit container labels,
+/// so their ownership is checked after parsing by `persist`.
 fn events_argv(kind: EventKind) -> &'static [&'static str] {
     match kind {
         EventKind::Exec => &[
@@ -54,9 +54,11 @@ fn events_argv(kind: EventKind) -> &'static [&'static str] {
             "--format",
             "json",
             "--filter",
-            crate::sandbox_manage::OWNED_LABEL_FILTER,
+            "type=network",
             "--filter",
-            "event=network",
+            "event=connect",
+            "--filter",
+            "event=disconnect",
         ],
     }
 }
@@ -125,9 +127,9 @@ impl ContainerEvents for PodmanEvents {
 }
 
 /// Parse a single JSON line from `podman events` into a vendor-agnostic
-/// [`RawEvent`] — the `Name`/`Status`/`Attributes`/`Time` mapping, moved from
-/// the host's `process_exec_event`/`process_network_event`. Garbage lines →
-/// `None`; the thegn-owned name filter lives in `persist`.
+/// [`RawEvent`] — the Podman `Name`, `Status`, `Attributes`, `network`, and
+/// time-field mapping. Garbage lines → `None`; the thegn-owned name filter
+/// lives in `persist`.
 fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let container = v["Name"].as_str()?.to_string();
@@ -152,7 +154,7 @@ fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
         ),
         EventKind::Network => (
             "network".to_string(),
-            v["Attributes"]["network"].as_str().map(|s| s.to_string()),
+            v["network"].as_str().map(|s| s.to_string()),
         ),
     };
     Some(RawEvent {
@@ -161,6 +163,33 @@ fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
         detail,
         ts,
     })
+}
+
+/// The event's unix time in seconds. Podman 5 writes the Docker-compatible
+/// lowercase `time` integer (plus `timeNano`); older releases write `Time`,
+/// as an integer or an RFC 3339 string. A row stamped `0` would be deleted by
+/// the next prune pass, so an unreadable time is `None` and the caller stamps
+/// the receive time instead.
+fn event_time(v: &serde_json::Value) -> Option<i64> {
+    let positive = |n: i64| (n > 0).then_some(n);
+    if let Some(n) = v["time"].as_i64().and_then(positive) {
+        return Some(n);
+    }
+    if let Some(seconds) = v["timeNano"]
+        .as_i64()
+        .map(|n| n / 1_000_000_000)
+        .and_then(positive)
+    {
+        return Some(seconds);
+    }
+    match &v["Time"] {
+        serde_json::Value::Number(n) => n.as_i64().and_then(positive),
+        serde_json::Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|t| t.timestamp())
+            .and_then(positive),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -374,11 +403,68 @@ mod tests {
 
     #[test]
     fn parse_network_event() {
-        let line = r#"{"Name":"thegn-wt-feat","Status":"network","Attributes":{"network":"tcp"},"Time":1700000002}"#;
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "network":"tcp",
+            "Type":"network",
+            "Time":1700000002
+        }"#;
         let ev = parse_podman_event(line, EventKind::Network).unwrap();
         assert_eq!(ev.kind, "network");
         assert_eq!(ev.detail.as_deref(), Some("tcp"));
         assert_eq!(ev.ts, 1700000002);
+    }
+
+    #[test]
+    fn subsecond_time_nano_falls_back_to_legacy_time_or_receive_time() {
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "timeNano":999999999,
+            "Time":"2023-11-14T22:13:26Z"
+        }"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Network).unwrap().ts,
+            1700000006
+        );
+
+        let before = crate::util::now();
+        let line = r#"{
+            "Name":"thegn-wt-feat",
+            "Status":"connect",
+            "timeNano":999999999
+        }"#;
+        assert!(parse_podman_event(line, EventKind::Network).unwrap().ts >= before);
+    }
+
+    #[test]
+    fn parse_reads_every_podman_time_spelling_and_never_stamps_zero() {
+        // Podman 5: Docker-compatible lowercase `time` + `timeNano`.
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","time":1700000003,"timeNano":1700000003123456789,"Type":"container"}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000003
+        );
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","timeNano":1700000004123456789}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000004
+        );
+        // Podman 4: `Time` as an RFC 3339 string.
+        let line =
+            r#"{"Name":"thegn-wt-feat","Status":"die","Time":"2023-11-14T22:13:25.5+00:00"}"#;
+        assert_eq!(
+            parse_podman_event(line, EventKind::Exec).unwrap().ts,
+            1700000005
+        );
+        // No readable time: the receive time, never 0 (which the 7-day prune
+        // in `persist` would delete on the next exec event).
+        let before = crate::util::now();
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec","Time":"garbage"}"#;
+        assert!(parse_podman_event(line, EventKind::Exec).unwrap().ts >= before);
+        let line = r#"{"Name":"thegn-wt-feat","Status":"exec"}"#;
+        assert!(parse_podman_event(line, EventKind::Exec).unwrap().ts >= before);
     }
 
     #[test]
@@ -413,9 +499,11 @@ mod tests {
                 "--format",
                 "json",
                 "--filter",
-                crate::sandbox_manage::OWNED_LABEL_FILTER,
+                "type=network",
                 "--filter",
-                "event=network",
+                "event=connect",
+                "--filter",
+                "event=disconnect",
             ]
         );
     }
@@ -428,7 +516,8 @@ mod tests {
         );
         assert!(events_argv(EventKind::Exec).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER));
         assert!(
-            events_argv(EventKind::Network).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER)
+            !events_argv(EventKind::Network).contains(&crate::sandbox_manage::OWNED_LABEL_FILTER)
         );
+        assert!(events_argv(EventKind::Network).contains(&"type=network"));
     }
 }

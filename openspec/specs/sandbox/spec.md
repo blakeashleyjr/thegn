@@ -779,6 +779,9 @@ attach SHALL be refused before provider sync or remote worktree transfer.
   Claude profiles
 - **THEN** those paths are invisible while the active profiles stay readable,
   writes outside the worktree fail, and writes inside the worktree succeed
+- **AND** a systemd read-only remap that the unit does not emit SHALL NOT
+  exempt its destination from credential masking; an effective bind reached
+  through a linked home SHALL remain visible
 
 #### Scenario: A backend that cannot hide HOME is refused
 
