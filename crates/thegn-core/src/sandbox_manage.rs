@@ -714,7 +714,9 @@ pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
     let mut v = n as f64;
     let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
+    // Step up on the value as it will PRINT (one decimal), so 999_999 bytes
+    // renders "1.0 MB" rather than "1000.0 kB".
+    while (v * 10.0).round() >= 10_000.0 && u < UNITS.len() - 1 {
         v /= 1000.0;
         u += 1;
     }
@@ -810,6 +812,8 @@ impl ContainerFootprint {
     }
 
     /// The engine-wide byte total across images, containers and volumes.
+    /// Saturates: the sizes are engine-reported, and an absurd one must not
+    /// panic (debug) or wrap to a tiny total (release).
     pub fn total_bytes(&self) -> u64 {
         self.disk
             .images
