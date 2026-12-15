@@ -431,7 +431,11 @@ pub fn tools_call_body(id: u64, name: &str, arguments: Value) -> Value {
 /// decoded and the one whose `id` equals `request_id` and that carries a
 /// `result` or `error` is chosen; anything else on the stream is ignored.
 pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result<JsonRpcResponse> {
-    if !content_type.contains("text/event-stream") {
+    // Compare only the media type; parameters can contain arbitrary text.
+    let media_type = content_type
+        .split_once(';')
+        .map_or(content_type, |(media_type, _)| media_type);
+    if !media_type.trim().eq_ignore_ascii_case("text/event-stream") {
         return serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode");
     }
     let events = sse_data_events(body);
@@ -1017,6 +1021,26 @@ mod tests {
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
         let e = parse_rpc_body("text/event-stream", only_notifications, 1).unwrap_err();
         assert!(e.to_string().contains("no response for request id 1"));
+    }
+
+    #[test]
+    fn parse_rpc_body_matches_the_sse_media_type_case_insensitively() {
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+        let r = parse_rpc_body("Text/Event-Stream; charset=UTF-8", sse, 1).unwrap();
+        assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_json_ignores_sse_text_in_a_parameter() {
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let r = parse_rpc_body(
+            "application/json; profile=\"https://example.test/Text/Event-Stream\"",
+            json_body,
+            1,
+        )
+        .unwrap();
+        assert_eq!(r.result.unwrap()["ok"], true);
     }
 
     #[test]

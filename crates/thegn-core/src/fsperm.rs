@@ -1866,6 +1866,100 @@ pub fn ensure_private_dir_beneath(anchor: &Path, rel: &Path) -> std::io::Result<
     }
 }
 
+/// Open an existing directory by walking `rel` beneath `anchor` without
+/// creating components or changing their permissions. Missing components are
+/// returned as `None`; every existing component is opened without following a
+/// symlink.
+pub fn open_existing_dir_beneath(
+    anchor: &Path,
+    rel: &Path,
+) -> std::io::Result<Option<PrivateDir>> {
+    validate_relative_directory(rel)?;
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+        use nix::unistd::geteuid;
+        use std::os::fd::OwnedFd;
+
+        let components = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut current: OwnedFd = match open(
+            anchor,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(nix_io_error(error)),
+        };
+        for (index, name) in components.iter().enumerate() {
+            let name_path = Path::new(name);
+            let opened = match openat(
+                &current,
+                name_path,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => return Ok(None),
+                Err(error) => return Err(map_directory_open_error(error)),
+            };
+            let stat = fstat(&opened).map_err(nix_io_error)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", name.to_string_lossy()),
+                ));
+            }
+            if stat.st_uid != geteuid().as_raw() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is owned by another user", name.to_string_lossy()),
+                ));
+            }
+            if index + 1 < components.len() && stat.st_mode & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is group/other writable", name.to_string_lossy()),
+                ));
+            }
+            current = opened;
+        }
+        Ok(Some(PrivateDir {
+            path: anchor.join(rel),
+            fd: current,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut path = anchor.to_path_buf();
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            path.push(name);
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path component is a symlink or not a directory",
+                ));
+            }
+        }
+        Ok(Some(PrivateDir { path }))
+    }
+}
+
 /// A worktree directory held open so child operations remain anchored to its
 /// inode if the directory is renamed or its path is replaced.
 #[derive(Debug)]
