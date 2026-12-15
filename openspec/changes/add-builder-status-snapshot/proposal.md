@@ -10,7 +10,9 @@ same way everywhere.
 
 ## What changes
 
-- Add `thegn_core::builder_status`: a pure state machine. A builder is
+- Add `thegn_core::builder_status`: pure state rules plus a synchronous SQLite
+  adapter for builder-image records. Storage calls run outside the host event
+  loop. A builder is
   `unknown` until a poll succeeds, `up` while its last successful poll is at
   most 15 s old, `stale` after 15 s and `down` after 60 s (both strictly
   greater than). It reads no clock itself and does no I/O.
@@ -21,7 +23,9 @@ same way everywhere.
   state, heartbeat age, and the last headroom sample and job counts.
 - Track builder image lifecycle per builder, workspace and platform. Keep the
   last successful key separate from active and failed bake attempts, and derive
-  drift state from the desired image key.
+  drift state from the desired image key. Persist keys and attempt identities
+  in a process-shared store so separate handles observe the same lifecycle;
+  completions and failures apply only to the still-active attempt.
 - `thegn doctor` reports each configured host's live SSH reachability, saved
   provisioning checkpoint, heartbeat and headroom sample, plus the effective
   image resolved from its host binding. The SSH builder help page documents
