@@ -476,6 +476,16 @@ impl Default for Histo {
 /// and mark the window sparse rather than present a tail.
 pub(crate) const TAIL_MIN_SAMPLES: u64 = 20;
 
+/// True when the median of `count` samples, `over` of which were strictly above a
+/// budget, is itself above that budget. [`Histo::percentile_us`] reports only a
+/// bucket's lower edge, so comparing that edge against a budget misses medians up to
+/// twice the budget (a 60ms input median reads as 32768us against a 50ms budget). The
+/// median rank is `ceil(count / 2)`; it exceeds the budget exactly when fewer than
+/// that many samples are within the budget.
+pub(crate) fn median_over_budget(count: u64, over: u64) -> bool {
+    count > 0 && count.saturating_sub(over) < count.div_ceil(2)
+}
+
 // ---------------------------------------------------------------------------
 // Wake-source attribution + loop self-profiler.
 // ---------------------------------------------------------------------------
@@ -621,6 +631,13 @@ pub struct LoopPerf {
     pub resync_us: Histo,
     pub(crate) writer: crate::perf_timing::WriterMetrics,
     pub writer_deferred: bool,
+    /// Budgets for the slow-frame / slow-input guards, read once at construction.
+    frame_budget_us: u64,
+    input_budget_us: u64,
+    /// Frame and input samples this interval strictly above their budget, so the
+    /// guards judge the exact median rather than a histogram bucket edge.
+    frames_over_budget: u64,
+    inputs_over_budget: u64,
     /// Switch→frame latency samples: from a tab/worktree-switch action to the
     /// first frame that shows the destination — the perceived switch cost.
     pub switch_us: Histo,
@@ -682,6 +699,10 @@ impl LoopPerf {
             resync_us: Histo::new(),
             writer: crate::perf_timing::WriterMetrics::default(),
             writer_deferred: false,
+            frame_budget_us: frame_budget_us(),
+            input_budget_us: input_budget_us(),
+            frames_over_budget: 0,
+            inputs_over_budget: 0,
             switch_us: Histo::new(),
             switch_ws_us: Histo::new(),
             drain_us: Histo::new(),
@@ -838,11 +859,18 @@ impl LoopPerf {
                 self.render_full_us.record_us(us);
             }
             self.render_us.record_us(us);
+            if us > self.frame_budget_us {
+                self.frames_over_budget += 1;
+            }
             self.render_busy += dt;
             match input_close {
                 crate::perf_timing::InputClose::None => {}
                 crate::perf_timing::InputClose::Latency(t) => {
-                    self.input_us.record_us(t.elapsed().as_micros() as u64);
+                    let input_us = t.elapsed().as_micros() as u64;
+                    self.input_us.record_us(input_us);
+                    if input_us > self.input_budget_us {
+                        self.inputs_over_budget += 1;
+                    }
                 }
                 crate::perf_timing::InputClose::NoEffect => {
                     self.input_no_effect_events += 1;
@@ -880,6 +908,16 @@ impl LoopPerf {
     /// Has the rollup interval elapsed? (Cheap; the loop checks this on wake.)
     pub fn due(&self, interval: Duration) -> bool {
         self.report_t0.elapsed() >= interval
+    }
+
+    /// The slow-frame guard: the exact median frame this interval is over budget.
+    pub(crate) fn frames_over_budget(&self) -> bool {
+        median_over_budget(self.render_us.count(), self.frames_over_budget)
+    }
+
+    /// The slow-input guard: the exact median input latency is over budget.
+    pub(crate) fn input_over_budget(&self) -> bool {
+        median_over_budget(self.input_us.count(), self.inputs_over_budget)
     }
 
     /// The dominant non-Pty wake source this interval (by message count), for
@@ -932,6 +970,8 @@ impl LoopPerf {
         self.resync_us.reset();
         self.writer = crate::perf_timing::WriterMetrics::default();
         self.writer_deferred = false;
+        self.frames_over_budget = 0;
+        self.inputs_over_budget = 0;
         self.switch_us.reset();
         self.switch_ws_us.reset();
         self.drain_us.reset();
@@ -1028,6 +1068,9 @@ pub struct PerfSnapshot {
     /// `idle_ratio`, this exposes a slow-render cost even when the loop blocks
     /// most of the time between frames.
     pub render_busy_ratio: f64,
+    /// The exact median frame exceeded `THEGN_FRAME_BUDGET_US` (the slow-frame
+    /// guard); `render_p50_us` is a bucket lower edge and can read under budget.
+    pub render_p50_over_budget: bool,
     pub hot_source: &'static str,
     pub hot_items_per_s: f64,
     pub pty_chunks_per_s: f64,
@@ -1130,6 +1173,7 @@ impl LoopPerf {
             pty_bytes_per_s: self.pty_bytes as f64 / secs,
             idle_ratio: 1.0 - busy_ratio,
             render_busy_ratio: (self.render_busy.as_secs_f64() / secs).clamp(0.0, 1.0),
+            render_p50_over_budget: self.frames_over_budget(),
             hot_source: hot.label(),
             hot_items_per_s: hot_items as f64 / secs,
             pty_chunks_per_s: self.pty_chunks as f64 / secs,
@@ -1322,15 +1366,16 @@ impl LoopPerf {
         // storm warning above is structurally blind to (a 120ms frame fired a
         // few times a second still reads as "85% idle, 3 wakes/s"). This is the
         // is a budget observation; it does not diagnose a recomposition cause.
-        if self.renders > 0 && snap.render_p50_us > frame_budget_us() {
+        if snap.render_p50_over_budget {
             tracing::warn!(
                 target: "thegn::perf",
-                render_p50_us = snap.render_p50_us,
+                render_p50_lower_bound_us = snap.render_p50_us,
                 render_p99_us = snap.render_p99_us,
                 render_busy_ratio = snap.render_busy_ratio,
                 full_frames_per_s = snap.full_frames_per_s,
-                budget_us = frame_budget_us(),
-                "slow frames: submission-path p50 over budget"
+                budget_us = self.frame_budget_us,
+                render_p50_over_budget = true,
+                "slow frames: exact submission-path p50 exceeds budget"
             );
         }
 
@@ -1339,13 +1384,14 @@ impl LoopPerf {
         // which the render/idle/wake proxies structurally miss (a switch can stall
         // input for 500ms on background work while frames stay cheap and the loop
         // reads as mostly idle). Gated on having observed input this interval.
-        if !self.input_us.is_empty() && snap.input_p50_us > input_budget_us() {
+        if self.input_over_budget() {
             tracing::warn!(
                 target: "thegn::perf",
-                input_p50_us = snap.input_p50_us,
+                input_p50_lower_bound_us = snap.input_p50_us,
                 input_p99_us = snap.input_p99_us,
-                budget_us = input_budget_us(),
-                "slow input: observation-to-submission p50 over budget"
+                budget_us = self.input_budget_us,
+                input_p50_over_budget = true,
+                "slow input: exact observation-to-submission p50 exceeds budget"
             );
         }
 
@@ -1554,6 +1600,141 @@ mod tests {
         histogram.record_us(1);
         assert_eq!(histogram.percentile_us(0.99), 0);
         assert_eq!(histogram.count(), 1);
+    }
+
+    #[test]
+    fn median_over_budget_uses_the_median_rank() {
+        assert!(!median_over_budget(0, 0));
+        assert!(median_over_budget(1, 1));
+        assert!(!median_over_budget(1, 0));
+        assert!(
+            !median_over_budget(2, 1),
+            "p50 rank 1 of 2 is the in-budget sample"
+        );
+        assert!(median_over_budget(2, 2));
+        assert!(median_over_budget(3, 2));
+        assert!(!median_over_budget(3, 1));
+    }
+
+    #[test]
+    fn slow_guards_judge_the_exact_median_not_the_bucket_lower_edge() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        set_enabled(true);
+        let mut lp = LoopPerf::new();
+        lp.frame_budget_us = 20_000;
+        lp.input_budget_us = 50_000;
+        lp.render(
+            Duration::from_millis(30),
+            false,
+            &mut None,
+            crate::perf_timing::InputClose::None,
+            &mut None,
+        );
+        // Inject a deterministic observed latency: the exact sample is over
+        // budget while its histogram lower edge remains below the threshold.
+        lp.input_us.record_us(60_000);
+        lp.inputs_over_budget = 1;
+        // The reported percentiles are bucket lower edges that read UNDER budget,
+        // which is why the guards must not compare them against the budget.
+        assert_eq!(lp.render_us.percentile_us(0.5), 16_384);
+        assert_eq!(lp.input_us.percentile_us(0.5), 32_768);
+        assert!(lp.frames_over_budget(), "30ms median frame vs 20ms budget");
+        assert!(lp.input_over_budget(), "60ms median input vs 50ms budget");
+        let snap = lp.rollup(Instant::now(), 0, 0, 0);
+        assert!(snap.render_p50_over_budget);
+        assert!(!lp.frames_over_budget(), "the rollup resets the interval");
+
+        lp.render(
+            Duration::from_millis(10),
+            false,
+            &mut None,
+            crate::perf_timing::InputClose::None,
+            &mut None,
+        );
+        assert!(!lp.frames_over_budget());
+        set_enabled(false);
+    }
+
+    #[test]
+    fn rollup_emits_both_slow_warnings_only_when_exact_medians_exceed_budget() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        set_enabled(true);
+        let collect_warnings = |mut lp: LoopPerf| {
+            let output = Capture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .without_time()
+                .with_ansi(false)
+                .with_writer(output.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let _ = lp.rollup(Instant::now(), 0, 0, 0);
+            });
+            String::from_utf8(output.0.lock().unwrap().clone()).unwrap()
+        };
+
+        let mut over = LoopPerf::new();
+        over.frame_budget_us = 20_000;
+        over.input_budget_us = 50_000;
+        over.render(
+            Duration::from_micros(30_000),
+            false,
+            &mut None,
+            crate::perf_timing::InputClose::None,
+            &mut None,
+        );
+        over.input_us.record_us(60_000);
+        over.inputs_over_budget = 1;
+        let warnings = collect_warnings(over);
+        assert!(warnings.contains("slow frames"), "warnings: {warnings}");
+        assert!(warnings.contains("slow input"), "warnings: {warnings}");
+        assert!(warnings.contains("render_p50_lower_bound_us=16384"), "{warnings}");
+        assert!(warnings.contains("budget_us=20000"), "{warnings}");
+        assert!(warnings.contains("input_p50_lower_bound_us=32768"), "{warnings}");
+        assert!(warnings.contains("budget_us=50000"), "{warnings}");
+        assert!(warnings.contains("render_p50_over_budget=true"), "{warnings}");
+        assert!(warnings.contains("input_p50_over_budget=true"), "{warnings}");
+
+        let mut in_budget = LoopPerf::new();
+        in_budget.frame_budget_us = 20_000;
+        in_budget.input_budget_us = 50_000;
+        in_budget.render(
+            Duration::from_millis(10),
+            false,
+            &mut None,
+            crate::perf_timing::InputClose::None,
+            &mut None,
+        );
+        in_budget.input_us.record_us(40_000);
+        let warnings = collect_warnings(in_budget);
+        assert!(!warnings.contains("slow frames"), "warnings: {warnings}");
+        assert!(!warnings.contains("slow input"), "warnings: {warnings}");
+        set_enabled(false);
     }
 
     #[test]

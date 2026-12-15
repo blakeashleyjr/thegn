@@ -97,7 +97,10 @@ Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zer
 
 ### Requirement: Slow-frame warning on cost-per-frame regressions
 
-The runtime SHALL emit a slow-frame warning when `render_p50_us` exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and report a render busy ratio.
+The runtime SHALL emit a slow-frame warning when the exact median rank of
+observed render durations exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and
+report a render busy ratio. The emitted `render_p50_us` is a histogram bucket
+lower bound and may be below the threshold even when the exact median exceeds it.
 
 #### Scenario: Frames exceed the budget
 
