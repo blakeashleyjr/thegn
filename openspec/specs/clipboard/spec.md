@@ -122,7 +122,8 @@ is untouched. The remote drop script SHALL resolve the drop directory to an
 absolute physical path before printing the dropped file's path, preserving the
 same path traversal used by `mkdir` and `chmod`. Relative `remote_dir` values
 are based at the remote command's working directory, which is the target
-worktree for ssh and provider worktrees.
+worktree for ssh and provider worktrees. If the remote drop directory cannot be made
+owner-only, the paste SHALL fail before writing image bytes or reporting a path.
 
 #### Scenario: A relative remote_dir pastes an absolute path
 
@@ -136,6 +137,13 @@ worktree for ssh and provider worktrees.
   than `keep_hours`
 - **THEN** those files are deleted as part of the same operation, and no
   path outside the drop directory is touched
+
+#### Scenario: A remote drop directory cannot be made owner-only
+
+- **WHEN** a remote paste cannot create or restrict its drop directory to mode
+  0700
+- **THEN** the action reports an error before writing image bytes or returning
+  a path to paste
 
 ### Requirement: Copied text is not persisted by default
 
