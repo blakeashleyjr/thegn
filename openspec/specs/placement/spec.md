@@ -521,6 +521,25 @@ onto already-paid hosts keeps serving.
 - **THEN** it uses the owning worktree root for environment pins and decision
   traces, while an explicit remote path remains unchanged
 
+#### Scenario: First charge starts a monthly window
+
+- **WHEN** a scope has a cap but no spend window and its first charge arrives
+- **THEN** the charge is retained and the window resets one month after that charge
+
+#### Scenario: Expired cap allows a fresh paid placement before another charge
+
+- **WHEN** a scope's monthly reset has elapsed while its stored spend is over
+  the cap and no live meter can add another charge
+- **THEN** paid placement is eligible, and the budget display reports zero spend
+  for the new window while retaining the prior total until the next charge
+
+#### Scenario: Legacy spend without a reset is recovered on upgrade
+
+- **WHEN** an upgraded installation has spend but `reset_ms = 0`
+- **THEN** the first paid-lane check or budget display assigns a reset one
+  month from recovery, preserves the stored spend and kill-switch, and keeps
+  an over-cap scope ineligible until that reset
+
 ### Requirement: Presets set preferences, never constraints
 
 thegn SHALL expand a named placement preset into only omitted preference keys
