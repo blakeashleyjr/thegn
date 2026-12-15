@@ -130,9 +130,9 @@ and Surfaces are also test-checked against the capability catalog.
 | `POST /v1/git/stage` | `git.stage` | `git` | `stable` | `http grpc cli mcp plugin` | `StageBody` | `{staged}` | Stage paths in a worktree |
 | `GET /v1/git/status` | `git.status` | `read` | `stable` | `http grpc cli mcp plugin` | `WorktreeQuery` | `{files:[GitFileStatus]}` | Changed files in a worktree |
 | `GET /v1/issues` | `issues.list` | `read` | `stable` | `http grpc cli mcp plugin` | `IssuesQuery` | `{issues, complete, incomplete}` | List tracker issues (filter by status/limit) from the configured provider |
+| `POST /v1/issues` | `issues.create` | `write` | `stable` | `http cli mcp` | `{IssueDraft}` | `{Issue}` | Create a tracker issue through the repo-bound tracker account |
 | `GET /v1/issues/{id}` | `issues.get` | `read` | `stable` | `http grpc cli mcp plugin` | `IssueRepoQuery` | `{IssueDetail}` | Read one tracker issue with its detail and comments |
 | `POST /v1/issues/{id}` | `issues.update` | `write` | `stable` | `http grpc cli mcp plugin` | `{IssuePatch}` | `{Issue}` | Patch a tracker issue (status/assignee/priority/title) |
-| `POST /v1/issues`                            | `issues.create`                 | `write`     | `stable`  | `http cli mcp`              | `IssueDraft`                                      | `{Issue}`                                                                  | Create a Linear issue through the repo-bound account                                                              |
 | `POST /v1/issues/{id}/comment` | `issues.comment` | `write` | `stable` | `http grpc cli mcp plugin` | `CommentBody` | `{commented}` | Post a comment on a tracker issue |
 | `GET /v1/leases` | `leases.list` | `read` | `stable` | `http grpc cli mcp plugin` | — | `{leases:[{lease_id, session, kind, client, expires_at}]}` | Relay lease state per session |
 | `POST /v1/mcp_proxy/profile_env` | `mcp_proxy.profile_env` | `read` | `stable` | `http cli` | `{profile}` | `{env}` | Resolved env of an MCP proxy profile (Lead token for its own profile, or admin) |

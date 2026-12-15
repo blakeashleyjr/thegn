@@ -66,7 +66,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "IssuesQuery",
         "{issues, complete, incomplete}",
     ),
-    ("issues.create", "IssueDraft", "{Issue}"),
+    ("issues.create", "{IssueDraft}", "{Issue}"),
     ("issues.get", "IssueRepoQuery", "{IssueDetail}"),
     ("issues.update", "{IssuePatch}", "{Issue}"),
     ("issues.comment", "CommentBody", "{commented}"),

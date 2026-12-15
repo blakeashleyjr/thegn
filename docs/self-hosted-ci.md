@@ -26,7 +26,9 @@ directory for later jobs.
 Keep Linux jobs on GitHub-hosted runners. The workflow gate only affects jobs
 in this workflow; other repository workflows may target a registered runner
 if GitHub runner-group access permits it. Setup therefore completes preflight
-and stops before installing or enabling broker services. Require approval
+and stops before installing or enabling broker services. Do not register a
+runner unless its credentials and caches are isolated or disposable between
+untrusted jobs. Require approval
 for **all outside contributors** in Settings → Actions. Approval is a human
 gate; it does not isolate a runner or make approved code safe. If these
 prerequisites cannot be met, do not opt in. Do not infer a narrower trust
@@ -48,7 +50,7 @@ Do not provision a repository administration PAT or run the legacy token
 installation procedure. The current root broker design keeps long-lived
 registration authority on the host and is blocked pending a dedicated broker
 identity and short-lived registration authority. `NIX_GITHUB_TOKEN` is
-unneeded because the flake inputs are public. CI does not pass
+optional and unneeded because the flake inputs are public. CI does not pass
 `NIX_GITHUB_TOKEN` to workflow code on hosted or self-hosted runners.
 
 Setup refuses an unsafe runner account when it is the operator or root, belongs
