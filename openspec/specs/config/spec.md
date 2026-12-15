@@ -60,6 +60,13 @@ when attributing overrides and SHALL report environment budget refusals without
 echoing values. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
 
+The physical-line budget SHALL be inclusive: exactly 65,536 lines are
+accepted, including when the final line is unterminated. Whitespace-only
+`autopilot.trigger_label` values SHALL be rejected in both global and profile
+configuration. Calendar account capability grants SHALL be validated using the
+calendar plugin capability parser; malformed grants SHALL be rejected with an
+indexed, value-free diagnostic.
+
 #### Scenario: Malformed sandbox policy
 
 - **WHEN** a trusted config gives `[sandbox]` an unknown key or a value of the wrong type
