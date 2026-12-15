@@ -67,6 +67,9 @@ id = "my-sprite"
 api_key_env = "env:SPRITES_TOKEN"
 ```
 
+Literal provider IDs up to 50 bytes keep their configured name. Longer
+token-free IDs resolve to one shared, DNS-safe name derived from the literal.
+
 Bind the worktree to `sprite-sync`. Sync pushes the local worktree when a
 session starts and pulls changes back when the worktree closes. The push stops
 with an error, naming the path, if part of the worktree cannot be read or a

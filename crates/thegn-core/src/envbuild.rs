@@ -77,11 +77,13 @@ impl std::error::Error for ProviderIdError {}
 ///
 /// An **empty** id uses the conflict-free default `"{repo}-{worktree}-{hash}"`.
 /// A configured id with no token is returned as-is (a static, shared sandbox —
-/// back-compat) when it is a valid DNS name. Previously accepted literals with
-/// `_` or other non-DNS characters now resolve to a different provider id.
-/// The result is dash-collapsed and constrained to a DNS-safe length. Long
-/// valid expansions preserve the path-hash suffix; invalid expansions are
-/// slugged with a short hash of the expanded value. The id flows
+/// back-compat) when it is a valid DNS name of at most 50 bytes. Longer
+/// token-free literals clamp to a shared name derived from the literal.
+/// Previously accepted literals with `_` or other non-DNS characters now
+/// resolve to a different provider id. The result is dash-collapsed and
+/// constrained to a DNS-safe length. Long valid token-bearing expansions
+/// preserve the historical worktree-path hash suffix; invalid expansions and
+/// long static ids use a short hash of the expanded value. The id flows
 /// into `ProviderPlacement.id` + `{id}` command templates,
 /// so it MUST be derived identically everywhere — all callers resolve it through
 /// this one function (the host reads `ProviderPlacement.id` rather than
@@ -162,7 +164,13 @@ fn effective_provider_id_with_hash_len(
     // Invalid configured text must never become a provider name or filesystem
     // component. Keep a deterministic suffix so distinct original values map
     // to distinct canonical names within the existing short-hash contract.
-    let suffix = if valid_provider_syntax(&name) {
+    // Only token-free static IDs use a value-derived suffix when clamped, so
+    // the same configured ID resolves identically from every worktree. Keep
+    // token-bearing templates on their historical worktree-hash path.
+    let has_expansion_token = ["{worktree}", "{slug}", "{repo}", "{hash}"]
+        .iter()
+        .any(|token| template.contains(token));
+    let suffix = if has_expansion_token && valid_provider_syntax(&name) {
         hash.clone()
     } else {
         util::short_hash(&expanded, hash_len)
@@ -647,6 +655,39 @@ exec_command = ["sh", "-lc", "echo unsafe"]
                 .as_str()
                 .ends_with(&util::short_hash(&deep.to_string_lossy(), 6))
         );
+    }
+
+    #[test]
+    fn long_static_and_repo_template_ids_keep_expected_clamping() {
+        // A token-free id names one shared sandbox. A valid DNS literal longer
+        // than MAX_PROVIDER_ID must still clamp to ONE id for every worktree,
+        // not pick up each worktree's path hash.
+        let literal = "team-shared-sprite-for-the-whole-alpha-project-build";
+        assert!(literal.len() > MAX_PROVIDER_ID && valid_provider_syntax(literal));
+        let a = effective_provider_id(literal, Path::new("/work/repo/main"), Some("repo"));
+        let b = effective_provider_id(literal, Path::new("/work/repo/feature"), Some("repo"));
+        assert_eq!(a, b, "a static id must not become per-worktree");
+        assert!(a.len() <= MAX_PROVIDER_ID && valid_provider_id(&a), "{a}");
+        // A long `{repo}`-only template keeps the historical path-hash suffix,
+        // including its six-character form used to adopt old marker IDs.
+        let repo = "a-very-long-repository-name-that-overflows-the-provider-limit";
+        let a = effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
+        let b = effective_provider_id("{repo}", Path::new("/w/x/dev"), Some(repo));
+        assert_ne!(a, b);
+        assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
+        let legacy = legacy_effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
+        assert!(
+            legacy
+                .as_str()
+                .ends_with(&util::short_hash("/w/x/main", 6)),
+            "{legacy}"
+        );
+        // A per-worktree template keeps the worktree-path hash when clamped.
+        let tpl = "{repo}-{worktree}";
+        let a = effective_provider_id(tpl, Path::new("/w/x/main"), Some(repo));
+        let b = effective_provider_id(tpl, Path::new("/w/y/main"), Some(repo));
+        assert_ne!(a, b);
+        assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
     }
 
     #[test]
