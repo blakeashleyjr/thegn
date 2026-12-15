@@ -650,9 +650,11 @@ without printing its value, and what each mode does for a local worktree and
 for an SSH or provider worktree:
 
 - CLI-managed (no token, or the default `env:GITLAB_TOKEN` is unset): a local
-  worktree uses the local `glab auth login` with inherited `GITLAB_TOKEN`
-  cleared; an SSH or provider worktree uses remote glab auth whose account is
-  not verified by the local probe.
+  worktree uses the local `glab auth login` with inherited token aliases
+  (`GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and GitLab CI
+  auto-login inputs (`GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`,
+  `CI_SERVER_FQDN`, `CI_JOB_TOKEN`) cleared. An SSH or provider worktree uses
+  remote glab auth whose account is not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
   local glab; an SSH or provider worktree
   uses remote glab auth whose account is not verified by the local probe.
