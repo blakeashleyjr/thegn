@@ -1069,12 +1069,6 @@ The shared JSON output for `thegn dispatch list --json` and
 `thegn dispatch status --json` escapes terminal-sensitive controls and Unicode
 format characters with JSON escapes such as `\uXXXX`; ordinary Unicode remains
 readable.
-In human `dispatch status <row>` and `dispatch wait` output, report lines are
-prefixed, clipped to 36 display cells (40 cells including the quote), and
-limited to 100 lines; a distinct omission row gives the number of remaining
-lines. Roster summaries and stored notes use bounded single-line display cells.
-JSON retains canonical values and adds `display` projections with shown-cell
-and clipping metadata.
 
 The dispatch roster closes its own loop: `thegn dispatch verify <id>` checks
 a finished row's artifact (exists under the worktree, tracked by git — exit

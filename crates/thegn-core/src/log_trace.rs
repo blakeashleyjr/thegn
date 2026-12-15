@@ -721,8 +721,7 @@ where
         // physical line, or an embedded `\n` could forge a whole Brand-shaped
         // row (level, target, `wt=`) that `parse_log` would trust.
         let fields = crate::log_redact::redact_text(&fields);
-        let escaped = escape_line_breaks(&fields);
-        let fields = crate::terminal_text::log_text(&escaped);
+        let fields = escape_line_breaks(&fields);
         if self.ansi {
             write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
@@ -809,7 +808,6 @@ impl Brand {
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
         fields = crate::log_redact::redact_text(&fields);
-        fields = crate::terminal_text::log_text(&fields).into_owned();
 
         let ts = chrono::Local::now().to_rfc3339();
         write!(
@@ -1519,34 +1517,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn text_formatter_neutralizes_terminal_controls_in_dynamic_diagnostics() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_writer(BufWriter(buf.clone()))
-            .event_format(Brand {
-                ansi: false,
-                timestamp: false,
-                json: false,
-            });
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            tracing::warn!(
-                target: "thegn::pipeline",
-                worktree = "/tmp/legacy\u{1b}]52;c;ZXZpbA==\u{7}\u{202e}",
-                error = "git failed\nforged row",
-                "dispatch verify diagnostic"
-            );
-        });
-        let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        assert_eq!(line.lines().count(), 1, "{line:?}");
-        assert!(!line.contains('\u{1b}'), "{line:?}");
-        assert!(!line.contains('\u{7}'), "{line:?}");
-        assert!(!line.contains('\u{202e}'), "{line:?}");
-        assert!(line.contains("^[]52;c;"), "{line:?}");
-        assert!(line.contains("forged row"), "{line:?}");
     }
 
     #[test]
