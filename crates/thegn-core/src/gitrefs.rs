@@ -544,16 +544,22 @@ pub fn find_culprit(stdout: &str) -> Option<String> {
 }
 
 /// Parse `git version` output ("git version 2.43.0"; vendor suffixes like
-/// "2.39.2.windows.1" only contribute their first three components) into
-/// (major, minor, patch). A whitespace-delimited vendor suffix is ignored, as
-/// are dotted vendor components after patch ("2.39.2.windows.1"). A missing or
-/// non-numeric patch is 0; anything without numeric major.minor is `None`.
+/// "2.39.2.windows.1" or "2.39.3 (Apple Git-146)" only contribute their
+/// first three components) into (major, minor, patch). The patch is its
+/// leading digits; a missing/non-numeric patch is 0; anything without
+/// numeric major.minor is `None`.
 pub fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
     let version = out.trim().strip_prefix("git version ")?.split_whitespace().next()?;
     let mut it = version.split('.');
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
-    let patch = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = it
+        .next()
+        .and_then(|p| {
+            let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+            p[..digits].parse().ok()
+        })
+        .unwrap_or(0);
     Some((major, minor, patch))
 }
 
@@ -1136,6 +1142,15 @@ mod tests {
         );
         // Two-component versions get patch 0.
         assert_eq!(parse_git_version("git version 2.30"), Some((2, 30, 0)));
+        // Apple's build appends a parenthesised vendor tag to the patch.
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-146)\n"),
+            Some((2, 39, 3))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.50.0-rc1"),
+            Some((2, 50, 0))
+        );
         assert_eq!(parse_git_version("garbage"), None);
         assert_eq!(parse_git_version(""), None);
         assert_eq!(parse_git_version("git version x.y.z"), None);
