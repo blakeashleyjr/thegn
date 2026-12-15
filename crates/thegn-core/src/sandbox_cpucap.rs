@@ -422,6 +422,16 @@ fn cpu_cap_for_scope_env(facts: CapFacts, bus_env: Option<&ScopeBusEnv>) -> CpuC
     )
 }
 
+/// Prefix run inside the user scope so the inner command never sees the bus
+/// variables the scope wrapper itself needed.
+const SCOPE_INNER_UNSET: [&str; 5] = [
+    "env",
+    "-u",
+    "XDG_RUNTIME_DIR",
+    "-u",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
 fn keep_bus_for_scope_only(argv: Vec<String>, bus_env: &ScopeBusEnv) -> Vec<String> {
     let Some(separator) = argv.iter().position(|word| word == "--") else {
         return argv;
@@ -438,9 +448,10 @@ fn keep_bus_for_scope_only(argv: Vec<String>, bus_env: &ScopeBusEnv) -> Vec<Stri
     }
     wrapped.extend(argv[..separator].iter().cloned());
     wrapped.push("--expand-environment=no".into());
-    wrapped.push("--unsetenv=XDG_RUNTIME_DIR".into());
-    wrapped.push("--unsetenv=DBUS_SESSION_BUS_ADDRESS".into());
     wrapped.push("--".into());
+    // `systemd-run --unsetenv` only exists from systemd 256 (Ubuntu 24.04
+    // ships 255), so the bus variables are dropped inside the scope by `env`.
+    wrapped.extend(SCOPE_INNER_UNSET.iter().map(|word| (*word).to_string()));
     wrapped.extend(argv[separator + 1..].iter().cloned());
     wrapped
 }
@@ -1278,9 +1289,12 @@ fn background_scope_usable_with_env(bus_env: &ScopeBusEnv) -> bool {
             "--quiet",
             "--collect",
             "--expand-environment=no",
-            "--unsetenv=XDG_RUNTIME_DIR",
-            "--unsetenv=DBUS_SESSION_BUS_ADDRESS",
             "--",
+            "env",
+            "-u",
+            "XDG_RUNTIME_DIR",
+            "-u",
+            "DBUS_SESSION_BUS_ADDRESS",
             "true",
         ]
         .into_iter()
@@ -1922,6 +1936,14 @@ mod tests {
         );
         let separator = wrapped.iter().position(|word| word == "--").unwrap();
         assert_eq!(
+            wrapped[separator + 1..separator + 6]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            SCOPE_INNER_UNSET.to_vec()
+        );
+        let separator = separator + SCOPE_INNER_UNSET.len();
+        assert_eq!(
             wrapped[separator + 1..separator + 4]
                 .iter()
                 .map(String::as_str)
@@ -1937,14 +1959,8 @@ mod tests {
         );
         assert!(wrapped.iter().any(|word| word == "--expand-environment=no"));
         assert!(
-            wrapped
-                .iter()
-                .any(|word| word == "--unsetenv=XDG_RUNTIME_DIR")
-        );
-        assert!(
-            wrapped
-                .iter()
-                .any(|word| word == "--unsetenv=DBUS_SESSION_BUS_ADDRESS")
+            !wrapped.iter().any(|word| word.starts_with("--unsetenv")),
+            "systemd-run --unsetenv needs systemd 256+"
         );
     }
 
