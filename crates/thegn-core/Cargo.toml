@@ -95,16 +95,10 @@ thegn-proc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-# macOS activity scanner (src/activity.rs): libproc — `proc_listallpids` +
-# `proc_pidinfo` for cwd and CPU time, plus `mach_timebase_info` to convert mach
-# absolute units. The direct syscall seam is ~1 call per process instead of
-# sysinfo's ~5 plus an ARG_MAX-sized allocation, on a path that runs at up to 1Hz.
-[target.'cfg(target_os = "macos")'.dependencies]
-libc.workspace = true
 
 # Off Linux: the Windows activity scanner (src/activity.rs — per-process cwd +
 # CPU via the PEB read) and `util::platform_hostname` on every non-Linux target.

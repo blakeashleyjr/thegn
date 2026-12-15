@@ -52,13 +52,22 @@ event loop.
 
 ### Requirement: Single versioned SQLite store
 
-Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked via SQLite `user_version`, and any schema change MUST bump `user_version` and provide a forward migration.
+Persistent state SHALL live in a single SQLite database at
+`$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked
+via SQLite `user_version`, and any schema change MUST bump `user_version` and
+provide a forward migration. On Unix, an empty or relative
+`XDG_STATE_HOME` MUST be ignored in favor of `$HOME/.local/state`.
 
 #### Scenario: Forward migration on open
 
 - **WHEN** the host opens a DB whose `user_version` is older than the current
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
+
+#### Scenario: Invalid Unix state home falls back
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative on a Unix host
+- **THEN** the state database is opened at `$HOME/.local/state/thegn/thegn.db`
 
 ### Requirement: State database open failures are recoverable
 

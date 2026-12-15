@@ -928,13 +928,9 @@ pub(crate) fn load_or_seed_session_with_db(
     let cwd_str = cwd.to_string_lossy().into_owned();
     // One DB handle for both the workspace lookup and the resurrect below —
     // every `open` re-runs pragmas + migration checks, so don't repeat it.
-    // `XDG_STATE_HOME` selects the explicit DB in test/bench scenarios.
-    let db = if let Ok(state_home) = std::env::var("XDG_STATE_HOME") {
-        let path = std::path::Path::new(&state_home).join("thegn/thegn.db");
-        thegn_core::db::Db::open_at(&path)
-    } else {
-        thegn_core::db::Db::open()
-    };
+    // Use the canonical resolver so empty/relative XDG overrides fall back
+    // exactly as they do for every other state consumer.
+    let db = thegn_core::db::Db::open();
 
     // tg is directory-agnostic: the launch directory never selects (or
     // creates) a workspace. Resolution order:
