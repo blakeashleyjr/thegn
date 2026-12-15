@@ -113,11 +113,6 @@ evicting a slot SHALL release its instance capacity.
 Callers coalesced behind a start SHALL be released with not-available when
 that slot is closed, its root is retired, or its registry entry is reconfigured,
 even if the initializer has not returned yet.
-The supervisor SHALL retain a bounded `Closed` state for a retired live or
-starting slot for at most the start-backoff maximum, without counting it toward
-instance or root capacity. A later generation for the same `(root, key)` SHALL
-replace that state, and an older retirement SHALL NOT overwrite the newer
-generation's state.
 
 #### Scenario: First use spawns off the loop
 
@@ -137,13 +132,6 @@ generation's state.
   before initialization finishes
 - **THEN** the waiting callers fail with not-available immediately, and a
   late initializer result cannot restore the retired slot
-
-#### Scenario: A retired slot remains visible until restart
-
-- **WHEN** a live server slot is closed
-- **THEN** its per-root state snapshot reports `Closed`, its live resource count
-  falls, and a later start of the same key reports only the new generation's
-  state
 
 #### Scenario: An idle server for another worktree is evicted
 
