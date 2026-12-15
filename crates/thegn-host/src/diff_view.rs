@@ -1917,10 +1917,12 @@ mod tests {
         );
 
         assert_eq!(v.open_file, Some(1));
-        assert!(matches!(
-            v.handle_key(&KeyCode::Char('e'), Modifiers::NONE),
-            DiffViewOutcome::OpenInIde { line: Some(1), .. }
-        ));
+        // The cursor is still on the hunk header of the same file (`a.rs`).
+        let outcome = v.handle_key(&KeyCode::Char('e'), Modifiers::NONE);
+        assert!(
+            matches!(&outcome, DiffViewOutcome::OpenInIde { path: Some(path), .. } if path == "a.rs"),
+            "{outcome:?}"
+        );
     }
 
     #[test]

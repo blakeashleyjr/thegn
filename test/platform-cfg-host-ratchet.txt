@@ -233,3 +233,17 @@ cmd/doctor_exposure.rs
 cmd/env_sync_retry.rs
 cmd/job_shim_tests.rs
 cmd/map.rs
+
+# fint-4 lane pins. TEST-ONLY `#[cfg(unix)]` regressions that set Unix mode
+# bits or symlinks on fixtures (no production per-OS code):
+cmd/wt.rs
+completions_health.rs
+diff_watch.rs
+image_baseline.rs
+iroh_home.rs
+# handlers/cast_export.rs: PRODUCTION per-OS code (HUNT-host-67). The cast
+# export creates its file through a retained directory fd (openat O_EXCL |
+# O_NOFOLLOW, owner-only) on Unix and falls back to a path create elsewhere.
+# Debt: move open_export_directory/create_export_file_at behind a platform::
+# function.
+handlers/cast_export.rs

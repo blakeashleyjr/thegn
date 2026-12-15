@@ -172,29 +172,23 @@ impl Coverage {
                 ev.kind,
                 EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
             )
-            && ev
-                .paths
-                .iter()
-                .all(|p| {
-                    rules.global_ignore.as_deref() != Some(p)
-                        && !in_git_dir(p, &rules.roots)
-                        && ignored_event_path(p, &rules.ignore)
-                })
+            && ev.paths.iter().all(|p| {
+                rules.global_ignore.as_deref() != Some(p)
+                    && !in_git_dir(p, &rules.roots)
+                    && ignored_event_path(p, &rules.ignore)
+            })
         {
             return;
         }
         self.bump();
         // Only INSIDE a git dir: `src/refs/x.rs` in the tree is not a ref move.
-        if ev
-            .paths
-            .iter()
-            .any(|p| {
-                in_git_dir(p, &rules.roots)
-                    && crate::git_watch::is_ref_move_path(
-                        &crate::git_watch::git_state_relative_path(p, &rules.roots),
-                    )
-            })
-        {
+        if ev.paths.iter().any(|p| {
+            in_git_dir(p, &rules.roots)
+                && crate::git_watch::is_ref_move_path(&crate::git_watch::git_state_relative_path(
+                    p,
+                    &rules.roots,
+                ))
+        }) {
             self.bump_refs();
         }
         // Free when off (a cached-interest check): `THEGN_LOG=thegn::watch=debug`
@@ -851,8 +845,8 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
     // resolve back under `cwd` and the recursive root watch already covers
     // them. `git rev-parse` runs here, off the event loop.
     let (git_dir, common_dir) = resolve_git_dirs(&cwd);
-    let global_ignore = global_excludes_path(&cwd)
-        .map(|path| crate::git_watch::watch_canonical(&path));
+    let global_ignore =
+        global_excludes_path(&cwd).map(|path| crate::git_watch::watch_canonical(&path));
     // Roots used by the event filter to recognise git-internal paths even
     // for bare/relocated gitdirs whose path has no literal `.git` component.
     // Canonicalized because the filter compares them against *event* paths,
@@ -1054,46 +1048,34 @@ pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<Recomm
                 // so a checkout sitting on that branch fast-forwards its own tree
                 // (external `update-ref` / a fold-actor CAS land elsewhere) without
                 // waiting for a tab switch or restart.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| {
-                        in_git_dir(p, &rules.roots)
-                            && crate::git_watch::is_ref_move_path(
-                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
-                            )
-                    })
-                {
+                if ev.paths.iter().any(|p| {
+                    in_git_dir(p, &rules.roots)
+                        && crate::git_watch::is_ref_move_path(
+                            &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                        )
+                }) {
                     let _ = tx.send(RefreshKind::MainRefMoved); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 }
                 // A checkout changed the branch: the PR cache row is the OLD
                 // branch's, so look the new one up now.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| {
-                        in_git_dir(p, &rules.roots)
-                            && crate::git_watch::is_head_move_path(
-                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
-                            )
-                    })
-                {
+                if ev.paths.iter().any(|p| {
+                    in_git_dir(p, &rules.roots)
+                        && crate::git_watch::is_head_move_path(
+                            &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                        )
+                }) {
                     let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 }
                 // A remote-tracking ref moved — the local signature of a push
                 // (or fetch): kick the PR + CI caches now so the just-pushed
                 // branch's checks appear without waiting for the tickers.
                 // Non-forced, so `[ci] ttl_secs` still bounds subprocess churn.
-                if ev
-                    .paths
-                    .iter()
-                    .any(|p| {
-                        in_git_dir(p, &rules.roots)
-                            && crate::git_watch::is_remote_ref_path(
-                                &crate::git_watch::git_state_relative_path(p, &rules.roots),
-                            )
-                    })
-                {
+                if ev.paths.iter().any(|p| {
+                    in_git_dir(p, &rules.roots)
+                        && crate::git_watch::is_remote_ref_path(
+                            &crate::git_watch::git_state_relative_path(p, &rules.roots),
+                        )
+                }) {
                     let _ = tx.send(RefreshKind::Pr); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     let _ = tx.send(RefreshKind::Ci { force: false }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     // The PR queue cares about exactly this event: a push is
@@ -2411,14 +2393,22 @@ mod tests {
             &rules,
         );
         assert_ne!(generation, cov.generation.load(Ordering::SeqCst));
-        assert!(!cov.vouches(), "changed global rules withdraw stale coverage");
+        assert!(
+            !cov.vouches(),
+            "changed global rules withdraw stale coverage"
+        );
 
         // The replacement registration uses the new matcher, so the directory
         // is in its watch plan and edits below it drive both cache invalidation
         // and immediate refreshes.
         let fresh = IgnoreRules::new(&root, ignore::gitignore::Gitignore::empty());
         let plan = crate::git_watch::plan_watches(&root, &fresh);
-        assert!(plan.iter().any(|entry| entry.path == ignored_dir));
+        // Covered either by its own entry or by a recursive ancestor watch.
+        assert!(
+            plan.iter().any(|entry| entry.path == ignored_dir
+                || (entry.recursive && ignored_dir.starts_with(&entry.path))),
+            "{plan:?}"
+        );
         let mut replacement_rules = rules_for(&base);
         replacement_rules.ignore = fresh.clone();
         replacement_rules.global_ignore = Some(ignore_source);
@@ -2426,10 +2416,7 @@ mod tests {
         std::fs::write(&file, "first").unwrap();
         let replacement = live_cov();
         let before = replacement.generation.load(Ordering::SeqCst);
-        replacement.observe(
-            &ev(Create(CreateKind::File), &[&file]),
-            &replacement_rules,
-        );
+        replacement.observe(&ev(Create(CreateKind::File), &[&file]), &replacement_rules);
         assert_ne!(before, replacement.generation.load(Ordering::SeqCst));
         assert!(crate::git_watch::watcher_path_triggers_refresh(
             &file,

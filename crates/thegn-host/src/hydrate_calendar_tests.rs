@@ -2243,12 +2243,22 @@ fn coalescing_claims_skip_non_forced_overlap_and_release_on_drop() {
     assert_eq!(different_names, vec!["coalesce-u-x"]);
     assert!(different_coalesced.is_empty());
 
-    let (_forced, forced_names, forced_coalesced) =
-        claim_accounts(vec!["coalesce-u-x".into()], from, to, true);
+    // A forced pass never coalesces: it waits for the held claim, then fetches.
+    let forced = std::thread::spawn(move || {
+        let (_claim, names, coalesced) =
+            claim_accounts(vec!["coalesce-u-x".into()], from, to, true);
+        (names, coalesced)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !forced.is_finished(),
+        "a forced pass waits for the held claim"
+    );
+    drop(a);
+    let (forced_names, forced_coalesced) = forced.join().unwrap();
     assert_eq!(forced_names, vec!["coalesce-u-x"]);
     assert!(forced_coalesced.is_empty());
 
-    drop(a);
     let (_after_drop, after_drop_names, after_drop_coalesced) =
         claim_accounts(vec!["coalesce-u-y".into()], from, to, false);
     assert_eq!(after_drop_names, vec!["coalesce-u-y"]);
@@ -2293,7 +2303,10 @@ fn forced_claim_waits_for_active_sync_then_claims_a_fresh_fetch() {
         claimed_tx.send((names, coalesced)).unwrap();
     });
     started_rx.recv().unwrap();
-    assert!(claimed_rx.try_recv().is_err(), "manual sync must wait for old result");
+    assert!(
+        claimed_rx.try_recv().is_err(),
+        "manual sync must wait for old result"
+    );
 
     // The periodic result finishes first. Only then may the forced sync claim
     // the account and fetch a fresh result instead of racing the older snapshot.

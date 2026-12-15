@@ -353,7 +353,10 @@ mod tests {
         assert!(st.reconcile(&rt, 1020).is_empty());
         assert_eq!(st.attempts["host:a"], (1, 1020));
 
-        let mut rt = rt_with(vec![
+        // Not `rt_with`: it drains its events up front, and this test needs
+        // the drain outcome itself.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for event in [
             HostUiEvent::Done {
                 host: "host:a".into(),
                 result: Ok(()),
@@ -366,7 +369,10 @@ mod tests {
                     retryable: true,
                 }),
             },
-        ]);
+        ] {
+            tx.send(event).unwrap();
+        }
+        let mut rt = HostRuntime::new(rx);
         let drained = rt.drain_all(false);
         assert!(drained.any_ready);
         assert_eq!(drained.ready_hosts, vec!["host:a".to_string()]);

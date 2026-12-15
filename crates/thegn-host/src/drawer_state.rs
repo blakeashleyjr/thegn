@@ -2022,8 +2022,28 @@ mod tests {
         runtime
             .prewarming
             .insert(DrawerPoolKey::worktree(p, FILES_OCCUPANT_ID));
+        // `tool:local` must be a configured worktree tool: an unknown occupant
+        // degrades to the built-in files drawer on reconcile.
+        let cfg = thegn_core::config::Config {
+            tools: vec![thegn_core::config::NamedCommand {
+                backends: Vec::new(),
+                name: "local".into(),
+                command: "atac".into(),
+                hints: Vec::new(),
+                provider: None,
+                harness: None,
+                model: None,
+                env: Default::default(),
+                permissions: Vec::new(),
+                resume: false,
+                route_via_proxy: false,
+                drawer_scope: Some(DrawerScope::Worktree),
+                drawer_cwd: None,
+            }],
+            ..Default::default()
+        };
         runtime.apply_result(
-            &thegn_core::config::Config::default(),
+            &cfg,
             request,
             Err("boom".into()),
             p,

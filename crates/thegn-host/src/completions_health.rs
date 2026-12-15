@@ -629,7 +629,10 @@ mod tests {
             .find(|row| row.shell == Shell::Bash && row.command == "tg")
             .expect("row");
         assert_eq!(tg.state, State::Absent);
-        assert!(tg.fix.ends_with("bash-completion/completions/tg'"));
+        assert!(tg.path.ends_with("bash-completion/completions/tg"));
+        // The fix quotes the destination only when the shell needs it.
+        let expected = thegn_core::util::sh_quote(tg.path.to_str().unwrap());
+        assert!(tg.fix.ends_with(&expected), "{}", tg.fix);
     }
 
     /// A dev-channel install is reported under the names it was actually
@@ -729,13 +732,10 @@ mod tests {
         };
         let exe = home.path().join("bin/thegn");
         let targets = user_targets(&e, &exe);
-        let xdg_file = home
-            .path()
-            .join(".local/share/zsh/site-functions/_thegn");
+        let xdg_file = home.path().join(".local/share/zsh/site-functions/_thegn");
         let zfunc_file = home.path().join(".zfunc/_thegn");
         std::fs::create_dir_all(xdg_file.parent().expect("XDG parent")).expect("mkdir XDG");
-        std::fs::create_dir_all(zfunc_file.parent().expect("zfunc parent"))
-            .expect("mkdir zfunc");
+        std::fs::create_dir_all(zfunc_file.parent().expect("zfunc parent")).expect("mkdir zfunc");
         std::fs::write(&xdg_file, b"current").expect("write current XDG file");
         std::fs::write(&zfunc_file, b"stale").expect("write stale zfunc file");
 
@@ -747,7 +747,8 @@ mod tests {
             .expect("row");
         assert_eq!(zsh.state, State::Fresh);
         assert_eq!(zsh.path, xdg_file);
-        assert!(zsh.fix.ends_with(&shell_quote_path(&xdg_file)));
+        let expected = thegn_core::util::sh_quote(xdg_file.to_str().unwrap());
+        assert!(zsh.fix.ends_with(&expected), "{}", zsh.fix);
     }
 
     /// The fix command is pasted into a shell; an unquoted path with a space

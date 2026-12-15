@@ -341,7 +341,9 @@ mod tests {
 
     #[test]
     fn in_flight_relaunches_survive_a_poisoned_guard_mutex() {
-        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashMap::from([(7_i64, 1_usize)])));
+        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashMap::from([(
+            7_i64, 1_usize,
+        )])));
         let poisoner = ids.clone();
         let _ = std::thread::spawn(move || {
             let _held = poisoner.lock().unwrap();
@@ -371,6 +373,16 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
+    /// A committed repository, so an absent artifact is an observed negative
+    /// rather than an unobservable Git probe (which the reaper leaves alone).
+    fn observed_worktree(wt: &std::path::Path) {
+        std::fs::create_dir(wt).unwrap();
+        git(wt, &["init", "-q"]);
+        git(wt, &["config", "user.email", "test@example.com"]);
+        git(wt, &["config", "user.name", "Test"]);
+        git(wt, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    }
+
     fn row(db: &Db, wt: &std::path::Path, artifact: &str) -> i64 {
         let id = db
             .put_agent_dispatch(NewDispatch {
@@ -396,7 +408,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         let wt = dir.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        observed_worktree(&wt);
         let older = row(&db, &wt, "older.md");
         let newer = row(&db, &wt, "newer.md");
         let shared = Arc::new(Mutex::new(db));
@@ -414,7 +426,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         let wt = dir.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        observed_worktree(&wt);
         let id = row(&db, &wt, ".thegn/pipeline/THE-1/code/1.md");
         let shared = Arc::new(Mutex::new(db));
 

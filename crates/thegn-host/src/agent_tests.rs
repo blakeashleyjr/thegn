@@ -238,8 +238,10 @@ fn pane_launch_halts_when_zone_membership_cannot_be_read() {
         Some(&db),
     )
     .expect_err("unreadable configured zone membership must halt pane launch");
+    // Surfaced as the worktree-isolation read failure, whose source is the halt.
     let halt = error
-        .downcast_ref::<SandboxHalt>()
+        .chain()
+        .find_map(|source| source.downcast_ref::<SandboxHalt>())
         .expect("zone membership refusal is surfaced as a typed halt");
     assert!(halt.reason.contains("zone membership"), "{}", halt.reason);
 }

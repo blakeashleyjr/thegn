@@ -6457,7 +6457,14 @@ mod tests {
         git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
         git(
             &repo.dir,
-            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "incoming"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "incoming",
+            ],
         );
         let theirs = repo.out(&["rev-parse", "HEAD"]);
         git(&repo.dir, &["checkout", "-q", "main"]);
@@ -6474,14 +6481,17 @@ mod tests {
             &ours,
             &theirs,
             &[path.into()],
-            "test \"$(cat -- ':(glob)*.lock')\" = incoming && printf 'regenerated\\n' > generated.txt",
+            // Output must stay inside the conflict set (regenerate_merge
+            // refuses untracked output), so rewrite the conflicted file itself.
+            "test \"$(cat -- ':(glob)*.lock')\" = incoming && printf 'regenerated\\n' > ':(glob)*.lock'",
             DRIVER_SUBPROCESS_TIMEOUT,
             &[],
-            Default::default(),
+            // Host execution: the sealed default needs an admitted gate config.
+            thegn_core::config::GateSandbox::Off,
         );
         let tree = tree.expect("regeneration should observe the incoming file");
         assert_eq!(
-            repo.out(&["show", &format!("{tree}:generated.txt")]),
+            repo.out(&["show", &format!("{tree}:{path}")]),
             "regenerated"
         );
     }

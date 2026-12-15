@@ -2380,7 +2380,8 @@ mod tests {
                 disposition: thegn_core::devcontainer_overlay::RawCliMountDisposition::Skipped,
             }]
         );
-        assert!(native.mounts.is_empty());
+        // Only the sandbox's own mounts remain; the skipped bind is not added.
+        assert_eq!(native.mounts, sandbox.mounts);
     }
 
     #[test]

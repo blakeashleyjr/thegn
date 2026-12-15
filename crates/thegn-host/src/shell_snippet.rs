@@ -330,10 +330,20 @@ mod tests {
                 reached.display()
             ),
         );
+        // `-lc CMD NAME MARKER`: keep the positional marker so the snippet sees
+        // that the selected shell ran.
         executable(
             &tools.join("sh"),
-            "#!/bin/sh\nif [ \"$1\" = -lc ]; then exec /bin/sh -c \"$2\"; fi\nexec /bin/sh \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = -lc ]; then shift; c=$1; shift; exec /bin/sh -c \"$c\" \"$@\"; fi\nexec /bin/sh \"$@\"\n",
         );
+        // The snippet's run marker needs the real `mktemp` and `rm`.
+        for name in ["mktemp", "rm"] {
+            let source = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_file())
+                .expect("required system command");
+            std::os::unix::fs::symlink(source, tools.join(name)).unwrap();
+        }
         std::fs::write(root.path().join("devenv.nix"), "{}").unwrap();
 
         let snippet = oci_login_snippet();

@@ -250,6 +250,11 @@ pub(crate) fn apply(
                     discard_added_tab(&mut session.worktrees[group], tab_index, previous_tab);
                 }
                 if grafted {
+                    // A later row attached a session an earlier row could
+                    // not: its failure status is no longer true.
+                    if model.status == format!("adopt: could not attach session {sid}") {
+                        model.status.clear();
+                    }
                     shown.push(sid.clone());
                     adopted += 1;
                     changed = true;
@@ -622,7 +627,11 @@ mod tests {
         let group = &session.worktrees[0];
         assert_eq!(group.tabs.len(), 2);
         assert_eq!(group.tabs[1].center.pane_ids().len(), 1);
-        assert_eq!(panes.table.len(), 1, "only the successful attach is spawned");
+        assert_eq!(
+            panes.table.len(),
+            1,
+            "only the successful attach is spawned"
+        );
         assert!(model.status.contains("adopted 1 agent session"));
     }
 
