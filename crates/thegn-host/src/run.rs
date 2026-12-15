@@ -5812,6 +5812,21 @@ fn handle_git_msg(
                 model.status = "filter is not available in this view".into();
             }
         }
+        GitMsg::SearchStart => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = Some(gitui::StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+        }
+        GitMsg::SearchNext => panel_ui.git.step_stage_search(true, false),
+        GitMsg::SearchPrev => panel_ui.git.step_stage_search(false, false),
+        GitMsg::SearchCancel => {
+            if let Some(staging) = panel_ui.git.staging.as_mut() {
+                staging.search = None;
+            }
+        }
     }
     GitAfter::None
 }
@@ -13506,16 +13521,7 @@ async fn event_loop<T: Terminal>(
             }
             match doc {
                 GitDoc::Stage(state) => {
-                    if let Some(s) = panel_ui.git.staging.as_mut()
-                        && s.path == state.path
-                        && s.pane == state.pane
-                    {
-                        s.cursor = crate::panel::staging::clamp_cursor(&state.doc, s.cursor);
-                        if s.anchor.is_some_and(|a| a >= state.doc.lines.len()) {
-                            s.anchor = None;
-                        }
-                        panel_ui.git.stage_doc = Some(state);
-                    }
+                    dirty |= panel_ui.git.accept_stage_doc(state);
                 }
                 GitDoc::CommitFiles { sha, result } => {
                     if !panel_ui.git.accept_commit_files(&sha, result) {
@@ -24289,6 +24295,14 @@ async fn event_loop<T: Terminal>(
                     if forced_palette_action.is_none() {
                         continue;
                     }
+                }
+                // Staging search owns input while its query is being edited.
+                if focus.panel()
+                    && panel_ui.git.focus == GitView::Staging
+                    && panel_ui.git.edit_stage_search(&k.key, k.modifiers)
+                {
+                    dirty = true;
+                    continue;
                 }
                 // The git filter line eats printable keys while editing.
                 if panel_handler_may_consume_key(&focus, forced_palette_action.as_ref())
