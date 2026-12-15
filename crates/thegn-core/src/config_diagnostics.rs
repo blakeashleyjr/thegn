@@ -353,4 +353,18 @@ mod tests {
         assert_eq!(warnings, vec![message.to_string()]);
         assert!(supplied.is_empty());
     }
+
+    #[test]
+    fn prose_and_path_warnings_that_mention_ignoring_keep_their_text() {
+        for message in [
+            "using repo overlay /r/.thegn.toml; ignoring shadowed candidate(s): /r/.thegn.yaml",
+            "ignoring automations in /r/.thegn.toml: automation rules are global/profile config only",
+            "ignoring metrics target 'm': command collectors are global config only",
+            "/r/.thegn.toml: parse error: expected `=`; ignoring",
+            r"C:\r\.thegn.toml: parse error: expected `=`; ignoring",
+            "[[agents]] \"a\": drawer metadata is only valid on [[tools]]; ignoring it",
+        ] {
+            assert_eq!(safe_warning(message), message);
+        }
+    }
 }

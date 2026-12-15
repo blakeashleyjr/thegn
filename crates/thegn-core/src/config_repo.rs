@@ -576,6 +576,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_overlay_warning_has_path_and_location_without_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        std::fs::write(&path, "env = \"OVERLAY_SENTINEL\" trailing\n").unwrap();
+
+        let (loaded, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+
+        assert!(loaded.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&path.display().to_string()),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("TOML overlay could not be parsed at line 1, column"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("; ignoring"), "{warnings:?}");
+        assert!(!warnings[0].contains("OVERLAY_SENTINEL"), "{warnings:?}");
+    }
+
+    #[test]
     fn unknown_top_level_keys_are_reported() {
         for (format, body) in [
             (OverlayFormat::Toml, "mystery = true\n"),
