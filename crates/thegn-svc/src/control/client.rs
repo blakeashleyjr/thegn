@@ -2113,7 +2113,12 @@ fn is_session_wait_route(method: &str, path: &str, http_origin: Option<&str>) ->
     normalized_path
         .strip_prefix("/v1/sessions/")
         .and_then(|rest| rest.strip_suffix("/wait"))
-        .is_some_and(|session| !session.is_empty() && !session.contains(['/', '?', '#']))
+        .is_some_and(|session| {
+            !session.is_empty()
+                && session != "."
+                && session != ".."
+                && !session.contains(['/', '?', '#'])
+        })
 }
 
 fn with_repo_query(mut path: String, repo: Option<&str>) -> String {

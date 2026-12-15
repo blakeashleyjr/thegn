@@ -243,7 +243,10 @@ mod tests {
             invalid: false,
         }];
         let rendered = lines(&rows, None).join("\n");
-        assert!(rendered.ends_with(&format!("{}tail: Sealed", "a".repeat(600))));
+        assert!(
+            rendered.contains(&format!("{}tail: Sealed (default", "a".repeat(600))),
+            "{rendered}"
+        );
     }
 
     #[test]

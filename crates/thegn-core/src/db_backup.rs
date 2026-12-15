@@ -392,11 +392,12 @@ mod tests {
             "the backup just written must not be rotated away"
         );
         verify(&backup, 4).unwrap();
-        let present = std::fs::read_dir(dir.path())
+        let mut present = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.unwrap().file_name().into_string().ok())
             .filter(|n| is_backup_name(n))
             .collect::<Vec<_>>();
+        present.sort();
         assert_eq!(
             present,
             vec!["20261101T000000Z", "20300102T000000Z", "20300103T000000Z",]
@@ -411,7 +412,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_file = dir.path().join("thegn.db");
         let conn = Connection::open(&db_file).unwrap();
-        conn.execute_batch("CREATE TABLE t(x); PRAGMA user_version = 6;")
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (6); PRAGMA user_version = 6;")
             .unwrap();
         let now = chrono::Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
         let backup = backup_before_migration_with_housekeeping(

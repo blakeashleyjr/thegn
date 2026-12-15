@@ -745,6 +745,27 @@ pub(crate) fn build_env_vars(cfg: &Config, repo_root: &Path) -> Vec<(String, Str
     out
 }
 
+/// Drop `.` components and fold `..` into its parent without touching the
+/// filesystem, so containment checks compare the directory a path names.
+fn lexical_normalize(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(component),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The per-checkout lane below the configured target root.
 fn shared_target_lane(cfg: &Config, repo_root: &Path) -> std::path::PathBuf {
     let shared_root = resolve_build_path(&cfg.disk.shared_target_dir, repo_root);
@@ -839,8 +860,12 @@ fn sandbox_cache_mounts_at_home(
         // matching the path Cargo receives. Keep the lexical fallback for
         // mount-plan callers where the lane does not exist yet.
         let lane = shared_target_lane(cfg, repo_root);
-        let t = lane.canonicalize().unwrap_or(lane);
-        let repo = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
+        let t = lane
+            .canonicalize()
+            .unwrap_or_else(|_| lexical_normalize(&lane));
+        let repo = repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| lexical_normalize(repo_root));
         // A lane inside the checkout is already writable via the checkout
         // bind. A lane that contains the checkout would hide it, so reject it.
         if !t.starts_with(&repo) && !repo.starts_with(&t) {
@@ -1042,9 +1067,11 @@ mod tests {
         assert!(!target_mount.ro);
         assert!(!Path::new(&target_mount.dest).starts_with(&repo));
         assert!(!repo.starts_with(&target_mount.dest));
-        assert!(mounts
-            .iter()
-            .any(|mount| mount.host == repo.to_string_lossy().as_ref()));
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount.host == repo.to_string_lossy().as_ref())
+        );
     }
 
     #[cfg(unix)]
@@ -1201,9 +1228,11 @@ mod tests {
         let mounts = sandbox_cache_mounts(&cfg, Path::new("/repo"));
         assert!(!mounts.iter().any(|m| m.host == "/cache/sccache"));
         let lane = shared_target_lane(&cfg, Path::new("/repo"));
-        assert!(mounts
-            .iter()
-            .any(|m| m.host == lane.to_string_lossy().as_ref() && !m.ro));
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.host == lane.to_string_lossy().as_ref() && !m.ro)
+        );
 
         // An IN-tree target dir is already writable via the worktree bind → skip.
         cfg.disk.shared_target_dir = "target".into();
@@ -1222,7 +1251,9 @@ mod tests {
         assert!(
             mounts
                 .iter()
-                .any(|m| m.host == lane.to_string_lossy() && m.dest == m.host && !m.ro),
+                .any(|m| Path::new(&m.host) == lexical_normalize(&lane)
+                    && m.dest == m.host
+                    && !m.ro),
             "{mounts:?}"
         );
 

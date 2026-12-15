@@ -582,7 +582,8 @@ impl WorkspaceStore for Db {
                     .unwrap_or_else(|| "repo".into()),
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Swap the persisted sort positions of two workspaces (by repo_path). The
@@ -807,7 +808,8 @@ impl WorkspaceStore for Db {
                 let mut stmt = db
                     .conn()
                     .prepare("SELECT worktree FROM worktrees WHERE repo_path=?1 AND tab_name=?2")?;
-                let rows = stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
+                let rows =
+                    stmt.query_map(params![repo_root, tab], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for wt in &worktrees {
@@ -3165,7 +3167,9 @@ mod tests {
         assert_eq!(db.list_merge_queue().unwrap().len(), 1);
         let events: i64 = db
             .conn()
-            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(events, 1);
     }
@@ -3188,7 +3192,9 @@ mod tests {
 
         let events: i64 = db
             .conn()
-            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM merge_queue_events", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(events, 0);
     }
@@ -3492,7 +3498,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title_stamp, -123);
-        assert_eq!(disk_stamp, -123);
+        // HUNT-core-31: an unchanged disk re-measure still refreshes the
+        // scheduler stamp; only the title write is skipped when unchanged.
+        assert!(disk_stamp > -123, "{disk_stamp}");
     }
 
     #[test]

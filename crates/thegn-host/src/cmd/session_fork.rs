@@ -288,7 +288,12 @@ mod tests {
     #[test]
     fn omitted_cwd_preserves_the_source_session_subdirectory() {
         assert_eq!(
-            remap_fork_cwd(None, Some("/old/src/api"), Path::new("/old"), Path::new("/new")),
+            remap_fork_cwd(
+                None,
+                Some("/old/src/api"),
+                Path::new("/old"),
+                Path::new("/new")
+            ),
             "/new/src/api"
         );
     }
@@ -297,11 +302,7 @@ mod tests {
     fn fork_control_failure_is_marked_for_cli_error_disposition() {
         let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             .context(ForkControlRequest);
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.downcast_ref::<ForkControlRequest>().is_some())
-        );
+        assert!(error.downcast_ref::<ForkControlRequest>().is_some());
     }
 
     #[test]

@@ -1789,7 +1789,7 @@ mod tests {
         repo.commit_file("f.txt", "main\n", "main");
         let head_before = repo.head();
         let cherry = thegn_core::util::git_cmd(&repo.dir)
-            .args(["cherry-pick", "-q", &picked])
+            .args(["cherry-pick", &picked])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()
@@ -1820,7 +1820,7 @@ mod tests {
         repo.commit_file("f.txt", "later\n", "later");
         let head_before = repo.head();
         let revert = thegn_core::util::git_cmd(&repo.dir)
-            .args(["revert", "-q", &target])
+            .args(["revert", &target])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()

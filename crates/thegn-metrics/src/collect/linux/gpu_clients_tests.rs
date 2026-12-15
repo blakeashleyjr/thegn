@@ -232,8 +232,8 @@ fn collector_publishes_two_clients_and_primes_then_reports_engine_deltas() {
     collector
         .sample(
             &TickCtx {
-                tick: 4,
-                now_ms: 400,
+                tick: 2,
+                now_ms: 200,
             },
             &mut frame,
         )

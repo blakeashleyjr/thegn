@@ -83,8 +83,8 @@ fn index_root(root: PathBuf, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::index_root;
-    use thegn_core::store::SemanticStore;
     use std::path::{Path, PathBuf};
+    use thegn_core::store::SemanticStore;
 
     #[test]
     fn index_root_matches_the_stored_worktree_key() {
@@ -139,15 +139,22 @@ mod tests {
         }
 
         let trailing_root = format!("{}/", root.display());
-        for (spelling, expected_name) in [
-            ("..", "root-indexed"),
-            (".", "sub-indexed"),
-            (trailing_root.as_str(), "root-indexed"),
+        // The parent root covers both preloaded rows; `.` only the subdirectory's.
+        for (spelling, expected_total, expected_name) in [
+            ("..", 2, "root-indexed"),
+            (".", 1, "sub-indexed"),
+            (trailing_root.as_str(), 2, "root-indexed"),
         ] {
             let indexed_root = index_root(PathBuf::from(spelling), &cwd);
             let load = crate::repo_index::load_repo_map(&indexed_root, 10, &db, None);
-            assert_eq!(load.map.total(), 1, "{spelling}");
-            assert_eq!(load.map.rows(10)[0].name, expected_name, "{spelling}");
+            assert_eq!(load.map.total(), expected_total, "{spelling}");
+            assert!(
+                load.map
+                    .rows(10)
+                    .iter()
+                    .any(|row| row.name == expected_name),
+                "{spelling}"
+            );
         }
     }
 

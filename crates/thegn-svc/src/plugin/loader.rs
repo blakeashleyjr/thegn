@@ -1122,11 +1122,10 @@ mod tests {
     #[test]
     fn dot_id_is_reported_without_blocking_a_valid_sibling() {
         let tmp = tempfile::tempdir().unwrap();
+        let mut hello = spec("hello", vec!["true".into()]);
+        hello.trusted_native = true;
         let cfg = Config {
-            plugins: vec![
-                spec(".", vec!["true".into()]),
-                spec("hello", vec!["true".into()]),
-            ],
+            plugins: vec![spec(".", vec!["true".into()]), hello],
             ..Default::default()
         };
 

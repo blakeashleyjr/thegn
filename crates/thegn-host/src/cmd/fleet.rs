@@ -183,7 +183,7 @@ fn fleet_list_json_with_all(
 
 pub(crate) fn sanitize_json(value: &mut serde_json::Value) {
     match value {
-        serde_json::Value::String(text) => *text = sanitize_text(text, 4096),
+        serde_json::Value::String(text) => *text = strip_terminal_sensitive(text, 4096),
         serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_json),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_json),
         _ => {}
@@ -261,6 +261,16 @@ fn usage_is_pending(recent: bool, reported: bool, cpu_hours: f64, gb_hours: f64)
 pub(crate) fn sanitize_text(value: &str, max_chars: usize) -> String {
     thegn_core::terminal_text::display_text(value)
         .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Data values (JSON fields, join keys) drop terminal-sensitive scalars rather
+/// than gaining visible replacements; `sanitize_text` is for human output.
+fn strip_terminal_sensitive(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .filter(|c| !thegn_core::terminal_text::is_terminal_sensitive(*c))
         .take(max_chars)
         .collect()
 }
@@ -722,15 +732,15 @@ fn remote_agents_with(
             continue;
         };
         agents.insert(
-            sanitize_text(worktree, 4096),
+            strip_terminal_sensitive(worktree, 4096),
             FleetAgent {
-                agent: sanitize_text(&dispatch.agent_name, 32),
-                status: sanitize_text(dispatch.status.as_str(), 32),
-                issue: sanitize_text(&dispatch.issue_id, 32),
+                agent: strip_terminal_sensitive(&dispatch.agent_name, 32),
+                status: strip_terminal_sensitive(dispatch.status.as_str(), 32),
+                issue: strip_terminal_sensitive(&dispatch.issue_id, 32),
                 stage: dispatch
                     .stage
                     .as_deref()
-                    .map(|stage| sanitize_text(stage, 32)),
+                    .map(|stage| strip_terminal_sensitive(stage, 32)),
             },
         );
     }
@@ -1647,7 +1657,10 @@ mod tests {
         let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(!text.contains('\u{7}') && !text.contains('\r'), "{text:?}");
-        assert!(text.contains("do: unavailable: 500 \u{fffd}[31mboom\u{fffd}"), "{text}");
+        assert!(
+            text.contains("do: unavailable: 500 \u{fffd}[31mboom\u{fffd}"),
+            "{text}"
+        );
 
         let mut usage = vercel_fixture();
         usage[0].rows[0].name = "tg-run\u{1b}[8m".into();

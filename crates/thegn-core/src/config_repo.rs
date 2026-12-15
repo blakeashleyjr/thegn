@@ -661,7 +661,7 @@ mod tests {
             "{warnings:?}"
         );
         assert!(
-            warnings[0].contains("TOML overlay could not be parsed at line 1, column"),
+            warnings[0].contains("parse error (syntax error at line 1, column"),
             "{warnings:?}"
         );
         assert!(warnings[0].contains("; ignoring"), "{warnings:?}");

@@ -80,3 +80,8 @@ git/mod.rs
 # snapshot/fs.rs (dint-2 integration, THE-442): private-directory and single-link file
 # checks read Unix mode bits; move behind thegn_core::fsperm.
 snapshot/fs.rs
+# TEST-ONLY cfgs (fint-3 integration): git/plumbing.rs has one `#[cfg(unix)]`
+# fake-gpg showSignature test (HUNT-svc-19); lsp/registry.rs has one
+# `#[cfg(unix)]` backslash-is-a-filename-char assertion (HUNT-svc-32).
+git/plumbing.rs
+lsp/registry.rs

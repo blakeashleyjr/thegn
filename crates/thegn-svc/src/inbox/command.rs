@@ -361,8 +361,15 @@ impl ItemSink {
                 proc::MAX_RUN_BYTES
             )));
         }
-        self.items
-            .extend(params.items.into_iter().map(InboxItem::from));
+        // A missing or empty id is dropped; a non-string id already failed
+        // the message at deserialization.
+        self.items.extend(
+            params
+                .items
+                .into_iter()
+                .filter(|item| !item.id.is_empty())
+                .map(InboxItem::from),
+        );
         self.removed.extend(params.removed);
         Ok(())
     }
@@ -575,6 +582,9 @@ fn normalize_program_path_in(program: &str, home: &Path) -> String {
     let Some(home) = home.to_str() else {
         return program.to_string();
     };
+    if rest.is_empty() {
+        return home.to_string();
+    }
     let expanded = std::path::Path::new(home).join(rest);
     expanded
         .to_str()

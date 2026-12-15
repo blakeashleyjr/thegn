@@ -817,7 +817,6 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// A synthesized all-add diff for an untracked worktree file. Unlike
     /// `unstaged_diff`, this is read-only and leaves the index untouched.
     fn untracked_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
-        let literal_path = format!(":(literal){path}");
         let args = [
             "-c",
             "diff.noprefix=false",
@@ -829,7 +828,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "-U3",
             "--",
             "/dev/null",
-            &literal_path,
+            path,
         ];
         let (status, out) = run_status(loc, &args)?;
         match status {
@@ -3208,13 +3207,18 @@ impl GitBackend for CliGit {
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
         // The full ref avoids Git's short-name disambiguation when a tag has
-        // the same name as the checked-out branch. It names unborn branches
-        // too; exit 1 is a detached HEAD.
+        // the same name as the checked-out branch; exit 1 is a detached HEAD.
+        // An unborn HEAD has no current branch, matching the gix backend.
         let (exit, out) = run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
         match exit {
             0 => {
                 let name = out.trim().strip_prefix("refs/heads/").unwrap_or(out.trim());
                 anyhow::ensure!(!name.is_empty(), "git symbolic-ref HEAD returned no name");
+                let (born, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+                anyhow::ensure!(
+                    classify_presence_exit(born, "HEAD")?,
+                    "unborn HEAD has no current branch"
+                );
                 Ok(name.to_string())
             }
             1 => Ok("HEAD".to_string()),
@@ -4776,14 +4780,13 @@ mod tests {
     }
 
     #[test]
-    fn cli_current_branch_names_an_unborn_branch_like_gix() {
-        // Regression: `rev-parse --abbrev-ref HEAD` exits 128 before the first
-        // commit, so the CLI backend failed the branch glyph where gix
-        // reported the branch name.
+    fn cli_current_branch_matches_gix_for_unborn_tagged_and_detached_heads() {
+        // Both backends refuse an unborn HEAD (see
+        // `gix_current_branch_rejects_an_unborn_head_like_the_cli`).
         let repo = testutil::TestRepo::new("current-branch-unborn");
         let loc = repo.loc();
-        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
-        assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "main");
+        assert!(CliGit.current_branch(&loc).is_err());
+        assert!(GixGit::new().current_branch(&loc).is_err());
 
         repo.commit_file("a.txt", "a\n", "first");
         // A same-named tag makes `symbolic-ref --short HEAD` ambiguous and

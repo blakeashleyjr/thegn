@@ -2626,7 +2626,10 @@ impl DaemonService {
                 }
             }
             let mut info = info?;
-            if resolved.as_ref().is_some_and(|launch| launch.provider_sandbox) {
+            if resolved
+                .as_ref()
+                .is_some_and(|launch| launch.provider_sandbox)
+            {
                 info.provider_sandbox = Some(
                     "provider VM boundary owns command isolation; Codex command sandbox disabled"
                         .to_string(),
@@ -9164,7 +9167,7 @@ mod tests {
                 "#!/bin/sh\n",
                 "printf '%s\\n' \"$*\" >> '{log}'\n",
                 "case \" $* \" in\n",
-                "  *\" api user \"*) printf '41\\n' ;;\n",
+                "  *\" api user \"*|*\" api \"*\"/user \"*) printf '41\\n' ;;\n",
                 "  *\" run list \"*)\n",
                 "    n={runs}\n",
                 "    while [ \"$#\" -gt 0 ]; do\n",
@@ -9185,7 +9188,10 @@ mod tests {
         thegn_core::fsperm::make_executable_for_test(&gh).is_ok()
     }
 
-    #[expect(clippy::disallowed_methods, reason = "test runs an isolated child test process")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test runs an isolated child test process"
+    )]
     fn run_fake_gh_test_in_subprocess(test_filter: &str) {
         let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .arg(test_filter)
@@ -14087,7 +14093,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous Git fixture in a test"
+    )]
     async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -580,14 +580,10 @@ where
             }
         }
         let tail = sink.finish();
-        if normal_eof && !tail.is_empty()
-            && !send_before_deadline(
-                &tx,
-                Bytes::from(tail),
-                total_deadline,
-                last_data + cfg.idle,
-            )
-            .await
+        if normal_eof
+            && !tail.is_empty()
+            && !send_before_deadline(&tx, Bytes::from(tail), total_deadline, last_data + cfg.idle)
+                .await
         {
             tracing::debug!("stream closing frames could not be delivered before deadline");
         }
@@ -747,11 +743,22 @@ mod tests {
     }
 
     async fn chunked_upstream(chunks: Vec<Vec<u8>>) -> String {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
+            // Read the whole request first: closing a socket with unread bytes
+            // sends a reset that can race the client's read of the last chunks.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
@@ -776,10 +783,7 @@ mod tests {
     async fn peek_handoff_preserves_partial_line_for_cap_and_valid_line_checks() {
         let mut oversized_suffix = vec![b'y'; MAX_SSE_LINE_BYTES - 512];
         oversized_suffix.push(b'\n');
-        for (suffix, expect_full_line) in [
-            (oversized_suffix, false),
-            (b"\n".to_vec(), true),
-        ] {
+        for (suffix, expect_full_line) in [(oversized_suffix, false), (b"\n".to_vec(), true)] {
             let mut first = if expect_full_line {
                 b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}".to_vec()
             } else {

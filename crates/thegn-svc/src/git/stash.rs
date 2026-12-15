@@ -209,7 +209,10 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
 }
 
 fn ensure_stash_push_saved(output: &str) -> Result<()> {
-    if output.lines().any(|line| line.trim() == "No local changes to save") {
+    if output
+        .lines()
+        .any(|line| line.trim() == "No local changes to save")
+    {
         bail!("no unstaged changes to stash; nothing was saved");
     }
     Ok(())
@@ -419,15 +422,15 @@ mod tests {
             }));
         });
 
-        let result = stash_unstaged_within(
-            &loc,
-            "unstaged only",
-            std::time::Duration::from_secs(5),
-        );
+        let result =
+            stash_unstaged_within(&loc, "unstaged only", std::time::Duration::from_secs(5));
         UNSTAGED_STASH_STEP_HOOK.with(|hook| *hook.borrow_mut() = None);
 
         let error = result.unwrap_err();
-        assert!(format!("{error:#}").contains("nothing was saved"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("nothing was saved"),
+            "{error:#}"
+        );
         assert_eq!(CliGit.stash_list(&loc).unwrap().len(), 1);
         assert_eq!(repo.head(), head, "temp commit was soft-reset away");
         assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
@@ -491,6 +494,7 @@ mod tests {
     #[test]
     fn stash_unstaged_ignores_a_same_named_ref_without_operation_marker() {
         let repo = TestRepo::new("st-unstaged-marker-ref");
+        ident(&repo.dir);
         repo.commit_file("a.txt", "one\n", "base");
         git_in(&repo.dir, &["tag", "MERGE_HEAD"]);
         std::fs::write(repo.dir.join("a.txt"), "two\n").unwrap();

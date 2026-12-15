@@ -10,7 +10,13 @@ pub(crate) struct ExposureInput<'a> {
 }
 
 fn mount_host(spec: &str, home: &Path) -> PathBuf {
-    thegn_core::sandbox_mounts::checked_mount_host(spec, home).unwrap_or_default()
+    let host = spec.split(':').next().unwrap_or(spec);
+    if home.as_os_str().is_empty() {
+        return PathBuf::from(host);
+    }
+    // Same expansion as the sandbox mount parser: only `~` and `~/...`;
+    // `~user/...` stays literal.
+    PathBuf::from(thegn_core::util::expand_tilde_in(host, home))
 }
 
 fn covers_login_runtime_dir(path: &Path) -> bool {
@@ -26,7 +32,8 @@ fn covers_mounts<'a>(input: &ExposureInput<'a>) -> Vec<(&'a str, &'a str)> {
         .iter()
         .filter_map(|(table, spec)| {
             let host = mount_host(spec, input.home);
-            if host.as_os_str().is_empty() {
+            // The sandbox parser rejects relative hosts, so they expose nothing.
+            if !host.is_absolute() {
                 return None;
             }
             let covers = covers_login_runtime_dir(&host)
@@ -209,12 +216,11 @@ mod tests {
 
     #[test]
     fn exposure_warning_sanitizes_mount_table_spec_and_runtime_path() {
-        let mounts = vec![("env\nmalicious".into(), "/run/user:/host\u{1b}unsafe".into())];
-        let warnings = warnings(&input(
-            Some("/tmp/rt\nmalicious"),
-            "/home/me",
-            &mounts,
-        ));
+        let mounts = vec![(
+            "env\nmalicious".into(),
+            "/run/user:/host\u{1b}unsafe".into(),
+        )];
+        let warnings = warnings(&input(Some("/tmp/rt\nmalicious"), "/home/me", &mounts));
         assert_eq!(warnings.len(), 1);
         assert!(!warnings[0].contains('\n'));
         assert!(!warnings[0].contains('\u{1b}'));

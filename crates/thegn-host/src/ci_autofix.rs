@@ -1843,10 +1843,12 @@ mod tests {
         let mut entry = CiLogEntry {
             worktree: "/wt/ci".into(),
             run_id: "200".into(),
+            job_id: "1".into(),
             job_name: "build (".into(),
             ..Default::default()
         };
         notify_ci_run_failed(&db, &entry);
+        entry.job_id = "2".into();
         entry.job_name = "lint".into();
         notify_ci_run_failed(&db, &entry);
 

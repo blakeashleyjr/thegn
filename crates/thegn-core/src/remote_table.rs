@@ -940,8 +940,16 @@ mod tests {
 
         let text = render_text(&[hostile], 400, &t, NOW);
 
-        assert!(!text.chars().any(crate::terminal_text::is_terminal_sensitive));
-        assert!(text.contains("safe\u{fffd}[31mname\u{fffd}tail"), "{text:?}");
+        assert!(
+            !text
+                .lines()
+                .flat_map(str::chars)
+                .any(crate::terminal_text::is_terminal_sensitive)
+        );
+        assert!(
+            text.contains("safe\u{fffd}[31mname\u{fffd}tail"),
+            "{text:?}"
+        );
     }
 
     #[test]

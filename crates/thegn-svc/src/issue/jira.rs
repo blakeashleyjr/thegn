@@ -1013,6 +1013,13 @@ impl IssueBackend for JiraBackend {
                     verified_applied.retain(|field| *field != "title");
                     unverified.push("title");
                 }
+                if unavailable_status
+                    && status_mismatch
+                    && verified_applied.is_empty()
+                    && unverified.is_empty()
+                {
+                    return Err(source);
+                }
                 return Err(partial_update(
                     &verified_applied,
                     &unapplied,

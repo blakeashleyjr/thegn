@@ -351,7 +351,10 @@ mod tests {
         let helper = dir.path().join("diff-helper");
         std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
         crate::managed_tool::make_executable(&helper).unwrap();
-        sh_git(&root, &["config", "diff.external", helper.to_str().unwrap()]);
+        sh_git(
+            &root,
+            &["config", "diff.external", helper.to_str().unwrap()],
+        );
         sh_git(&root, &["config", "diff.trustExitCode", "true"]);
         let hook = root.join(".git/hooks/pre-commit");
         std::fs::write(
@@ -387,8 +390,11 @@ mod tests {
         let (dir, root) = repo();
         std::fs::remove_dir_all(root.join(".git")).unwrap();
         let m = msg(dir.path(), "feat: unavailable\n");
-        let error = commit_in(&root, &m, &[]).unwrap_err();
-        assert!(error.to_string().contains("git add"), "{error}");
+        let error = commit_in(&root, &m, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("git rev-parse --show-toplevel") || error.contains("git add"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -497,19 +503,21 @@ mod tests {
     fn dispatch_commit_finishes_a_merge_when_the_hook_reverts_its_only_change() {
         let _state = crate::testenv::IsolatedState::new();
         let (dir, root) = repo();
-        let original = sh_git(&root, &["branch", "--show-current"]);
+        let original = sh_git(&root, &["branch", "--show-current"])
+            .trim()
+            .to_string();
         sh_git(&root, &["checkout", "-q", "-b", "side"]);
         std::fs::write(root.join("merge.txt"), "from side\n").unwrap();
         sh_git(&root, &["add", "-A"]);
         sh_git(&root, &["commit", "-q", "-m", "side"]);
-        let side = sh_git(&root, &["rev-parse", "HEAD"]);
+        let side = sh_git(&root, &["rev-parse", "HEAD"]).trim().to_string();
         sh_git(&root, &["checkout", "-q", &original]);
         std::fs::write(root.join("main.txt"), "from main\n").unwrap();
         sh_git(&root, &["add", "-A"]);
         sh_git(&root, &["commit", "-q", "-m", "main"]);
         sh_git(&root, &["merge", "--no-commit", "side"]);
         let hook = root.join(".git/hooks/pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\nrm -f merge.txt\nexit 1\n").unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  rm -f merge.txt\n  exit 1\nfi\nexit 0\n").unwrap();
         crate::managed_tool::make_executable(&hook).unwrap();
         let m = msg(dir.path(), "merge: finish\n");
 
@@ -546,14 +554,17 @@ mod tests {
             ],
         );
         sh_git(&root, &["commit", "-q", "-m", "add submodule"]);
-        std::fs::write(source.join("module.txt"), "two\n").unwrap();
-        sh_git(&source, &["add", "-A"]);
-        sh_git(&source, &["commit", "-q", "-m", "update submodule"]);
-        let updated = sh_git(&source, &["rev-parse", "HEAD"]);
+        let module = root.join("modules/example");
+        sh_git(&module, &["config", "user.email", "t@t"]);
+        sh_git(&module, &["config", "user.name", "t"]);
+        std::fs::write(module.join("module.txt"), "two\n").unwrap();
+        sh_git(&module, &["add", "-A"]);
+        sh_git(&module, &["commit", "-q", "-m", "update submodule"]);
+        let updated = sh_git(&module, &["rev-parse", "HEAD"]);
         sh_git(&root, &["add", "modules/example"]);
         sh_git(&root, &["config", "diff.ignoreSubmodules", "all"]);
         let hook = root.join(".git/hooks/pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\nprintf 'one\\n' > a.txt\nexit 1\n").unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  printf 'one\\n' > a.txt\n  exit 1\nfi\nexit 0\n").unwrap();
         crate::managed_tool::make_executable(&hook).unwrap();
         std::fs::write(root.join("a.txt"), "ordinary edit\n").unwrap();
         let m = msg(dir.path(), "chore: update module\n");

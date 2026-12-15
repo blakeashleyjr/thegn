@@ -3384,10 +3384,14 @@ pub(crate) fn verify_v129_schema(conn: &Connection) -> Result<()> {
     .map_err(|error| anyhow::anyhow!("schema v129 lane_verifications is unusable ({error})"))?;
     for (name, columns) in [
         ("idx_lane_verifications_reviewed", vec!["state", "lane_id"]),
-        ("idx_lane_verifications_lease", vec!["state", "lease_until_ms"]),
+        (
+            "idx_lane_verifications_lease",
+            vec!["state", "lease_until_ms"],
+        ),
     ] {
         let actual = {
-            let mut statement = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
             let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -6993,7 +6997,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexes, 1);
-        assert_eq!(migrated.schema_version().unwrap(), crate::db::SCHEMA_VERSION);
+        assert_eq!(
+            migrated.schema_version().unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -8517,7 +8524,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn v50_failed_attention_acks_rebuild_leaves_no_open_transaction() {
         // A legacy attention_acks the rebuild's copy cannot read (no
@@ -8526,6 +8532,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY);
+             CREATE TABLE notifications (kind TEXT, issue_id TEXT);
              CREATE TABLE attention_acks (
                  worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
              INSERT INTO attention_acks VALUES ('/wt/a', 'ci', NULL);",

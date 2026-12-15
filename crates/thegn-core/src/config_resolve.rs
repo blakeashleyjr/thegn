@@ -3600,7 +3600,8 @@ mod tests {
         let r = classify_repo_overlay(o, &b, &Approvals::deny_all());
         let lim = r.sanctioned.limits.unwrap();
         // memory 512m ≤ 2g → granted; cpu 8 > 2 → denied (keeps base 2).
-        assert_eq!(lim.memory, Some("512m".to_string()));
+        // Granted limits are normalized (HUNT-core-22): bytes for memory.
+        assert_eq!(lim.memory, Some("536870912".to_string()));
         assert_eq!(lim.cpu, Some("2".to_string()));
         assert!(r.events.iter().any(|e| e.key == "sandbox.limits.cpu"));
     }
@@ -4527,7 +4528,8 @@ mod tests {
         let mut events = Vec::new();
         let granted = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
         assert!(events.is_empty(), "{events:?}");
-        assert_eq!(granted.memory.as_deref(), Some("2gb"));
+        // Granted memory is normalized to bytes (HUNT-core-22).
+        assert_eq!(granted.memory.as_deref(), Some("2147483648"));
         assert_eq!(granted.memory_total.as_deref(), Some("8GB"));
 
         let exponent = SandboxLimits {
@@ -4605,8 +4607,9 @@ mod tests {
         let mut events = Vec::new();
         let granted = clamp_limits(&request, &unbounded, &mut events, TrustLevel::Repo);
         assert!(events.is_empty());
-        assert_eq!(granted.cpu.as_deref(), Some("750m"));
-        assert_eq!(granted.memory.as_deref(), Some("512m"));
+        // Granted limits are normalized (HUNT-core-22).
+        assert_eq!(granted.cpu.as_deref(), Some("0.75"));
+        assert_eq!(granted.memory.as_deref(), Some("536870912"));
         assert_eq!(granted.cpu_total.as_deref(), Some("2"));
         assert_eq!(granted.memory_total.as_deref(), Some("4g"));
 

@@ -511,9 +511,15 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout
-                .lines()
-                .any(|line| line == format!("identityfile {}", key.display())),
+            stdout.lines().any(|line| {
+                // `ssh -G` may print the parsed value before `%` expansion.
+                line == format!("identityfile {}", key.display())
+                    || line
+                        == format!(
+                            "identityfile {}",
+                            ssh_token_escape(&key.display().to_string())
+                        )
+            }),
             "OpenSSH did not select the existing identity path: {stdout}"
         );
     }

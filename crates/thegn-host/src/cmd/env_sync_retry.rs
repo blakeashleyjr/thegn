@@ -343,7 +343,7 @@ mod tests {
                 .any(thegn_core::terminal_text::is_terminal_sensitive)
         );
         assert!(detail.len() <= 300);
-        assert_eq!(detail, "bad\u{fffd}[31mnetwork\u{fffd}");
+        assert_eq!(detail, "bad\u{fffd}\u{fffd}[31mnetwork\u{fffd}");
     }
 
     #[test]

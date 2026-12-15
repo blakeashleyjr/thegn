@@ -1565,7 +1565,9 @@ fn close_merged_run_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at, close_merged_run_with, autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target, run_from_rule, MAX_GIT_DIAGNOSTIC_CHARS,
+        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, MAX_GIT_DIAGNOSTIC_CHARS, PickupRefusal,
+        admit_pickup_at, autopilot_rule_id, budget_warn_due, close_merged_run_with,
+        finish_pickup_row, rule_target, run_from_rule,
     };
     use super::{
         autopilot_backend_is_isolated, autopilot_issue_router, autopilot_pickup_hold,
@@ -1886,7 +1888,11 @@ mod tests {
         assert!(!production.contains("crate::agent_run::run(&"));
         assert!(stop < production.find("current_branch(").unwrap());
         assert!(stop < production.find("push_set_upstream(").unwrap());
-        assert!(stop < production.find("worker_tree_rejection(current, clean").unwrap());
+        assert!(
+            stop < production
+                .find("worker_tree_rejection(current, clean")
+                .unwrap()
+        );
     }
 
     fn dispatch(db: &Db) -> i64 {
@@ -2305,7 +2311,9 @@ mod tests {
     #[test]
     fn worker_tree_read_failure_sanitizes_git_controls_and_bounds_the_cause() {
         let reason = worker_tree_rejection(
-            Err(anyhow::anyhow!("permission denied\n\u{1b}[31mfake audit row\u{1b}[0m")),
+            Err(anyhow::anyhow!(
+                "permission denied\n\u{1b}[31mfake audit row\u{1b}[0m"
+            )),
             Ok(true),
             || Ok(1),
             "feat",
@@ -2313,14 +2321,19 @@ mod tests {
         .unwrap();
 
         assert!(reason.contains("permission denied"), "{reason}");
-        assert!(reason.contains("\\nfake audit row"), "{reason}");
+        assert!(reason.contains("\\n\\u{1b}[31mfake audit row"), "{reason}");
         assert!(!reason.contains('\n'), "{reason}");
         assert!(!reason.contains('\u{1b}'), "{reason}");
 
         let long_reason = worker_tree_rejection(
             Ok("feat".into()),
             Ok(true),
-            || Err(anyhow::anyhow!("{}", "x".repeat(MAX_GIT_DIAGNOSTIC_CHARS + 50))),
+            || {
+                Err(anyhow::anyhow!(
+                    "{}",
+                    "x".repeat(MAX_GIT_DIAGNOSTIC_CHARS + 50)
+                ))
+            },
             "feat",
         )
         .unwrap();

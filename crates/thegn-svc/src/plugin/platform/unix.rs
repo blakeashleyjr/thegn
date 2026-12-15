@@ -1235,10 +1235,9 @@ mod tests {
             linux_descendants_subtree_only_in(root.path(), leader),
             vec![(665, 13)]
         );
-        assert_eq!(
-            linux_descendants_in(root.path(), leader),
-            vec![(664, 12), (665, 13)]
-        );
+        let mut descendants = linux_descendants_in(root.path(), leader);
+        descendants.sort_unstable();
+        assert_eq!(descendants, vec![(664, 12), (665, 13)]);
         REPARENT_AFTER_CHILDREN_READ.with(|reparent| assert!(reparent.borrow().is_none()));
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
     }

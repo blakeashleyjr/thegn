@@ -294,12 +294,11 @@ async fn run_bounded<F, Fut>(
     F: Fn(AutomationEvent) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let Some(_generation_permit) = Arc::clone(
-        RUNTIME_ADMISSION.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))),
-    )
-    .acquire_owned()
-    .await
-    .ok()
+    let Some(_generation_permit) =
+        Arc::clone(RUNTIME_ADMISSION.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
+            .acquire_owned()
+            .await
+            .ok()
     else {
         return;
     };
@@ -741,7 +740,9 @@ pub(crate) fn refuse_over_budget(
     use thegn_core::automation_budget::{BudgetUsage, SpawnKind};
     let mut state = thegn_core::automation::EvaluationState::new();
     for rule in &rules {
-        if let Some(row) = db.automation_state(&rule.id)? {
+        // An unreadable row must not abort the pass: the ledger check below
+        // keeps that rule out of the budget and admission fails it closed.
+        if let Ok(Some(row)) = db.automation_state(&rule.id) {
             state.insert(
                 rule.id.clone(),
                 thegn_core::automation::RuleState {
@@ -758,9 +759,7 @@ pub(crate) fn refuse_over_budget(
         thegn_core::automation::evaluate(&rules, event, &state, now)
             .into_iter()
             .filter_map(|decision| match decision {
-                thegn_core::automation::EvaluationDecision::Planned(action) => {
-                    Some(action.rule_id)
-                }
+                thegn_core::automation::EvaluationDecision::Planned(action) => Some(action.rule_id),
                 thegn_core::automation::EvaluationDecision::Skipped { .. } => None,
             })
             .collect();
@@ -2554,12 +2553,11 @@ mod tests {
                 })
                 .await;
             });
-            assert!(tokio::time::timeout(
-                Duration::from_millis(20),
-                new_started.notified()
-            )
-            .await
-            .is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), new_started.notified())
+                    .await
+                    .is_err()
+            );
             release_old.notify_one();
             tokio::time::timeout(Duration::from_secs(1), new_started.notified())
                 .await

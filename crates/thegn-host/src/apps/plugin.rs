@@ -585,12 +585,29 @@ impl PluginTile {
                         .requests
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    let key = self.recovery_displayed.filter(|key| {
-                        ledger
-                            .pending
-                            .get(key)
-                            .is_some_and(|pending| pending.unknown)
-                    });
+                    // Discard the record the panel last showed. Before any
+                    // render, fall back to the clamped selection.
+                    let key = match self.recovery_displayed {
+                        Some(displayed) => Some(displayed).filter(|key| {
+                            ledger
+                                .pending
+                                .get(key)
+                                .is_some_and(|pending| pending.unknown)
+                        }),
+                        None => {
+                            let count = ledger
+                                .pending
+                                .values()
+                                .filter(|pending| pending.unknown)
+                                .count();
+                            ledger
+                                .pending
+                                .iter()
+                                .filter(|(_, pending)| pending.unknown)
+                                .nth(self.recovery_selected.min(count.saturating_sub(1)))
+                                .map(|(key, _)| *key)
+                        }
+                    };
                     if let Some(key) = key {
                         ledger.pending.remove(&key);
                         self.notified_unknown.remove(&key);
@@ -1379,10 +1396,7 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner());
             assert!(state.push_response(
                 1,
-                RpcResponse::ok(
-                    1,
-                    serde_json::to_value(AppEventResult::default()).unwrap()
-                )
+                RpcResponse::ok(1, serde_json::to_value(AppEventResult::default()).unwrap())
             ));
         }
         tile.pump();

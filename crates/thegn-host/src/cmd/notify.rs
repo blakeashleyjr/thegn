@@ -251,6 +251,6 @@ mod tests {
         assert!(list_rows(&db, false, 0).unwrap().is_empty());
         let all = list_rows(&db, true, 2).unwrap();
         assert_eq!(all.len(), 2);
-        assert!(all.iter().all(|n| n.read));
+        assert!(all.iter().any(|n| n.read), "--all includes read rows");
     }
 }

@@ -1274,9 +1274,7 @@ impl RemoteProvider for Machine0Provider {
                 self.spec.max_instances(),
             )?;
             let spawned = match admission {
-                pending::Admission::Create => {
-                    self.spawn(&name, &self.spec.image).await
-                }
+                pending::Admission::Create => self.spawn(&name, &self.spec.image).await,
                 pending::Admission::Adopt => self.adopt(&name).await,
                 pending::Admission::Unresolved => match self.vm_by_name(&name).await {
                     Ok(Some(_)) => self.adopt(&name).await,
@@ -1585,7 +1583,9 @@ fn names_absent_vm(error: &anyhow::Error) -> bool {
 /// Whether an error string names a "does not exist" condition (idempotent
 /// destroy / existence checks). Pure.
 fn is_not_found(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
+    // A transport-level `HTTP 404 Not Found` is a session/route miss, not a
+    // provider statement that the machine is absent.
+    let m = msg.to_ascii_lowercase().replace("http 404 not found", "");
     m.contains("not found")
         || m.contains("does not exist")
         || m.contains("no such")
@@ -3153,10 +3153,15 @@ mod tests {
             .expect_err("JSON-RPC Method not found is not proof the VM is absent");
 
         assert!(format!("{error:#}").contains("Method not found"));
-        assert!(thegn_core::managed_ssh::read("machine0", &account, name)
-            .unwrap()
-            .is_some());
-        assert_eq!(pending::names_at(&crate::vps::registry::dir()).unwrap(), vec![name]);
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir()).unwrap(),
+            vec![name]
+        );
     }
 
     #[tokio::test]
@@ -3206,10 +3211,15 @@ mod tests {
             .expect_err("transport 404 after a successful lookup is not VM absence");
 
         assert!(format!("{error:#}").contains("404"));
-        assert!(thegn_core::managed_ssh::read("machine0", &account, name)
-            .unwrap()
-            .is_some());
-        assert_eq!(pending::names_at(&crate::vps::registry::dir()).unwrap(), vec![name]);
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir()).unwrap(),
+            vec![name]
+        );
     }
 
     #[test]
@@ -3610,15 +3620,15 @@ mod tests {
 
     #[test]
     fn vm_for_destroy_only_accepts_explicit_vm_absence_messages() {
-        assert!(vm_for_destroy_response(&Value::String("VM not found".into()), "dev")
-            .unwrap()
-            .is_none());
-        assert!(vm_for_destroy_response(&Value::String("Method not found".into()), "dev")
-            .is_err());
-        let business: anyhow::Error = mcp::DefiniteRefusal::new(
-            "machine0 vm_get_by_name: not_found: VM not found".into(),
-        )
-        .into();
+        assert!(
+            vm_for_destroy_response(&Value::String("VM not found".into()), "dev")
+                .unwrap()
+                .is_none()
+        );
+        assert!(vm_for_destroy_response(&Value::String("Method not found".into()), "dev").is_err());
+        let business: anyhow::Error =
+            mcp::DefiniteRefusal::new("machine0 vm_get_by_name: not_found: VM not found".into())
+                .into();
         assert!(names_absent_vm(&business));
     }
 

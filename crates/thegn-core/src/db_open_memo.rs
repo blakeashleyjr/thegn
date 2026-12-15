@@ -12,12 +12,6 @@ pub(super) struct VerificationKey {
 }
 
 impl VerificationKey {
-    #[cfg(not(unix))]
-    pub(super) fn for_path(_path: &Path, _version: i64) -> Option<Self> {
-        None
-    }
-
-    #[cfg(unix)]
     pub(super) fn for_path(path: &Path, version: i64) -> Option<Self> {
         Self::for_path_with_identity(path, version, crate::util::file_identity_for_memo)
     }
@@ -82,7 +76,6 @@ pub(super) fn count_verification() {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 fn verification_count() -> usize {
     VERIFICATION_COUNT.with(std::cell::Cell::get)
 }
@@ -104,10 +97,9 @@ fn integrity_check_count() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::verification_count;
     use super::{VerificationKey, integrity_check_count, verify_once};
     use crate::db::Db;
-    #[cfg(unix)]
-    use super::verification_count;
 
     /// Integrity is checked on every current-schema open so in-place
     /// corruption cannot bypass recovery guidance.
@@ -158,16 +150,17 @@ mod tests {
         let page_size: i64 = conn
             .query_row("PRAGMA page_size", [], |row| row.get(0))
             .unwrap();
-        let page_count: i64 = conn
-            .query_row("PRAGMA page_count", [], |row| row.get(0))
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'corruption_probe'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         drop(conn);
 
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap();
-        file.seek(SeekFrom::Start((page_size * (page_count - 1)) as u64))
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page_size * (root_page - 1)) as u64))
             .unwrap();
         file.write_all(&[0; 100]).unwrap();
         drop(file);
@@ -196,7 +189,6 @@ mod tests {
 
     use std::path::Path;
 
-    #[cfg(unix)]
     #[test]
     fn fast_open_memo_is_path_and_inode_specific() {
         let dir = tempfile::tempdir().unwrap();
@@ -226,16 +218,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(unix))]
-    #[test]
-    fn unavailable_file_identity_disables_schema_memo() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("schema.db");
-        ready_db(&path);
-        assert!(VerificationKey::for_path(&path, 1).is_none());
-    }
-
-    #[cfg(unix)]
     #[test]
     fn verification_key_includes_schema_version() {
         let dir = tempfile::tempdir().unwrap();

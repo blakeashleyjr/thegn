@@ -1133,14 +1133,12 @@ struct CliProfileEnv<'a> {
 impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
     fn get(&self, key: &str) -> Option<String> {
         if key == "THEGN_PROFILE" {
-            self.cli_profile
-                .map(str::to_owned)
-                .or_else(|| {
-                    <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
-                        &thegn_core::config::ProcessEnv,
-                        key,
-                    )
-                })
+            self.cli_profile.map(str::to_owned).or_else(|| {
+                <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                    &thegn_core::config::ProcessEnv,
+                    key,
+                )
+            })
         } else {
             <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
                 &thegn_core::config::ProcessEnv,
@@ -1155,8 +1153,8 @@ impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
 /// that hosts thegn, not a failure to report.
 fn is_terminal_hangup(error: &anyhow::Error) -> bool {
     if error
-        .chain()
-        .any(|cause| cause.downcast_ref::<cmd::session_fork::ForkControlRequest>().is_some())
+        .downcast_ref::<cmd::session_fork::ForkControlRequest>()
+        .is_some()
     {
         return false;
     }
@@ -1397,10 +1395,13 @@ mod user_error_tests {
     #[test]
     fn typed_not_found_is_displayed_at_the_cli_boundary() {
         let message = "no notification with id 999999";
-        let error = super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        let error =
+            super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
         assert_eq!(user_error_message(&error), "no notification with id 999999");
         assert_eq!(
-            error.downcast_ref::<crate::cmd::NotFound>().map(|_| crate::cmd::EXIT_NOT_FOUND),
+            error
+                .downcast_ref::<crate::cmd::NotFound>()
+                .map(|_| crate::cmd::EXIT_NOT_FOUND),
             Some(3)
         );
     }
@@ -1588,9 +1589,7 @@ fn run_main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let profile_name = thegn_core::profile::normalize_name(&selected_profile);
     let read_only_state_command = match startup_mcp_config.as_ref() {
-        Some(cfg) => {
-            command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name)
-        }
+        Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
     if !is_stdio_bridge && !read_only_state_command {
@@ -1962,11 +1961,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         )
     });
     let intent = match mcp_scope_config.as_ref() {
-        Some(cfg) => command_intent::classify_with_config(
-            Some(&command),
-            cfg,
-            &thegn_core::profile::name(),
-        ),
+        Some(cfg) => {
+            command_intent::classify_with_config(Some(&command), cfg, &thegn_core::profile::name())
+        }
         None => command_intent::classify(Some(&command)),
     };
     let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
@@ -2237,12 +2234,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
         Command::Keys { action } => {
-            let repo_root = repo_context
-                .as_deref()
-                .and_then(thegn_core::repo::toplevel);
+            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
             let root = repo_root.as_deref();
             let slug = root.and_then(|path| {
-                let db = thegn_core::db::Db::open_read_only_current().ok().flatten()?;
+                let db = thegn_core::db::Db::open_read_only_current()
+                    .ok()
+                    .flatten()?;
                 thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
                     .ok()
                     .flatten()

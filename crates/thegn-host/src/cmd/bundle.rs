@@ -266,9 +266,18 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     }
     let start = lines.len().saturating_sub(n);
     let tail = lines[start..].join("\n");
-    if len > MAX_TAIL_READ_BYTES {
-        // The window may begin inside a PEM body. Treat its initial state as
-        // unknown and redact through the first closing marker before trimming.
+    // The window may begin inside a PEM body: a closing marker before any
+    // opening one means it did. Then redact through that first closing marker.
+    let starts_inside_private_key = len > MAX_TAIL_READ_BYTES
+        && tail
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .find(|line| {
+                (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
+                    && line.ends_with(" PRIVATE KEY-----")
+            })
+            .is_some_and(|marker| marker.starts_with("-----END "));
+    if starts_inside_private_key {
         let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
         let redacted = thegn_core::log_redact::redact_text(&guarded);
         redacted
@@ -375,7 +384,8 @@ fn write_private_archive(out: &std::path::Path, bytes: &[u8]) -> std::io::Result
             "bundle output path has no file name",
         )
     })?;
-    thegn_core::fsperm::open_rooted_dir_for_publication(parent)?.publish_owner_only_file(name, bytes)
+    thegn_core::fsperm::open_rooted_dir_for_publication(parent)?
+        .publish_owner_only_file(name, bytes)
 }
 
 /// gzip `data` with flate2 (pure-Rust miniz_oxide backend).

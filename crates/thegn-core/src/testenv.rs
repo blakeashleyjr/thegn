@@ -135,7 +135,7 @@ impl EnvGuard {
         let quoted_account = account.replace('\'', "'\\''");
         let script = format!(
             "#!/bin/sh\n\
-             case \" $* \" in *\" api user \"*) printf '%s\\n' '{quoted_account}' ;; \\
+             case \" $* \" in *\" api user \"*|*\" api \"*\"/user \"*) printf '%s\\n' '{quoted_account}' ;; \\
              *) printf '[]\\n' ;; esac\n"
         );
         std::fs::write(&gh, script).expect("write fake gh");
@@ -768,11 +768,10 @@ mod tests {
         let marker = "/transient-path-from-another-test";
         let transient = super::EnvGuard::set(&[("PATH", marker)]);
         let waiter = std::thread::spawn(move || {
-            let guard = super::EnvGuard::fake_gh_account_with_path_read_hook(
-                &bin_path,
-                "41",
-                || assert!(super::ENV_LOCK.try_lock().is_err()),
-            );
+            let guard =
+                super::EnvGuard::fake_gh_account_with_path_read_hook(&bin_path, "41", || {
+                    assert!(super::ENV_LOCK.try_lock().is_err())
+                });
             let path = std::env::var_os("PATH").unwrap();
             drop(guard);
             path

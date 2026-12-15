@@ -969,7 +969,10 @@ urgency = "alert"
     fn repo_automation_detection_ignores_candidates_rejected_by_discovery() {
         let dir = tempfile::tempdir().unwrap();
         let mut body = String::from("[automations]\nenabled = true\n");
-        body.push_str(&format!("#{}\n", "x".repeat(1024 * 1024)));
+        body.push_str(&format!(
+            "#{}\n",
+            "x".repeat(crate::config_budget::MAX_SOURCE_BYTES)
+        ));
         std::fs::write(dir.path().join(".thegn.toml"), body).unwrap();
         std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
 

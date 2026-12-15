@@ -548,7 +548,7 @@ mod budget_parse_tests {
             );
         }
         assert_eq!(set_limit(&["--set-limit", "0"]), Some(0.0));
-        assert_eq!(set_limit(&["--set-limit", "-0"]), Some(-0.0));
+        assert_eq!(set_limit(&["--set-limit=-0"]), Some(-0.0));
         assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
     }
 }

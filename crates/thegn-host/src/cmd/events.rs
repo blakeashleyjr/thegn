@@ -269,7 +269,7 @@ mod tests {
         let line = format_frame(&frame, false).unwrap();
         assert_eq!(
             line,
-            "pairing id=p1 label=phone]52;c;aGk=�forged scope=read state=requested"
+            "pairing id=p1 label=phone\u{fffd}]52;c;aGk=\u{fffd}\u{fffd}\u{fffd}\u{fffd}forged scope=read state=requested"
         );
         let exit = EventFrame::SessionExit {
             session: "s\u{1b}[2J".into(),
@@ -277,7 +277,7 @@ mod tests {
         };
         assert_eq!(
             format_frame(&exit, false).unwrap(),
-            "exit session=s[2J code=1"
+            "exit session=s\u{fffd}[2J code=1"
         );
     }
 
@@ -307,11 +307,11 @@ mod tests {
 
         assert_eq!(
             format_frame(&activity, false).unwrap(),
-            "activity {\"x\":\"a[2Jb\"}"
+            "activity {\"x\":\"a\u{fffd}[2J\u{fffd}b\"}"
         );
         assert_eq!(
             format_frame(&notice, false).unwrap(),
-            "dispatch {\"x\":\"ab\"}"
+            "dispatch {\"x\":\"a\u{fffd}\u{fffd}b\"}"
         );
     }
 

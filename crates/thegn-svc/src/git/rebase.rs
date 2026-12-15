@@ -1129,14 +1129,15 @@ mod tests {
     }
 
     #[test]
-    fn rebase_branch_treats_a_leading_dash_ref_as_an_operand() {
+    fn rebase_branch_refuses_a_leading_dash_ref() {
+        // Operand validation refuses an option-like revision before git runs,
+        // even though the argv also ends options with `--`.
         let r = linear("rebase-leading-dash-ref");
         git_in(&r.dir, &["update-ref", "refs/heads/--help", "HEAD"]);
+        let head = r.head();
 
-        assert!(matches!(
-            CliGit.rebase_branch(&r.loc(), "--help", &opts()),
-            Ok(RebaseOutcome::Done)
-        ));
+        assert!(CliGit.rebase_branch(&r.loc(), "--help", &opts()).is_err());
+        assert_eq!(r.head(), head);
     }
 
     #[test]

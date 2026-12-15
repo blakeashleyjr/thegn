@@ -1297,7 +1297,14 @@ mod tests {
         };
         let c = check_push(&bad);
         assert_eq!(c.level, Level::Warn);
-        assert!(c.text.contains("secret ref") && c.text.contains("approvals.redeem"));
+        assert!(c.text.contains("approvals.redeem"), "{}", c.text);
+        let unprotected = PushFacts {
+            token_is_secret_ref: false,
+            ..good
+        };
+        let c = check_push(&unprotected);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.text.contains("token-protected push topics"), "{}", c.text);
     }
 
     #[test]

@@ -913,7 +913,7 @@ mod tests {
                 started + Duration::from_millis(500),
                 1024,
             ),
-            ImageRead::Missing
+            ImageRead::Timeout
         );
         assert!(started.elapsed() < Duration::from_secs(3));
     }

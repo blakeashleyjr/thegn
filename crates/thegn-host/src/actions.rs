@@ -3052,7 +3052,9 @@ mod tests {
         ])
         .unwrap();
 
-        let stored = db.usage_history("claude-fixture", "5h", now - 24 * 3600).unwrap();
+        let stored = db
+            .usage_history("claude-fixture", "5h", now - 24 * 3600)
+            .unwrap();
         let points: Vec<(i64, f32)> = stored
             .iter()
             .map(|sample| (sample.sampled_at, sample.used_percent))
@@ -3227,12 +3229,20 @@ mod tests {
         let started = std::time::Instant::now();
         let first = started + ROLLUP_STARTUP_DELAY;
         let schedule = std::sync::Mutex::new(UsageRollupSchedule::default());
-        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+        assert!(usage_rollup_begin_at(
+            &mut schedule.lock().unwrap(),
+            started,
+            first
+        ));
         let _ = std::panic::catch_unwind(|| {
             let _reservation = UsageRollupReservation::new(&schedule);
             panic!("simulate a token rollup panic");
         });
-        assert!(usage_rollup_begin_at(&mut schedule.lock().unwrap(), started, first));
+        assert!(usage_rollup_begin_at(
+            &mut schedule.lock().unwrap(),
+            started,
+            first
+        ));
     }
 
     #[test]
@@ -3963,14 +3973,12 @@ mod tests {
         assert_eq!(fake.calls(), 0, "no provider log fetch after the wall");
         assert!(!logs.cancelled);
         assert!(logs.log_entries.is_empty());
+        assert!(logs.log_tail.is_empty(), "{:?}", logs.log_tail);
         assert_eq!(
-            logs.log_tail
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<&str>>(),
-            [
+            logs.log_summary.as_deref(),
+            Some(
                 "\u{2500}\u{2500} served logs for 0 of 2 failed jobs (time limit) \u{2500}\u{2500}"
-            ]
+            )
         );
     }
 
@@ -3997,7 +4005,9 @@ mod tests {
         assert!(logs.log_tail.iter().any(|line| line == "cached tail"));
         assert_eq!(
             logs.log_summary.as_deref(),
-            Some("\u{2500}\u{2500} served logs for 1 of 2 failed jobs (time limit) \u{2500}\u{2500}")
+            Some(
+                "\u{2500}\u{2500} served logs for 1 of 2 failed jobs (time limit) \u{2500}\u{2500}"
+            )
         );
     }
 
@@ -4034,7 +4044,9 @@ mod tests {
         assert_eq!(logs.log_entries.len(), CI_DETAIL_MAX_LOG_JOBS);
         assert_eq!(
             logs.log_summary.as_deref(),
-            Some("\u{2500}\u{2500} served logs for 16 of 18 failed jobs (job limit) \u{2500}\u{2500}")
+            Some(
+                "\u{2500}\u{2500} served logs for 16 of 18 failed jobs (job limit) \u{2500}\u{2500}"
+            )
         );
     }
 

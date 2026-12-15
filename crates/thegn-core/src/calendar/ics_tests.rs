@@ -282,10 +282,7 @@ fn oversized_trigger_durations_are_dropped_not_wrapped_or_zeroed() {
     assert_eq!(parse_trigger_minutes("-P400000W2000000D"), None);
     // A component too large for u32 used to parse as 0, i.e. "remind at start".
     assert_eq!(parse_trigger_minutes("-PT99999999999M"), None);
-    assert_eq!(
-        parse_trigger_minutes("-PT999999999999999999999S"),
-        None
-    );
+    assert_eq!(parse_trigger_minutes("-PT999999999999999999999S"), None);
     // The largest representable lead still parses.
     assert_eq!(
         parse_trigger_minutes(&format!("-PT{}M", u32::MAX)),
@@ -313,14 +310,16 @@ fn unsupported_explicit_alarm_suppresses_configured_default() {
         .timestamp_millis();
 
     assert_eq!(explicit.len(), 1);
-    assert!(crate::calendar::reminders::due(
-        &explicit,
-        chrono_tz::UTC,
-        &defaults,
-        start_ms - 600_001,
-        start_ms - 599_999,
-    )
-    .is_empty());
+    assert!(
+        crate::calendar::reminders::due(
+            &explicit,
+            chrono_tz::UTC,
+            &defaults,
+            start_ms - 600_001,
+            start_ms - 599_999,
+        )
+        .is_empty()
+    );
     let default_due = crate::calendar::reminders::due(
         &no_alarm,
         chrono_tz::UTC,
@@ -350,7 +349,14 @@ fn valarm_related_controls_reminder_reference_point() {
         parse_reminder("110000", ";RELATED=END:-PT150M"),
         vec![Reminder { minutes_before: 30 }]
     );
-    assert!(parse_reminder("100000", ";RELATED=END:-PT15M").is_empty());
+    // HUNT-core-8: an explicit alarm thegn cannot schedule (after the start)
+    // stays a sentinel beyond the reminder horizon, so defaults cannot replace it.
+    assert_eq!(
+        parse_reminder("100000", ";RELATED=END:-PT15M"),
+        vec![Reminder {
+            minutes_before: crate::calendar::reminders::MAX_LEAD_MINS + 1
+        }]
+    );
     assert!(parse_reminder("100000", ";RELATED=BOGUS:-PT10M").is_empty());
     assert_eq!(
         parse_reminder("100000", ";RELATED=START:-PT10M"),
@@ -360,7 +366,12 @@ fn valarm_related_controls_reminder_reference_point() {
     let mismatched_zones = "BEGIN:VEVENT\r\nUID:event\r\nDTSTART;TZID=America/Los_Angeles:20260821T090000\r\nDTEND;TZID=Europe/London:20260821T180000\r\nBEGIN:VALARM\r\nTRIGGER;RELATED=END:-PT120M\r\nEND:VALARM\r\nEND:VEVENT\r\n";
     let (result, events) = admitted(mismatched_zones, 10);
     result.unwrap();
-    assert!(events[0].reminders.is_empty());
+    assert_eq!(
+        events[0].reminders,
+        vec![Reminder {
+            minutes_before: crate::calendar::reminders::MAX_LEAD_MINS + 1
+        }]
+    );
 }
 
 #[test]

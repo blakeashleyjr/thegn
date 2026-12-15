@@ -1971,25 +1971,25 @@ mod sprites {
                 provider: KIND,
                 apply: true,
                 complete: true,
-            accounts: vec![AccountReport {
-                envs: vec!["sx".into()],
-                listing: "complete".into(),
-                reason: None,
-                max_lifetime_secs: 3600,
-                recorded: 1,
-                entries: vec![Entry {
-                    name: "sx-\u{202e}name".into(),
-                    class: Class::OverLifetime,
-                    status: "warm\u{202e}".into(),
-                    created_ms: Some(1),
-                    age: "1h".into(),
-                    proof: "ledger",
-                    note: Some("listed\u{202e} note".into()),
-                    cpu_hours_30d: None,
-                    gb_hours_30d: None,
-                    usage_error: false,
+                accounts: vec![AccountReport {
+                    envs: vec!["sx".into()],
+                    listing: "complete".into(),
+                    reason: None,
+                    max_lifetime_secs: 3600,
+                    recorded: 1,
+                    entries: vec![Entry {
+                        name: "sx-\u{202e}name".into(),
+                        class: Class::OverLifetime,
+                        status: "warm\u{202e}".into(),
+                        created_ms: Some(1),
+                        age: "1h".into(),
+                        proof: "ledger",
+                        note: Some("listed\u{202e} note".into()),
+                        cpu_hours_30d: None,
+                        gb_hours_30d: None,
+                        usage_error: false,
+                    }],
                 }],
-            }],
                 results: vec![ActionResult {
                     name: "sx-a".into(),
                     class: Class::OverLifetime,
@@ -1997,15 +1997,15 @@ mod sprites {
                     error: Some("sprites: 500 \x1b[2Jboom".into()),
                 }],
                 refused: None,
-            notes: vec!["1 unreadable ledger record(s) left alone: bad\x1b[31m\u{202e}".into()],
+                notes: vec!["1 unreadable ledger record(s) left alone: bad\x1b[31m\u{202e}".into()],
                 unrecorded_only: false,
             };
             let text = render(&report);
             assert!(!text.contains('\x1b'), "{text:?}");
-        assert!(!text.contains('\u{202e}'), "{text:?}");
-        assert!(text.contains("sx-\u{fffd}name"), "{text}");
-        assert!(text.contains("warm\u{fffd}"), "{text}");
-        assert!(text.contains("listed\u{fffd} note"), "{text}");
+            assert!(!text.contains('\u{202e}'), "{text:?}");
+            assert!(text.contains("sx-\u{fffd}name"), "{text}");
+            assert!(text.contains("warm\u{fffd}"), "{text}");
+            assert!(text.contains("listed\u{fffd} note"), "{text}");
             assert!(
                 text.contains("failed destroy sprite sx-a: sprites: 500"),
                 "{text}"
@@ -2243,7 +2243,13 @@ mod tests {
 
         assert_eq!(fake.deletes(), ["tg-orphan"]);
         assert_eq!(report.failed(), 1);
-        assert!(report.results[0].error.as_deref().unwrap().contains("snapshot cleanup failed"));
+        assert!(
+            report.results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("snapshot cleanup failed")
+        );
         assert!(!crate::vercel_pull_marker::is_marked("tg-orphan"));
     }
 
@@ -2374,7 +2380,10 @@ mod tests {
 
         let bidi = "sx-\u{202e}name";
         assert_eq!(cell(bidi), "sx-\u{fffd}name");
-        assert_eq!(safe_text("provider\u{202e} error"), "provider\u{fffd} error");
+        assert_eq!(
+            safe_text("provider\u{202e} error"),
+            "provider\u{fffd} error"
+        );
 
         let partial = std::sync::Arc::new(FakeReap::new(Listing::Unknown(
             "api said \x1b[31mno".into(),
@@ -2396,7 +2405,10 @@ mod tests {
         assert_eq!(fake.deletes(), ["tg-valid"]);
         assert_eq!(report.failed(), 1);
         let text = render(&report);
-        assert!(text.contains("failed tg-valid: provider\u{fffd} error[2J"), "{text:?}");
+        assert!(
+            text.contains("failed tg-valid: provider\u{fffd} error\u{fffd}[2J"),
+            "{text:?}"
+        );
         assert!(!text.contains('\u{202e}'), "{text:?}");
         assert!(!text.contains('\x1b'), "{text:?}");
     }

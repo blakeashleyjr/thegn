@@ -2766,7 +2766,10 @@ mod tests {
     fn only_typed_spawn_failure_maps_to_not_installed() {
         use crate::issue::gh_run::RunError;
 
-        assert_eq!(ci_run_error(RunError::NotInstalled, &[]), CiError::NotInstalled);
+        assert_eq!(
+            ci_run_error(RunError::NotInstalled, &[]),
+            CiError::NotInstalled
+        );
         assert_eq!(
             ci_run_error(
                 RunError::Exit {
@@ -2877,7 +2880,7 @@ mod tests {
             &gh,
             format!(
                 // Like real gh, `api` rejects `--repo` as an unknown flag.
-                "#!/bin/sh\ncase \" $* \" in *\" api \"*\" --repo \"*) echo 'unknown flag: --repo' >&2; exit 1 ;; *\" api \"*\" user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
+                "#!/bin/sh\ncase \" $* \" in *\" api \"*\" --repo \"*) echo 'unknown flag: --repo' >&2; exit 1 ;; *\" api \"*\"/user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
                 account_file.display()
             ),
         )
@@ -4438,10 +4441,7 @@ esac
                     _ => Ok(GitlabJobPage::OverDeadline),
                 })
                 .unwrap();
-            assert_eq!(
-                incomplete,
-                Some(CiDetailIncomplete::Deadline { budget })
-            );
+            assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { budget }));
             assert_eq!(
                 incomplete.unwrap().reason(),
                 format!("job list stopped after {display} (time budget)")
@@ -4585,11 +4585,7 @@ esac
         for loc in [
             GitLoc::for_worktree(std::path::Path::new(".")),
             GitLoc::Remote {
-                ssh: thegn_core::remote::SshTarget::plain(
-                    "build-host-1".into(),
-                    22,
-                    false,
-                ),
+                ssh: thegn_core::remote::SshTarget::plain("build-host-1".into(), 22, false),
                 path: "/workspace".into(),
             },
         ] {
@@ -4622,9 +4618,10 @@ esac
                 assert!(command.contains("--hostname ghe.example.test"), "{command}");
             }
             let data = github_targeted_argv(&remote, &["run", "list"]);
-            assert!(data
-                .windows(2)
-                .any(|pair| pair == ["--repo", "ghe.example.test/owner/repo"]));
+            assert!(
+                data.windows(2)
+                    .any(|pair| pair == ["--repo", "ghe.example.test/owner/repo"])
+            );
         }
 
         for raw in [
@@ -4634,10 +4631,7 @@ esac
             let remote = parse_github_remote(raw).unwrap();
             let probe = github_targeted_argv(&remote, &["api", "user"]);
             let data = github_targeted_argv(&remote, &["run", "list"]);
-            let repo_host = data
-                .windows(2)
-                .find(|pair| pair[0] == "--repo")
-                .unwrap()[1]
+            let repo_host = data.windows(2).find(|pair| pair[0] == "--repo").unwrap()[1]
                 .split('/')
                 .next()
                 .unwrap();
