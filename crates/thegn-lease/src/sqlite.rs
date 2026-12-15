@@ -294,8 +294,6 @@ impl CommandQueue {
         if fingerprint.is_empty() || receipt.is_empty() {
             return Err(QueueError::Invalid);
         }
-        let now = (self.clock)();
-        let now_sql = sqlite_integer(now)?;
         let epoch = sqlite_integer(attempt.epoch)?;
         let tx = self
             .conn
@@ -308,6 +306,8 @@ impl CommandQueue {
             tx.commit()?;
             return Ok(false);
         }
+        let now = (self.clock)();
+        let now_sql = sqlite_integer(now)?;
         let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM command_queue q JOIN command_attempt a USING(run_id) WHERE q.run_id=?1 AND q.epoch=?2 AND q.state='leased' AND q.deadline_ms>?3 AND a.worker_id=?4 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now_sql,attempt.worker_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);
@@ -513,6 +513,137 @@ mod tests {
         assert!(store.claim("c", 1, 10).unwrap().is_empty());
         assert_eq!(store.state("run").unwrap().as_deref(), Some("hold"));
         assert_eq!(store.pending_outbox(10).unwrap()[0].kind, "hold");
+    }
+
+    #[test]
+    fn sqlite_serializes_duplicate_publications_to_one_receipt_and_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut seed = queue(&path, now.clone());
+        seed.admit("run", "key", "body", 100).unwrap();
+        let attempt = seed.claim("worker", 1, 10).unwrap().remove(0);
+        drop(seed);
+
+        let queues = [queue(&path, now.clone()), queue(&path, now.clone())];
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let publishers: Vec<_> = queues
+            .into_iter()
+            .map(|mut queue| {
+                let attempt = attempt.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    queue.commit(&attempt, "fingerprint", "receipt")
+                })
+            })
+            .collect();
+        barrier.wait();
+
+        let outcomes: Vec<_> = publishers
+            .into_iter()
+            .map(|publisher| publisher.join().unwrap().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|published| **published)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|published| !**published)
+                .count(),
+            1
+        );
+
+        let store = queue(&path, now);
+        assert_eq!(
+            store.receipt(&attempt, "fingerprint").unwrap().as_deref(),
+            Some("receipt")
+        );
+        let events = store.pending_outbox(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "completed");
+    }
+
+    #[test]
+    fn sqlite_publication_rechecks_expiry_after_waiting_for_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let mut setup = queue(&path, now.clone());
+        setup.admit("run", "key", "body", 100).unwrap();
+        let attempt = setup.claim("worker", 1, 20).unwrap().remove(0);
+        drop(setup);
+
+        let (clock_tx, clock_rx) = mpsc::channel();
+        let clock = now.clone();
+        let publisher = CommandQueue::open_with_clock(&path, move || {
+            clock_tx.send(()).unwrap();
+            clock.load(Ordering::SeqCst)
+        })
+        .unwrap();
+        let mut lock_connection = Connection::open(&path).unwrap();
+        let lock = lock_connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let publish = thread::spawn(move || {
+            let mut queue = publisher;
+            started_tx.send(()).unwrap();
+            let result = queue.commit(&attempt, "fingerprint", "receipt");
+            (result, queue)
+        });
+        started_rx.recv().unwrap();
+        let clock_called_while_locked = clock_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_ok();
+        now.store(31, Ordering::SeqCst);
+        lock.commit().unwrap();
+        let (result, queue) = publish.join().unwrap();
+
+        assert!(!clock_called_while_locked);
+        assert!(matches!(result, Err(QueueError::Fenced)));
+        assert_eq!(queue.state("run").unwrap().as_deref(), Some("leased"));
+        assert!(queue.receipt(&attempt, "fingerprint").unwrap().is_none());
+        assert!(queue.pending_outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sqlite_publication_storage_failure_rolls_back_for_safe_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        store.admit("run", "key", "body", 100).unwrap();
+        let attempt = store.claim("worker", 1, 10).unwrap().remove(0);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_completed_outbox
+                 BEFORE INSERT ON command_outbox
+                 WHEN NEW.kind = 'completed'
+                 BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.commit(&attempt, "fingerprint", "receipt"),
+            Err(QueueError::Sql(_))
+        ));
+        assert_eq!(store.state("run").unwrap().as_deref(), Some("leased"));
+        assert!(store.receipt(&attempt, "fingerprint").unwrap().is_none());
+        assert!(store.pending_outbox(10).unwrap().is_empty());
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_completed_outbox;")
+            .unwrap();
+        assert!(store.commit(&attempt, "fingerprint", "receipt").unwrap());
+        assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
     }
 
     #[test]

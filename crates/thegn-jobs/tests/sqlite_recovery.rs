@@ -244,6 +244,181 @@ fn retry_rechecks_expiry_after_waiting_for_write_lock() {
 }
 
 #[test]
+fn publish_rechecks_expiry_after_waiting_for_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let now = Arc::new(AtomicU64::new(10));
+    let mut setup = Queue::open_with_clock(&path, {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    setup.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = setup.claim("run", "pool", "worker", 20).unwrap();
+    drop(setup);
+
+    let (clock_tx, clock_rx) = mpsc::channel();
+    let clock = now.clone();
+    let publisher = Queue::open_with_clock(&path, move || {
+        clock_tx.send(()).unwrap();
+        clock.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    let mut lock_connection = rusqlite::Connection::open(&path).unwrap();
+    let lock = lock_connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let publish = std::thread::spawn(move || {
+        let mut queue = publisher;
+        started_tx.send(()).unwrap();
+        let result = queue.publish(&attempt, "fingerprint", "receipt", &[]);
+        (result, queue)
+    });
+    started_rx.recv().unwrap();
+    let clock_called_while_locked = clock_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+    now.store(31, Ordering::SeqCst);
+    lock.commit().unwrap();
+    let (result, recovered) = publish.join().unwrap();
+
+    assert!(!clock_called_while_locked);
+    assert!(matches!(result, Err(QueueError::Fenced)));
+    assert_eq!(recovered.history("run").unwrap()[0].state, "leased");
+    assert!(recovered.artifacts("run").unwrap().is_empty());
+}
+
+#[test]
+fn publication_races_and_storage_failure_are_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut setup = Queue::open_with_clock(&path, || 10).unwrap();
+    setup.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = setup.claim("run", "pool", "worker", 100).unwrap();
+    setup.admit("rollback", "rollback-submit", "digest", 1_000).unwrap();
+    let rollback_attempt = setup
+        .claim("rollback", "pool", "worker", 100)
+        .unwrap();
+    drop(setup);
+
+    let mut first = Queue::open_with_clock(&path, || 10).unwrap();
+    let mut second = Queue::open_with_clock(&path, || 10).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let barrier_a = barrier.clone();
+    let attempt_a = attempt.clone();
+    let publish_a = std::thread::spawn(move || {
+        barrier_a.wait();
+        first.publish(
+            &attempt_a,
+            "fingerprint",
+            "receipt",
+            &[("result.json".into(), "sha256:result".into())],
+        )
+    });
+    let barrier_b = barrier.clone();
+    let attempt_b = attempt.clone();
+    let publish_b = std::thread::spawn(move || {
+        barrier_b.wait();
+        second.publish(
+            &attempt_b,
+            "fingerprint",
+            "receipt",
+            &[("result.json".into(), "sha256:result".into())],
+        )
+    });
+    barrier.wait();
+    let results = [publish_a.join().unwrap(), publish_b.join().unwrap()];
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Ok(CommitOutcome::Published(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Ok(CommitOutcome::Replay(_))))
+            .count(),
+        1
+    );
+    let recovered = Queue::open_with_clock(&path, || 10).unwrap();
+    assert_eq!(
+        recovered.artifacts("run").unwrap(),
+        vec![("result.json".into(), "sha256:result".into())]
+    );
+    drop(recovered);
+
+    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_artifact
+             BEFORE INSERT ON job_artifact
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+        )
+        .unwrap();
+    let mut queue = Queue::open_with_clock(&path, || 10).unwrap();
+    assert!(matches!(
+        queue.publish(
+            &rollback_attempt,
+            "rollback-fingerprint",
+            "rollback-receipt",
+            &[("broken.json".into(), "sha256:broken".into())]
+        ),
+        Err(QueueError::Sql(_))
+    ));
+    assert_eq!(queue.history("rollback").unwrap()[0].state, "leased");
+    assert!(queue.artifacts("rollback").unwrap().is_empty());
+    drop(queue);
+    connection
+        .execute_batch("DROP TRIGGER reject_artifact;")
+        .unwrap();
+    let mut recovered = Queue::open_with_clock(&path, || 10).unwrap();
+    assert!(matches!(
+        recovered.publish(
+            &rollback_attempt,
+            "rollback-fingerprint",
+            "rollback-receipt",
+            &[("broken.json".into(), "sha256:broken".into())]
+        ),
+        Ok(CommitOutcome::Published(_))
+    ));
+}
+
+#[test]
+fn cancellation_and_publication_have_one_jobs_authority_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.db");
+    let mut setup = Queue::open_with_clock(&path, || 10).unwrap();
+    setup.admit("run", "submit", "digest", 1_000).unwrap();
+    let attempt = setup.claim("run", "pool", "worker", 100).unwrap();
+    drop(setup);
+
+    let mut cancel_queue = Queue::open_with_clock(&path, || 10).unwrap();
+    let mut publish_queue = Queue::open_with_clock(&path, || 10).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let cancel_barrier = barrier.clone();
+    let cancel = std::thread::spawn(move || {
+        cancel_barrier.wait();
+        cancel_queue.cancel("run")
+    });
+    let publish_barrier = barrier.clone();
+    let publish = std::thread::spawn(move || {
+        publish_barrier.wait();
+        publish_queue.publish(&attempt, "fingerprint", "receipt", &[])
+    });
+    barrier.wait();
+
+    let cancelled = cancel.join().unwrap().is_ok();
+    let published = matches!(publish.join().unwrap(), Ok(CommitOutcome::Published(_)));
+    assert_ne!(cancelled, published);
+    let recovered = Queue::open_with_clock(&path, || 10).unwrap();
+    let state = recovered.history("run").unwrap()[0].state.clone();
+    assert!(matches!(state.as_str(), "cancelled" | "committed"));
+    assert_eq!(recovered.artifacts("run").unwrap().is_empty(), !published);
+}
+
+#[test]
 fn terminal_state_immutable() {
     for (run, terminal_state, attempt_state) in [
         ("completed", "complete", "committed"),

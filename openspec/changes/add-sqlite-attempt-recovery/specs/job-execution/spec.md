@@ -13,3 +13,9 @@ host or execution pool.
 
 - **WHEN** an expired attempt is reclaimed by another pool and its acknowledged publication is replayed after DB reopen
 - **THEN** the old worker is fenced, one artifact reference set remains selected, and usage remains attributed to both attempts
+
+#### Scenario: Publication waits beyond the lease deadline
+
+- **WHEN** a first publication acquires the SQLite writer lock after its lease has expired
+- **THEN** the authority fences it without storing a receipt or artifact references
+- **AND** an identical replay of a previously accepted publication remains available after lease expiry
