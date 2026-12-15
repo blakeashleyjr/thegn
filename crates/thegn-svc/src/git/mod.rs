@@ -3207,23 +3207,11 @@ impl GitBackend for CliGit {
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
         // The full ref avoids Git's short-name disambiguation when a tag has
-        // the same name as the checked-out branch; exit 1 is a detached HEAD.
-        // An unborn HEAD has no current branch, matching the gix backend.
-        let (exit, out) = run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
-        match exit {
-            0 => {
-                let name = out.trim().strip_prefix("refs/heads/").unwrap_or(out.trim());
-                anyhow::ensure!(!name.is_empty(), "git symbolic-ref HEAD returned no name");
-                let (born, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-                anyhow::ensure!(
-                    classify_presence_exit(born, "HEAD")?,
-                    "unborn HEAD has no current branch"
-                );
-                Ok(name.to_string())
-            }
-            1 => Ok("HEAD".to_string()),
-            _ => anyhow::bail!("git symbolic-ref HEAD exited with status {exit}"),
-        }
+        // the same name as the checked-out branch; an unborn HEAD errors,
+        // matching the gix backend.
+        let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        let full = full.trim();
+        Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
