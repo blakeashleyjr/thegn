@@ -553,7 +553,9 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
 - **Status for this worktree.** `thegn env status [--watch] [--interval SECS]
 [--json]` reports the current worktree's remote sandbox on any exec-capable
   provider: provider state, size and region, time left before
-  `max_lifetime_secs`, estimated cost (hourly burn and accrued), and the same
+  `max_lifetime_secs` (for a sprite, counted from the later of its creation
+  and its ledger record, so an adopted sprite counts from adoption, as
+  `env reap` does), estimated cost (hourly burn and accrued), and the same
   health probe. A sandbox the provider reports cold, stopped or suspended is
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
