@@ -123,6 +123,28 @@ struct CachedCiSignals {
     since: Option<i64>,
 }
 
+/// The repo root for a row's repo/branch CI key, without re-deriving it per
+/// row: a local checkout (it has a `.git` entry) of registry repo `repo`
+/// shares that repo's main worktree, resolved once per repo through `roots`.
+/// Rows with no local checkout (remote, missing) or no registry repo resolve
+/// individually, exactly as [`crate::ci_refresh::ci_repo_root`] does.
+fn ci_key_repo_root(
+    path: &str,
+    repo: &str,
+    roots: &mut HashMap<String, Option<std::path::PathBuf>>,
+) -> std::path::PathBuf {
+    let host_path = std::path::Path::new(path);
+    if !repo.is_empty() && std::fs::symlink_metadata(host_path.join(".git")).is_ok() {
+        let root = roots
+            .entry(repo.to_string())
+            .or_insert_with(|| thegn_core::repo::main_worktree(std::path::Path::new(repo)));
+        if let Some(root) = root {
+            return root.clone();
+        }
+    }
+    crate::ci_refresh::ci_repo_root(host_path)
+}
+
 /// The newest run with a valid id decides. A cached failure counts as the
 /// last-known-good signal; cached Running/Pending counts only while the
 /// worktree's CI refresh is healthy, because a failing refresh has no live
@@ -466,7 +488,10 @@ fn collect_attention_inner(
     // Score every worktree.
     let mut scores: BTreeMap<String, AttentionScore> = BTreeMap::new();
     let mut ci_states: BTreeMap<String, crate::sidebar::CiBadge> = BTreeMap::new();
-    for path in meta.keys() {
+    // Repo roots for the repo/branch CI key, resolved once per registry repo
+    // rather than once (twice) per row.
+    let mut repo_roots: HashMap<String, Option<std::path::PathBuf>> = HashMap::new();
+    for (path, row) in &meta {
         let act = activity.get(path);
         let (activity_kind, activity_since) = match act.map(|e| e.state.as_str()) {
             Some("active") => (
@@ -483,16 +508,18 @@ fn collect_attention_inner(
             ),
             _ => (ActivityKind::None, None),
         };
+        let branch = ci
+            .and_then(|ci| ci.branches.get(path))
+            .and_then(|branch| branch.branch());
+        let ci_root = branch.map(|_| ci_key_repo_root(path, &row.repo, &mut repo_roots));
         // Latest cached CI run (newest first in the cache), last-known-good.
         let cache = match ci {
-            Some(ci) => ci
-                .branches
-                .get(path)
-                .and_then(|branch| branch.branch())
+            Some(ci) => branch
                 .and_then(|branch| {
-                    crate::ci_refresh::get_ci_cache_entry_for_branch(
+                    crate::ci_refresh::get_ci_cache_entry_for_branch_in(
                         db,
                         std::path::Path::new(path),
+                        ci_root.as_deref(),
                         branch,
                     )
                 })
@@ -520,14 +547,10 @@ fn collect_attention_inner(
                 .flatten()
                 .and_then(|(json, _)| thegn_core::ci::decode_run_cache(&json)),
         };
-        let refresh_key = ci
-            .and_then(|ci| ci.branches.get(path))
-            .and_then(|branch| branch.branch())
-            .map(|branch| {
-                let path = std::path::Path::new(path);
-                let repo_root =
-                    thegn_core::repo::main_worktree(path).unwrap_or_else(|| path.to_path_buf());
-                crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch)
+        let refresh_key = branch
+            .zip(ci_root.as_deref())
+            .map(|(branch, repo_root)| {
+                crate::ci_refresh::repo_branch_ci_cache_key(repo_root, branch)
             })
             .unwrap_or_else(|| path.clone());
         let refresh_failing = crate::ci_refresh::note_for(&refresh_key).is_some();
@@ -1751,5 +1774,47 @@ mod tests {
         collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
 
         assert!(status.linked_issues.is_empty());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture: create an isolated repository and linked worktree"
+    )]
+    fn ci_key_repo_root_shares_the_registry_repo_and_matches_per_row_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        add_github_origin(&repo);
+        let commit = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["commit", "-q", "--allow-empty", "-m", "init"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        let linked = temp.path().join("linked");
+        let add = thegn_core::util::git_cmd(&repo)
+            .args(["worktree", "add", "-q", "-b", "feat"])
+            .arg(&linked)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let repo_s = repo.to_string_lossy().into_owned();
+        let linked_s = linked.to_string_lossy().into_owned();
+
+        let mut roots = HashMap::new();
+        let shared = ci_key_repo_root(&linked_s, &repo_s, &mut roots);
+        assert_eq!(shared, crate::ci_refresh::ci_repo_root(&linked));
+        assert_eq!(roots.len(), 1, "resolved once for the registry repo");
+        assert_eq!(ci_key_repo_root(&repo_s, &repo_s, &mut roots), shared);
+        assert_eq!(roots.len(), 1);
+
+        // No local checkout (a remote or deleted row): the row path keys itself.
+        let missing = temp.path().join("gone");
+        let missing_s = missing.to_string_lossy().into_owned();
+        assert_eq!(ci_key_repo_root(&missing_s, &repo_s, &mut roots), missing);
+        assert_eq!(ci_key_repo_root(&linked_s, "", &mut roots), shared);
     }
 }

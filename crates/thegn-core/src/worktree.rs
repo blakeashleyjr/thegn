@@ -965,8 +965,51 @@ pub fn default_branch(root: &Path) -> String {
     }
 }
 
+/// Repositories whose default branch is remembered; past this the memo starts
+/// over (one entry per repository, not per worktree).
+const DEFAULT_BRANCH_MEMO_CAP: usize = 256;
+
 /// Read the default branch while preserving failures from Git probes.
+///
+/// A local repository's answer, including the "no origin/HEAD" fallback to
+/// `main`/`master`/`HEAD`, is memoised per root under
+/// [`crate::git_memo::base_refs_print`], the stat print of every ref the probe
+/// reads, so hydration does not fork two or three `git` processes per
+/// registry row on every pass. Failures are never stored; a repository the
+/// print cannot model (reftable) asks git every call.
 pub fn default_branch_checked(root: &Path) -> Result<String, String> {
+    type Memo = std::collections::HashMap<PathBuf, (crate::git_memo::BaseRefsPrint, String)>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    // Taken BEFORE the probe: a ref moving during it is stored under the old
+    // print and re-probed on the next call, never served stale.
+    let Some(print) = crate::git_memo::base_refs_print(root) else {
+        return default_branch_probe(root);
+    };
+    let hit = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|memo| memo.get(root))
+        .filter(|(stored, _)| *stored == print)
+        .map(|(_, branch)| branch.clone());
+    if let Some(branch) = hit {
+        return Ok(branch);
+    }
+    let result = default_branch_probe(root);
+    if let Ok(branch) = &result {
+        let mut guard = MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let memo = guard.get_or_insert_with(std::collections::HashMap::new);
+        if memo.len() >= DEFAULT_BRANCH_MEMO_CAP && !memo.contains_key(root) {
+            memo.clear();
+        }
+        memo.insert(root.to_path_buf(), (print, branch.clone()));
+    }
+    result
+}
+
+fn default_branch_probe(root: &Path) -> Result<String, String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let origin_head = crate::git_run::git_run(
         root,
@@ -2664,6 +2707,42 @@ mod tests {
         assert!(default_branch_checked(&not_repo).is_err());
     }
 
+    /// The no-origin/HEAD answer is remembered per repository (no git on a
+    /// repeat call) and re-probed as soon as a ref it depends on moves.
+    #[test]
+    fn default_branch_is_memoised_per_repository_until_its_refs_change() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        let before = util::core_git_spawn_count();
+        for _ in 0..5 {
+            assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        }
+        assert_eq!(util::core_git_spawn_count(), before, "memo hits spawn no git");
+
+        assert!(
+            util::git_cmd(&repo)
+                .args(["update-ref", "refs/remotes/origin/trunk", "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/trunk",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(default_branch_checked(&repo).unwrap(), "trunk");
+    }
+
     #[test]
     fn default_branch_best_effort_uses_origin_main_master_and_head_fallbacks() {
         let scratch = tempfile::tempdir().unwrap();
@@ -3909,6 +3988,68 @@ mod tests {
                 worktree
             })
             .collect()
+    }
+
+    /// Spawn budget for the per-row lookups a hydrate pass makes over a
+    /// registry of thousands of worktrees: every row's main worktree, the
+    /// repo's default branch asked once per row, and discovery's suppression
+    /// keys for every worktree. None of it may grow with the row count.
+    #[cfg(unix)]
+    #[test]
+    fn per_row_lookups_over_thousands_of_worktrees_spawn_a_constant_number_of_gits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(scratch.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let many = register_many_worktrees(&repo, 2_000);
+        let rows: Vec<&Path> = std::iter::once(repo.as_path())
+            .chain(many.iter().map(PathBuf::as_path))
+            .collect();
+
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::git_spawn_stats::reset_for_test();
+        let spawns = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("rowbudget".into())
+                .spawn_scoped(scope, || {
+                    let count = || -> u64 {
+                        crate::git_spawn_stats::take_window()
+                            .into_iter()
+                            .filter(|(_, thread, _, _)| thread == "rowbudget")
+                            .map(|(_, _, _, count)| count)
+                            .sum()
+                    };
+                    for _pass in 0..2 {
+                        for row in &rows {
+                            assert_eq!(repo::main_worktree(row).as_deref(), Some(repo.as_path()));
+                        }
+                    }
+                    let main_worktree = count();
+                    for _row in &rows {
+                        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+                    }
+                    let default_branch = count();
+                    let keys = crate::worktree_suppress::keys_for_many(&rows);
+                    assert!(keys.iter().all(|k| k.as_ref().is_ok_and(|k| k.admin.is_some())));
+                    let suppression = count();
+                    (main_worktree, default_branch, suppression)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let (main_worktree, default_branch, suppression) = spawns;
+        assert_eq!(main_worktree, 0, "main_worktree reads the admin files");
+        assert!(
+            default_branch <= 3,
+            "{default_branch} spawns for one repository's default branch"
+        );
+        assert!(
+            suppression <= 4,
+            "{suppression} spawns for one repository's suppression keys"
+        );
     }
 
     /// Thousands of registered worktrees: the single-path probe no longer

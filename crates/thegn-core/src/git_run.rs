@@ -22,9 +22,6 @@ pub const HOST_MUTATION_FENCE: [&str; 4] = [
     "core.fsmonitor=false",
 ];
 
-/// THE-225: thegn's own Git never runs a repository-configured fsmonitor program.
-pub const READ_FENCE: [&str; 2] = ["-c", "core.fsmonitor=false"];
-
 /// Per-call execution and capture budgets. The defaults in [`GitPolicy::read`]
 /// are starting points for callers to override; they are not a global limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,8 +241,8 @@ fn bounded_stderr_tail(bytes: &[u8], cap: usize) -> String {
 pub fn git_run(dir: &Path, args: &[&str], policy: &GitPolicy, cancel: &AtomicBool) -> GitOutcome {
     crate::util::note_core_git_spawn();
     crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
+    // `git_cmd` already pins `core.fsmonitor=false` (THE-225).
     let mut cmd = crate::util::git_cmd(dir);
-    cmd.args(READ_FENCE);
     cmd.args(args);
     run_command(&mut cmd, policy, cancel)
 }
