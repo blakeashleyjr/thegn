@@ -2233,6 +2233,10 @@ persisted `GitLoc::Provider` resolves into the VM rather than the host. The
 bridge SHALL resolve the VM address + ssh user via the provider (`vm_get`),
 waking a suspended VM only for an interactive attach (resume-on-open) and never
 for a control read (which serves cached state when the VM is parked).
+The bridge SHALL reject invalid VM names before reading or changing bridge
+state. A failed provider resolve SHALL invalidate an older cached endpoint and
+back off subsequent control reads for the negative-cache TTL; a later successful
+provider resolve SHALL take precedence over an older in-flight failure.
 
 #### Scenario: Opening a machine0 worktree attaches a shell on the VM
 
@@ -2246,6 +2250,14 @@ for a control read (which serves cached state when the VM is parked).
 - **THEN** thegn calls `Provider::suspend` (`vm_suspend`) — because machine0 does
   not self-suspend (`provider_self_suspends` is false) — before dropping the
   bridge, and reopening the worktree resumes it via the pane bridge
+
+#### Scenario: Invalid names and failed control resolves are contained
+
+- **WHEN** `machine0-ssh` receives a name that is invalid for the provider
+- **THEN** it refuses before touching cache files
+- **WHEN** a provider lookup fails after an earlier endpoint was cached
+- **THEN** the endpoint is retired and control reads report the backoff; a newer
+  successful lookup remains cached if an older lookup later fails
 
 ### Requirement: machine0 interactive panes default to mosh with ssh fallback
 

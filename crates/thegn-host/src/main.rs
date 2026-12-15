@@ -1039,7 +1039,6 @@ async fn sprite_proxy_relay(
     provider: thegn_svc::provider::Provider,
     id: String,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Ensure the in-sandbox sshd is listening (idempotent; survives restarts).
     let _ = provider // best-effort: warm-up: open_proxy below reports the real failure
         .run_exec(
@@ -1053,27 +1052,51 @@ async fn sprite_proxy_relay(
             &[],
         )
         .await;
-    let thegn_svc::provider::ProxyStream { mut rx, tx, end } = provider
+    let stream = provider
         .open_proxy(&id, "127.0.0.1", agent::SPRITE_SSHD_PORT)
         .await?;
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    pump_proxy(tokio::io::stdin(), tokio::io::stdout(), stream).await
+}
+
+/// Pump `input` → proxy and proxy → `output` until either side closes. When the
+/// proxy ends (its server→client channel closes, or it stops accepting
+/// client→server bytes) the driver's terminal state decides the result, so a
+/// dropped or rejected stream exits nonzero.
+async fn pump_proxy<R, W>(
+    mut input: R,
+    mut output: W,
+    stream: thegn_svc::provider::ProxyStream,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let thegn_svc::provider::ProxyStream { mut rx, tx, end } = stream;
+    let mut tx = Some(tx);
     let mut buf = vec![0u8; 32 * 1024];
     let mut server_ended = false;
     loop {
         tokio::select! {
-            n = stdin.read(&mut buf) => match n {
+            n = input.read(&mut buf), if tx.is_some() => match n {
                 Ok(0) | Err(_) => break, // client EOF / error
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).await.is_err() {
-                        break; // relay closed
+                    let sent = match &tx {
+                        Some(sender) => sender.send(buf[..n].to_vec()).await.is_ok(),
+                        None => false,
+                    };
+                    if !sent {
+                        // The driver stopped taking client bytes: stop reading,
+                        // drain what the server already sent, then report the
+                        // driver's terminal state instead of exiting 0.
+                        tx = None;
                     }
                 }
             },
             msg = rx.recv() => match msg {
                 Some(b) => {
-                    stdout.write_all(&b).await?;
-                    stdout.flush().await?;
+                    output.write_all(&b).await?;
+                    output.flush().await?;
                 }
                 None => {
                     server_ended = true;
@@ -1089,6 +1112,45 @@ async fn sprite_proxy_relay(
         end.into_result()
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sprite_proxy_relay_tests {
+    use thegn_svc::provider::{ProxyEnd, ProxyStream};
+
+    #[tokio::test]
+    async fn a_relay_closed_by_the_driver_reports_its_terminal_state() {
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (server_tx, server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+        // The driver has stopped accepting client bytes (transport gone) but
+        // has not yet closed its server→client side.
+        drop(client_rx);
+        let stream = ProxyStream {
+            rx: server_rx,
+            tx: client_tx,
+            end: end_rx,
+        };
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            server_tx.send(b"tail".to_vec()).await.unwrap();
+            drop(server_tx);
+            end_tx.send(ProxyEnd::TransportDropped).unwrap();
+        });
+        let (mut client, input) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"ssh bytes")
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        let result = super::pump_proxy(input, &mut output, stream).await;
+        driver.await.unwrap();
+        assert!(
+            result.is_err(),
+            "a dropped proxy must not exit 0: {result:?}"
+        );
+        assert_eq!(output, b"tail", "server bytes are drained before exit");
+        drop(client);
     }
 }
 
