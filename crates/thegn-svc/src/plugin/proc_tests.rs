@@ -561,3 +561,78 @@ fn stderr_tail_is_bounded_and_starts_on_a_character_boundary() {
     assert!(text.ends_with('!'));
     assert!(text.len() < MAX_STDERR);
 }
+
+
+#[test]
+fn a_frame_of_exactly_max_line_bytes_is_accepted_with_its_newline() {
+    // The documented limit is 1 MiB per line; the `\n` terminator is not part
+    // of the line and must not push a maximal frame over it.
+    let prefix = r#"{"method":"ok","params":""#;
+    let suffix = r#""}"#;
+    let pad = MAX_LINE_BYTES - prefix.len() - suffix.len();
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {pad} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#
+    );
+    let out = run(&script).unwrap();
+    assert!(!out.truncated, "a maximal frame is not truncation");
+    assert_eq!(out.messages.len(), 1, "junk: {}", out.junk.len());
+    assert_eq!(out.messages[0].method, "ok");
+
+    // One byte more is still rejected as oversized.
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#,
+        pad + 1
+    );
+    let out = run(&script).unwrap();
+    assert!(out.truncated);
+    assert!(out.messages.is_empty());
+}
+
+#[test]
+fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
+    #[derive(Default)]
+    struct Lines(Vec<String>);
+
+    impl NdjsonSink for Lines {
+        fn line(&mut self, text: &str) -> bool {
+            self.0.push(text.to_owned());
+            true
+        }
+    }
+
+    let exact = vec![b'x'; MAX_LINE_BYTES];
+    let oversized = vec![b'y'; MAX_LINE_BYTES + 1];
+    let mut framer = OutputFramer::new(Lines::default());
+    framer.push(&exact);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    assert!(
+        framer.line.capacity() <= MAX_LINE_BYTES,
+        "the CRLF delimiter must not grow retained line capacity"
+    );
+    framer.push(&oversized);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    framer.push(b"after\r");
+    framer.push(b"\n");
+
+    let (lines, truncated) = framer.finish(true);
+    assert_eq!(lines.0.len(), 2);
+    assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
+    assert_eq!(lines.0[1], "after");
+    assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[test]
+fn an_unbounded_timeout_does_not_overflow_the_deadline() {
+    // `Duration::MAX` is the conventional "no limit"; adding it to an
+    // `Instant` used to panic before the plugin was even observed.
+    let out = spawn_ndjson(
+        &sh(r#"echo '{"method":"ok","params":{}}'"#),
+        &BTreeMap::new(),
+        None,
+        Duration::MAX,
+    )
+    .unwrap();
+    assert_eq!(out.messages.len(), 1);
+}
