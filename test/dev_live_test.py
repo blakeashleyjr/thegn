@@ -179,6 +179,7 @@ class DevLiveTests(unittest.TestCase):
 
         with patch.object(live, "INSTANCE_LAYOUT_FILE", layout), \
                 patch.object(live.os, "getuid", return_value=1000), \
+                patch.object(live, "real_home", return_value=home), \
                 patch.object(live, "validate_config"), \
                 patch.object(live, "dev_daemons", return_value=[]):
             self.assertEqual(live.main(["--prebuilt", str(built), "--install-only"], home=home), 0)
