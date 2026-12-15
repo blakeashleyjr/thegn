@@ -367,6 +367,7 @@ fn global_config_files(
         Some(g) => push_config(PathBuf::from(g), home, 0, files, conditional)?,
         None => {
             let xdg = env("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| home.map(|h| h.join(".config")));
             if let Some(x) = xdg {
@@ -645,6 +646,7 @@ fn global_git_print_inner_with_hook(
         }
     }
     let xdg = env("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".config")));
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1908,6 +1910,25 @@ mod tests {
             global_git_print_with(None, &env).unwrap(),
             "excludes content"
         );
+    }
+
+    #[test]
+    fn global_print_uses_home_fallback_when_xdg_config_home_is_empty() {
+        let base = tmp("empty-xdg-default-excludes");
+        let home = base.join("home");
+        let excludes = home.join(".config/git/ignore");
+        std::fs::create_dir_all(excludes.parent().unwrap()).unwrap();
+        std::fs::write(&excludes, "build/\\n").unwrap();
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", ""),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+
+        let before = global_git_print_with(None, &env).expect("global inputs are fingerprintable");
+        std::fs::write(&excludes, "").unwrap();
+        let after = global_git_print_with(None, &env).expect("global inputs remain fingerprintable");
+        assert_ne!(before, after, "the HOME fallback excludes file affects the print");
     }
 
     #[test]
