@@ -148,6 +148,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** the sandbox halt reports the remote host as unreachable rather than
   claiming that no runtime is installed
 
+#### Scenario: Doctor bounds ControlMaster and systemd slice checks
+
+- **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
+  `thegn.slice` properties
+- **THEN** each check is bounded and best-effort, a timed-out ControlMaster
+  check reports its status as unknown, and unavailable or incomplete slice
+  properties are reported as unreadable without claiming that no user manager
+  exists or comparing partial values for drift
+
 #### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
