@@ -194,10 +194,29 @@ fn ensure_bin(cfg: &Config) -> Result<(String, Vec<String>)> {
 #[cfg(unix)]
 fn exec_replace(argv: Vec<String>) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    // `exec` only returns on failure.
-    Err(cmd.exec().into())
+    let Some((program, args)) = argv.split_first() else {
+        bail!("debugger launch plan is empty");
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    // Keep the diagnostic useful while avoiding configured path details in CLI output.
+    let _error = cmd.exec();
+    Err(crate::public_refusal(
+        concat!(
+            "failed to start the configured BugStalker debugger; ",
+            "check [managed_tools.bugstalker].path and retry."
+        ),
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::exec_replace;
+
+    #[test]
+    fn empty_launch_plan_is_an_error_not_a_panic() {
+        assert!(exec_replace(Vec::new()).is_err());
+    }
 }
 
 #[cfg(not(unix))]
