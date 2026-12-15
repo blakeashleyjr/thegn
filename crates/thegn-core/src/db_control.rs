@@ -538,6 +538,22 @@ mod tests {
     }
 
     #[test]
+    fn live_daemon_queries_saturate_heartbeat_cutoff_at_i64_min() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&daemon("old-clock", "/state", i64::MIN))
+            .unwrap();
+
+        let now_ms = i64::MIN + 1;
+        assert_eq!(db.live_daemons("/state", now_ms, 2).unwrap().len(), 1);
+        assert_eq!(
+            db.freshest_live_daemon("/state", now_ms, 2)
+                .unwrap()
+                .map(|row| row.daemon_id),
+            Some("old-clock".into())
+        );
+    }
+
+    #[test]
     fn pre_v68_daemon_registry_gains_distinct_control_origin() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("thegn.db");
