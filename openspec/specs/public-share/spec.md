@@ -222,47 +222,6 @@ teardown. It SHALL NOT delete the pending row in that case.
   teardown is verified
 - **THEN** `share start` exits with an error and removes only its pending row
 
-### Requirement: Surface verified process-share teardown
-
-Foreground and background process shares SHALL remove their saved generation
-only after the service returns a verified teardown result. Timeout or child
-termination errors and output readers that remain alive SHALL be shown on the
-initiating surface and retained as a retryable failed share. Background
-teardown SHALL remain off the event loop and completions SHALL be fenced by
-share generation.
-
-#### Scenario: Foreground stop cannot verify teardown
-
-- **WHEN** Ctrl-C or natural provider exit is followed by a teardown timeout,
-  termination error, or reader that does not stop
-- **THEN** `share start` reports the failure and retains a failed row for the
-  same generation
-
-#### Scenario: Background stop is pending
-
-- **WHEN** the user requests a background share stop
-- **THEN** the UI reports stopping until that generation reports verified
-  completion, and reports teardown failures as retryable failures
-
-#### Scenario: Old teardown completion arrives after restart
-
-- **WHEN** a teardown completion arrives for a generation older than the live
-  share on the same port
-- **THEN** it does not change the live share or report that share as stopped
-
-#### Scenario: Repeated stop waits for the owner result
-
-- **WHEN** a share is already stopping or its teardown remains unverified
-- **THEN** another stop does not delete its saved generation or report it as
-  already down
-
-#### Scenario: Old completion does not replace current port status
-
-- **WHEN** an old generation completes while a newer generation is live on the
-  same port
-- **THEN** the host preserves the newer share and does not publish a stopped
-  or failed status for that port
-
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
 Share startup SHALL bound retained output lines and queues, discard oversized

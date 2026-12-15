@@ -138,9 +138,7 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 }
             };
             if interrupt.fired() {
-                cleanup_interrupted_share(&db, &wt, port, generation, &kind, || {
-                    running.stop_verified()
-                })?;
+                cleanup_interrupted_share(&db, &wt, port, generation, || running.stop())?;
                 return Ok(());
             }
             let url = running.public_url.canonical();
@@ -177,19 +175,12 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
             // CLI path: `thegn share` runs the tunnel in the foreground by design.
             while !running.has_exited() {
                 if interrupt.fired() {
-                    cleanup_interrupted_share(&db, &wt, port, generation, &kind, || {
-                        running.stop_verified()
-                    })?;
+                    cleanup_interrupted_share(&db, &wt, port, generation, || running.stop())?;
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let teardown = running.wait_verified();
-            if let Some(error) = process_teardown_failure(&teardown) {
-                mark_unverified_process_teardown(&db, &wt, port, generation, &kind)
-                    .context("share: teardown was unverified; could not retain failed state")?;
-                bail!("share: provider exited but teardown was not verified ({error})");
-            }
+            running.wait();
             if !db
                 .delete_share_generation(&wt, port, generation)
                 .context("share: could not remove the provider record after teardown")?
@@ -362,15 +353,9 @@ fn cleanup_interrupted_share(
     wt: &str,
     port: u16,
     generation: u64,
-    kind: &str,
-    stop: impl FnOnce() -> thegn_svc::share::ShareTeardown,
+    stop: impl FnOnce(),
 ) -> Result<()> {
-    let teardown = stop();
-    if let Some(error) = process_teardown_failure(&teardown) {
-        mark_unverified_process_teardown(store, wt, port, generation, kind)
-            .context("share: teardown was unverified; could not retain failed state")?;
-        bail!("share: stop was not verified ({error})");
-    }
+    stop();
     abandon_pending(store, wt, port, generation)
 }
 
@@ -415,7 +400,20 @@ fn mark_unverified_process_teardown(
 }
 
 fn process_teardown_failure(teardown: &thegn_svc::share::ShareTeardown) -> Option<String> {
-    crate::share::teardown_failure(teardown)
+    match &teardown.outcome {
+        thegn_svc::share::StopOutcome::Failed(error) => Some(error.clone()),
+        thegn_svc::share::StopOutcome::Terminated
+        | thegn_svc::share::StopOutcome::AlreadyExited
+            if teardown.leaked_readers > 0 =>
+        {
+            Some(format!(
+                "{} provider output reader(s) did not stop",
+                teardown.leaked_readers
+            ))
+        }
+        thegn_svc::share::StopOutcome::Terminated
+        | thegn_svc::share::StopOutcome::AlreadyExited => None,
+    }
 }
 
 fn display_endpoint(endpoint: &thegn_svc::share::PublicEndpoint, provider: &str) -> String {
@@ -863,22 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn process_teardown_failure_preserves_timeout_error_for_the_cli() {
-        let teardown = thegn_svc::share::ShareTeardown {
-            outcome: thegn_svc::share::StopOutcome::Failed("teardown deadline expired".into()),
-            leaked_readers: 0,
-            truncated_lines: 0,
-            dropped_lines: 0,
-            budget_dropped_bytes: 0,
-        };
-
-        assert_eq!(
-            process_teardown_failure(&teardown).as_deref(),
-            Some("teardown deadline expired")
-        );
-    }
-
-    #[test]
     fn list_rows_mark_an_exited_owner() {
         let rows = vec![
             ShareRow {
@@ -1218,17 +1200,8 @@ mod tests {
         .expect("mark share exposed");
         let stopped = std::cell::Cell::new(false);
 
-        cleanup_interrupted_share(&db, "/worktree/demo", 3000, 7, "frp", || {
-            stopped.set(true);
-            thegn_svc::share::ShareTeardown {
-                outcome: thegn_svc::share::StopOutcome::Terminated,
-                leaked_readers: 0,
-                truncated_lines: 0,
-                dropped_lines: 0,
-                budget_dropped_bytes: 0,
-            }
-        })
-        .expect("verified stop removes its row");
+        cleanup_interrupted_share(&db, "/worktree/demo", 3000, 7, || stopped.set(true))
+            .expect("stop process share and delete its row");
 
         assert!(stopped.get(), "interrupted cleanup must stop the child");
         assert!(
@@ -1236,29 +1209,6 @@ mod tests {
                 .expect("read shares after cleanup")
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn interrupted_process_cleanup_retains_a_failed_row_when_teardown_is_unverified() {
-        let state = IsolatedState::new();
-        let db = isolated_db(&state);
-        begin_share(&db, "/worktree/demo", 3000, 7, "frp").expect("persist pending share");
-        let result = cleanup_interrupted_share(&db, "/worktree/demo", 3000, 7, "frp", || {
-            thegn_svc::share::ShareTeardown {
-                outcome: thegn_svc::share::StopOutcome::Failed("deadline expired".into()),
-                leaked_readers: 2,
-                truncated_lines: 0,
-                dropped_lines: 0,
-                budget_dropped_bytes: 0,
-            }
-        });
-
-        assert!(result.is_err());
-        let rows = db.list_shares().expect("read retained failed share");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].state, "failed");
-        assert_eq!(rows[0].generation, 7);
-        assert_eq!(rows[0].public_url, None);
     }
 
     #[test]
