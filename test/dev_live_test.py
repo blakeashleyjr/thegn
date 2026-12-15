@@ -178,7 +178,7 @@ class DevLiveTests(unittest.TestCase):
         built.chmod(0o755)
 
         with patch.object(live, "INSTANCE_LAYOUT_FILE", layout), \
-                patch.object(live.os, "getuid", return_value=1000), \
+                patch.object(live.os, "getuid", return_value=os.stat(built).st_uid), \
                 patch.object(live, "real_home", return_value=home), \
                 patch.object(live, "validate_config"), \
                 patch.object(live, "dev_daemons", return_value=[]):
