@@ -1251,6 +1251,7 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::proxy::creds::{CredPool, KeyStrategy};
     use thegn_core::proxy::ratelimit::RatePolicy;
+    use thegn_core::store::ModelProxyStore;
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -1523,6 +1524,25 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.write_all(body).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn oversized_anthropic_receipt_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = format!(
+                r#"{{"id":"msg_1","type":"message","role":"assistant","content":[{{"type":"text","text":"ok"}}],"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":{},"cache_read_input_tokens":2,"output_tokens":1}}}}"#,
+                u64::MAX
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
         });
         format!("http://{addr}")
     }
@@ -1808,6 +1828,40 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "one audit row per failed streaming request");
         assert_eq!(rows[0].outcome, "all_failed");
+    }
+
+    #[tokio::test]
+    async fn oversized_anthropic_receipt_is_saturated_through_proxy_accounting() {
+        let mut backend = lane("anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = oversized_anthropic_receipt_server().await;
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.status, 200);
+        let client: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(client["usage"]["prompt_tokens"], Value::from(u64::MAX));
+        assert_eq!(client["usage"]["completion_tokens"], 1);
+        assert_eq!(client["usage"]["total_tokens"], Value::from(u64::MAX));
+
+        let db = state.db.lock().unwrap();
+        let rows = db.model_proxy_requests_since(0, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, i64::MAX);
+        assert_eq!(rows[0].output_tokens, 1);
+        assert_eq!(rows[0].cache_read_tokens, 2);
+        let spend = db.model_proxy_budget_state("global").unwrap().unwrap();
+        assert_eq!(spend.spent_tokens, i64::MAX);
     }
 
     #[tokio::test]
