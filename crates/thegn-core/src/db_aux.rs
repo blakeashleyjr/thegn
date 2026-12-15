@@ -812,6 +812,32 @@ impl WorktreeAuxStore for Db {
         Ok(out)
     }
 
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(worktree,local_port) DO NOTHING",
+            params![
+                worktree,
+                local_port as i64,
+                provider,
+                public_url,
+                state,
+                util::now(),
+                encode_share_generation(generation)
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
     /// Atomically insert a share reservation or transition the row owned by the same generation.
     /// An existing row owned by another generation retains the canonical key; callers must not
@@ -893,6 +919,19 @@ impl WorktreeAuxStore for Db {
             params![worktree, local_port as i64, provider, util::now(), generation],
         )?;
         Ok(changed > 0)
+    }
+
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE shares SET state='failed' WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![worktree, local_port as i64, encode_share_generation(generation)],
+        )?;
+        Ok(changed == 1)
     }
 
     /// All persisted shares, newest first (restore + panel listing).

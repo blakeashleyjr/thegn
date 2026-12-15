@@ -39,7 +39,12 @@ shared; activating it opens a detail popup listing the shares (the
 From the command line, `thegn share stop <port>` tears down a Tailscale share
 and removes its saved record only after teardown is confirmed; on failure it
 exits nonzero and keeps the record so you can retry. A share started by a
-foreground `thegn share start` ends when that command is interrupted. Use
+foreground `thegn share start` ends when that command is interrupted after
+startup has returned a running client; if the tunnel client cannot be confirmed
+stopped, the command exits nonzero and keeps the saved record as `failed`. If
+that client exits on its own, `share start` removes the record and exits
+nonzero, because the port is no longer shared. Before startup returns, provider
+cleanup is best effort and a failed startup removes the pending record. Use
 `thegn share stop <port> --forget` only to remove the saved record; it does not
 touch the tunnel.
 On Linux, `thegn share list` marks a share whose `thegn share start` process
@@ -62,9 +67,13 @@ exited is recorded as `failed` (stop it to retry the teardown), and an `up`
 share thegn could not restart is recorded as `unknown`, which `thegn share list`
 shows as `(needs reconcile)`.
 `thegn share start` refuses a port that already has a saved share; stop it
-first, or use `--forget` for a stale record. It records the share as `starting`
-before the tunnel comes up. If saving the live provider state fails and child
-teardown cannot be verified, `share start` exits with an error and keeps a
+first, or use `--forget` for a stale record. Simultaneous starts with the same
+persisted worktree key and port are serialized by the saved record, so only
+one can launch. Explicit path aliases can produce different persisted keys;
+for example, `--worktree .` and its absolute path can be claimed separately.
+It records the share as `starting` before the tunnel comes up. If saving the
+live provider state fails and child teardown cannot be verified, `share start`
+exits with an error and keeps a
 `failed` row for recovery instead of dropping the pending record.
 `thegn share stop <port>` also tears down a Tailscale share left in `starting`
 or `failed` state.
@@ -76,9 +85,10 @@ Stopping a share in thegn while it is still starting cancels the start, so
 the tunnel does not come up after the stop request.
 A Tailscale share reports its URL only after `tailscale serve status` in the
 sidecar shows it; if it does not, the serve is turned off and the share fails.
-A share client started by thegn runs in its own process group. Stopping it sends
-TERM to the group, then KILL after a short grace period if processes remain; the
-row stays `stopping…` until the group has exited.
+The foreground `thegn share start` client inherits the host process group.
+Teardown reaps the direct child and joins its output readers; descendants may
+survive that cleanup. The supervised share path uses its own process group and
+terminates that group during teardown.
 A Tailscale share cannot restart on a port whose previous share is still
 stopping; wait for teardown to finish first.
 

@@ -1166,6 +1166,24 @@ fn shares_upsert_list_and_delete() {
 }
 
 #[test]
+fn share_insert_if_absent_does_not_replace_an_existing_owner() {
+    let db = db();
+    assert!(db
+        .insert_share_if_absent("/wt/a", 3000, 7, "bore", None, "starting")
+        .unwrap());
+
+    assert!(!db
+        .insert_share_if_absent("/wt/a", 3000, 8, "tailscale", None, "starting")
+        .unwrap());
+
+    let rows = db.list_shares().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].generation, 7);
+    assert_eq!(rows[0].provider, "bore");
+    assert_eq!(rows[0].state, "starting");
+}
+
+#[test]
 fn share_delete_is_fenced_on_generation() {
     let db = db();
     db.upsert_share("/wt/a", 3000, 7, "bore", Some("https://share.test"), "up")

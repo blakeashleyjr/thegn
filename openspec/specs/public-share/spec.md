@@ -161,6 +161,21 @@ absence.
 - **THEN** the old operation cannot mark or clear pending teardown for the new
   generation
 
+### Requirement: Claim a share port before starting its provider
+
+The CLI SHALL atomically claim a persisted `(worktree, local_port)` share key
+before starting a provider. Explicit path aliases that resolve to different
+persisted worktree strings are distinct keys. A concurrent start that loses the claim SHALL fail without
+replacing the winning generation or launching another provider.
+
+#### Scenario: Two starts target the same worktree port
+
+- **WHEN** two `share start` commands concurrently claim the same worktree and
+  local port
+- **THEN** exactly one pending row is inserted
+- **AND** the other command fails before launching its provider
+- **AND** the winning row's generation and provider remain unchanged
+
 ### Requirement: Reconcile uncertain sidecar serve startup
 
 When the command that starts tailscale serve/funnel returns a transport error
@@ -221,6 +236,36 @@ teardown. It SHALL NOT delete the pending row in that case.
 - **WHEN** the provider is running, the `up` row cannot be committed, and child
   teardown is verified
 - **THEN** `share start` exits with an error and removes only its pending row
+
+### Requirement: Verify foreground share teardown on interrupt and client exit
+
+After a foreground provider startup has returned a running client, when
+`share start` is interrupted or its provider client exits without being asked
+to, the CLI SHALL remove the generation's saved row only
+after child teardown is verified. If teardown cannot be verified, it SHALL keep
+the row as `failed` (with any URL it already committed) and exit nonzero. A
+client exit that was not requested by an interrupt SHALL exit nonzero even when
+teardown is verified.
+
+#### Scenario: Interrupted share whose child cannot be confirmed stopped
+
+- **WHEN** `share start` is interrupted and the child teardown reports failure
+  or leaked output readers
+- **THEN** `share start` exits with an error and retains a `failed` row for the
+  same generation
+
+#### Scenario: Provider client exits on its own
+
+- **WHEN** the provider client exits while `share start` is holding it and no
+  interrupt was received
+- **THEN** `share start` removes its verified row and exits with an error that
+  says the port is no longer shared
+
+Provider startup failures before a running client is returned retain their
+existing best-effort cleanup behavior; they may remove the pending row even
+when cleanup cannot establish that every process stopped. Foreground teardown
+does not use a separate process group, so reaping the direct child and joining
+its readers may not stop surviving descendants.
 
 ### Requirement: Bound tunnel-client output while preserving URL discovery
 
