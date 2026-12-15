@@ -23,7 +23,7 @@ use thegn_svc::git::{
     CUSTOM_OUTCOME_CLEANUP, CUSTOM_OUTCOME_EXITED, CUSTOM_OUTCOME_READ, CUSTOM_OUTCOME_SPAWN,
     CUSTOM_OUTCOME_TIMEOUT, CUSTOM_OUTCOME_WAIT, CherryOps, CliGit, CommitOps, CustomOps,
     ForceMode, GitBackend, PatchOps, RebaseOps, RebaseOpts, RebaseOutcome, ResetMode, StageOps,
-    StashOps, UndoOps,
+    StashOps, UndoOps, validate_author_metadata,
 };
 
 /// Which pane a line-staging op targets.
@@ -115,6 +115,11 @@ pub enum GitOp {
     Reword {
         sha: String,
         message: String,
+    },
+    AmendAuthorDate {
+        sha: String,
+        identity: Option<String>,
+        date: Option<String>,
     },
     Squash {
         oldest: String,
@@ -292,6 +297,7 @@ impl GitOp {
             GitOp::Commit { .. } => "committing",
             GitOp::AmendHead => "amending",
             GitOp::Reword { .. } => "rewording",
+            GitOp::AmendAuthorDate { .. } => "updating author",
             GitOp::Squash { .. } => "squashing",
             GitOp::Fixup { .. } => "fixing up",
             GitOp::Drop { .. } => "dropping",
@@ -350,6 +356,7 @@ impl GitOp {
         matches!(
             self,
             GitOp::Reword { .. }
+                | GitOp::AmendAuthorDate { .. }
                 | GitOp::Squash { .. }
                 | GitOp::Fixup { .. }
                 | GitOp::Drop { .. }
@@ -569,6 +576,11 @@ fn execute_at_with_db(
     let jj_note = touches_index(&op)
         && matches!(loc, GitLoc::Local(path) if thegn_core::jj::is_colocated(path));
     let opts = RebaseOpts { override_gpg };
+    if let GitOp::AmendAuthorDate { identity, date, .. } = &op
+        && let Err(error) = validate_author_metadata(identity.as_deref(), date.as_deref())
+    {
+        return GitOpResult::Err(first_line(&error));
+    }
     let provenance_failure = op
         .rewrites_history()
         .then(|| record_mark(loc, worktree_key, &open_db))
@@ -699,6 +711,13 @@ fn execute_at_with_db(
         },
         GitOp::AmendHead => done(g.commit_amend(loc, false, override_gpg)),
         GitOp::Reword { sha, message } => done(g.reword(loc, &sha, &message, &opts)),
+        GitOp::AmendAuthorDate { sha, identity, date } => done(g.amend_author_date(
+            loc,
+            &sha,
+            identity.as_deref(),
+            date.as_deref(),
+            &opts,
+        )),
         GitOp::Squash { oldest, targets } => {
             let t: Vec<&str> = targets.iter().map(String::as_str).collect();
             stopped(g.rebase_retag(loc, &oldest, &t, TodoAction::Squash, &opts))

@@ -1066,6 +1066,7 @@ pub enum GitMsg {
     Drop,
     Edit,
     Reword,
+    AmendAuthorDate,
     Revert,
     MoveUp,
     MoveDown,
@@ -1190,6 +1191,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // — a documented navigation key rewriting history.
             k("E", "edit (rebase)", GitMsg::Edit),
             k("r", "reword", GitMsg::Reword),
+            k("u", "author/date", GitMsg::AmendAuthorDate),
             k("t", "revert", GitMsg::Revert),
             k("i", "interactive", GitMsg::EnterInteractive),
             k("m", "rebase menu", GitMsg::OpenMenu(MenuKind::Rebase)),
@@ -1861,6 +1863,7 @@ impl GitMsg {
             GitMsg::Drop => "drop",
             GitMsg::Edit => "edit (rebase)",
             GitMsg::Reword => "reword",
+            GitMsg::AmendAuthorDate => "author/date",
             GitMsg::Revert => "revert",
             GitMsg::EnterInteractive => "interactive rebase",
             GitMsg::AmendStaged => "amend",
@@ -2511,6 +2514,10 @@ mod tests {
             Some(GitMsg::Squash)
         );
         assert_eq!(git_key(&KeyCode::Char('S'), shift, &ui), None);
+        assert_eq!(
+            git_key(&KeyCode::Char('u'), none, &ui),
+            Some(GitMsg::AmendAuthorDate)
+        );
     }
 
     #[test]

@@ -43,6 +43,26 @@ the internal cherry-pick clipboard.
 - **WHEN** the user presses `Y` with one or more commits selected
 - **THEN** their subjects are copied to the system clipboard in display order
 
+### Requirement: Commit author metadata can be amended independently
+
+The Git commits view SHALL let a user change the author identity and author
+timestamp independently for HEAD or an eligible older commit. The rewrite SHALL
+target the selected commit by its exact object id and preserve its message, tree,
+and unrelated staged changes. Invalid identity or timestamp input MUST fail
+before repository mutation.
+
+#### Scenario: Update metadata on an older commit with a duplicate subject
+
+- **WHEN** the user edits author metadata for one of two commits with the same subject
+- **THEN** the selected commit's author metadata changes while its message and tree are preserved,
+  and later commits are replayed
+- **AND** staged changes remain staged and outside the rewritten commit
+
+#### Scenario: Reject a malformed author timestamp
+
+- **WHEN** the user submits an invalid author timestamp
+- **THEN** the rewrite is rejected before the commit or worktree changes
+
 ### Requirement: Tabbed panel with switchable sections
 
 The right panel SHALL present switchable tabs (e.g. Git / Work / System) each containing sections, and switching a tab or section MUST NOT recompute chrome geometry.
