@@ -67,9 +67,9 @@ pty_run_welcome_quit_to() {
   local log="$1" cmd="$2"
   local tracked_cmd="${cmd}; rc=\$?; printf '\\n__FIRST_RUN_CHILD_EXIT:%s\\n' \"\$rc\"; exit \"\$rc\""
   if _pty_is_util_linux; then
-    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -qec "$tracked_cmd" "$log"
+    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -qfec "$tracked_cmd" "$log"
   else
-    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -q "$log" /bin/sh -c "$tracked_cmd"
+    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -qF "$log" /bin/sh -c "$tracked_cmd"
   fi
 }
 

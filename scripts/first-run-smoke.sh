@@ -17,7 +17,8 @@ TIMEOUT="$(pty_timeout_bin)"
 # Keep this path short: macOS daemon socket fallback uses TMPDIR when XDG
 # runtime directories are absent from the caller's environment.
 ROOT_BASE="${THEGN_FIRST_RUN_ROOT:-/tmp}"
-ROOT="$(mktemp -d "$ROOT_BASE/tg-XXXXXX")"
+# Resolve symlinks (macOS /tmp is /private/tmp): sandbox-exec matches real paths.
+ROOT="$(cd "$(mktemp -d "$ROOT_BASE/tg-XXXXXX")" && pwd -P)"
 cleanup() { local rc=$?; rm -rf "$ROOT" 2>/dev/null || true; exit "$rc"; }
 trap cleanup EXIT
 
@@ -75,10 +76,11 @@ if [[ $(uname -s) == Darwin ]]; then
 (allow process*)
 (allow file-read*)
 (allow file-write* (subpath "$CONFIG") (subpath "$STATE") (subpath "$CACHE") (subpath "$DATA") (subpath "$RUNTIME"))
+(allow file-write* file-ioctl (regex #"^/dev/tty"))
 (deny network*)
 EOF
   printf -v CMD 'stty cols 100 rows 30; sandbox-exec -f %q /usr/bin/env -i PATH=%q HOME=%q XDG_CONFIG_HOME=%q XDG_STATE_HOME=%q XDG_CACHE_HOME=%q XDG_DATA_HOME=%q XDG_RUNTIME_DIR=%q TMPDIR=%q GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=0 /bin/bash -c %q' \
-    "$PROFILE" "$EMPTY_PATH" "$HOME" "$CONFIG" "$STATE" "$CACHE" "$DATA" "$RUNTIME" "$CMD"
+    "$PROFILE" "$EMPTY_PATH" "$HOME" "$CONFIG" "$STATE" "$CACHE" "$DATA" "$RUNTIME" "$RUNTIME" "$CMD"
 elif [[ $(uname -s) == Linux ]]; then
   printf -v CMD 'stty cols 100 rows 30; setpriv --reuid=nobody --regid=nogroup --clear-groups /bin/bash -c %q' "$CMD"
 else
@@ -118,7 +120,7 @@ snapshot_processes >"$ROOT/processes-after"
 comm -13 "$ROOT/processes-before" "$ROOT/processes-after" >"$ROOT/processes-leaked"
 if [[ -s $ROOT/processes-leaked ]]; then
   echo "first-run smoke: run-owned processes survived quit (PIDs follow):" >&2
-  cat "$ROOT/processes-leaked" >&2
+  while read -r pid; do ps -o pid=,ppid=,command= -p "$pid" >&2 || echo "$pid (exited)" >&2; done <"$ROOT/processes-leaked"
   while read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done <"$ROOT/processes-leaked"
   sleep 0.2
   while read -r pid; do kill -KILL "$pid" 2>/dev/null || true; done <"$ROOT/processes-leaked"

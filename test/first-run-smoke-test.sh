@@ -18,10 +18,9 @@ make_fixture() {
 #!/bin/bash
 /bin/stty raw -echo
 printf 'thegn welcome tour\\n'
-IFS= read -r -N 1 first
-IFS= read -r -N 1 second
-IFS= read -r -N 1 third
-[[ \$first == \$'\\e' && \$second == \$'\\021' && \$third == \$'\\r' ]] || exit 7
+# Read raw bytes: bash's read -N maps CR to LF on a terminal.
+keys=\$(/bin/dd bs=1 count=3 2>/dev/null | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \\n')
+[[ \$keys == 1b110d ]] || exit 7
 $behavior
 EOF
   chmod +x "$target"
@@ -55,7 +54,7 @@ expect_pass "$TMP/thegn"
 make_fixture "$TMP/thegn-write" 'printf x > "$PWD/empty-path/git" || exit 8'
 expect_fail_for "$TMP/thegn-write" 'write outside XDG directories|Permission denied'
 
-make_fixture "$TMP/thegn-child" '/usr/bin/nohup /bin/sleep 60 >/dev/null 2>&1 </dev/null &'
+make_fixture "$TMP/thegn-child" '/usr/bin/setsid -f /bin/sleep 60 >/dev/null 2>&1 </dev/null'
 expect_fail_for "$TMP/thegn-child" 'run-owned processes survived quit'
 
 echo "first-run smoke harness tests passed"
