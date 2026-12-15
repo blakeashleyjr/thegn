@@ -1696,10 +1696,17 @@ destroy on any restore failure.
 - **THEN** the spare is restored to its checkpoint and returned to `ready`
   without a from-scratch rebuild
 
-#### Scenario: Stale lockfile forces a rebuild
+#### Scenario: Lock-stale spares do not displace usable pool spares
 
-- **WHEN** the repo's flake.lock changed since the spare's checkpoint
-- **THEN** the spare is destroyed and rebuilt (never restored stale)
+- **WHEN** reconciliation targets one ready spare and finds two: an older
+  spare built against the current `flake.lock` and a newer spare built against
+  an older lockfile
+- **THEN** reconciliation ranks lock-current spares ahead of lock-stale
+  spares, destroys the stale spare as surplus, and keeps the usable spare
+  ready; it replenishes only if the remaining pool is below target
+
+When a lock-stale spare is within the target pool, it is destroyed and
+replenished rather than restored from a stale checkpoint.
 
 ### Requirement: A repo `.thegn.*` overlay is a clamped request, not an override
 
