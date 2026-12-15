@@ -1308,19 +1308,56 @@ impl DesktopChild {
     }
 }
 
-/// Redirect process stderr to `$XDG_STATE_HOME/thegn/logs/thegn-stderr.log`
-/// for the compositor's lifetime. Returns a guard whose `Drop` restores the
-/// original stderr. `None` (no redirect) if any step fails — never blocks
-/// startup.
-pub fn redirect_stderr_to_logfile() -> Option<StderrGuard> {
-    let dir = thegn_core::util::xdg_state_home().join("thegn/logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("thegn-stderr.log"))
-        .ok()?;
-    redirect_stderr_to(file)
+/// Redirect process stderr to `thegn-stderr.log` in the configured log
+/// directory (`[log] dir` / `THEGN_LOG_DIR`, default
+/// `$XDG_STATE_HOME/thegn/logs`) for the compositor's lifetime. Returns a
+/// guard whose `Drop` restores the original stderr. `None` (no redirect) if
+/// any step fails — never blocks startup.
+pub fn redirect_stderr_to_logfile(log_dir: &std::path::Path) -> Option<StderrGuard> {
+    redirect_stderr_to(open_stderr_logfile(log_dir)?)
+}
+
+/// The stderr capture file, opened for append in `log_dir` — the same path
+/// startup rotation and `doctor` use, so the configured cap applies to it.
+fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(log_dir).ok()?;
+    let path = log_dir.join("thegn-stderr.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
 }
 
 /// Whether a cached state file is restricted to its owner. Unix checks the
@@ -1375,6 +1412,61 @@ impl InterruptGuard {
     pub fn flag(&self) -> &'static std::sync::atomic::AtomicBool {
         static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         &NEVER
+    }
+}
+
+#[cfg(test)]
+mod stderr_log_tests {
+    /// Regression: the stderr capture used to hard-code
+    /// `$XDG_STATE_HOME/thegn/logs`, so with `[log] dir` / `THEGN_LOG_DIR` set
+    /// the startup rotation and `doctor` looked at a file that was never
+    /// written and the real capture grew without its cap.
+    #[test]
+    fn stderr_capture_lands_in_the_configured_log_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.log.dir = root.path().join("custom-logs").display().to_string();
+        let log_dir = cfg.log.dir_path();
+        assert!(super::open_stderr_logfile(&log_dir).is_some());
+        let sink = crate::cmd::doctor::log_sinks(&cfg)
+            .into_iter()
+            .find(|sink| sink.name == "thegn-stderr.log")
+            .unwrap();
+        assert_eq!(sink.path, log_dir.join("thegn-stderr.log"));
+        assert!(sink.path.is_file(), "doctor's stderr sink was not created");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stderr_log_destination_tests {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn stderr_capture_refuses_a_symlink_destination() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let target = root.path().join("outside.log");
+        std::fs::write(&target, b"sentinel").expect("create symlink target");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        std::os::unix::fs::symlink(&target, log_dir.join("thegn-stderr.log"))
+            .expect("create log symlink");
+
+        assert!(super::open_stderr_logfile(&log_dir).is_none());
+        assert_eq!(std::fs::read(target).expect("read symlink target"), b"sentinel");
+    }
+
+    #[test]
+    fn stderr_capture_refuses_a_fifo_without_blocking() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let fifo = log_dir.join("thegn-stderr.log");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path and mkfifo does not retain it.
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create log FIFO");
+
+        assert!(super::open_stderr_logfile(&log_dir).is_none());
     }
 }
 
