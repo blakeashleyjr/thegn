@@ -1126,7 +1126,10 @@ status keeps waiting and the bake fails closed at its deadline.
 On the dev channel, an unreadable or malformed VPS or Fly ledger record is
 refused rather than treated as absent. Destroy, retarget, address lookup,
 `vps-ssh` and managed-key selection refuse it; a refused destroy keeps SSH
-custody and tells you to fix or remove the record before retrying. SSH keys
+custody and tells you to fix or remove the record before retrying. VPS attach,
+stop, snapshot and destroy also require the recorded provider
+account, controller identity and immutable provider object ID to match; a
+same-name replacement is left untouched for reconciliation. SSH keys
 registered with Hetzner, DigitalOcean and machine0 use `thegn-managed-`
 followed by the first 32 hexadecimal characters of the SHA-256 digest of the
 decoded public key. An invalid OpenSSH public key is refused.

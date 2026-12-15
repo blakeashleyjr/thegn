@@ -40,22 +40,31 @@ provisioning env rides the ssh transport's stdin.
 thegn SHALL write an intent record to the local instance ledger **before**
 the create API call and finalize it (instance id, IP) after; every destroy
 SHALL retry transient vendor errors and clear the record. A label-scoped reaper
-(instances labeled as thegn-managed **and** created by this host) SHALL
-destroy unledgered instances past a grace age, drop ledger records with no live
-instance, and enforce the env's `max_lifetime_secs` ceiling. Creates MUST be
-refused beyond the env's `max_instances` cap (default 5).
+(instances labeled as thegn-managed **and** created by this host) SHALL only
+use labels as candidate locators. Lifecycle lookup, attach, stop, snapshot,
+and destroy SHALL require the exact provider account, controller generation,
+and immutable provider object id recorded locally. Failed reads, ambiguous
+candidates, and changed objects fail closed; a same-name successor is never
+retargeted for deletion. The reaper drops ledger records with no live instance
+only after a complete provider inventory, and enforces the env's
+`max_lifetime_secs` ceiling. Creates MUST be refused beyond the env's
+`max_instances` cap (default 5).
 
-#### Scenario: A crash between create and record cannot leak
+#### Scenario: A lost create response is reconciled from its durable intent
 
-- **WHEN** the process dies after the create POST but before the ledger record
-  is finalized
-- **THEN** a later reaper pass finds the labeled instance without a ledger
-  record and destroys it once it exceeds the grace age
+- **WHEN** the create POST may have succeeded but its response was lost
+- **THEN** a later lifecycle attempt reads the persisted request identity and
+  recovers only one exact object whose authenticated account, controller and
+  object generation, request identity, immutable ID, and policy all match
+- **AND** failed inventory or ambiguous evidence retains the intent and
+  quarantines every candidate without issuing another create or a delete
 
 #### Scenario: Another host's instances are never reaped
 
 - **WHEN** two thegn hosts share one vendor account
-- **THEN** the reaper only considers instances whose host label matches its own
+- **THEN** host labels only locate candidates, while authenticated account,
+  controller generation, exact immutable ID, and worktree policy authorize
+  lifecycle consideration
 
 #### Scenario: The instance cap refuses runaway creates
 
@@ -64,6 +73,13 @@ refused beyond the env's `max_instances` cap (default 5).
   another billing instance
 
 ## MODIFIED Requirements
+
+#### Scenario: A same-name successor is not deleted
+
+- **WHEN** the provider replaces an instance after the local record was
+  written, and the replacement reuses its name or labels
+- **THEN** lifecycle operations revalidate the recorded generation immediately
+  before mutation and retain the record when the object changed
 
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
