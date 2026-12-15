@@ -1576,11 +1576,13 @@ mod tests {
     fn default_workspace_folder() {
         assert_eq!(
             default_container_workspace_folder("/home/u/my-repo"),
-            "/workspaces/my-repo"
+            "/workspaces/my-repo",
+            "default workspace folder uses the sanitized repository basename"
         );
         assert_eq!(
             default_container_workspace_folder("/home/u/my-repo/"),
-            "/workspaces/my-repo"
+            "/workspaces/my-repo",
+            "default workspace folder trims a trailing separator before choosing the basename"
         );
     }
 
@@ -1589,7 +1591,10 @@ mod tests {
         let dc = parse(r#"{ "image": "node:20" }"#).unwrap();
         let mut sb = SandboxConfig::default();
         apply_to_sandbox(&dc, &mut sb, &ctx());
-        assert_eq!(sb.image, "node:20");
+        assert_eq!(
+            sb.image, "node:20",
+            "an unpinned image adopts the devcontainer fixture image"
+        );
 
         // A user-pinned image wins.
         let mut sb2 = SandboxConfig {
@@ -1597,7 +1602,10 @@ mod tests {
             ..Default::default()
         };
         apply_to_sandbox(&dc, &mut sb2, &ctx());
-        assert_eq!(sb2.image, "debian:stable");
+        assert_eq!(
+            sb2.image, "debian:stable",
+            "an explicitly pinned image remains unchanged"
+        );
     }
 
     #[test]
@@ -1726,7 +1734,11 @@ mod tests {
             &|_| false,
             &mut SubstitutionReport::default(),
         );
-        assert_eq!(sb.volume_owners.get("named-vol"), Some(&owner));
+        assert_eq!(
+            sb.volume_owners.get("named-vol"),
+            Some(&owner),
+            "a fixture volume with a config path records that config as owner"
+        );
 
         let no_path =
             parse(r#"{"mounts":[{"source":"named-vol","target":"/data","type":"volume"}]}"#)
@@ -1739,7 +1751,10 @@ mod tests {
             &|_| false,
             &mut SubstitutionReport::default(),
         );
-        assert!(!unbound.volume_owners.contains_key("named-vol"));
+        assert!(
+            !unbound.volume_owners.contains_key("named-vol"),
+            "the named-vol fixture without a config path has no inferred owner"
+        );
     }
 
     #[test]
@@ -1782,9 +1797,17 @@ mod tests {
         let mut sb = SandboxConfig::default();
         let before = sb.mounts.len();
         let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
-        assert_eq!(warns.len(), 2);
+        assert_eq!(
+            warns.len(),
+            2,
+            "tmpfs and anonymous volume fixtures each warn"
+        );
         // Neither unsupported mount was added.
-        assert_eq!(sb.mounts.len(), before);
+        assert_eq!(
+            sb.mounts.len(),
+            before,
+            "unsupported tmpfs and anonymous volume fixtures are not added"
+        );
     }
 
     #[test]
@@ -1819,7 +1842,11 @@ mod tests {
         let dc = parse(r#"{ "image": "x", "initializeCommand": "host-setup.sh" }"#).unwrap();
         let mut sb = SandboxConfig::default();
         apply_to_sandbox(&dc, &mut sb, &ctx());
-        assert_eq!(sb.prepare, vec!["host-setup.sh".to_string()]);
+        assert_eq!(
+            sb.prepare,
+            vec!["host-setup.sh".to_string()],
+            "initializeCommand from the sanitized fixture is scheduled in prepare"
+        );
     }
 
     #[test]
@@ -1871,7 +1898,10 @@ mod tests {
         let mut sb2 = SandboxConfig::default();
         let o2 = apply_gated(&dc, &mut sb2, &ctx(), "/w", &approvals_for(&dc));
         assert!(o2.pending.is_empty());
-        assert_eq!(sb2.image, "node:20");
+        assert_eq!(
+            sb2.image, "node:20",
+            "approval applies the fixture image when the destination is unpinned"
+        );
         assert!(sb2.ports.contains(&"3000:3000".to_string()));
         assert_eq!(o2.steps.len(), 1);
         assert_eq!(o2.steps[0].id, "devcontainer.postCreate.0");
