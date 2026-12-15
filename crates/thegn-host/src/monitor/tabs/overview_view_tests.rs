@@ -445,3 +445,90 @@ fn overview_power_panel_stays_placed_while_its_collector_is_failing() {
     );
     assert!(demand.contains(CollectorId::PowerSupply));
 }
+
+#[test]
+fn overview_hottest_ignores_non_temperature_hwmon_readings() {
+    use std::sync::Arc;
+    use thegn_metrics::collect::model::hwmon::{
+        ChipGroup, CostClass, HwmonChip, HwmonLayout, HwmonSensor, HwmonValue, SensorKind,
+        SensorRole, Thresholds,
+    };
+    let sensor = |key: &str, kind: SensorKind| HwmonSensor {
+        key: key.into(),
+        chip: 0,
+        kind,
+        channel: 1,
+        role: SensorRole::Input,
+        label: None,
+        thresholds: Thresholds::default(),
+        cost: CostClass::Fast,
+    };
+    let mut frame = MonitorFrame::default();
+    frame.parts.hwmon.layout = Some(Arc::new(HwmonLayout {
+        generation: 1,
+        chips: vec![HwmonChip {
+            name: "nct6775".into(),
+            device: "platform".into(),
+            group: ChipGroup::BoardEc,
+            ordinal: 0,
+            gated: false,
+        }],
+        sensors: vec![
+            sensor("nct6775#temp1_input", SensorKind::Temp),
+            sensor("nct6775#fan1_input", SensorKind::Fan),
+        ],
+    }));
+    frame.parts.hwmon.values = vec![
+        HwmonValue {
+            value: Some(61.0),
+            ..HwmonValue::default()
+        },
+        HwmonValue {
+            value: Some(1_450.0),
+            ..HwmonValue::default()
+        },
+    ];
+    let mut model = OverviewModel::default();
+    model.absorb_frame(&frame);
+    let line = OverviewView(&model).panel_content(5).1.join(" ");
+    assert!(
+        line.contains("61"),
+        "hottest must be the 61 °C sensor: {line}"
+    );
+    assert!(
+        !line.contains("1450") && !line.contains("1.4") && !line.contains("1,450"),
+        "a fan RPM reading leaked into the hottest temperature: {line}"
+    );
+}
+
+#[test]
+fn overview_power_ignores_peripheral_device_scope_batteries() {
+    use thegn_metrics::collect::model::power_supply::{SupplyKind, SupplyReading, SupplyStatus};
+    let supply = |name: &str, device_scope: bool, pct: u8, status| SupplyReading {
+        name: name.into(),
+        kind: SupplyKind::Battery,
+        device_scope,
+        online: None,
+        status: Some(status),
+        capacity_pct: Some(pct),
+        energy_now_uwh: None,
+        energy_full_uwh: None,
+        energy_full_design_uwh: None,
+        voltage_now_uv: None,
+        voltage_min_design_uv: None,
+        current_now_ua: None,
+        power_now_uw: None,
+        cycle_count: None,
+        usb_type_active: None,
+    };
+    let mut frame = MonitorFrame::default();
+    frame.parts.power_supply.supplies = vec![
+        supply("hidpp_battery_0", true, 12, SupplyStatus::Discharging),
+        supply("BAT0", false, 81, SupplyStatus::Charging),
+    ];
+    let mut model = OverviewModel::default();
+    model.absorb_frame(&frame);
+    let lines = OverviewView(&model).panel_content(6).1;
+    assert_eq!(lines[0], "charge  81%", "{lines:?}");
+    assert_eq!(lines[1], "state  charging", "{lines:?}");
+}

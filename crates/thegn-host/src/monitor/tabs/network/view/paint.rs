@@ -443,18 +443,7 @@ fn paint_wifi(grid: &mut CellGrid, body: Rect, model: &NetworkModel) {
         let bssid = sample.bssid_masked.unwrap_or(caps::active_glyphs().emdash);
         let band = sample.freq_mhz.map_or_else(
             || caps::active_glyphs().emdash.to_owned(),
-            |mhz| {
-                format!(
-                    "{} GHz ({mhz} MHz)",
-                    if mhz < 3_000 {
-                        "2.4"
-                    } else if mhz < 6_000 {
-                        "5"
-                    } else {
-                        "6"
-                    }
-                )
-            },
+            |mhz| format!("{} GHz ({mhz} MHz)", band_ghz(mhz)),
         );
         let width = sample.width_mhz.map_or_else(
             || caps::active_glyphs().emdash.to_owned(),
@@ -493,16 +482,7 @@ fn paint_wifi(grid: &mut CellGrid, body: Rect, model: &NetworkModel) {
                 bssid,
                 sample.freq_mhz.map_or_else(
                     || caps::active_glyphs().emdash.to_owned(),
-                    |mhz| format!(
-                        "{}G",
-                        if mhz < 3_000 {
-                            "2.4"
-                        } else if mhz < 6_000 {
-                            "5"
-                        } else {
-                            "6"
-                        }
-                    ),
+                    |mhz| format!("{}G", band_ghz(mhz)),
                 ),
                 width,
                 signal,
@@ -602,6 +582,23 @@ fn paint_wifi_signal(ring: &super::Ring, x: usize, y: usize, width: usize, surfa
             );
         }
         start = end.max(start + 1);
+    }
+}
+
+/// Wi-Fi band for a channel centre frequency. The 6 GHz band starts at
+/// 5925 MHz (channel 1 is 5955 MHz), so a plain `< 6000` split mislabels the
+/// lowest 6 GHz channels as 5 GHz; 802.11ah also uses sub-1 GHz frequencies.
+fn band_ghz(mhz: u32) -> &'static str {
+    if mhz < 1_000 {
+        "0.9"
+    } else if mhz < 3_000 {
+        "2.4"
+    } else if mhz < 5_925 {
+        "5"
+    } else if mhz < 45_000 {
+        "6"
+    } else {
+        "60"
     }
 }
 
@@ -939,4 +936,22 @@ pub(super) fn paint_interface_spark(
         },
         surface,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::band_ghz;
+
+    #[test]
+    fn wifi_band_boundaries_follow_the_regulatory_bands() {
+        assert_eq!(band_ghz(915), "0.9");
+        assert_eq!(band_ghz(2_412), "2.4");
+        assert_eq!(band_ghz(5_180), "5");
+        assert_eq!(band_ghz(5_885), "5");
+        // 6 GHz channels 1, 5 and 9 sit below 6000 MHz.
+        assert_eq!(band_ghz(5_955), "6");
+        assert_eq!(band_ghz(5_995), "6");
+        assert_eq!(band_ghz(6_115), "6");
+        assert_eq!(band_ghz(60_480), "60");
+    }
 }

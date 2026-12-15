@@ -627,6 +627,22 @@ network, disk, thermal, power when present, and process/container counts.
 Panels without an available source SHALL be omitted and SHALL NOT add their
 collectors to sampler demand. Missing readings SHALL use the terminal absent
 mark rather than a numeric zero.
+The Overview hottest reading SHALL use temperature inputs, with the base CPU
+temperature as fallback. Its battery summary SHALL use system batteries and
+exclude device-scope peripheral batteries.
+
+#### Scenario: Overview summarizes temperature inputs
+
+- **WHEN** the Overview thermal summary has temperature inputs and non-temperature
+  hwmon readings such as fan speed, voltage, power, or frequency
+- **THEN** its hottest reading uses temperature inputs only
+- **AND** it falls back to base CPU temperature when no temperature input exists
+
+#### Scenario: Overview summarizes system batteries
+
+- **WHEN** battery summaries include system batteries and device-scope peripheral
+  batteries
+- **THEN** Overview uses system batteries and excludes peripheral batteries
 
 #### Scenario: Power source is absent
 
@@ -644,6 +660,18 @@ a qualifying source, including a USB-C or USB-PD supply without a battery.
 - **WHEN** a USB-C or USB-PD supply is present and no battery or other
   qualifying power source is present
 - **THEN** the standalone Power tab is visible
+
+### Requirement: Wi-Fi band labels follow the measured frequency
+
+Wi-Fi rows SHALL label the frequency band from the measured centre frequency.
+Sub-1 GHz links SHALL be identified as 0.9 GHz, 2.4 GHz links as 2.4 GHz, and
+the 6 GHz band SHALL begin at 5925 MHz. Wide and compact row formats SHALL use
+the same band classification.
+
+#### Scenario: Wi-Fi HaLow frequency is below 1 GHz
+
+- **WHEN** an associated Wi-Fi interface reports a centre frequency of 915 MHz
+- **THEN** both row formats identify the link as 0.9 GHz
 
 ### Requirement: Frozen Overview frame
 

@@ -269,6 +269,6 @@ fn denied_lower_nice_is_reported_once_without_retry() {
     assert_eq!(SET_CALLS.get(), 1);
     assert_eq!(
         overlay.status.as_deref(),
-        Some("pid 4242 worker: lowering priority needs privileges (not retried)")
+        Some("pid 4242 worker: raising priority (lower nice) needs privileges (not retried)")
     );
 }
