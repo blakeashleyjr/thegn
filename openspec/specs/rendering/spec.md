@@ -302,3 +302,22 @@ incremental or full composition, without changing the render decision.
 - **WHEN** an incremental frame performs the periodic full-screen resync
 - **THEN** telemetry identifies that extra work without classifying it as a
   chrome recompose or asserting a cause for a slow-frame warning
+
+### Requirement: Summoned menus keep their active choice visible
+
+When a menu has more selectable rows than its clamped layer can display, the
+rendered window SHALL include the selected row. Custom command hotkeys that
+conflict with menu navigation or cancellation (`j`, `k`, or `q`, case
+insensitively) SHALL be omitted while their commands remain selectable by
+navigation and Enter.
+
+#### Scenario: The selected choice moves beyond the visible menu rows
+
+- **WHEN** the user navigates beyond the rows that fit in a short terminal
+- **THEN** the menu scrolls to display the selected row before Enter can pick it
+
+#### Scenario: A configured custom command uses a menu-owned key
+
+- **WHEN** a custom command is configured with `j`, `k`, or `q` in either case
+- **THEN** its hotkey is omitted and the command remains reachable by selection
+  and Enter
