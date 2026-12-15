@@ -338,10 +338,11 @@ pub(crate) struct DaemonService {
     /// `agent_dispatches.native_session_id`, written by the retry observer once
     /// the row's run identity is known. Entries are removed at session exit.
     pub native_ids: Mutex<HashMap<String, String>>,
-    /// Dispatch rows whose retry reservation is being opened in this daemon.
-    /// Empty after a crash, so the reaper can distinguish active slow opens
-    /// from reservations abandoned by the previous process.
-    pub spawning_relaunches: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// Dispatch rows whose retry reservation is being opened in this daemon,
+    /// with their live guard counts. Empty after a crash, so the reaper can
+    /// distinguish active slow opens from reservations abandoned by the
+    /// previous process.
+    pub spawning_relaunches: SpawningRelaunches,
     /// Stage launch ids are replayable only for this daemon's lifetime (THE-272).
     pub launches: Mutex<super::stage_launch::LaunchRegistry>,
     pub events: broadcast::Sender<Arc<EventFrame>>,
@@ -683,14 +684,7 @@ impl DaemonService {
                     entry.draft.hold_remaining(
                         held_since,
                         std::time::Instant::now(),
-                        &thegn_core::input_hold::HoldConfig {
-                            quiet: std::time::Duration::from_secs(
-                                self.config.daemon.input_hold_quiet_secs,
-                            ),
-                            cap: std::time::Duration::from_secs(
-                                self.config.daemon.input_hold_cap_secs,
-                            ),
-                        },
+                        &input_hold_config(&self.config.daemon),
                     )
                 })
             };
@@ -727,7 +721,12 @@ impl DaemonService {
     /// before changing the row to `spawning`; dropping the guard releases it
     /// on every success, failure, and early-return path.
     pub(crate) fn track_spawning_relaunch(&self, row_id: i64) -> SpawningRelaunchGuard {
-        self.spawning_relaunches.lock().unwrap().insert(row_id);
+        *self
+            .spawning_relaunches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(row_id)
+            .or_insert(0) += 1;
         SpawningRelaunchGuard {
             ids: self.spawning_relaunches.clone(),
             row_id,
@@ -928,15 +927,48 @@ impl DaemonService {
     }
 }
 
+/// The injected-send hold delays from `[daemon]`, each clamped to its schema
+/// maximum. The quiet period starts at the last key and may exceed the cap;
+/// only the cap is measured from the send and bounds how long it waits.
+fn input_hold_config(
+    daemon: &thegn_core::config::DaemonConfig,
+) -> thegn_core::input_hold::HoldConfig {
+    thegn_core::input_hold::HoldConfig {
+        quiet: std::time::Duration::from_secs(
+            daemon
+                .input_hold_quiet_secs
+                .min(thegn_core::time_policy::MAX_DURATION_SECS),
+        ),
+        cap: std::time::Duration::from_secs(
+            daemon
+                .input_hold_cap_secs
+                .min(thegn_core::input_hold::MAX_CAP_SECS),
+        ),
+    }
+}
+
+/// Dispatch rows with a retry reservation being opened in this daemon, each
+/// with the number of live `SpawningRelaunchGuard`s protecting it. Two retry
+/// tasks for one row (an old run whose fenced CAS will lose, and the newer run
+/// that wins) can overlap; the row stays protected until the last guard drops.
+pub(crate) type SpawningRelaunches = Arc<Mutex<HashMap<i64, usize>>>;
+
 pub(crate) struct SpawningRelaunchGuard {
-    ids: Arc<Mutex<std::collections::HashSet<i64>>>,
+    ids: SpawningRelaunches,
     row_id: i64,
 }
 
 impl Drop for SpawningRelaunchGuard {
     fn drop(&mut self) {
-        if let Ok(mut ids) = self.ids.lock() {
-            ids.remove(&self.row_id);
+        let mut ids = self
+            .ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = ids.get_mut(&self.row_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                ids.remove(&self.row_id);
+            }
         }
     }
 }
@@ -987,6 +1019,31 @@ where
             location.is_empty() || location == "local"
         })
         .any(|row| canonicalize(&row.worktree) == want)
+}
+
+/// Resolve only a registered local worktree before a control-plane operation
+/// invokes host Git. Exact remote identifiers remain opaque even if they happen
+/// to name a path that exists on this host.
+fn registered_local_worktree<F>(
+    rows: &[thegn_core::models::WorktreeRow],
+    requested: &str,
+    canonicalize: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> std::path::PathBuf,
+{
+    if let Some(row) = rows.iter().find(|row| row.worktree == requested) {
+        let location = row.location.trim();
+        return (location.is_empty() || location == "local").then(|| row.worktree.clone());
+    }
+    let want = canonicalize(requested);
+    rows.iter()
+        .filter(|row| {
+            let location = row.location.trim();
+            location.is_empty() || location == "local"
+        })
+        .find(|row| canonicalize(&row.worktree) == want)
+        .map(|row| row.worktree.clone())
 }
 
 /// Branches a `worktrees.create` has claimed but not finished creating. The
@@ -4085,7 +4142,25 @@ impl ControlApi for DaemonService {
     fn merge_clear<'a>(&'a self, worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
         let cfg = self.config.clone();
         Box::pin(async move {
-            let wt = worktree.to_string();
+            // An exact remote id is registry-authorized for location adapters,
+            // but merge.clear invokes local Git and must never treat that opaque
+            // id as a host path. Resolve a registered local target first.
+            let requested = worktree.to_string();
+            let wt = self
+                .with_db(move |db| {
+                    use thegn_core::store::WorkspaceStore;
+                    let rows = db.worktrees()?;
+                    Ok(registered_local_worktree(&rows, &requested, |path| {
+                        std::fs::canonicalize(path)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(path))
+                    }))
+                })
+                .await?
+                .ok_or_else(|| {
+                    ControlError::NotFound(format!(
+                        "worktree not registered with thegn: {worktree}"
+                    ))
+                })?;
             tokio::task::spawn_blocking(move || {
                 let db = thegn_core::db::Db::open()?;
                 let root = crate::merge_ops::repo_root_of(std::path::Path::new(&wt))
@@ -8241,7 +8316,7 @@ mod tests {
 
         let _state = crate::testenv::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(true);
-        let (svc, _rx) = service(0);
+        let svc = service_with_registered(&root, &root).await;
         let root_s = root.to_string_lossy().to_string();
         let error = svc.merge_clear(&root_s).await.unwrap_err();
         assert!(matches!(&error, ControlError::Conflict(_)));
@@ -8291,11 +8366,167 @@ mod tests {
 
         let _state = crate::testenv::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
-        let (svc, _rx) = service(0);
+        let svc = service_with_registered(&root, &root).await;
 
         assert_eq!(svc.merge_clear(&root.to_string_lossy()).await.unwrap(), 1);
         let db = thegn_core::db::Db::open().unwrap();
         assert!(db.list_merge_queue().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_clear_refuses_remote_id_that_collides_with_local_checkout() {
+        use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = claimed_queue_repo(false);
+        let root_s = root.to_string_lossy().to_string();
+        let (svc, _rx) = service(0);
+        svc.with_db({
+            let root_s = root_s.clone();
+            move |db| {
+                db.put_worktree(
+                    "remote/feature",
+                    "/remote/repo",
+                    &root_s,
+                    "feature",
+                    Some(r#"{"kind":"ssh","host":"build-host-1"}"#),
+                    None,
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let error = svc.merge_clear(&root_s).await.unwrap_err();
+        assert_uniform_miss(&error, &root_s);
+        let db = thegn_core::db::Db::open().unwrap();
+        let rows = db.list_merge_queue().unwrap();
+        assert_eq!(rows.len(), 1, "remote id cleared the colliding local queue");
+        assert_eq!(rows[0].worktree, root_s);
+    }
+
+    /// Regression: `merge.clear` ran `git worktree list --porcelain -z` against,
+    /// and deleted the queue rows of, any caller-supplied path. It must be
+    /// confined to the worktree registry like `merge.add`, before any git or
+    /// queue access.
+    #[tokio::test]
+    async fn merge_control_door_clear_refuses_an_unregistered_worktree() {
+        use thegn_core::store::WorktreeAuxStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = claimed_queue_repo(false);
+        // The queue row exists, but this service's registry does not know it.
+        let (svc, _rx) = service(0);
+        let root_s = root.to_string_lossy().to_string();
+        let error = svc.merge_clear(&root_s).await.unwrap_err();
+        assert_uniform_miss(&error, &root_s);
+
+        let db = thegn_core::db::Db::open().unwrap();
+        let rows = db.list_merge_queue().unwrap();
+        assert_eq!(rows.len(), 1, "an unconfined clear removed the queue row");
+        assert_eq!(rows[0].worktree, root_s);
+    }
+
+    /// Regression: the hold config preserves the quiet setting's own schema
+    /// range while bounding the send-relative cap to its documented maximum.
+    #[test]
+    fn input_hold_config_clamps_each_setting_to_its_schema_maximum() {
+        let cap_max = std::time::Duration::from_secs(thegn_core::input_hold::MAX_CAP_SECS);
+        let quiet_max = std::time::Duration::from_secs(thegn_core::time_policy::MAX_DURATION_SECS);
+        let mut daemon = thegn_core::config::DaemonConfig {
+            input_hold_quiet_secs: u64::MAX,
+            input_hold_cap_secs: u64::MAX,
+            ..Default::default()
+        };
+        let hold = input_hold_config(&daemon);
+        assert_eq!(hold.cap, cap_max);
+        assert_eq!(hold.quiet, quiet_max);
+
+        let mut draft = thegn_core::input_hold::DraftTracker::default();
+        let now = std::time::Instant::now();
+        draft.note_keys(b"unfinished", now);
+        let wait = draft
+            .hold_remaining(now, now, &hold)
+            .expect("an open draft holds the send");
+        assert!(wait <= cap_max, "held {wait:?}, past the documented cap");
+
+        // In-range values are untouched.
+        daemon.input_hold_quiet_secs = 3;
+        daemon.input_hold_cap_secs = 60;
+        let hold = input_hold_config(&daemon);
+        assert_eq!(hold.quiet, std::time::Duration::from_secs(3));
+        assert_eq!(hold.cap, std::time::Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn send_input_preserves_aged_draft_quiet_and_bounds_oversized_settings() {
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = 600;
+        config.daemon.input_hold_cap_secs = 60;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.draft.note_keys(
+            b"unfinished",
+            std::time::Instant::now() - std::time::Duration::from_secs(300),
+        );
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let mut send = tokio::spawn(async move {
+            svc.send_input("s1", b"injected".to_vec()).await
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+            .await
+            .is_err());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        send.abort();
+
+        let mut config = thegn_core::config::Config::default();
+        config.daemon.input_hold_quiet_secs = u64::MAX;
+        config.daemon.input_hold_cap_secs = u64::MAX;
+        let (svc, _rx) = service_with_config(0, config);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        let mut entry = shutdown_test_entry(msg_tx);
+        entry.draft.note_keys(b"unfinished", std::time::Instant::now());
+        svc.sessions.lock().await.insert("s1".into(), entry);
+
+        let mut send = tokio::spawn(async move {
+            svc.send_input("s1", b"injected".to_vec()).await
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+            .await
+            .is_err());
+        assert!(matches!(
+            msg_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        send.abort();
+    }
+
+    /// Regression: two retry tasks can guard one row at once (an old run whose
+    /// fenced CAS loses, and the newer run that wins). The guards shared one
+    /// set entry, so the loser's drop removed the winner's protection and the
+    /// stale-spawning reaper could park a row that was still being opened.
+    #[test]
+    fn spawning_relaunch_guard_protects_a_row_until_its_last_guard_drops() {
+        let (svc, _rx) = service(0);
+        let winner = svc.track_spawning_relaunch(7);
+        let loser = svc.track_spawning_relaunch(7);
+        let other = svc.track_spawning_relaunch(8);
+        drop(loser);
+        assert_eq!(
+            svc.spawning_relaunches.lock().unwrap().len(),
+            2,
+            "both distinct rows must remain protected"
+        );
+        drop(winner);
+        assert_eq!(svc.spawning_relaunches.lock().unwrap().len(), 1);
+        drop(other);
+        assert!(svc.spawning_relaunches.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -9594,7 +9825,7 @@ mod tests {
                 super::super::tombstone::TOMBSTONE_TTL_MS,
             ))),
             native_ids: Mutex::new(HashMap::new()),
-            spawning_relaunches: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("in-memory db"))),

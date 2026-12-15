@@ -99,11 +99,13 @@ async fn reap_loop(svc: Arc<DaemonService>) {
 /// so recover the data like the other daemon locks: reading it as empty would
 /// leave a slow relaunch protected only by the status-age check.
 fn in_flight_relaunches(
-    ids: &std::sync::Mutex<std::collections::HashSet<i64>>,
+    ids: &std::sync::Mutex<std::collections::HashMap<i64, usize>>,
 ) -> std::collections::HashSet<i64> {
     ids.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .keys()
+        .copied()
+        .collect()
 }
 
 fn reap_pass_with_in_flight(
@@ -339,7 +341,7 @@ mod tests {
 
     #[test]
     fn in_flight_relaunches_survive_a_poisoned_guard_mutex() {
-        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashSet::from([7_i64])));
+        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashMap::from([(7_i64, 1_usize)])));
         let poisoner = ids.clone();
         let _ = std::thread::spawn(move || {
             let _held = poisoner.lock().unwrap();
