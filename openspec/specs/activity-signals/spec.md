@@ -189,6 +189,13 @@ enabled MUST hold at most one current row per session rather than one per signal
   blocked on the next hydration, and no inbox row was created or marked read in
   the process
 
+#### Scenario: A failed raised-hand lookup preserves notification edges
+
+- **WHEN** reading live raised hands fails before the first successful
+  snapshot, or between two identical successful snapshots
+- **THEN** the failed lookup does not seed or clear the edge baseline, and the
+  next successful snapshot does not notify again for an unchanged hand
+
 #### Scenario: A deliberate push still records an inbox row
 
 - **WHEN** an `agent_attention` notification is pushed deliberately
