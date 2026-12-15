@@ -1678,7 +1678,7 @@ impl WorktreeAuxStore for Db {
         expected: &MergeQueueRow,
     ) -> Result<MergeRetryOutcome> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
-        let saved: Option<(MergeQueueRow, Option<String>)> = tx
+        let saved: Option<(MergeQueueRow, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT worktree,branch,target_branch,status,queued_at,updated_at,\
                         result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,\

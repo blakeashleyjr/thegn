@@ -377,9 +377,7 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
                     open.pop();
                     Step::RedoMark
                 } else {
-                    open.push(OpenUndo::Reset(
-                        entries.get(i + 1).map(|p| p.sha.as_str()),
-                    ));
+                    open.push(OpenUndo::Reset(entries.get(i + 1).map(|p| p.sha.as_str())));
                     Step::UndoMark
                 }
             }
@@ -1085,10 +1083,7 @@ mod tests {
     fn rebase_without_its_start_in_the_window_is_not_walked_pick_by_pick() {
         let mut entries = rebased();
         entries.truncate(3); // finish, pick two, pick one — start cut off.
-        assert_eq!(
-            plan_undo(&entries, &OurMarks::default()),
-            UndoPlan::Nothing
-        );
+        assert_eq!(plan_undo(&entries, &OurMarks::default()), UndoPlan::Nothing);
     }
 
     #[test]
@@ -1096,13 +1091,19 @@ mod tests {
         let finish = "rebase -i (finish): returning to refs/heads/main";
         let mut entries = vec![entry("rrr2", finish)];
         for n in (0..97).rev() {
-            entries.push(entry(&format!("pick{n}"), &format!("rebase -i (pick): {n}")));
+            entries.push(entry(
+                &format!("pick{n}"),
+                &format!("rebase -i (pick): {n}"),
+            ));
         }
         entries.push(entry("ppp0", "rebase -i (start): checkout HEAD~97"));
         entries.push(entry("bbb2", "commit: before rebase"));
         assert_eq!(entries.len(), 100);
 
-        assert_eq!(plan_undo(&entries, &OurMarks::default()), hard_reset("bbb2", finish));
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("bbb2", finish)
+        );
         entries.insert(0, reset_to("bbb2"));
         entries.truncate(100);
         let mut m = marks(&["bbb2"]);
@@ -1155,6 +1156,7 @@ mod tests {
             UndoPlan::Checkout {
                 branch: "main".into(),
                 undoing: "checkout: moving from main to feat".into(),
+                redo: false,
             }
         );
     }

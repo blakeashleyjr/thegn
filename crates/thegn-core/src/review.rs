@@ -166,23 +166,11 @@ pub fn format_review_feedback(
     };
     let all_feedback = selected.is_none();
     let mut out = Feedback::default();
-    let branch = feedback_clean(
-        &mut out,
-        &snapshot.branch,
-        MAX_REMOTE_FIELD_CHARS,
-        true,
-    );
-    let head_oid = feedback_clean(
-        &mut out,
-        &snapshot.head_oid,
-        MAX_REMOTE_FIELD_CHARS,
-        true,
-    );
+    let branch = feedback_clean(&mut out, &snapshot.branch, MAX_REMOTE_FIELD_CHARS, true);
+    let head_oid = feedback_clean(&mut out, &snapshot.head_oid, MAX_REMOTE_FIELD_CHARS, true);
     out.line(&format!(
         "PR #{} on branch `{}` (head {})",
-        snapshot.pr_number,
-        branch,
-        head_oid
+        snapshot.pr_number, branch, head_oid
     ));
     if all_feedback {
         out.line("Top-level feedback:");
@@ -200,21 +188,11 @@ pub fn format_review_feedback(
         let location = match thread.line {
             Some(line) if !thread.path.is_empty() => format!(
                 "{}:{}",
-                feedback_clean(
-                    &mut out,
-                    &thread.path,
-                    MAX_REMOTE_FIELD_CHARS,
-                    true,
-                ),
+                feedback_clean(&mut out, &thread.path, MAX_REMOTE_FIELD_CHARS, true,),
                 line
             ),
             _ if !thread.path.is_empty() => {
-                let path = feedback_clean(
-                    &mut out,
-                    &thread.path,
-                    MAX_REMOTE_FIELD_CHARS,
-                    true,
-                );
+                let path = feedback_clean(&mut out, &thread.path, MAX_REMOTE_FIELD_CHARS, true);
                 format!("{} (outdated/no exact diff anchor)", path)
             }
             _ => "no diff anchor".to_string(),
@@ -365,6 +343,7 @@ impl Feedback {
             mut out,
             truncated,
             frames,
+            stopped: _,
         } = self;
         while out.ends_with('\n') {
             out.pop();
@@ -624,7 +603,11 @@ mod tests {
         for body in ["y".repeat(8_192), "界".repeat(8_192)] {
             snapshot.conversation.threads[0].comments[0].body = body;
             let out = format_review_feedback(&snapshot, None);
-            assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS, "{} bytes", out.len());
+            assert!(
+                out.len() <= MAX_REVIEW_FEEDBACK_CHARS,
+                "{} bytes",
+                out.len()
+            );
             assert!(out.ends_with("…[truncated]"));
             assert_eq!(
                 out.matches("<remote-body>").count(),

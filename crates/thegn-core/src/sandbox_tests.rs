@@ -148,9 +148,7 @@ fn ambient_container_listing_deduplicates_podman_docker_shim_rows() {
                 Backend::Podman => {
                     r#"[{"Names":["thegn-pod"],"Image":"img","Status":"Up"}]"#.into()
                 }
-                Backend::Docker => {
-                    r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#.into()
-                }
+                Backend::Docker => r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#.into(),
                 _ => unreachable!(),
             })
         },
@@ -713,9 +711,7 @@ fn spec(backend: Backend) -> SandboxSpec {
 
 #[test]
 fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
-    use crate::sandbox::{
-        RemovalConfirmation, mount_drift_cleanup_error, remove_and_confirm_with,
-    };
+    use crate::sandbox::{RemovalConfirmation, mount_drift_cleanup_error, remove_and_confirm_with};
 
     let cases = [
         (
@@ -760,12 +756,12 @@ fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
         assert_eq!(outcome, expected, "case {case}");
         assert_eq!(inspected, remove_result == Some(true), "case {case}");
 
-        let refusal = mount_drift_cleanup_error(
-            "thegn-repo-feat",
-            "mount identity changed",
-            outcome,
+        let refusal =
+            mount_drift_cleanup_error("thegn-repo-feat", "mount identity changed", outcome);
+        assert!(
+            refusal.contains("launch was refused"),
+            "case {case}: {refusal}"
         );
-        assert!(refusal.contains("launch was refused"), "case {case}: {refusal}");
         assert!(refusal.contains(message), "case {case}: {refusal}");
     }
 }
@@ -8348,10 +8344,12 @@ fn git_ignorecase_read_failure_keeps_protected_carve_out_read_only() {
     let fx = git_fixture();
     let mut probe = git_probe(&fx, "TG/lane", Some("tg/main"));
     assert!(!git_ignore_case(Ok("false".into())));
-    assert!(!git_ignore_case(Err(GitTextError::Failed(GitOutcome::Exit {
-        code: Some(1),
-        stderr_tail: String::new(),
-    }))));
+    assert!(!git_ignore_case(Err(GitTextError::Failed(
+        GitOutcome::Exit {
+            code: Some(1),
+            stderr_tail: String::new(),
+        }
+    ))));
     probe.ignore_case = git_ignore_case(Err(GitTextError::Failed(GitOutcome::Timeout)));
 
     let (mounts, warning) = git_policy_mounts(&git_cfg(SandboxGitMode::CommitOnly), &fx.wt, &probe);
@@ -9043,7 +9041,9 @@ fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
     let mut sandbox = spec(Backend::Bwrap);
     sandbox
         .hidden_paths
-        .push(PathBuf::from(std::ffi::OsString::from_vec(b"/home/user/caf\xff".to_vec())));
+        .push(PathBuf::from(std::ffi::OsString::from_vec(
+            b"/home/user/caf\xff".to_vec(),
+        )));
 
     let error = enter_argv(&sandbox, "true").expect_err("a lossy hidden path must refuse");
     let EnterError::Refused(refusal) = error else {
@@ -9074,10 +9074,8 @@ fn resolver_reads_non_utf8_home_from_os_environment() {
         "{}:/usr/bin:/bin",
         temp.path().join("bin").display()
     ));
-    let _env = crate::testenv::EnvGuard::set_os(&[
-        ("HOME", home.as_os_str()),
-        ("PATH", path.as_os_str()),
-    ]);
+    let _env =
+        crate::testenv::EnvGuard::set_os(&[("HOME", home.as_os_str()), ("PATH", path.as_os_str())]);
     crate::sandbox_backend::clear_probe_cache();
 
     let cfg = crate::config::SandboxConfig {
@@ -9237,7 +9235,7 @@ fn systemd_hidden_paths_exempt_only_emitted_binds() {
     let mut effective = spec(Backend::Systemd);
     effective.read_only_root = true;
     effective.seal_home = Some(linked_home.display().to_string());
-    effective.hidden_paths = vec![real_home.join(".aws").display().to_string()];
+    effective.hidden_paths = vec![real_home.join(".aws")];
     let bind_source = real_home.join(".aws/bound");
     let bind_dest = linked_home.join(".aws/bound");
     effective.mounts.push(Mount {
@@ -9257,7 +9255,10 @@ fn systemd_hidden_paths_exempt_only_emitted_binds() {
         bind_source.display(),
         bind_dest.display()
     );
-    assert!(argv.windows(2).any(|pair| pair == ["-p", bind.as_str()]), "{argv:?}");
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-p", bind.as_str()]),
+        "{argv:?}"
+    );
 }
 
 /// The seven control pins of `fx` as a linked worktree, in every backend argv.
@@ -9772,12 +9773,8 @@ fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
     let wt = std::path::Path::new("/remote/wt");
     let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
 
-    let should_drop_fence = protect_remote_fence_failure(
-        &mut mounts,
-        common,
-        Some(&admin),
-        Some(RemoteDir::Absent),
-    );
+    let should_drop_fence =
+        protect_remote_fence_failure(&mut mounts, common, Some(&admin), Some(RemoteDir::Absent));
 
     assert!(should_drop_fence, "a missing source cannot be bound");
     for path in [common, admin.as_path()] {
@@ -9785,7 +9782,9 @@ fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
         assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
     }
     assert!(
-        mounts.iter().any(|m| !m.ro && m.dest == wt.display().to_string()),
+        mounts
+            .iter()
+            .any(|m| !m.ro && m.dest == wt.display().to_string()),
         "an absent fence does not alias the worktree: {mounts:?}"
     );
 }
@@ -9826,12 +9825,8 @@ fn remote_unsafe_fence_source_is_dropped_and_cannot_alias_writable_worktree() {
     let wt = std::path::Path::new("/remote/wt");
     let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
 
-    let should_drop_fence = protect_remote_fence_failure(
-        &mut mounts,
-        common,
-        Some(&admin),
-        Some(RemoteDir::Unsafe),
-    );
+    let should_drop_fence =
+        protect_remote_fence_failure(&mut mounts, common, Some(&admin), Some(RemoteDir::Unsafe));
 
     assert!(should_drop_fence, "an unsafe source cannot be bound");
     for path in [wt, common, admin.as_path()] {

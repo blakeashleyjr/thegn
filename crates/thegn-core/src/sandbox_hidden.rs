@@ -358,9 +358,7 @@ pub(crate) fn systemd_hidden_props(
             path.to_str()
                 .is_some_and(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_none())
         })
-        .filter(|path| {
-            !kept.iter().any(|kept| kept.starts_with(path.as_path()))
-        })
+        .filter(|path| !kept.iter().any(|kept| kept.starts_with(path.as_path())))
         .filter_map(|path| {
             path.to_str()
                 .map(|path| format!("InaccessiblePaths=-{path}"))
@@ -464,8 +462,7 @@ mod tests {
         // Absent entries add nothing; the agent's own login stays readable.
         assert!(!h.contains(&f.home.join(".kube")));
         assert!(
-            !h.iter()
-                .any(|p| p.starts_with(f.home.join(".claude"))),
+            !h.iter().any(|p| p.starts_with(f.home.join(".claude"))),
             "{h:?}"
         );
         assert!(!STANDARD_CREDENTIAL_PATHS.contains(&".claude"));
@@ -502,10 +499,7 @@ mod tests {
             ".thegn/profiles/work",
             ".claude-profiles/work",
         ] {
-            assert!(
-                !h.contains(&f.home.join(rel)),
-                "active {rel} hidden: {h:?}"
-            );
+            assert!(!h.contains(&f.home.join(rel)), "active {rel} hidden: {h:?}");
         }
         for rel in [
             ".config/thegn/profiles/other",
@@ -607,7 +601,10 @@ mod tests {
         );
         let group_paths = h
             .iter()
-            .filter(|path| path.to_string_lossy().contains("/Library/Group Containers/"))
+            .filter(|path| {
+                path.to_string_lossy()
+                    .contains("/Library/Group Containers/")
+            })
             .count();
         assert!(group_paths <= MAX_SCAN, "scanned {group_paths} groups");
         #[cfg(unix)]
@@ -643,10 +640,7 @@ mod tests {
         let h = hidden(&f);
         assert!(h.contains(&f.home.join(".ssh/id_ed25519")), "{h:?}");
         for public in ["id_ed25519.pub", "known_hosts", "config"] {
-            assert!(
-                !h.contains(&f.home.join(".ssh").join(public)),
-                "{public}"
-            );
+            assert!(!h.contains(&f.home.join(".ssh").join(public)), "{public}");
         }
         assert!(!h.contains(&f.home.join(".ssh")));
         assert!(ssh_entry_is_public("known_hosts.old"));
@@ -673,7 +667,10 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let f = fixture();
-        let sibling = f.home.join("code").join(std::ffi::OsStr::from_bytes(b"caf\xff"));
+        let sibling = f
+            .home
+            .join("code")
+            .join(std::ffi::OsStr::from_bytes(b"caf\xff"));
         std::fs::create_dir_all(sibling.join(".git")).unwrap();
         let h = hidden(&f);
         assert!(h.contains(&sibling), "non-UTF-8 path was lost: {h:?}");
@@ -702,7 +699,10 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
 
         let hidden = standard_hidden_paths(&home, HostOs::Linux, &worktree, None, None, None);
-        assert!(hidden.contains(&home.join(".aws")), "path was lost: {hidden:?}");
+        assert!(
+            hidden.contains(&home.join(".aws")),
+            "path was lost: {hidden:?}"
+        );
     }
 
     #[test]
@@ -809,10 +809,7 @@ mod tests {
         std::fs::create_dir_all(real.join(".aws")).unwrap();
         let link = temp.path().canonicalize().unwrap().join("home");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let hidden = vec![
-            real.join(".aws").to_string_lossy().into_owned(),
-            real.join("code/other").to_string_lossy().into_owned(),
-        ];
+        let hidden = vec![real.join(".aws"), real.join("code/other")];
         let dest = link.join("code/other/lib");
         let props = systemd_hidden_props(&hidden, &link.join("code/app"), &[dest.as_path()]);
         assert_eq!(

@@ -38,9 +38,7 @@ mod review_window_tests {
     use super::{CONVERSATION_QUERY, parse_conversation};
     use crate::agent_task::{TaskKind, default_prompt};
     use crate::issue::AgentDispatchStatus;
-    use crate::pr_review_tasks::{
-        ExistingReviewTask, PrReviewTaskContext, reconcile_review_tasks,
-    };
+    use crate::pr_review_tasks::{ExistingReviewTask, PrReviewTaskContext, reconcile_review_tasks};
     use crate::review::PrReviewSnapshot;
 
     #[test]
@@ -92,14 +90,13 @@ mod review_window_tests {
             pending_content_revision: None,
             status: AgentDispatchStatus::Queued,
         };
-        let after = reconcile_review_tasks(
-            &make_snapshot("edited comment 65"),
-            context,
-            &[prior],
-        )
-        .unwrap();
+        let after =
+            reconcile_review_tasks(&make_snapshot("edited comment 65"), context, &[prior]).unwrap();
         assert_eq!(after.upserts[0].existing_id, Some(7));
-        assert_ne!(before.upserts[0].source_revision, after.upserts[0].source_revision);
+        assert_ne!(
+            before.upserts[0].source_revision,
+            after.upserts[0].source_revision
+        );
         assert!(after.upserts[0].prompt.contains("edited comment 65"));
     }
 }
@@ -1352,7 +1349,7 @@ mod api_host_tests {
         );
         repo_with_origin(dir.path(), "git@unconfigured-host:org/repo.git");
         let loc = GitLoc::Local(dir.path().to_path_buf());
-        let error = add_line_comment(
+        let error = add_line_comment_for(
             &loc,
             "org",
             "repo",
@@ -1553,12 +1550,10 @@ fn cleanup_current_branch_after_merge(
         return;
     };
     let checked_out_head = entries.iter().any(|entry| {
-        entry.branch.as_deref() == Some(pr.head_ref_name.as_str())
-            && entry.path != current_path
+        entry.branch.as_deref() == Some(pr.head_ref_name.as_str()) && entry.path != current_path
     });
     let base_checked_out_elsewhere = entries.iter().any(|entry| {
-        entry.branch.as_deref() == Some(pr.base_ref_name.as_str())
-            && entry.path != current_path
+        entry.branch.as_deref() == Some(pr.base_ref_name.as_str()) && entry.path != current_path
     });
     if checked_out_head || base_checked_out_elsewhere {
         return;
@@ -1566,11 +1561,12 @@ fn cleanup_current_branch_after_merge(
     if current.branch.as_deref() == Some(pr.head_ref_name.as_str()) {
         // gh leaves the branch alone in linked worktrees. In the primary
         // worktree, switch to the base only when the checkout is clean.
-        let Ok(status) = loc.git_text(&["status", "--porcelain", "--untracked-files=all"])
-        else {
+        let Ok(status) = loc.git_text(&["status", "--porcelain", "--untracked-files=all"]) else {
             return;
         };
-        if entries.first().is_none_or(|entry| entry.path != current_path)
+        if entries
+            .first()
+            .is_none_or(|entry| entry.path != current_path)
             || !status.is_empty()
             || !git_action(
                 loc,
@@ -1606,11 +1602,7 @@ fn cleanup_current_branch_after_merge(
 fn git_action(loc: &GitLoc, args: &[&str]) -> bool {
     let mut command = loc.git_command(args);
     let limits = thegn_proc::Limits::silent(Duration::from_secs(60));
-    let run = thegn_proc::run(
-        &mut command,
-        &limits,
-        &AtomicBool::new(false),
-    );
+    let run = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     matches!(run.end, thegn_proc::End::LeaderExited)
         && matches!(run.leader, thegn_proc::Leader::Reaped(status) if status.success())
         && run.group == thegn_proc::GroupState::Drained
@@ -3002,9 +2994,8 @@ esac
             "branch lookup lost the public GitHub host: {calls:?}"
         );
         assert!(
-            calls.iter().any(|call| call.contains(
-                "pr|view|42|--repo|github.com/org/base|--json|headRefName,headRefOid|"
-            )),
+            calls.iter().any(|call| call
+                .contains("pr|view|42|--repo|github.com/org/base|--json|headRefName,headRefOid|")),
             "PR view lost its verified public repository: {calls:?}"
         );
         assert!(
@@ -3014,9 +3005,9 @@ esac
             "Actions lookup lost the public repository: {calls:?}"
         );
         assert!(
-            calls.iter().any(|call| call.contains(
-                "run|rerun|7|--failed|--repo|github.com/org/base|"
-            )),
+            calls
+                .iter()
+                .any(|call| call.contains("run|rerun|7|--failed|--repo|github.com/org/base|")),
             "Actions mutation lost the public repository: {calls:?}"
         );
     }
@@ -3027,22 +3018,52 @@ esac
         let forge = GithubCli::new();
 
         forge
-            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
             .unwrap();
-        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
-        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "feature"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_some()
+        );
 
         fx.set_pr_state("MERGED");
         forge
-            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
             .unwrap();
-        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "main");
-        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_none());
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_none()
+        );
     }
 
     #[test]
     fn current_merge_skips_local_cleanup_for_a_linked_worktree() {
-        let Some(mut fx) = fixture(ROWS_42) else { return };
+        let Some(mut fx) = fixture(ROWS_42) else {
+            return;
+        };
         let root = match &fx.loc {
             GitLoc::Local(path) => path.clone(),
             GitLoc::Remote { .. } | GitLoc::Provider { .. } => return,
@@ -3051,17 +3072,37 @@ esac
         let linked = fx._repo.path().join("linked-feature");
         git(
             &root,
-            &["worktree", "add", "--quiet", linked.to_str().unwrap(), "feature"],
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                linked.to_str().unwrap(),
+                "feature",
+            ],
         );
         fx.loc = GitLoc::Local(linked);
         fx.set_pr_state("MERGED");
 
         GithubCli::new()
-            .merge_pr(&fx.loc, PrRef::Current, MergeMethod::Squash, true, None, false)
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
             .unwrap();
 
-        assert_eq!(fx.loc.git_text(&["branch", "--show-current"]).unwrap(), "feature");
-        assert!(fx.loc.git_out(&["show-ref", "--verify", "refs/heads/feature"]).is_some());
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "feature"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_some()
+        );
     }
 
     #[test]
@@ -3135,14 +3176,16 @@ esac
         };
         let forge = GithubCli::new();
         fx.set_conversation(&make_response("old comment 65").to_string());
-        let before_conversation = forge.conversation(
-            &fx.loc,
-            &RepoRef {
-                owner: "org".into(),
-                repo: "base".into(),
-            },
-            42,
-        ).unwrap();
+        let before_conversation = forge
+            .conversation(
+                &fx.loc,
+                &RepoRef {
+                    owner: "org".into(),
+                    repo: "base".into(),
+                },
+                42,
+            )
+            .unwrap();
         let mut before = crate::review::PrReviewSnapshot {
             pr_number: 42,
             head_oid: "HEAD_1".into(),
@@ -3175,14 +3218,16 @@ esac
         };
 
         fx.set_conversation(&make_response("edited comment 65").to_string());
-        let after_conversation = forge.conversation(
-            &fx.loc,
-            &RepoRef {
-                owner: "org".into(),
-                repo: "base".into(),
-            },
-            42,
-        ).unwrap();
+        let after_conversation = forge
+            .conversation(
+                &fx.loc,
+                &RepoRef {
+                    owner: "org".into(),
+                    repo: "base".into(),
+                },
+                42,
+            )
+            .unwrap();
         let after = crate::review::PrReviewSnapshot {
             conversation: after_conversation,
             ..before
@@ -3190,10 +3235,19 @@ esac
         let revised =
             crate::pr_review_tasks::reconcile_review_tasks(&after, context, &[prior]).unwrap();
         assert_eq!(revised.upserts[0].existing_id, Some(7));
-        assert_ne!(revised.upserts[0].source_revision, first.upserts[0].source_revision);
+        assert_ne!(
+            revised.upserts[0].source_revision,
+            first.upserts[0].source_revision
+        );
         assert!(revised.upserts[0].prompt.contains("edited comment 65"));
         let calls = fx.calls();
-        assert_eq!(calls.iter().filter(|call| call.starts_with("api|graphql|")).count(), 2);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with("api|graphql|"))
+                .count(),
+            2
+        );
         assert!(calls.iter().any(|call| call.contains("comments(last:64)")));
     }
 }

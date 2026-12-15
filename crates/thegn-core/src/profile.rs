@@ -495,7 +495,7 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
     };
     // Bound the name for a profile being created here; an existing one keeps
     // whatever it was created as (see `on_disk_name`).
-    let base = inherited.unwrap_or(current_dir);
+    let base = inherited.unwrap_or_else(|| current_dir.clone());
     let name = on_disk_name(&base, &selector.name);
 
     let paths = match profile_root(&base, &name) {
@@ -1327,7 +1327,10 @@ pub mod order {
                 candidates.next().expect("two temp names")
             })
             .unwrap();
-            assert_eq!(std::fs::read(&collided).unwrap(), b"owned by another writer");
+            assert_eq!(
+                std::fs::read(&collided).unwrap(),
+                b"owned by another writer"
+            );
             assert_eq!(load_from(&path), v(&["work"]));
             std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
         }
@@ -1616,13 +1619,8 @@ mod tests {
         // <base>/profiles/work/profiles/personal.
         let base = std::path::Path::new("/home/x/.thegn");
         let work = profile_root(base, "work").unwrap();
-        let recovered = inherited_reroot_base(
-            &work,
-            "personal",
-            Some("work"),
-            true,
-            &work.join("state"),
-        );
+        let recovered =
+            inherited_reroot_base(&work, "personal", Some("work"), true, &work.join("state"));
         assert_eq!(recovered.as_deref(), Some(base));
         assert_eq!(
             profile_root(recovered.as_deref().unwrap(), "personal").unwrap(),
@@ -1649,13 +1647,7 @@ mod tests {
             Some(base)
         );
         assert_eq!(
-            inherited_reroot_base(
-                &work,
-                "personal",
-                Some("other"),
-                true,
-                &work.join("state")
-            ),
+            inherited_reroot_base(&work, "personal", Some("other"), true, &work.join("state")),
             None
         );
         assert_eq!(
@@ -1693,7 +1685,10 @@ mod tests {
                 PathBuf::from(std::env::var_os("THEGN_EXPECTED_DEFAULT_STATE").unwrap());
             reroot(Some("personal")).unwrap();
             assert_eq!(util::thegn_dir(), expected_root);
-            assert_eq!(std::env::var_os("XDG_STATE_HOME"), Some(expected_root.join("state").into()));
+            assert_eq!(
+                std::env::var_os("XDG_STATE_HOME"),
+                Some(expected_root.join("state").into())
+            );
             assert_eq!(
                 std::env::var_os(DEFAULT_STATE_HOME_ENV),
                 Some(expected_default_state.into())

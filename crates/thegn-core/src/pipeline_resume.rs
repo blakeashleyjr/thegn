@@ -346,9 +346,7 @@ fn sanitize(s: &str) -> String {
 /// unconsumed, so a newline or non-ASCII prose cannot be swallowed.
 fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     while let Some(&n) = chars.peek() {
-        if ('\u{20}'..='\u{3f}').contains(&n) {
-            chars.next();
-        } else if n.is_control() && n != '\n' && n != '\t' {
+        if ('\u{20}'..='\u{3f}').contains(&n) || (n.is_control() && n != '\n' && n != '\t') {
             chars.next();
         } else {
             if ('\u{40}'..='\u{7e}').contains(&n) {

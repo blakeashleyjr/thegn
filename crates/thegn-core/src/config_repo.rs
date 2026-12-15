@@ -353,35 +353,35 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
 
     let mut diagnostics: Vec<_> =
         crate::config_validate::validate_schema_value_structured::<RepoConfigFile>(&value)
-        .into_iter()
-        .map(|diagnostic| RepoOverlayDiagnostic {
-            format,
-            path: diagnostic.path,
-            message: diagnostic.message,
-        })
-        .collect();
-    if let Ok(overlay) = parse_repo_config(body, format) {
-        if let Some(dnd) = overlay.notifications.dnd {
-            diagnostics.extend(
-                crate::config_validate::invalid_dnd_window_warnings(
-                    "notifications.dnd.windows",
-                    &dnd.windows,
-                )
-                .into_iter()
-                .map(|message| {
-                    let (path, message) = message
-                        .split_once(" = ")
-                        .map_or((String::new(), message.clone()), |(path, detail)| {
-                            (path.to_string(), detail.to_string())
-                        });
-                    RepoOverlayDiagnostic {
-                        format,
-                        path,
-                        message,
-                    }
-                }),
-            );
-        }
+            .into_iter()
+            .map(|diagnostic| RepoOverlayDiagnostic {
+                format,
+                path: diagnostic.path,
+                message: diagnostic.message,
+            })
+            .collect();
+    if let Ok(overlay) = parse_repo_config(body, format)
+        && let Some(dnd) = overlay.notifications.dnd
+    {
+        diagnostics.extend(
+            crate::config_validate::invalid_dnd_window_warnings(
+                "notifications.dnd.windows",
+                &dnd.windows,
+            )
+            .into_iter()
+            .map(|message| {
+                let (path, message) = message
+                    .split_once(" = ")
+                    .map_or((String::new(), message.clone()), |(path, detail)| {
+                        (path.to_string(), detail.to_string())
+                    });
+                RepoOverlayDiagnostic {
+                    format,
+                    path,
+                    message,
+                }
+            }),
+        );
     }
     diagnostics
 }
@@ -743,11 +743,14 @@ mod tests {
             "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
             OverlayFormat::Toml,
         );
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.path == "notifications.dnd.windows[0]"
-                && diagnostic.message.contains("is not a window")
-                && diagnostic.message.contains("it is ignored")
-        }), "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.dnd.windows[0]"
+                    && diagnostic.message.contains("is not a window")
+                    && diagnostic.message.contains("it is ignored")
+            }),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

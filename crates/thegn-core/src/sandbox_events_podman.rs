@@ -133,16 +133,16 @@ impl ContainerEvents for PodmanEvents {
 fn parse_podman_event(json: &str, kind: EventKind) -> Option<RawEvent> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let container = v["Name"].as_str()?.to_string();
-    let ts = v["TimeNano"]
-        .as_i64()
-        .map(|nanos| nanos / 1_000_000_000)
-        .or_else(|| v["Time"].as_i64())
+    // Older podman writes an uppercase `TimeNano`; `event_time` covers the
+    // lowercase Docker-compatible fields and `Time` in both encodings.
+    let ts = event_time(&v)
         .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(v["Time"].as_str()?)
-                .ok()
-                .map(|time| time.timestamp())
+            v["TimeNano"]
+                .as_i64()
+                .map(|nanos| nanos / 1_000_000_000)
+                .filter(|&n| n > 0)
         })
-        .unwrap_or(0);
+        .unwrap_or_else(crate::util::now);
     let (kind, detail) = match kind {
         EventKind::Exec => (
             // The exec-start producer supplies labels alone. The exec-exit
@@ -390,15 +390,19 @@ mod tests {
     #[test]
     fn exec_subscription_filters_exec_and_exec_died() {
         let args = events_argv(EventKind::Exec);
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec"));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec_died"));
-        assert!(!args
-            .windows(2)
-            .any(|pair| pair[0] == "--filter" && pair[1] == "event=die"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--filter" && pair[1] == "event=exec_died")
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|pair| pair[0] == "--filter" && pair[1] == "event=die")
+        );
     }
 
     #[test]

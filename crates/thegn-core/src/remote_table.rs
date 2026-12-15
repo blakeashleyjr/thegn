@@ -965,7 +965,7 @@ mod tests {
             used_kib: 0,
             avail_kib: u64::MAX / 1024 + 1,
         }];
-        let rows = vec![row("a", RowState::Run, Some(s))];
+        let rows = [row("a", RowState::Run, Some(s))];
         let disk = body_cell(Column::Disk, &rows[0], &t, NOW, Severity::Ok).0;
         assert_eq!(
             disk,

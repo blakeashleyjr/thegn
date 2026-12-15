@@ -92,8 +92,7 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
         ];
         let bare_string_error = serde_json::from_slice::<serde_json::Value>(body)
             .ok()
-            .and_then(|value| value.get("error").and_then(serde_json::Value::as_str))
-            .is_some();
+            .is_some_and(|value| value.get("error").is_some_and(serde_json::Value::is_string));
         let clear_bare_string_signals: &[&str] = &[
             "insufficient credit",
             "insufficient_quota",
@@ -172,8 +171,8 @@ fn contains_status_code(haystack: &str, code: &str) -> bool {
     let bytes = haystack.as_bytes();
     haystack.match_indices(code).any(|(start, _)| {
         let end = start + code.len();
-        let word_before = start > 0
-            && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let word_before =
+            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
         let word_after = bytes
             .get(end)
             .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
@@ -226,15 +225,11 @@ mod tests {
             br#"{"error":"tool field credit_card_number must be a string"}"#,
         );
         assert_eq!(kind, FailKind::Soft);
-        let (kind, _) = classify_response(
-            400,
-            br#"{"error":"quota_limit field must be a number"}"#,
-        );
+        let (kind, _) =
+            classify_response(400, br#"{"error":"quota_limit field must be a number"}"#);
         assert_eq!(kind, FailKind::Soft);
-        let (kind, _) = classify_response(
-            400,
-            br#"{"error":"Insufficient credits for this account"}"#,
-        );
+        let (kind, _) =
+            classify_response(400, br#"{"error":"Insufficient credits for this account"}"#);
         assert_eq!(kind, FailKind::Exhausted);
     }
 

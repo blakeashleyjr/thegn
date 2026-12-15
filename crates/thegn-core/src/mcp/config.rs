@@ -472,11 +472,11 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn source_names_follow_installer_policy_but_direct_launch_labels_remain_keys() {
         let source = Some(McpSource::Npm {
             package: "example-package".into(),
             version: "1.0.0".into(),
+            bin: None,
         });
         let servers: BTreeMap<String, McpServerConfig> = [
             ("-worker", source.clone()),
@@ -497,9 +497,18 @@ mod tests {
         .collect();
         let errs = validate_server_names(&servers);
         assert_eq!(errs.len(), 2, "{errs:?}");
-        assert!(errs.iter().any(|error| error.contains("-worker")), "{errs:?}");
-        assert!(errs.iter().any(|error| error.contains("worker/ops")), "{errs:?}");
-        assert!(!errs.iter().any(|error| error.contains("ops/docs")), "{errs:?}");
+        assert!(
+            errs.iter().any(|error| error.contains("-worker")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|error| error.contains("worker/ops")),
+            "{errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|error| error.contains("ops/docs")),
+            "{errs:?}"
+        );
         assert!(settings_block(&servers).get("ops/docs").is_some());
     }
 
@@ -562,7 +571,13 @@ bin = "mcp-server-git"
 
     #[test]
     fn source_rejects_bin_values_that_are_not_single_filenames() {
-        let invalid = ["/tmp/elsewhere", "../outside", "nested/bin", "..", "C:\\outside"];
+        let invalid = [
+            "/tmp/elsewhere",
+            "../outside",
+            "nested/bin",
+            "..",
+            "C:\\outside",
+        ];
         let sources = [
             McpSource::Npm {
                 package: "@scope/server".into(),
@@ -583,7 +598,10 @@ bin = "mcp-server-git"
                         *value = Some(bin.into());
                     }
                 }
-                assert!(source.validate_bin_name("server").is_err(), "accepted {bin:?}");
+                assert!(
+                    source.validate_bin_name("server").is_err(),
+                    "accepted {bin:?}"
+                );
             }
             assert!(source.validate_bin_name("server").is_ok());
         }

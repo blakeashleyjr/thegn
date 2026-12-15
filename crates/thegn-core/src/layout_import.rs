@@ -571,8 +571,9 @@ name = "scratch"
         let fifo = home.path().join("pipe.yml");
         nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        let reader_fifo = fifo.clone();
         std::thread::spawn(move || {
-            tx.send(open_layout_file(&fifo)).unwrap();
+            tx.send(open_layout_file(&reader_fifo)).unwrap();
         });
         let found = rx.recv_timeout(std::time::Duration::from_secs(5));
         if found.is_err() {

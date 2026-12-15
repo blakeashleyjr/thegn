@@ -232,7 +232,7 @@ fn merge_optional(
 
             if base.is_none()
                 && matches!((ours, theirs), (Value::Array(_), Value::Array(_)))
-                && array_path.is_some_and(|selected| selected != current_path)
+                && array_path.is_some_and(|selected| !array_path_matches(selected, current_path))
             {
                 return if ours == theirs {
                     Ok(Some(ours.clone()))
@@ -881,13 +881,15 @@ mod tests {
             array_path: Some("entries".to_owned()),
             sort_order: None,
         };
-        assert!(json_array_union_with_rule(
-            r#"{"entries":[]}"#,
-            r#"{"entries":[],"x":[]}"#,
-            r#"{"entries":[],"x":[1]}"#,
-            &rule,
-        )
-        .is_err());
+        assert!(
+            json_array_union_with_rule(
+                r#"{"entries":[]}"#,
+                r#"{"entries":[],"x":[]}"#,
+                r#"{"entries":[],"x":[1]}"#,
+                &rule,
+            )
+            .is_err()
+        );
 
         let merged = json_array_union_with_rule(
             r#"{"entries":[]}"#,

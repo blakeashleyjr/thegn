@@ -1364,7 +1364,11 @@ fn launchable_guarded<'a>(
 /// in backend arguments. Host preparation calls this before reusing a cached
 /// runtime failure, because this is a policy decision rather than a probe miss.
 pub fn validate_hidden_paths(spec: &SandboxSpec) -> Result<(), EnterError> {
-    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
+    if let Some(path) = spec
+        .hidden_paths
+        .iter()
+        .find(|path| path.to_str().is_none())
+    {
         let display = path.to_string_lossy().into_owned();
         return Err(refusal(
             spec,
@@ -4187,9 +4191,9 @@ pub(crate) fn mount_drift_cleanup_error(
 ) -> String {
     let detail = match cleanup {
         RemovalConfirmation::Removed => format!("container '{container}' was removed"),
-        RemovalConfirmation::RemoveFailed => format!(
-            "removal of container '{container}' failed; manual cleanup may be required"
-        ),
+        RemovalConfirmation::RemoveFailed => {
+            format!("removal of container '{container}' failed; manual cleanup may be required")
+        }
         RemovalConfirmation::StillPresent => format!(
             "container '{container}' is still present after a successful remove command; manual cleanup may be required"
         ),
@@ -4477,10 +4481,14 @@ fn ensure_build_transport_before_provisioning<T>(
     spec: &SandboxSpec,
     provision: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if spec.build.is_some() && spec.backend.is_oci()
+    if spec.build.is_some()
+        && spec.backend.is_oci()
         && let Some(reason) = spec.placement.transport_refusal()
     {
-        anyhow::bail!("{} build refused before provisioning: {reason}", spec.backend.binary());
+        anyhow::bail!(
+            "{} build refused before provisioning: {reason}",
+            spec.backend.binary()
+        );
     }
     provision()
 }
@@ -6069,8 +6077,10 @@ fn backend_enter_argv_guarded_with_env(
                 // repositories; only a path backed by a bind in this unit
                 // plan can keep a hidden path accessible.
                 let mount_dests = systemd_bind_destinations(&mount_props);
-                let mount_dests: Vec<&std::path::Path> =
-                    mount_dests.iter().map(std::path::PathBuf::as_path).collect();
+                let mount_dests: Vec<&std::path::Path> = mount_dests
+                    .iter()
+                    .map(std::path::PathBuf::as_path)
+                    .collect();
                 for property in crate::sandbox_hidden::systemd_hidden_props(
                     &spec.hidden_paths,
                     &spec.worktree,
@@ -7848,18 +7858,16 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     }
 }
 
+/// Container names grouped by backend label, as `gc_remove_and_sweep` reports them.
+type GcByBackend = Vec<(&'static str, Vec<String>)>;
+
 fn gc_remove_and_sweep(
     plans: Vec<GcBackendPlan>,
     listed_names: Option<std::collections::HashSet<String>>,
     state_home: &std::path::Path,
     now: SystemTime,
     mut rm: impl FnMut(Backend, &str) -> bool,
-) -> (
-    Vec<(&'static str, Vec<String>)>,
-    Vec<(&'static str, Vec<String>)>,
-    Vec<(&'static str, Vec<String>)>,
-    usize,
-) {
+) -> (GcByBackend, GcByBackend, GcByBackend, usize) {
     let mut removed_report = Vec::new();
     let mut failed_report = Vec::new();
     let mut unverified_report = Vec::new();
@@ -8017,14 +8025,11 @@ fn prune_with(
             } else {
                 parse_podman_ps(&out)
             };
-            for c in rows
-                .iter()
-                .filter(|c| {
-                    c.ours
-                        && !m::container_running(&c.status)
-                        && m::container_health(&c.status) != m::Health::Paused
-                })
-            {
+            for c in rows.iter().filter(|c| {
+                c.ours
+                    && !m::container_running(&c.status)
+                    && m::container_health(&c.status) != m::Health::Paused
+            }) {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
                     let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);
                     if attempt(&mut rep, backend, sub, format!("container {}", c.name)) {

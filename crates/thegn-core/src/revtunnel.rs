@@ -290,7 +290,10 @@ pub fn parse_reverse_forward(spec: &str) -> Option<(u16, String)> {
 }
 
 fn valid_target_host(host: &str) -> bool {
-    if let Some(ipv6) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
         return ipv6.parse::<std::net::Ipv6Addr>().is_ok();
     }
     if host.is_empty() || host.chars().any(|ch| matches!(ch, '[' | ']' | ':')) {
@@ -456,7 +459,7 @@ mod tests {
                 d.next_frame(),
                 Err(DecodeError::InvalidControlFrameLength(1))
             );
-            assert!(!d.plausible_header());
+            assert!(!plausible_header(&d.buf));
         }
     }
 

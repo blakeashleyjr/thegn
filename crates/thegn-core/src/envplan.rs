@@ -426,9 +426,7 @@ fn referenced_tools(contents: &str) -> Vec<String> {
                     // to it): `"$(zoxide)"` → `zoxide`. Keep quotes and
                     // backticks inside a command word so the charset check
                     // rejects forms such as `python"3"` instead of guessing.
-                    let end = first
-                        .find([')', ';', '|', '&'])
-                        .unwrap_or(first.len());
+                    let end = first.find([')', ';', '|', '&']).unwrap_or(first.len());
                     push(&first[..end]);
                 }
                 hay = rest;
@@ -1388,10 +1386,10 @@ fn nix_install_script(
          do_install() {{ {install}; [ -r \"$HOME/.nix-profile/etc/profile.d/nix.sh\" ] && . \"$HOME/.nix-profile/etc/profile.d/nix.sh\" 2>/dev/null || true; [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; export PATH=\"$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH\"; claim_store; command -v nix >/dev/null 2>&1; }}; \
          prep_nix_root() {{ [ -e /nix ] && return 0; [ \"$(id -u)\" = 0 ] || return 0; mkdir -m 0755 /nix && chown 0:0 /nix; }}; \
          write_conf() {{ \
-           if [ \"\${{NIX_USER_CONF_FILES+x}}\" = x ]; then conf_file=\${{NIX_USER_CONF_FILES%%:*}}; \
-           else conf_file=\"\${{XDG_CONFIG_HOME:-$HOME/.config}}/nix/nix.conf\"; fi; \
+           if [ \"${{NIX_USER_CONF_FILES+x}}\" = x ]; then conf_file=${{NIX_USER_CONF_FILES%%:*}}; \
+           else conf_file=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/nix/nix.conf\"; fi; \
            [ -n \"$conf_file\" ] || {{ echo 'nix: NIX_USER_CONF_FILES has no first path' >&2; return 1; }}; \
-           conf_dir=\${{conf_file%/*}}; [ \"$conf_dir\" != \"$conf_file\" ] || conf_dir=.; \
+           conf_dir=${{conf_file%/*}}; [ \"$conf_dir\" != \"$conf_file\" ] || conf_dir=.; \
            mkdir -p \"$conf_dir\" || {{ echo \"nix: cannot create config directory: $conf_dir\" >&2; return 1; }}; \
            if [ -L \"$conf_file\" ] || {{ [ -e \"$conf_file\" ] && [ ! -f \"$conf_file\" ]; }}; then echo \"nix: refusing non-regular config file: $conf_file\" >&2; return 1; fi; \
            tmp=\"$conf_file.thegn.$$\"; \
@@ -2353,11 +2351,8 @@ mod tests {
         assert!(nix < tc, "nix before toolchain: {ids:?}");
         assert!(!ids.contains(&"languages"), "no apt fallback: {ids:?}");
         // The toolchain step targets the hashed synth dir for this package set.
-        let pkgs = crate::toolchain::packages_for(
-            &req.languages,
-            &PlanOpts::default().toolchain,
-        )
-        .unwrap();
+        let pkgs =
+            crate::toolchain::packages_for(&req.languages, &PlanOpts::default().toolchain).unwrap();
         let dir = crate::toolchain::synth_dir(&pkgs).unwrap();
         let StepKind::Exec(script) = &p.steps[tc].kind else {
             panic!("toolchain step is Exec");
@@ -3281,11 +3276,7 @@ mod tests {
         assert!(ids.contains(&"agents_integrate"));
         let cfg = p.steps.iter().find(|s| s.id == "agents_config").unwrap();
         assert!(matches!(&cfg.kind, StepKind::AgentConfigs(a) if a.len() == 2));
-        let integrations = p
-            .steps
-            .iter()
-            .find(|s| s.id == "agents_integrate")
-            .unwrap();
+        let integrations = p.steps.iter().find(|s| s.id == "agents_integrate").unwrap();
         assert!(matches!(
             &integrations.kind,
             StepKind::AgentIntegrations(a) if a.len() == 2
@@ -3531,7 +3522,10 @@ mod tests {
         for (name, body) in [
             ("nix", "#!/bin/sh\nexit 0\n"),
             // Report uid 0 so the early exit is taken without a real store.
-            ("id", "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n"),
+            (
+                "id",
+                "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n",
+            ),
             ("stat", "#!/bin/sh\necho 0\n"),
         ] {
             let p = bin.join(name);
@@ -3630,7 +3624,10 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         for (name, body) in [
             ("nix", "#!/bin/sh\nexit 0\n"),
-            ("id", "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n"),
+            (
+                "id",
+                "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n",
+            ),
             ("stat", "#!/bin/sh\necho 0\n"),
         ] {
             let path = bin.join(name);
@@ -3650,7 +3647,10 @@ mod tests {
             .env("PATH", &bin)
             .output()
             .unwrap();
-        assert!(!out.status.success(), "config write failure must fail the step");
+        assert!(
+            !out.status.success(),
+            "config write failure must fail the step"
+        );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("refusing non-regular config file"),
             "reports the failed config path: {}",

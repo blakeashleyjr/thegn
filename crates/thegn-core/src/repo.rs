@@ -53,16 +53,18 @@ pub fn repository_id(root: &Path) -> Result<RepositoryId, IdentityError> {
 }
 
 fn trim_git_line(output: &[u8]) -> Option<&[u8]> {
-    let mut end = output
+    let end = output
         .len()
         .checked_sub(1)
         .filter(|&end| output[end] == b'\n')?;
     // Windows Git may write a CRLF record terminator through the text-mode
     // stdout stream. On Unix, CR can be part of the native filename.
     #[cfg(windows)]
-    if end > 0 && output[end - 1] == b'\r' {
-        end -= 1;
-    }
+    let end = if end > 0 && output[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
     (end > 0).then_some(&output[..end])
 }
 
@@ -802,7 +804,10 @@ mod tests {
         let name = b"repo-\xff";
         let repo = base.join(std::ffi::OsStr::from_bytes(name));
         assert_eq!(
-            git_path_line(b"/repo-\xff\n").unwrap().as_os_str().as_bytes(),
+            git_path_line(b"/repo-\xff\n")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
             b"/repo-\xff"
         );
         match std::fs::create_dir(&repo) {

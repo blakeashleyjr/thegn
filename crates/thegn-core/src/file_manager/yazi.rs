@@ -315,9 +315,9 @@ fn remove_managed_block(path: &Path, begin: &str, end: &str) {
     };
     // The end marker must follow the begin marker; an earlier stray copy would
     // otherwise splice out the wrong range.
-    let Some((_, end)) = find_marker_line(&body[start..], end).map(|(line_start, line_end)| {
-        (line_start + start, line_end + start)
-    }) else {
+    let Some((_, end)) = find_marker_line(&body[start..], end)
+        .map(|(line_start, line_end)| (line_start + start, line_end + start))
+    else {
         return;
     };
     let next = splice_out(&body, start, end);
@@ -379,9 +379,9 @@ fn remove_managed_image_policy(body: &str) -> String {
     let Some((start, _)) = find_marker_line(body, IMAGE_POLICY_BEGIN) else {
         return body.to_string();
     };
-    let Some((_, end)) = find_marker_line(&body[start..], IMAGE_POLICY_END).map(
-        |(line_start, line_end)| (line_start + start, line_end + start),
-    ) else {
+    let Some((_, end)) = find_marker_line(&body[start..], IMAGE_POLICY_END)
+        .map(|(line_start, line_end)| (line_start + start, line_end + start))
+    else {
         return body.to_string();
     };
     let next = splice_out(body, start, end);
@@ -879,7 +879,9 @@ mod tests {
                     "-- user's plugins\n{GIT_INIT_BEGIN}\n",
                     "require(\"git\"):setup {{ order = 1500 }}\n",
                     "{GIT_INIT_END} (generated)\nrequire(\"mine\"):setup()\n",
-                )
+                ),
+                GIT_INIT_BEGIN = GIT_INIT_BEGIN,
+                GIT_INIT_END = GIT_INIT_END,
             ),
         )
         .unwrap();
@@ -893,8 +895,7 @@ mod tests {
             "{body:?}"
         );
         assert!(
-            body.lines()
-                .any(|line| line == "require(\"mine\"):setup()"),
+            body.lines().any(|line| line == "require(\"mine\"):setup()"),
             "{body:?}"
         );
         assert!(!body.contains("(generated)"), "{body:?}");
