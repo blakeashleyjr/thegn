@@ -27,6 +27,40 @@ pub(super) fn heartbeat_joined(worktree: &str) -> bool {
         .contains(worktree)
 }
 
+/// One heartbeat renewal. A `MERGE_CLAIM_LOST` refusal means the held claim cannot
+/// be renewed because ownership changed or its lease expired; any other error (a
+/// busy database, an I/O hiccup) leaves the confirmed lease deadline unchanged, so
+/// the heartbeat retries on its next tick. Returns whether the heartbeat should
+/// keep running.
+pub(super) fn renew_tick(
+    claim: &Mutex<MergeClaim>,
+    lost: &AtomicBool,
+    renew: impl FnOnce(&MergeClaim) -> anyhow::Result<MergeClaim>,
+) -> bool {
+    let mut current = claim
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match renew(&current) {
+        Ok(renewed) => {
+            *current = renewed;
+            true
+        }
+        Err(error)
+            if error
+                .to_string()
+                .contains(thegn_core::store::MERGE_CLAIM_LOST) =>
+        {
+            tracing::debug!(target: "thegn::merge", %error, "merge claim heartbeat lost ownership");
+            lost.store(true, Ordering::Release);
+            false
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::merge", %error, "best-effort: merge claim renewal failed; retrying next tick");
+            true
+        }
+    }
+}
+
 pub(super) enum Admission {
     Claimed(RowClaim),
     HeldElsewhere(String),
@@ -131,19 +165,11 @@ impl RowClaim {
                     match stop_rx.recv_timeout(RENEW_EVERY) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let mut current = thread_claim
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            match db.renew_merge_claim(
-                                &current,
-                                thegn_core::util::now_ms() + LEASE_MS,
-                            ) {
-                                Ok(renewed) => *current = renewed,
-                                Err(error) => {
-                                    tracing::debug!(target: "thegn::merge", %error, "merge claim heartbeat lost ownership");
-                                    thread_lost.store(true, Ordering::Release);
-                                    break;
-                                }
+                            let keep_going = renew_tick(&thread_claim, &thread_lost, |current| {
+                                db.renew_merge_claim(current, thegn_core::util::now_ms() + LEASE_MS)
+                            });
+                            if !keep_going {
+                                break;
                             }
                         }
                     }
@@ -255,7 +281,11 @@ impl RowClaim {
     }
 
     pub(super) fn lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+        let claim = self
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claim_is_lost_at(&claim, &self.lost, thegn_core::util::now_ms())
     }
 
     /// The claim generation this drain holds; constant for the life of the claim (status writes keep it).
@@ -301,6 +331,10 @@ impl RowClaim {
                 );
         }
     }
+}
+
+pub(super) fn claim_is_lost_at(claim: &MergeClaim, lost: &AtomicBool, now_ms: i64) -> bool {
+    lost.load(Ordering::Acquire) || claim.lease_until_ms < now_ms
 }
 
 impl Drop for RowClaim {
