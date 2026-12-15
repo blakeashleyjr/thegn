@@ -211,7 +211,16 @@ fn footer_shows_board_hints_only_for_multiple_panels_and_names_unzoom() {
     let multi = text(footer(2, false));
     assert!(multi.contains("f panel"));
     assert!(multi.contains("z zoom"));
-    assert!(text(footer(2, true)).contains("unzoom"));
+    // A zoomed board places exactly one panel; unzoom must still be named.
+    let zoomed = text(footer(1, true));
+    assert!(zoomed.contains("z unzoom"));
+    assert!(!zoomed.contains("f panel"));
+    // A stale zoom target may leave several panels placed; focus remains a
+    // usable action even while `z` still offers to clear the stored target.
+    let stale_zoom = text(footer(2, true));
+    assert!(stale_zoom.contains("f panel"));
+    assert!(stale_zoom.contains("z unzoom"));
+    assert!(!stale_zoom.contains("z zoom"));
 }
 
 #[test]

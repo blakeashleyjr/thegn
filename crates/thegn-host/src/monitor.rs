@@ -1240,6 +1240,17 @@ impl MonitorOverlay {
             };
         }
         if crate::input::is_escape_key(key) {
+            // An applied filter is the most local active state: Esc clears it
+            // before it unzooms or closes (openspec "Escape unwinds monitor
+            // state"). Closing would discard it with the overlay anyway. Only
+            // on Processes, where the filter is visible: elsewhere it is not
+            // the state in front of the user.
+            if self.tab == MonitorTab::Procs && !self.filter.trim().is_empty() {
+                self.filter.clear();
+                self.sel = 0;
+                self.follow = true;
+                return MonitorOutcome::Pending;
+            }
             return match self.board.esc() {
                 board::EscOutcome::Unzoomed => MonitorOutcome::Pending,
                 board::EscOutcome::Close => MonitorOutcome::Close,

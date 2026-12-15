@@ -854,7 +854,9 @@ the row's home tab; `f`/`F` focuses a panel while unzoomed and preserves the
 selected panel while zoomed; `z` zooms; `w` changes grouping; and Escape clears
 a filter or confirmation, then leaves detail, then zoom, then closes the
 monitor. Containers shell uses `e`, and Containers `t` and `r` require y/n
-confirmation. The scheme MUST NOT add `ActionSpec` identifiers.
+confirmation. The footer keeps `f`/`F` available whenever multiple panels are
+placed, even if a stored zoom target no longer resolves in the current layout.
+The scheme MUST NOT add `ActionSpec` identifiers.
 
 #### Scenario: Shared detail and panel keys work across tabs
 

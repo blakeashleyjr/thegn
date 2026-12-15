@@ -46,7 +46,8 @@ macOS stops exposing them, the tab hides rather than showing zeroes.
 When a tab has several panels, `f` and `F` focus the next and previous panel,
 and `z` zooms or unzooms the focused panel. In normal monitor navigation, `Esc`
 leaves zoom before closing the monitor. The footer shows the `f panel` and
-`z zoom` hints only when more than one panel is placed; the tab bar shows
+`z zoom` hints only when more than one panel is placed, and `z unzoom` while a
+panel is zoomed; the tab bar shows
 `+N hidden` when panels do not fit. On a tab with a single panel, these keys do
 nothing, and the footer leaves them out.
 
@@ -308,7 +309,7 @@ and new/exited values unknown until their baselines are available.
   a pane have a worktree. `user`, `ctr`, `s`, `io`, and `thr` are recognized but
   currently ignored; ignored and malformed terms are listed in the header.
   `Esc` backs out of the filter first — it does not close the monitor while a
-  filter is open.
+  filter is open or applied: the first `Esc` clears it, the next one closes.
 - `t` toggles a tree view grouped by the sampled parent chain. Because the tab
   only keeps the heaviest processes, a child whose parent fell outside that set
   is hoisted to a top-level row and marked with a leading `…`, rather than
