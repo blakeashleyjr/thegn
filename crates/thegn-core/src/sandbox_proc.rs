@@ -51,7 +51,12 @@ impl ProcOutcome {
     pub(crate) fn exit_success(&self) -> Option<bool> {
         match self {
             Self::Exited { status, .. } => Some(status.success()),
-            Self::Spawn | Self::Timeout | Self::Wait | Self::Read => None,
+            Self::Spawn(_)
+            | Self::Timeout(_)
+            | Self::OutputLimit(_)
+            | Self::Supervise(_)
+            | Self::Wait(_)
+            | Self::Read { .. } => None,
         }
     }
 
@@ -655,7 +660,7 @@ mod tests {
                 }
             ),
             ProcOutcome::Spawn(thegn_proc::ProcError::Spawn {
-                kind: io::ErrorKind::InvalidInput,
+                kind: std::io::ErrorKind::InvalidInput,
                 ..
             })
         ));
@@ -669,7 +674,7 @@ mod tests {
                 }
             ),
             ProcOutcome::Spawn(thegn_proc::ProcError::Spawn {
-                kind: io::ErrorKind::NotFound,
+                kind: std::io::ErrorKind::NotFound,
                 ..
             })
         ));

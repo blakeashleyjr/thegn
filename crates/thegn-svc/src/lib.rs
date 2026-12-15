@@ -102,6 +102,12 @@ pub fn blocking_reqwest_client() -> reqwest::blocking::Client {
 }
 
 fn webpki_rustls_config() -> rustls::ClientConfig {
+    // Ring is pinned explicitly (ring-only policy: never aws-lc). rustls 0.23.48 deprecates the ring constructor
+    // because ring lacks post-quantum key exchange; there is no non-deprecated ring entry point.
+    #[expect(
+        deprecated,
+        reason = "ring-only policy; rustls deprecates ring::default_provider for lacking post-quantum KEMs"
+    )]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

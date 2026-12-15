@@ -536,7 +536,7 @@ impl MediaBackend for MprisZbus {
 
     fn playlist_page(&self) -> BoxFuture<'_, Result<PlaylistPage, MediaError>> {
         Box::pin(async move {
-            let (bus, owner) = self.selected_owner().await?;
+            let (_, owner) = self.selected_owner().await?;
             // GetPlaylists(index, max, order, reverse) -> a(oss)
             let reply = self
                 .conn
@@ -1025,7 +1025,7 @@ fn queue_item_is_in_tracklist(tracks: &[OwnedObjectPath], path: &OwnedObjectPath
 }
 
 fn is_tracklist_tracks_value(value: &OwnedValue) -> bool {
-    value.value_signature().as_str() == "ao"
+    value.value_signature().to_string() == "ao"
 }
 
 fn position_track_id(requested: Option<&str>, current: String) -> Result<String, MediaError> {

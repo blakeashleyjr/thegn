@@ -1304,10 +1304,10 @@ fn scope_launch_attempt_with<T, E>(
     launch: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     let result = launch();
-    if result.is_err() {
-        if let Some(key) = key {
-            forget_scope_probe(cache, key);
-        }
+    if result.is_err()
+        && let Some(key) = key
+    {
+        forget_scope_probe(cache, key);
     }
     result
 }

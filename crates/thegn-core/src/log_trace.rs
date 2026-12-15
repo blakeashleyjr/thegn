@@ -721,7 +721,8 @@ where
         // physical line, or an embedded `\n` could forge a whole Brand-shaped
         // row (level, target, `wt=`) that `parse_log` would trust.
         let fields = crate::log_redact::redact_text(&fields);
-        let fields = crate::terminal_text::log_text(&escape_line_breaks(&fields));
+        let escaped = escape_line_breaks(&fields);
+        let fields = crate::terminal_text::log_text(&escaped);
         if self.ansi {
             write!(writer, "{}", ansi_field_names(&fields))?;
         } else {

@@ -2660,20 +2660,18 @@ impl RootedDir {
                 to_path,
                 RenameFlags::RENAME_NOREPLACE,
             ) {
-                Ok(()) => return Ok(()),
-                Err(nix::errno::Errno::EEXIST) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "rename destination already exists",
-                    ));
-                }
+                Ok(()) => Ok(()),
+                Err(nix::errno::Errno::EEXIST) => Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "rename destination already exists",
+                )),
                 Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS) => {
-                    return Err(std::io::Error::new(
+                    Err(std::io::Error::new(
                         std::io::ErrorKind::Unsupported,
                         "atomic no-replace rename is unavailable",
-                    ));
+                    ))
                 }
-                Err(error) => return Err(nix_io_error(error)),
+                Err(error) => Err(nix_io_error(error)),
             }
         }
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]

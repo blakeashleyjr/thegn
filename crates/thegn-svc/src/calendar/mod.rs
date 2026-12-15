@@ -522,11 +522,13 @@ impl EventPage {
     }
 
     /// Constructor retaining DAV resource keys and UID-scoped iCalendar cancellations.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_meter_with_hrefs(
         meter: AdmissionMeter,
         mode: PageMode,
         events: Vec<CalEvent>,
         deleted: Vec<String>,
+        cancelled: Vec<String>,
         event_hrefs: Vec<String>,
         deleted_hrefs: Vec<String>,
         sync_token: String,
@@ -536,6 +538,7 @@ impl EventPage {
             mode,
             events,
             deleted,
+            cancelled,
             event_hrefs,
             deleted_hrefs,
             sync_token,
@@ -545,11 +548,13 @@ impl EventPage {
 
     /// Build a CalDAV page after the parser reserved retained href copies
     /// before allocating them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_meter_with_precharged_hrefs(
         meter: AdmissionMeter,
         mode: PageMode,
         events: Vec<CalEvent>,
         deleted: Vec<String>,
+        cancelled: Vec<String>,
         event_hrefs: Vec<String>,
         deleted_hrefs: Vec<String>,
         sync_token: String,
@@ -559,6 +564,7 @@ impl EventPage {
             mode,
             events,
             deleted,
+            cancelled,
             event_hrefs,
             deleted_hrefs,
             sync_token,
@@ -566,6 +572,7 @@ impl EventPage {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_with_hrefs(
         mut meter: AdmissionMeter,
         mode: PageMode,
@@ -665,6 +672,7 @@ impl EventPage {
     }
 
     /// Admit an in-memory page with both UID cancellations and provider resource removals.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new_with_hrefs_and_cancellations(
         mode: PageMode,
         events: Vec<CalEvent>,

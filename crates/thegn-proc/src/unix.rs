@@ -3589,10 +3589,7 @@ mod tests {
         let mut child = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
         let started = Instant::now();
         let result = detach_bounded_with(child.id(), |_pid| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "forced reaper failure",
-            ))
+            Err(io::Error::other("forced reaper failure"))
         });
         assert!(
             matches!(result, Leader::ReapFailed(error) if error.to_string() == "forced reaper failure")

@@ -169,7 +169,7 @@ fn build_client_with_resolver_and_read_timeout(
         .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
         .pool_idle_timeout(IDLE_CONNECTION_TIMEOUT)
         .read_timeout(read_timeout)
-        .dns_resolver2(resolver)
+        .dns_resolver(resolver)
         .build()
         .map_err(|_| CalendarHttpError::ClientConfiguration)
 }

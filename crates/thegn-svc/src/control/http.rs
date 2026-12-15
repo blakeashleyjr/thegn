@@ -1947,7 +1947,9 @@ pub(super) async fn issue_create(
         Verb::IssuesCreate,
         "tracker",
         &issue_shape(),
-    ) {
+    )
+    .await
+    {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };

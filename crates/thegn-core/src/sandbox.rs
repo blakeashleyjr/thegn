@@ -4068,7 +4068,7 @@ fn parse_apple_container_id(stdout: &str) -> Option<String> {
         .as_array()?
         .first()?
         .get("id")?
-        .and_then(serde_json::Value::as_str)
+        .as_str()
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
@@ -4212,7 +4212,11 @@ pub(crate) fn mount_drift_cleanup_error(
 fn remove_container_id(spec: &SandboxSpec, id: &str) {
     let mut rm = oci_prefix(spec);
     rm.extend(["rm".into(), "-f".into(), id.to_owned()]);
-    let _ = run_control_owned(spec, &rm, PROBE_TIMEOUT);
+    if run_control_owned(spec, &rm, PROBE_TIMEOUT) != Some(true) {
+        msg::warn(&format!(
+            "sandbox: removal of stale container {id} was not confirmed; recreate may fail"
+        ));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4492,6 +4496,14 @@ fn container_status(spec: &SandboxSpec) -> ContainerStatus {
                 spec.worktree.as_os_str().as_encoded_bytes(),
             ),
         );
+        let Some(inspect_stdout) = inspect_stdout else {
+            return ContainerStatus {
+                owner,
+                container_id,
+                image_resolved: requested_image.is_some(),
+                ..empty_container_status()
+            };
+        };
         let verdict = judge_inspect(
             &inspect_stdout,
             &required,
@@ -4598,15 +4610,18 @@ fn split_inspect_metadata(stdout: &str) -> (String, Option<String>, Option<Strin
 /// Parse the complete tagged output of `inspect container image`. Every
 /// section must appear exactly once; delimiters make owner and image values
 /// unambiguous even if an engine emits unexpected newlines in a field.
+/// `(inspect body, container image, owner label, container id, requested image)`.
+type MultiInspect = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 fn parse_multi_inspect_json(
     stdout: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+) -> MultiInspect {
     let Ok(objects) = serde_json::from_str::<serde_json::Value>(stdout) else {
         return (None, None, None, None, None);
     };
@@ -4712,13 +4727,7 @@ fn parse_multi_inspect_json(
 
 fn split_multi_inspect(
     stdout: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+) -> MultiInspect {
     fn section<'a>(input: &'a str, begin: &str, end: &str) -> Option<&'a str> {
         let mut starts = input.match_indices(begin);
         let (start, _) = starts.next()?;
@@ -4785,13 +4794,7 @@ fn split_container_inspect(
 
 fn split_multi_inspect_with_missing_image(
     stdout: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+) -> MultiInspect {
     let marker = "thegn-image-begin\n";
     if stdout.contains(marker) {
         return split_multi_inspect(stdout);
@@ -7885,7 +7888,8 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
             let digest = worktree_name_digest(worktree.as_bytes());
             let compact =
                 compact_name_digest(b"thegn.sandbox-worktree-name.v2\0", worktree.as_bytes());
-            vec![slug, hashed, digest, compact, digest[..13].to_string()]
+            let short = digest[..13].to_string();
+            vec![slug, hashed, digest, compact, short]
         })
         .collect();
 

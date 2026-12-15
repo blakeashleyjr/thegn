@@ -1310,7 +1310,7 @@ impl IssueBackend for LinearBackend {
             let mut team_ids = Vec::new();
             let mut after: Option<String> = None;
             let mut seen_cursors = std::collections::HashSet::new();
-            let team_id = loop {
+            loop {
                 let data: TeamData = Self::gql(
                     &mut op,
                     "query($after: String) { teams(first: 250, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
@@ -1346,7 +1346,7 @@ impl IssueBackend for LinearBackend {
                     ));
                 }
                 after = Some(cursor);
-            };
+            }
             let team_id = match team_ids.as_slice() {
                 [team_id] => team_id.as_str(),
                 [] => {

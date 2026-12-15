@@ -2839,8 +2839,8 @@ mod tests {
     async fn destroy_confirmation_preserves_typed_auth_refusal_and_ledger() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
-        write_destroy_test_record(name);
         let (base, _server) = fake_hetzner_server(404, false, 42, 401).await;
+        write_destroy_test_record(name, &base);
         let provider = destroy_test_provider(name, base);
 
         let error = provider.destroy(name).await.unwrap_err();

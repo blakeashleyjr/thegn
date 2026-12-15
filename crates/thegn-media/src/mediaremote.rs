@@ -236,8 +236,9 @@ fn discover_argv() -> Vec<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::MediaRemote;
-    use crate::{MediaBackend, MediaError, MediaWatch, PlaybackState};
+    use super::{MAX_RECORD, MediaRemote};
+    use crate::model::PlaybackState;
+    use crate::{MediaBackend, MediaError};
     use std::time::Duration;
     use std::os::unix::fs::PermissionsExt;
 

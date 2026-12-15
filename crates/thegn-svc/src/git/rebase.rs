@@ -414,11 +414,11 @@ fn canonical_commit_id(value: &str, source: &str) -> Result<String> {
 /// rebase in progress is a real error.
 fn classify(loc: &GitLoc, res: Result<String>) -> Result<RebaseOutcome> {
     let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")
-        .map_err(|error| uncertain_rebase(error))?
+        .map_err(uncertain_rebase)?
         .is_some();
     for marker in APPLY_BACKEND_MARKERS {
         if read_rebase_marker(loc, marker)
-            .map_err(|error| uncertain_rebase(error))?
+            .map_err(uncertain_rebase)?
             .is_some()
         {
             bail!(
@@ -1097,11 +1097,11 @@ fn amend_author_date_within<T: RebaseOps + ?Sized>(
             return amend(loc);
         }
 
-        let (status, _, stderr) = run_status(loc, &["diff", "--cached", "--quiet"])?;
+        let (status, _) = run_status(loc, &["diff", "--cached", "--quiet"])?;
         let staged = match status {
             0 => false,
             1 => true,
-            code => bail!("cannot inspect staged changes (git exited {code}): {stderr}"),
+            code => bail!("cannot inspect staged changes (git exited {code})"),
         };
         let parked_stash = if staged {
             run_w(
@@ -1200,11 +1200,11 @@ fn restore_author_update_stash(loc: &GitLoc, stash_id: &str) -> Result<()> {
     run_w(loc, &[], &["stash", "apply", "--index", stash_id]).with_context(|| {
         format!("restore staged changes from stash {stash_id}; recover it manually if needed")
     })?;
-    let (code, stdout, stderr) = run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
+    let (code, stdout) = run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
         .with_context(|| format!("locate restored stash {stash_id}"))?;
     if code != 0 {
         bail!(
-            "staged changes restored from stash {stash_id}, but its stash entry could not be located: {stderr}"
+            "staged changes restored from stash {stash_id}, but its stash entry could not be located (git exited {code})"
         );
     }
     let selector = stdout.lines().find_map(|line| {
@@ -1212,7 +1212,7 @@ fn restore_author_update_stash(loc: &GitLoc, stash_id: &str) -> Result<()> {
         (oid == stash_id).then_some(selector)
     });
     if selector.is_some() {
-        let (current_code, current, _) =
+        let (current_code, current) =
             run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
                 .with_context(|| format!("verify stash {stash_id} before removing it"))?;
         if current_code != 0 {
@@ -2235,7 +2235,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(r.subjects(), ["dup", "c3", "dup", "c1"]);
-        assert_eq!(r.out(&["diff", "--cached", "--binary"]), staged_patch);
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
         let dups = r.out(&["log", "--format=%H%x1f%s"]);
         let dup_shas: Vec<&str> = dups
             .lines()
@@ -2314,7 +2314,7 @@ mod tests {
         );
         assert_eq!(r.out(&["show", "-s", "--format=%T", "HEAD"]), head_tree);
         assert_eq!(commit_message(&r, "HEAD"), head_message);
-        assert_eq!(r.out(&["diff", "--cached", "--binary"]), staged_patch);
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
     }
 
     fn commit_message(r: &TestRepo, revision: &str) -> Vec<u8> {

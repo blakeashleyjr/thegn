@@ -804,7 +804,7 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
                 "bore",
                 3000,
                 8,
-                || {
+                move || {
                     staged_tx.send(()).expect("signal staged manifest");
                     resume_rx.recv().expect("resume staged publisher");
                 },

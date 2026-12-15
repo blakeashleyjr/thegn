@@ -9656,7 +9656,7 @@ fn remote_fence_probe_timeout_disables_every_writable_mount() {
             stderr: None,
         },
     );
-    assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout));
+    assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout(_)));
     assert!(outcome.into_stdout().is_none());
 
     let should_drop_fence = protect_remote_fence_failure(&mut mounts, common, Some(&admin), None);

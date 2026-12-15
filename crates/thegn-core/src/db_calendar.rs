@@ -562,10 +562,14 @@ fn delete_calendar_tombstones(
             resources,
             cancellations,
         } => {
-            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(*resources))?;
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources))?;
             for cancellation in *cancellations {
                 apply_calendar_cancellation(conn, account, cancellation)?;
             }
+        }
+        CalendarTombstones::Mixed { uids, resources } => {
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Uids(uids))?;
+            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources))?;
         }
     }
     Ok(())
@@ -647,10 +651,6 @@ fn apply_calendar_cancellation(
              AND COALESCE(revision, 0) <= COALESCE(?5, 0)",
             params![account, resource_key, cancellation.uid, cancellation.recurrence_key, cancellation.revision],
         )?;
-        CalendarTombstones::Mixed { uids, resources } => {
-            delete_calendar_tombstones(conn, account, &CalendarTombstones::Uids(uids))?;
-            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources))?;
-        }
     }
     Ok(())
 }
@@ -1034,7 +1034,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(6),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Replace {
                 rows: &current,
@@ -1050,7 +1050,7 @@ mod tests {
             ..stale[0].clone()
         }];
         let stale_event = [revisioned_row("series", "/calendar", "", 7, "stale")];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Replace {
                 rows: &stale_event,
@@ -1188,7 +1188,7 @@ mod tests {
             href: Some("/one".to_owned()),
             revision: Some(6),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1210,7 +1210,7 @@ mod tests {
             href: Some("/one".to_owned()),
             revision: Some(8),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1232,7 +1232,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(8),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1248,7 +1248,7 @@ mod tests {
             7,
             "stale",
         )];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &stale,
@@ -1265,7 +1265,7 @@ mod tests {
             9,
             "restored",
         )];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &newer,
@@ -1286,7 +1286,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(8),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1302,7 +1302,7 @@ mod tests {
             9,
             "restored",
         )];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &restored,
@@ -1318,7 +1318,7 @@ mod tests {
             7,
             "stale",
         )];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Replace {
                 rows: &stale,
@@ -1346,7 +1346,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(4),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1373,7 +1373,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(4),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1389,7 +1389,7 @@ mod tests {
             3,
             "replay",
         )];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &replay,
@@ -1415,7 +1415,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: Some(8),
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1436,7 +1436,7 @@ mod tests {
             href: Some("/calendar".to_owned()),
             revision: None,
         }];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &[],
@@ -1446,7 +1446,7 @@ mod tests {
         )
         .unwrap();
         let zero = [revisioned_row("series", "/calendar", "", 0, "zero")];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &zero,
@@ -1457,7 +1457,7 @@ mod tests {
         .unwrap();
         assert!(events(&db, "acct").is_empty());
         let newer = [revisioned_row("series", "/calendar", "", 1, "one")];
-        db.apply_calendar_page(
+        let _applied = db.apply_calendar_page(
             "acct",
             &CalendarPageWrite::Delta {
                 rows: &newer,

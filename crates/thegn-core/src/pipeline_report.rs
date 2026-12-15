@@ -310,6 +310,8 @@ impl fmt::Display for ReportError {
     }
 }
 
+impl std::error::Error for ReportError {}
+
 /// A progress note that cannot be stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteError {
@@ -329,6 +331,8 @@ impl fmt::Display for NoteError {
         }
     }
 }
+
+impl std::error::Error for NoteError {}
 
 /// Encode hostile characters visibly, then trim and validate a multiline
 /// report. LF is preserved, CRLF is normalized, tabs become spaces, a lone CR

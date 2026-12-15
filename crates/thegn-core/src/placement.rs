@@ -960,12 +960,12 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         },
     );
     match outcome {
-        proc::ProcOutcome::Timeout => Err(format!(
+        proc::ProcOutcome::Timeout(_) => Err(format!(
             "`{}` timed out after {}s",
             argv.join(" "),
             timeout.as_secs()
         )),
-        proc::ProcOutcome::Spawn => Err(format!("`{}` could not run", argv.join(" "))),
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {

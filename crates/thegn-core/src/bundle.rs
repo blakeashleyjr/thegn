@@ -1286,7 +1286,7 @@ fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()
         std::fs::create_dir_all(state_root)?;
         ensure_directory_nofollow(&state_root.join("thegn"))?;
         ensure_directory_nofollow(bundles_root)?;
-        ensure_directory_nofollow(&namespace)?;
+        ensure_directory_nofollow(namespace)?;
     } else {
         std::fs::create_dir_all(bundles)?;
     }

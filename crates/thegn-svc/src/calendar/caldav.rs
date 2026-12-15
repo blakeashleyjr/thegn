@@ -304,7 +304,6 @@ fn page_from_multistatus(
                 CalendarError::Parse("calendar resource identity size overflow".into())
             })?;
         meter.charge_retained(href_copies)?;
-        let href = r.href.clone();
         for event in &mut events[before..] {
             event.resource_id = Some(r.href.clone());
         }
@@ -325,7 +324,10 @@ fn page_from_multistatus(
         }
         diagnostics.absorb_within(PageDiagnostics::from_report(&report), &mut diag_budget);
         let has_tombstone = !report.cancelled_uids().is_empty();
-        cancelled.extend(report.cancelled_uids().iter().cloned());
+        for uid in report.cancelled_uids() {
+            meter.admit_deletion(uid.len())?;
+            cancelled.push(uid.clone());
+        }
         if mode == PageMode::Snapshot && event_count == 0 && has_tombstone {
             saw_series_tombstone = true;
         }
@@ -899,7 +901,7 @@ END:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:
         );
         let mut meter = test_meter();
         meter
-            .charge_retained(thegn_core::calendar::MIN_ACCOUNT_BYTES - 128 * 1024)
+            .charge_retained(thegn_core::calendar::admission::MIN_ACCOUNT_BYTES - 128 * 1024)
             .unwrap();
         assert!(matches!(
             page_from_multistatus(&xml, "UTC", &[], PageMode::Snapshot, meter),

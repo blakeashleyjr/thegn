@@ -227,7 +227,7 @@ fn belongs_to_target(
         StopTarget::Worktree { path } => worktree == path,
         StopTarget::Project { root } => project_worktrees
             .iter()
-            .any(|membership| &membership.project_root == root && &membership.worktree == worktree),
+            .any(|membership| membership.project_root == *root && membership.worktree == *worktree),
     }
 }
 

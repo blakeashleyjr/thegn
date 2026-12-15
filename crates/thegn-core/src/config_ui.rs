@@ -16,19 +16,11 @@ config_enum! {
 }
 
 /// Settings for the top-level `[sidebar]` section.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SidebarConfig {
     /// Group detected harness worktrees, hide them, or show them inline.
     pub harness_worktrees: HarnessWorktrees,
-}
-
-impl Default for SidebarConfig {
-    fn default() -> Self {
-        Self {
-            harness_worktrees: HarnessWorktrees::default(),
-        }
-    }
 }
 
 config_enum! {

@@ -590,11 +590,12 @@ mod tests {
         let lock = lock_connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
+        let publish_attempt = attempt.clone();
         let (started_tx, started_rx) = mpsc::channel();
         let publish = thread::spawn(move || {
             let mut queue = publisher;
             started_tx.send(()).unwrap();
-            let result = queue.commit(&attempt, "fingerprint", "receipt");
+            let result = queue.commit(&publish_attempt, "fingerprint", "receipt");
             (result, queue)
         });
         started_rx.recv().unwrap();

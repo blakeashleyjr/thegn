@@ -2053,12 +2053,12 @@ fn share_state_dir_at_with_staged_hook(
     let parent = dir.parent().context("share: state dir has no parent")?;
     thegn_core::fsperm::ensure_private_dir(parent)
         .with_context(|| format!("share: state parent {}", parent.display()))?;
-    let created = match tempfile::Builder::new()
-        .prefix(".share-state-")
-        .tempdir_in(parent)
-        .context("share: stage owner manifest")
-    {
-        Ok(staged) => {
+    let created = {
+        let staged = tempfile::Builder::new()
+            .prefix(".share-state-")
+            .tempdir_in(parent)
+            .context("share: stage owner manifest")?;
+        {
             thegn_core::fsperm::ensure_private_dir(staged.path())
                 .with_context(|| format!("share: staged state dir {}", staged.path().display()))?;
             let manifest = staged.path().join("owner.manifest");
@@ -2071,25 +2071,25 @@ fn share_state_dir_at_with_staged_hook(
                 .context("share: write owner manifest")?;
             file.sync_all().context("share: sync owner manifest")?;
             staged_hook();
-            match std::fs::symlink_metadata(&dir) {
-                Ok(_) => {
-                    verify_existing_share_state(&dir, &identity)?;
-                    false
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            let exists = match std::fs::symlink_metadata(&dir) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error).context("share: inspect state dir before publish"),
-            }
-            match std::fs::rename(staged.path(), &dir) {
-                Ok(()) => {
-                    drop(staged.keep());
-                    true
+            };
+            if exists {
+                false
+            } else {
+                match std::fs::rename(staged.path(), &dir) {
+                    Ok(()) => {
+                        drop(staged.keep());
+                        true
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+                    Err(error) => return Err(error).context("share: publish state directory"),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
-                Err(error) => return Err(error).context("share: publish state directory"),
             }
         }
-        Err(error) => return Err(error),
     };
     if !created {
         verify_existing_share_state(&dir, &identity)?;
@@ -2188,7 +2188,7 @@ fn repository_identity(worktree: &std::path::Path) -> Vec<u8> {
                 },
                 None => None,
             },
-            Err(_) => None,
+            Ok(None) | Err(_) => None,
         }
     };
     let Some(git_dir) = git_dir else {
@@ -2926,9 +2926,8 @@ fn emit_line(
     }
     let mut url = None;
     let mut text = None;
-    let mut diagnostic_admitted = false;
     if !*oversized && !line.is_empty() {
-        diagnostic_admitted = endpoint_tracker.diagnostics_enabled.load(Ordering::Acquire)
+        let diagnostic_admitted = endpoint_tracker.diagnostics_enabled.load(Ordering::Acquire)
             && endpoint_tracker.admit_diagnostic();
         // Diagnostic rate admission happens before lossy conversion. A
         // candidate URL still gets the bounded conversion needed for parsing.

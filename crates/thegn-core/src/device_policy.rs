@@ -83,6 +83,7 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::ProjectNewFeature
         | Verb::IssuesList
         | Verb::IssuesGet
+        | Verb::IssuesCreate
         | Verb::IssuesUpdate
         | Verb::IssuesComment
         | Verb::DispatchesList

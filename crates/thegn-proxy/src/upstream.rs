@@ -628,7 +628,7 @@ mod tests {
         }"#;
         AnthropicUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 request,
                 DispatchDeadlines {
@@ -673,7 +673,7 @@ mod tests {
 
         let result = AnthropicUpstream
             .dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &anthropic_backend("minimax", format!("http://{addr}")),
                 request,
                 DispatchDeadlines {
@@ -947,7 +947,7 @@ mod tests {
             let error = upstreams
                 .for_backend(&backend)
                 .dispatch(
-                    &reqwest::Client::new(),
+                    &thegn_svc::reqwest_client(),
                     &backend,
                     br#"{"model":"m","messages":[]}"#,
                     quick_deadlines(),
@@ -973,7 +973,7 @@ mod tests {
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
-            .dispatch(&reqwest::Client::new(), &backend, b"{}", quick_deadlines())
+            .dispatch(&thegn_svc::reqwest_client(), &backend, b"{}", quick_deadlines())
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);
@@ -989,7 +989,7 @@ mod tests {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             OpenAiCompatUpstream.dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &backend,
                 b"{}",
                 quick_deadlines(),
@@ -1012,7 +1012,7 @@ mod tests {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             OpenAiCompatUpstream.dispatch(
-                &reqwest::Client::new(),
+                &thegn_svc::reqwest_client(),
                 &backend,
                 b"{}",
                 quick_deadlines(),

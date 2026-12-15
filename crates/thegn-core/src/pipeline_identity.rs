@@ -194,9 +194,10 @@ pub fn pipeline_lease_issue_id(
             let candidate = canonical_issue_id(candidate).ok()?;
             let (provider, key) = split_issue_id(&candidate);
             let (issue, account) = split_account_identity(key);
-            issue
-                .eq_ignore_ascii_case(wanted_issue)
-                .then_some((candidate, provider.map(str::to_string), account.map(str::to_string)))
+            let matches = issue.eq_ignore_ascii_case(wanted_issue);
+            let provider = provider.map(str::to_string);
+            let account = account.map(str::to_string);
+            matches.then_some((candidate, provider, account))
         })
         .collect::<Vec<_>>();
 

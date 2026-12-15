@@ -349,7 +349,7 @@ fn publication_races_and_storage_failure_are_atomic() {
     );
     drop(recovered);
 
-    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(
             "CREATE TRIGGER reject_artifact

@@ -606,7 +606,7 @@ fn session_pin(db: &Db, session: &str) -> Result<(Option<String>, Option<i64>)> 
 mod tests {
     use super::*;
     use crate::session_migration::{HistoryPolicy, MigrationConflict, plan_migration};
-    use crate::store::SessionMigrationStore;
+    use crate::store::{NotificationStore, SessionMigrationStore};
 
     #[test]
     fn import_reports_invalid_legacy_identity_before_target_write() {
@@ -618,10 +618,7 @@ mod tests {
                 "INSERT INTO agent_dispatches
                    (issue_id,worktree_path,agent_name,dispatched_at_ms,status)
                  VALUES(?1,'/migration','agent',1,'done')",
-                [format!(
-                    "{}",
-                    "x".repeat(crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1)
-                )],
+                ["x".repeat(crate::pipeline_report::DISPATCH_IDENTITY_MAX_BYTES + 1)],
             )
             .unwrap();
         let bundle = source

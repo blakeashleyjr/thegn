@@ -980,6 +980,7 @@ pub(crate) fn owner_label_override(services: &[String], owner: &str) -> Option<S
     owner_label_override_with_policy(services, owner, None)
 }
 
+#[cfg(test)]
 pub(crate) fn owner_label_override_with_policy(
     services: &[String],
     owner: &str,
@@ -2087,7 +2088,9 @@ fn up_attested(
     }
     let mut inspected_config = None;
     let verified = match status {
-        Some((true, _)) => match inspection.try_into_stdout() {
+        Some((true, _)) => {
+            let failure = inspection_failure(&inspection);
+            match inspection.try_into_stdout() {
             Ok((true, output)) => {
                 match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                     Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
@@ -2126,7 +2129,7 @@ fn up_attested(
             Ok((false, _)) => {
                 return Err(anyhow::anyhow!(
                     "effective Compose config inspection did not succeed: {}",
-                    inspection_failure(&inspection)
+                    failure
                 ));
             }
             Err(error) => {
@@ -2134,7 +2137,8 @@ fn up_attested(
                     "effective Compose config could not be verified: {error}"
                 ));
             }
-        },
+            }
+        }
         Some((false, code)) => Some(format!(
             "Compose config exited with status {code:?} ({})",
             inspection_failure(&inspection)
