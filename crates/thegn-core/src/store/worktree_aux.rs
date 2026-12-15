@@ -717,6 +717,12 @@ pub trait WorktreeAuxStore {
         lease: &crate::pr_queue::PrAgentLease,
         lease_until_ms: i64,
     ) -> Result<crate::pr_queue::PrAgentLease>;
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
+    ) -> Result<crate::pr_queue::PrAgentLease>;
     fn release_pr_agent(
         &self,
         lease: &crate::pr_queue::PrAgentLease,

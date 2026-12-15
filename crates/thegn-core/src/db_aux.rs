@@ -2519,7 +2519,9 @@ impl WorktreeAuxStore for Db {
         let changed = self.conn().execute(
             "UPDATE pr_queue SET agent_claim_lease_until_ms=?1
              WHERE key=?2 AND agent_claim_owner=?3 AND agent_claim_generation=?4
-               AND agent_claim_lease_until_ms>=?5",
+               AND agent_claim_lease_until_ms>=?5
+               AND agent_claim_lease_until_ms > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+               AND ?1 > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
             params![
                 lease_until_ms,
                 lease.key,
@@ -2532,6 +2534,16 @@ impl WorktreeAuxStore for Db {
         let mut renewed = lease.clone();
         renewed.lease_until_ms = lease_until_ms;
         Ok(renewed)
+    }
+
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
+    ) -> Result<crate::pr_queue::PrAgentLease> {
+        self.conn().busy_timeout(busy_timeout)?;
+        <Self as WorktreeAuxStore>::renew_pr_agent(self, lease, lease_until_ms)
     }
 
     fn release_pr_agent(
