@@ -5,7 +5,12 @@
 The state database SHALL store lane attempts with a stable queue, issue,
 attempt identity and lifecycle state. A queue insertion for an existing
 `(queue, issue, attempt)` SHALL return the existing row without changing its
-stored selections or creating a duplicate event.
+stored selections or creating a duplicate event. New rows SHALL store the
+canonical issue spelling. Lane issue identity SHALL compare issue ids after
+Unicode lowercase conversion. When a matching legacy row has a different
+spelling, including uppercase spelling written by an earlier version, the
+existing row and its stored spelling SHALL be preserved because the original
+spelling cannot be recovered.
 
 #### Scenario: Repeated add is idempotent
 
@@ -19,6 +24,20 @@ stored selections or creating a duplicate event.
   whitespace and the same issue is added to its trimmed queue name
 - **THEN** the existing row is returned and no duplicate attempt or queued
   event is created
+
+#### Scenario: Unicode case variants share a lane
+
+- **WHEN** issue ids that differ only by Unicode letter case are added to the
+  same queue
+- **THEN** both calls identify one lane, the newly created row keeps the
+  canonical spelling from the first call, and only one queued event exists
+
+#### Scenario: Re-adding an issue reuses its legacy uppercase row
+
+- **GIVEN** an earlier version stored a lane issue using uppercase conversion
+- **WHEN** the issue is added again using its canonical spelling
+- **THEN** the existing lane is returned without a duplicate event, and its
+  stored legacy spelling remains unchanged
 
 ### Requirement: Pure lane slot and queue selection policy
 
