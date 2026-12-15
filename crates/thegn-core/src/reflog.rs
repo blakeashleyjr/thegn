@@ -15,8 +15,10 @@
 //!
 //! # The counter
 //!
-//! With polarity assigned, both planners walk newest→oldest. `Other` entries
-//! and checkouts that didn't move are transparent. Then:
+//! With polarity assigned, both planners walk newest→oldest. `Other` entries,
+//! checkouts that didn't move, and non-checkout entries whose sha equals the
+//! next-older entry's (`rebase (finish)`, `reset: moving to HEAD`) are
+//! transparent. Then:
 //!
 //! - undo mark → `counter += 1` (it already cancelled one user action below);
 //! - redo mark → `counter -= 1` (it re-applied one);
@@ -307,7 +309,8 @@ pub enum UndoPlan {
 /// How an entry participates in the counter walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// Transparent: `Other`, or a checkout that didn't move.
+    /// Transparent: `Other`, a checkout that didn't move, or any other entry
+    /// that left HEAD at the next-older entry's sha.
     Noise,
     /// One of our resets that cancelled a user action below it (an undo).
     UndoMark,
@@ -357,6 +360,18 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
                 open.push(OpenUndo::Checkout);
                 Step::UndoMark
             }
+
+            // Branch switches remain meaningful even when both refs resolve
+            // to the same object ID.
+            ReflogAction::Checkout { .. } => Step::User,
+            // Check movement before persisted mark polarity: older versions
+            // could mark a reset to the current tip, which must stay noise.
+            _ if entries
+                .get(i + 1)
+                .is_some_and(|prev| sha_matches(&prev.sha, &entries[i].sha)) =>
+            {
+                Step::Noise
+            }
             ReflogAction::Reset { to } if marks.contains(to) => {
                 if matches!(open.last(), Some(OpenUndo::Reset(Some(pre))) if sha_matches(to, pre)) {
                     open.pop();
@@ -368,6 +383,8 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
                     Step::UndoMark
                 }
             }
+            // Any other entry that left HEAD where it was (`rebase (finish)`,
+            // `reset: moving to HEAD`) has nothing to invert.
             _ => Step::User,
         };
     }
@@ -1106,6 +1123,60 @@ mod tests {
             plan_undo(&entries, &OurMarks::default()),
             hard_reset("rrr1", "rebase -i (pick): two")
         );
+    }
+
+    #[test]
+    fn undo_skips_entries_that_did_not_move_head() {
+        // `rebase (finish)` repeats the last pick's sha; undoing it would be
+        // a no-op reset. Undo must target the newest entry that moved HEAD.
+        let entries = vec![
+            entry("ccc3", "rebase (finish): returning to refs/heads/main"),
+            entry("ccc3", "rebase (pick): three"),
+            entry("bbb2", "rebase (pick): two"),
+            entry("aaa1", "rebase (start): checkout HEAD~2"),
+            entry("zzz9", "commit: three"),
+        ];
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("bbb2", "rebase (pick): three")
+        );
+        // A user `reset --hard HEAD` is equally transparent.
+        let mut entries = base();
+        entries.insert(0, entry("bbb2", "reset: moving to HEAD"));
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("aaa1", "commit: two")
+        );
+        // A checkout between branches at the same sha still counts.
+        let mut entries = base();
+        entries.insert(0, entry("bbb2", "checkout: moving from main to feat"));
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            UndoPlan::Checkout {
+                branch: "main".into(),
+                undoing: "checkout: moving from main to feat".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_marked_noop_reset_does_not_hide_rebase_pick_or_offer_redo() {
+        // Older builds could mark a reset to C after rebase finish had
+        // already left HEAD at C. That reset is transparent despite its mark.
+        let entries = vec![
+            reset_to("ccc3"),
+            entry("ccc3", "rebase (finish): returning to refs/heads/main"),
+            entry("ccc3", "rebase (pick): three"),
+            entry("bbb2", "rebase (pick): two"),
+            entry("aaa1", "rebase (start): checkout HEAD~2"),
+        ];
+        let persisted = marks(&["ccc3"]);
+
+        assert_eq!(
+            plan_undo(&entries, &persisted),
+            hard_reset("bbb2", "rebase (pick): three")
+        );
+        assert_eq!(plan_redo(&entries, &persisted), UndoPlan::Nothing);
     }
 
     // ── combined narrative ──────────────────────────────────────────────
