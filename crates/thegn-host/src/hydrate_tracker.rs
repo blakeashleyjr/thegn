@@ -1584,12 +1584,8 @@ mod tests {
                 (
                     "linear:ENG-1".to_owned(),
                     Some(
-                        thegn_core::issue::IssueRef::new(
-                            "linear",
-                            account,
-                            "linear:ENG-1",
-                        )
-                        .unwrap(),
+                        thegn_core::issue::IssueRef::new("linear", account, "linear:ENG-1")
+                            .unwrap(),
                     ),
                 )
             })
@@ -1847,7 +1843,6 @@ mod tests {
 
     #[test]
     fn overdue_check_uses_the_millisecond_clock() {
-        use std::collections::HashSet;
         use thegn_core::issue::Issue;
 
         // Due one hour ago, in epoch milliseconds like every provider writes.
@@ -1857,7 +1852,7 @@ mod tests {
             due_at_ms: Some(thegn_core::util::now_ms() - 3_600_000),
             ..Default::default()
         }];
-        let linked = HashSet::from(["linear:ENG-9".to_owned()]);
+        let linked = [("linear:ENG-9".to_owned(), None)];
         let rows = overdue_notifications_now(&issues, &linked);
         assert_eq!(
             rows.len(),

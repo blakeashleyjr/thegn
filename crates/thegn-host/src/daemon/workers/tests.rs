@@ -1,6 +1,6 @@
 //! Hermetic tests for the `workers.*` verbs against the fake provider.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -77,7 +77,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
             TOMBSTONE_TTL_MS,
         ))),
         native_ids: Mutex::new(HashMap::new()),
-        spawning_relaunches: Arc::new(Mutex::new(HashSet::new())),
+        spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
         launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
         events,
         db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
@@ -333,22 +333,44 @@ async fn provider_billing_overrides_and_daily_ceiling_are_enforced() {
     let wt = worktree();
     let mut body = spawn_body(wt.path());
     body["billing"] = json!("included");
-    let refused = rig_with(FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered), false);
+    let refused = rig_with(
+        FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered),
+        false,
+    );
     let err = call(&refused, Verb::WorkersSpawn, body.clone())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("determined by the admitted provider"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("determined by the admitted provider"),
+        "{err}"
+    );
     body.as_object_mut().unwrap().remove("billing");
     let no_billing = call(&refused, Verb::WorkersSpawn, body.clone())
         .await
         .unwrap_err();
-    assert!(no_billing.to_string().contains("allow_metered"), "{no_billing}");
-    let allowed = rig_with(FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered), true);
+    assert!(
+        no_billing.to_string().contains("allow_metered"),
+        "{no_billing}"
+    );
+    let allowed = rig_with(
+        FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered),
+        true,
+    );
     body["billing"] = json!("included");
-    let mismatch = call(&allowed, Verb::WorkersSpawn, body.clone()).await.unwrap_err();
-    assert!(mismatch.to_string().contains("determined by the admitted provider"), "{mismatch}");
+    let mismatch = call(&allowed, Verb::WorkersSpawn, body.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("determined by the admitted provider"),
+        "{mismatch}"
+    );
     body.as_object_mut().unwrap().remove("billing");
-    call(&allowed, Verb::WorkersSpawn, body.clone()).await.unwrap();
+    call(&allowed, Verb::WorkersSpawn, body.clone())
+        .await
+        .unwrap();
 
     let mut zero = config(true);
     zero.workers.metered_daily_usd = 0.0;
@@ -356,8 +378,13 @@ async fn provider_billing_overrides_and_daily_ceiling_are_enforced() {
         FakeWorkerProvider::new().with_billing(thegn_core::worker::BillingClass::Metered),
         zero,
     );
-    let err = call(&zero, Verb::WorkersSpawn, body.clone()).await.unwrap_err();
-    assert!(err.to_string().contains("metered_daily_usd is zero"), "{err}");
+    let err = call(&zero, Verb::WorkersSpawn, body.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("metered_daily_usd is zero"),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -375,8 +402,14 @@ async fn concurrent_worker_spawns_reserve_the_last_active_slot() {
         .filter(|ok| *ok)
         .count();
     assert_eq!(successes, 1);
-    let refusal = first.err().or_else(|| second.err()).expect("one spawn refused");
-    assert!(matches!(refusal, ControlError::ResourceExhausted(_)), "{refusal}");
+    let refusal = first
+        .err()
+        .or_else(|| second.err())
+        .expect("one spawn refused");
+    assert!(
+        matches!(refusal, ControlError::ResourceExhausted(_)),
+        "{refusal}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

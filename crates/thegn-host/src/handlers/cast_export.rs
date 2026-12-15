@@ -73,7 +73,9 @@ fn write_or_remove(
         }
     };
     let result = write(BufWriter::new(file));
-    if result.is_err() && let Err(error) = remove_export_file(path, directory, &cleanup_file) {
+    if result.is_err()
+        && let Err(error) = remove_export_file(path, directory, &cleanup_file)
+    {
         tracing::debug!(target: "thegn::replay", %error, path = %path.display(), "could not remove partial cast export");
     }
     result
@@ -95,9 +97,9 @@ fn remove_export_file(
     directory: Option<&std::fs::File>,
     file: &std::fs::File,
 ) -> std::io::Result<()> {
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename")
-    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"))?;
     let parent_path = path.parent().unwrap_or_else(|| Path::new("."));
     let parent = directory.unwrap_or(file);
     crate::platform::unlink_cleanup_file_at(parent, parent_path, name, file)
@@ -203,7 +205,9 @@ fn fmt_span(ms: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{create_export_file, export_message, fmt_span, write_or_remove};
+    use super::{
+        create_export_file, export_message, fmt_span, open_export_directory, write_or_remove,
+    };
     use crate::replay::Recording;
     use thegn_core::config::ReplayConfig;
 
@@ -299,7 +303,10 @@ mod tests {
         });
 
         assert!(result.is_err());
-        assert!(!moved.join(&name).exists(), "partial export is removed from original directory");
+        assert!(
+            !moved.join(&name).exists(),
+            "partial export is removed from original directory"
+        );
         assert_eq!(std::fs::read(replacement_entry).unwrap(), b"keep me");
     }
 

@@ -302,10 +302,13 @@ async fn reconcile_pass(obs: &Arc<Observer>) {
     }
 }
 
+/// `(session rows as (id, session, unstamped), truncated)`.
+type ReconcileCandidates = (Vec<(i64, String, bool)>, bool);
+
 fn reconcile_candidates(
     db: &thegn_core::db::Db,
     limit: usize,
-) -> anyhow::Result<(Vec<(i64, String, bool)>, bool)> {
+) -> anyhow::Result<ReconcileCandidates> {
     let (rows, truncated) =
         db.list_roster_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
     // Unstamped rows lost their exit entirely. A row still `running` with a
@@ -1134,13 +1137,7 @@ mod tests {
         bury(&svc, "attached-session", b"", Some(1)).await;
         bury(&svc, "unstamped-attached-session", b"", Some(1)).await;
         for session in ["attached-session", "unstamped-attached-session"] {
-            let mut tomb = svc
-                .tombs
-                .lock()
-                .await
-                .get(session, 0)
-                .unwrap()
-                .clone();
+            let mut tomb = svc.tombs.lock().await.get(session, 0).unwrap().clone();
             tomb.attached = 1;
             svc.tombs.lock().await.insert(
                 session.into(),
@@ -1157,7 +1154,7 @@ mod tests {
             pending: Mutex::new(HashSet::new()),
             permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
             overflowed: AtomicBool::new(false),
-            reconciling: AtomicBool::new(false),
+            reconcile: ReconcileGate::default(),
         });
         reconcile_pass(&obs).await;
         tokio::time::timeout(Duration::from_secs(1), async {

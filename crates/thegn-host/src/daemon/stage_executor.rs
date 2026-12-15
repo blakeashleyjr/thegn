@@ -888,10 +888,13 @@ async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_s
                         let wt = worktree.clone();
                         let command = test.command.clone();
                         let secs = h.cfg.limits.test_timeout_secs;
+                        let open_db = Arc::clone(&h.open_db);
                         let joined = tokio::task::spawn_blocking(move || {
-                            armed_run(&slot, paused_now, |cancel| {
-                                run_in_sandbox(&spec, &wt, &command, secs, cancel)
-                            })
+                            armed_run(
+                                &slot,
+                                || paused_now(&open_db),
+                                |cancel| run_in_sandbox(&spec, &wt, &command, secs, cancel),
+                            )
                         })
                         .await;
                         match joined {
@@ -1685,7 +1688,9 @@ mod tests {
                 ran = true;
                 SandboxedRun::Done {
                     exit_code: Some(0),
+                    timed_out: false,
                     text: String::new(),
+                    truncated: false,
                 }
             },
         );
@@ -1713,7 +1718,9 @@ mod tests {
                     launched = true;
                     SandboxedRun::Done {
                         exit_code: Some(0),
+                        timed_out: false,
                         text: String::new(),
+                        truncated: false,
                     }
                 });
                 assert!(run.is_none(), "cancelled validation reached child launch");

@@ -1420,7 +1420,15 @@ mod tests {
         let config_identity = identity(&workspace, &config_path);
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(&workspace, &config_path, &config_identity, &digest, content, &[])
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: &workspace,
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
             .expect_err("non-UTF-8 snapshot path must be rejected before startup");
         assert!(error.to_string().contains("not valid UTF-8"), "{error}");
     }
@@ -2667,6 +2675,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),

@@ -602,6 +602,7 @@ mod tests {
             old_tab: "repo/vanished".into(),
             want: "x".into(),
             result: Ok(std::path::PathBuf::from("/wt/x")),
+            git_identity: None,
         };
         let mut bookmark = None;
         let mut queued = None;
@@ -628,12 +629,16 @@ mod tests {
             old_tab: "repo/vanished".into(),
             want: "vanished".into(),
             result: Ok(std::path::PathBuf::from("/wt/vanished")),
+            git_identity: None,
         };
         let mut bookmark = None;
         let mut queued = false;
         let status = apply_with(&mut session, &mut bookmark, done, |_| queued = true);
         assert!(status.contains("no longer in session"), "got: {status}");
-        assert!(!queued, "same-path completion must not queue a registry write");
+        assert!(
+            !queued,
+            "same-path completion must not queue a registry write"
+        );
     }
 
     #[test]

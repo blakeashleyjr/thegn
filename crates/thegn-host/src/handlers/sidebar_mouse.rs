@@ -1125,6 +1125,7 @@ mod tests {
             menu: Some(crate::sidebar_view::RowMenu {
                 anchor: 0,
                 target_pin_key: "app".into(),
+                target_slug: "app".into(),
                 entries,
                 cursor: 0,
             }),
@@ -2622,7 +2623,10 @@ mod tests {
     fn visible_mode_controls_dispatch_all_mouse_transitions_with_focus_parity() {
         let _state = crate::testenv::IsolatedState::new();
         let (mut model, base_rect) = fixture();
-        let rect = crate::compositor::Rect { cols: 60, ..base_rect };
+        let rect = crate::compositor::Rect {
+            cols: 60,
+            ..base_rect
+        };
         let session = crate::session::Session::default();
         let mut ui = MouseUi::default();
         let mut sb = SidebarState::default();
@@ -2648,12 +2652,8 @@ mod tests {
             Instant::now(),
         );
         assert!(matches!(out, PressOut::CycleMode));
-        let (visible, _) = crate::run::cycle_sidebar_mode(
-            &mut sb,
-            &mut focus,
-            focus_before_click,
-            80,
-        );
+        let (visible, _) =
+            crate::run::cycle_sidebar_mode(&mut sb, &mut focus, focus_before_click, 80);
         sb.sync(&mut model);
         assert!(visible);
         assert_eq!(sb.mode, crate::layout::SidebarMode::Rail);
@@ -2678,12 +2678,8 @@ mod tests {
             Instant::now(),
         );
         assert!(matches!(out, PressOut::CycleMode));
-        let (visible, _) = crate::run::cycle_sidebar_mode(
-            &mut sb,
-            &mut focus,
-            focus_before_click,
-            80,
-        );
+        let (visible, _) =
+            crate::run::cycle_sidebar_mode(&mut sb, &mut focus, focus_before_click, 80);
         sb.sync(&mut model);
         assert!(!visible);
         assert_eq!(sb.mode, crate::layout::SidebarMode::Hidden);

@@ -722,19 +722,19 @@ impl DiffView {
         };
         let mut out = vec![(Line::Blank, false)];
         // A structural failure shows the internal view under a one-line notice.
-        if self.source == DiffSource::Worktree {
-            if let Some(Err(notice)) = &self.structural {
-                out.push((
-                    Line::segs(vec![seg(
-                        Tok::Hue(thegn_core::theme::Hue::Amber),
-                        notice.clone(),
-                    )]),
-                    false,
-                ));
-                out.push((Line::Blank, false));
-                if self.diff.is_none() {
-                    return out;
-                }
+        if self.source == DiffSource::Worktree
+            && let Some(Err(notice)) = &self.structural
+        {
+            out.push((
+                Line::segs(vec![seg(
+                    Tok::Hue(thegn_core::theme::Hue::Amber),
+                    notice.clone(),
+                )]),
+                false,
+            ));
+            out.push((Line::Blank, false));
+            if self.diff.is_none() {
+                return out;
             }
         }
         let Some(diff) = self.active_diff() else {

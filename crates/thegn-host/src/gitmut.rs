@@ -1411,8 +1411,6 @@ mod tests {
         ));
     }
 
-    // test code: fixture setup, never on the event loop.
-    #[expect(clippy::disallowed_methods)]
     fn tmp_repo(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-gitmut-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -1739,8 +1737,14 @@ mod tests {
             source.path().display().to_string(),
             clone.path().display().to_string(),
         );
-        git_out(source.path(), &["clone", "-q", "-o", "upstream", &src, &dst]);
-        git_out(clone.path(), &["branch", "--track", "feat", "upstream/feat"]);
+        git_out(
+            source.path(),
+            &["clone", "-q", "-o", "upstream", &src, &dst],
+        );
+        git_out(
+            clone.path(),
+            &["branch", "--track", "feat", "upstream/feat"],
+        );
         assert_eq!(
             git_out(clone.path(), &["config", "--get", "branch.feat.remote"]),
             "upstream"
@@ -1759,7 +1763,10 @@ mod tests {
             false,
         );
         assert!(matches!(result, GitOpResult::Ok(_)), "{result:?}");
-        assert_eq!(git_out(clone.path(), &["rev-parse", "refs/heads/feat"]), tip);
+        assert_eq!(
+            git_out(clone.path(), &["rev-parse", "refs/heads/feat"]),
+            tip
+        );
     }
 
     #[test]
@@ -1776,8 +1783,14 @@ mod tests {
             source.path().display().to_string(),
             clone.path().display().to_string(),
         );
-        git_out(source.path(), &["clone", "-q", "-o", "upstream", &src, &dst]);
-        git_out(clone.path(), &["branch", "--track", "feat", "upstream/feat"]);
+        git_out(
+            source.path(),
+            &["clone", "-q", "-o", "upstream", &src, &dst],
+        );
+        git_out(
+            clone.path(),
+            &["branch", "--track", "feat", "upstream/feat"],
+        );
         git_out(
             clone.path(),
             &["branch", "--set-upstream-to=upstream/feature-x", "feat"],
@@ -1787,7 +1800,10 @@ mod tests {
             clone.path(),
             &["rev-parse", "refs/remotes/upstream/feature-x"],
         );
-        assert_ne!(feat_tip, feature_tip, "upstream refs must have different tips");
+        assert_ne!(
+            feat_tip, feature_tip,
+            "upstream refs must have different tips"
+        );
         let local_tip = git_out(clone.path(), &["rev-parse", "refs/heads/feat"]);
 
         let result = execute(

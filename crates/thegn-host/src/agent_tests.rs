@@ -201,9 +201,10 @@ fn sealed_worktree_pin_refuses_a_disabled_sandbox_on_the_launch_path() {
 
 #[test]
 fn pane_launch_halts_when_zone_membership_cannot_be_read() {
-    use thegn_core::config::{Config, ZoneConfig};
+    use thegn_core::config::Config;
     use thegn_core::sandbox_pin::EnvSelection;
     use thegn_core::store::ZoneStore as _;
+    use thegn_core::zone::ZoneConfig;
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("thegn.db");

@@ -1185,6 +1185,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             3,
+            None,
         );
 
         assert_eq!(session.worktrees.len(), 2);

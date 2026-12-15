@@ -35,7 +35,8 @@ pub struct Metrics {
 }
 
 fn bump(map: &Mutex<BTreeMap<String, u64>>, label: String, by: u64) {
-    let counter = map.lock().unwrap().entry(label).or_insert(0);
+    let mut map = map.lock().unwrap();
+    let counter = map.entry(label).or_insert(0);
     *counter = counter.saturating_add(by);
 }
 

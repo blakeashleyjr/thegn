@@ -43,6 +43,7 @@ pub(crate) fn committed_notification_epoch() -> u64 {
 /// first match is the newest.
 ///
 /// [`get_all_notifications`]: thegn_core::store::NotificationStore::get_all_notifications
+#[cfg(test)]
 pub(crate) fn last_logged_error_count(notifs: &[Notification]) -> Option<usize> {
     notifs
         .iter()
@@ -438,7 +439,11 @@ mod tests {
         }
 
         maybe_emit_log_error(&db, &[], 3, true);
-        assert_eq!(log_rows(&db), 1, "an unchanged count stays suppressed past 2,000 rows");
+        assert_eq!(
+            log_rows(&db),
+            1,
+            "an unchanged count stays suppressed past 2,000 rows"
+        );
     }
 
     #[test]

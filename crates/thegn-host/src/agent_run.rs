@@ -2634,12 +2634,10 @@ mod tests {
         db.set_worktree_env(&worktree_s, "missing-env").unwrap();
         db.create_zone("corp", 0).unwrap();
         drop(db);
-        rusqlite::Connection::open(
-            state.state_home().join("thegn/thegn.db"),
-        )
-        .unwrap()
-        .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
-        .unwrap();
+        rusqlite::Connection::open(state.state_home().join("thegn/thegn.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
 
         let full = thegn_core::config::Config {
             zone: std::collections::BTreeMap::from([(
@@ -2658,7 +2656,7 @@ mod tests {
         );
         assert!(
             matches!(dispatch, AgentDispatch::InfraHold(reason) if reason.contains("zone membership")),
-            "dispatch was {dispatch:?}"
+            "dispatch must be an InfraHold naming zone membership"
         );
     }
 

@@ -997,11 +997,7 @@ impl DaemonSource {
             Err(error) => {
                 // The pane fails with no session id to resume, so nothing
                 // would ever reattach or reap the shell just opened.
-                match tokio::time::timeout(
-                    ORPHAN_CLEANUP_TIMEOUT,
-                    self.client.kill(&info.id),
-                )
-                .await
+                match tokio::time::timeout(ORPHAN_CLEANUP_TIMEOUT, self.client.kill(&info.id)).await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(kill_error)) => tracing::warn!(
@@ -2655,8 +2651,10 @@ mod tests {
                 token: "fixture".into(),
             }),
             worktree: None,
+            pane_request_id: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
         };
         let spec = ExecSpec {
             argv: vec!["sh".into()],
@@ -2696,13 +2694,15 @@ mod tests {
             )
             .route(
                 "/v1/sessions/{id}",
-                delete(move |axum::extract::Path(id): axum::extract::Path<String>| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(id);
-                        std::future::pending::<axum::Json<serde_json::Value>>().await
-                    }
-                }),
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            std::future::pending::<axum::Json<serde_json::Value>>().await
+                        }
+                    },
+                ),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let source = DaemonSource {
@@ -2711,8 +2711,10 @@ mod tests {
                 token: "fixture".into(),
             }),
             worktree: None,
+            pane_request_id: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
         };
         let spec = ExecSpec {
             argv: vec!["sh".into()],
@@ -2729,10 +2731,13 @@ mod tests {
             source.open_and_attach(&spec),
         )
         .await;
-        assert!(result.expect("orphan cleanup deadline bounds the pane").is_err());
         assert!(
-            tokio::time::Instant::now() - started
-                < ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1)
+            result
+                .expect("orphan cleanup deadline bounds the pane")
+                .is_err()
+        );
+        assert!(
+            tokio::time::Instant::now() - started < ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1)
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["opened".to_string()]);
         server.abort();

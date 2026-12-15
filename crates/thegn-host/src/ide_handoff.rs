@@ -109,11 +109,7 @@ fn plan_and_launch(
         },
         Placement::External => {
             if spawn_external(&launch) {
-                Outcome::Status(opened_status(
-                    &label,
-                    &launch.provider,
-                    fallback.as_deref(),
-                ))
+                Outcome::Status(opened_status(&label, launch.provider, fallback.as_deref()))
             } else {
                 Outcome::Status(format!(
                     "{source}: failed to launch {} for {label}",
@@ -376,7 +372,7 @@ pub(crate) fn apply(
             if opened {
                 focus.zone = crate::focus::Zone::Center;
                 crate::run::refresh_tab_model(model, session, sb);
-                model.status = opened_status(&label, &launch.provider, fallback.as_deref());
+                model.status = opened_status(&label, launch.provider, fallback.as_deref());
             } else {
                 model.status = format!("{source}: failed to open terminal editor pane");
             }
@@ -520,7 +516,7 @@ mod tests {
         assert_eq!(launch.placement, Placement::Pane);
         assert_eq!(label, "src/lib.rs");
         assert_eq!(
-            opened_status(&label, &launch.provider, None),
+            opened_status(&label, launch.provider, None),
             format!("Opened src/lib.rs in {}", launch.provider)
         );
         // The old argv-derived label named the shell command line instead.

@@ -671,8 +671,6 @@ impl SessionActor {
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
 
-        self.drain_mailbox_after_exit(&mut msg_rx);
-
         // Publish the tombstone before closing the mailbox: a service caller
         // may already hold its sender, or be waiting for capacity, and that
         // send will fail when close() runs. Buffered snapshots reuse the same
@@ -701,7 +699,7 @@ impl SessionActor {
         // `WatchOutput` reply makes its waiter read the tombstone for the exit
         // code — so the tombstone must already be buried and the live entry
         // gone, or the waiter reports `exited` with no code (THE-3427).
-        self.drain_mailbox_after_exit(&mut msg_rx);
+        self.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
         // The session is gone entirely — no lease should outlive it.
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = self.idle_tx.send(IdleTransition {

@@ -126,10 +126,7 @@ impl<T: HostRunner> ExecChannelProbe for T {
     }
 }
 
-fn check_exec_channel(
-    runner: &mut impl ExecChannelProbe,
-    mut warn: impl FnMut(String),
-) -> bool {
+fn check_exec_channel(runner: &mut impl ExecChannelProbe, mut warn: impl FnMut(String)) -> bool {
     if let Err(error) = runner
         .connect_exec()
         .and_then(|()| runner.probe_exec().map(drop))
@@ -1203,9 +1200,7 @@ mod tests {
             probes: usize,
         }
         impl ExecChannelProbe for FakeExec {
-            fn connect_exec(
-                &mut self,
-            ) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
+            fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
                 self.connects += 1;
                 self.connect
                     .as_ref()
@@ -1215,12 +1210,10 @@ mod tests {
 
             fn probe_exec(
                 &mut self,
-            ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr> {
+            ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>
+            {
                 self.probes += 1;
-                self.probe
-                    .as_ref()
-                    .map(|caps| caps.clone())
-                    .map_err(|error| error.clone())
+                self.probe.clone().map_err(|error| error.clone())
             }
         }
 
@@ -1237,7 +1230,9 @@ mod tests {
             probes: 0,
         };
         let mut warnings = Vec::new();
-        assert!(!check_exec_channel(&mut connect_failure, |warning| warnings.push(warning)));
+        assert!(!check_exec_channel(&mut connect_failure, |warning| {
+            warnings.push(warning)
+        }));
         assert_eq!((connect_failure.connects, connect_failure.probes), (1, 0));
         assert!(
             warnings[0].contains("Permission denied (publickey)"),

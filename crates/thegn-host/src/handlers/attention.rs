@@ -221,7 +221,6 @@ pub(crate) fn needs_user_for_ack(model: &FrameModel) -> Vec<(String, AttentionSc
 enum NotificationClearScope {
     All,
     Repo(std::path::PathBuf),
-    VisibleRows,
 }
 
 /// Resolve the notification rows `mark_all_read` may clear. A terminal tab
@@ -241,11 +240,7 @@ fn notification_clear_scope(
     NotificationClearScope::Repo(crate::hydrate::active_tab_path(session))
 }
 
-fn clear_notifications(
-    db: &thegn_core::db::Db,
-    scope: &NotificationClearScope,
-    visible_ids: &[i64],
-) {
+fn clear_notifications(db: &thegn_core::db::Db, scope: &NotificationClearScope) {
     match scope {
         NotificationClearScope::Repo(wt) => {
             let repo_root = thegn_core::repo::main_worktree(wt).unwrap_or_else(|| wt.clone());
@@ -256,7 +251,8 @@ fn clear_notifications(
                 .worktrees()
                 .map(|wts| {
                     thegn_core::notification_scope::registry_known_paths(
-                        wts.iter().map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
+                        wts.iter()
+                            .map(|w| (w.worktree.as_str(), w.repo_root.as_str())),
                     )
                     .into_iter()
                     .collect()
@@ -270,11 +266,6 @@ fn clear_notifications(
         NotificationClearScope::All => {
             let _ = db.mark_all_notifications_read();
             let _ = db.clear_all_session_attention();
-        }
-        NotificationClearScope::VisibleRows => {
-            for id in visible_ids {
-                let _ = db.mark_notification_read(*id);
-            }
         }
     }
 }
@@ -354,15 +345,15 @@ pub(crate) fn mark_all_read(
     // notifications read. The active repo root is resolved off-loop.
     let scope_all = crate::panel::scope::system_all();
     let clear_scope = notification_clear_scope(session, scope_all);
-    let read_ids: Vec<i64> = model.panel.notifications.iter().map(|row| row.id).collect();
-    let optimistic_read_ids = read_ids.clone();
+    let optimistic_read_ids: Vec<i64> =
+        model.panel.notifications.iter().map(|row| row.id).collect();
     let epoch = crate::hydrate_feed::issue_notification_write();
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         if let Ok(db) = thegn_core::db::Db::open() {
             // best-effort: DB is a cache
-            clear_notifications(&db, &clear_scope, &read_ids);
+            clear_notifications(&db, &clear_scope);
             for (p, r, since, episode) in acks {
                 let _ = db.put_attention_ack(&p, &r, since, episode); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 // The acked set is what the user just quieted; a hand raised in
@@ -798,7 +789,7 @@ mod tests {
         crate::panel::scope::set_system_all(false);
         let db = thegn_core::db::Db::open_memory().unwrap();
         let cwd = std::env::current_dir().unwrap();
-        let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or(cwd);
+        let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
         let repo = repo_root.to_string_lossy().into_owned();
         db.put_worktree("app/a", &repo, "/wt/a", "a", None, None)
             .unwrap();
@@ -806,17 +797,13 @@ mod tests {
             .unwrap();
         db.put_notification("assigned", "repo-row", "repo row", "/wt/a")
             .unwrap();
-        db.put_notification(
-            "assigned",
-            "sibling-row",
-            "sibling row",
-            "/wt/sibling",
-        )
-        .unwrap();
+        db.put_notification("assigned", "sibling-row", "sibling row", "/wt/sibling")
+            .unwrap();
 
         let mut session = crate::session::Session::default();
-        session.worktrees.push(crate::session::WorktreeGroup::terminal("prod"));
-        let mut model = FrameModel::default();
+        session
+            .worktrees
+            .push(crate::session::WorktreeGroup::terminal("prod"));
         let clear_scope = notification_clear_scope(&session, false);
         assert_eq!(clear_scope, NotificationClearScope::Repo(cwd));
 
@@ -828,8 +815,7 @@ mod tests {
             &mut hydrated,
         );
         assert_eq!(hydrated.notifications.len(), 1);
-        let visible_ids: Vec<i64> = hydrated.notifications.iter().map(|row| row.id).collect();
-        clear_notifications(&db, &clear_scope, &visible_ids);
+        clear_notifications(&db, &clear_scope);
 
         let mut rehydrated = crate::panel::PanelData::default();
         crate::hydrate_feed::populate_notifications(
@@ -838,7 +824,10 @@ mod tests {
             &thegn_core::config::Config::default(),
             &mut rehydrated,
         );
-        assert!(rehydrated.notifications[0].read, "repo row stays read after hydration");
+        assert!(
+            rehydrated.notifications[0].read,
+            "repo row stays read after hydration"
+        );
         assert_eq!(
             db.get_unread_notifications()
                 .unwrap()
@@ -856,22 +845,12 @@ mod tests {
         use thegn_core::store::NotificationStore;
 
         let db = thegn_core::db::Db::open_memory().unwrap();
-        let visible = db
-            .put_notification("assigned", "visible", "visible", "/wt/a")
+        db.put_notification("assigned", "visible", "visible", "/wt/a")
             .unwrap();
         db.put_notification("assigned", "other", "other", "/wt/b")
             .unwrap();
-        clear_notifications(&db, &NotificationClearScope::VisibleRows, &[visible]);
-        assert_eq!(
-            db.get_unread_notifications()
-                .unwrap()
-                .iter()
-                .map(|row| row.worktree_path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/wt/b"]
-        );
 
-        clear_notifications(&db, &NotificationClearScope::All, &[]);
+        clear_notifications(&db, &NotificationClearScope::All);
         assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 

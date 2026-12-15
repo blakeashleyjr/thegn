@@ -4051,11 +4051,19 @@ mod tests {
         assert!(out.merged.is_empty());
         assert!(out.merge_requested.is_empty());
         assert_eq!(out.blocked, vec![7]);
-        assert!(!forge.calls().iter().any(|call| call.starts_with("merge Number(7)")));
+        assert!(
+            !forge
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("merge Number(7)"))
+        );
         let persisted = db.list_pr_queue().unwrap().remove(0);
         assert_eq!(persisted.status, PrqStatus::BlockedReview.as_str());
         assert_eq!(persisted.blocker.as_deref(), Some("awaiting_review"));
-        assert_eq!(persisted.detail.as_deref(), Some("merge held: awaiting_review"));
+        assert_eq!(
+            persisted.detail.as_deref(),
+            Some("merge held: awaiting_review")
+        );
     }
 
     #[test]
@@ -5025,7 +5033,7 @@ mod tests {
 
         let result = reattest(&db, &forge, &GitLoc::from_db("/repo", None), &item, &moved);
 
-        assert_eq!(result, Err(ReattestRefusal::HeadMoved));
+        assert!(matches!(result, Err(ReattestRefusal::HeadMoved)));
         assert_eq!(
             ReattestRefusal::HeadMoved.detail("merge"),
             "head moved before merge; refreshing"

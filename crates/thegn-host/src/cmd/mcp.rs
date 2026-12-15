@@ -431,15 +431,19 @@ fn stdio_response(
     let val: serde_json::Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
-            return Some(serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
-                "error": { "code": -32700, "message": format!("Parse error: {error}") } }));
+            return Some(
+                serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {error}") } }),
+            );
         }
     };
     // Suppress only valid notifications. Invalid envelopes without an id must
     // reach the router so it can return Invalid Request with a null id.
     if val.as_object().is_some_and(|object| {
         object.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
-            && object.get("method").is_some_and(serde_json::Value::is_string)
+            && object
+                .get("method")
+                .is_some_and(serde_json::Value::is_string)
             && !object.contains_key("id")
             && object
                 .get("params")
@@ -2064,7 +2068,7 @@ mod tests {
             serde_json::json!({}),
             vec![],
             &crate::fff_backend::fuzzy_rank,
-            |_, _| String::new(),
+            |_| String::new(),
         );
         let input = concat!(
             "{}\n",

@@ -5800,9 +5800,10 @@ impl RepoPrBranchPolls {
         let mut polls = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let ttl = Duration::from_secs(ttl_secs);
         polls.retain(|_, last| now.saturating_duration_since(*last) < ttl);
-        if polls.get(repo_root).is_some_and(|last| {
-            now.saturating_duration_since(*last) < ttl
-        }) {
+        if polls
+            .get(repo_root)
+            .is_some_and(|last| now.saturating_duration_since(*last) < ttl)
+        {
             return false;
         }
         polls.insert(repo_root.to_owned(), now);
@@ -5998,7 +5999,7 @@ fn spawn_pr_branch_feed(
 
 #[cfg(test)]
 mod pr_branch_feed_poll_tests {
-    use super::{RepoPrBranchPolls, pr_branch_feed_fresh};
+    use super::RepoPrBranchPolls;
     use std::time::{Duration, Instant};
 
     #[test]

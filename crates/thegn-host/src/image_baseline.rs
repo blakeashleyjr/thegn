@@ -248,6 +248,10 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs git in a private temp repository"
+    )]
     fn git_output(repo: &Path, args: &[&str]) -> Vec<u8> {
         let output = thegn_core::util::git_cmd(repo).args(args).output().unwrap();
         assert!(
@@ -258,6 +262,10 @@ mod tests {
         output.stdout
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs git in a private temp repository"
+    )]
     fn git_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
         let mut child = thegn_core::util::git_cmd(repo)
             .args(args)
@@ -514,26 +522,28 @@ mod tests {
                 clone_path_str,
             ],
         );
-        let blob = String::from_utf8(git_output(&clone_path, &["rev-parse", "HEAD:img.png"]))
-            .unwrap();
+        let blob =
+            String::from_utf8(git_output(&clone_path, &["rev-parse", "HEAD:img.png"])).unwrap();
         let blob = blob.trim();
         let pack_dir = clone_path.join(".git/objects/pack");
         assert!(
-            std::fs::read_dir(&pack_dir)
-                .unwrap()
-                .any(|entry| {
-                    entry
-                        .unwrap()
-                        .path()
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        == Some("promisor")
-                }),
+            std::fs::read_dir(&pack_dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    == Some("promisor")
+            }),
             "clone must retain promisor-pack metadata"
         );
         let local_objects = String::from_utf8(git_output(
             &clone_path,
-            &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ],
         ))
         .unwrap();
         assert!(
@@ -564,7 +574,11 @@ mod tests {
         assert!(!fetch_marker.exists(), "Git attempted the promisor remote");
         let local_objects = String::from_utf8(git_output(
             &clone_path,
-            &["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ],
         ))
         .unwrap();
         assert!(

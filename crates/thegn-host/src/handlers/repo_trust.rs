@@ -61,10 +61,7 @@ fn approved_canonical_for(db: &Db, repo_root: &str) -> Vec<String> {
     approved_canonical_from(db.repo_trust_approved(repo_root), repo_root)
 }
 
-fn approved_canonical_from(
-    result: anyhow::Result<Vec<String>>,
-    repo_root: &str,
-) -> Vec<String> {
+fn approved_canonical_from(result: anyhow::Result<Vec<String>>, repo_root: &str) -> Vec<String> {
     match result {
         Ok(list) => list,
         Err(e) => {
@@ -631,10 +628,10 @@ mod tests {
         );
         let cfg: thegn_core::config::Config = toml::from_str(&config_text).unwrap();
 
-        let source_db = thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db"))
-            .unwrap();
-        let target_db = thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db"))
-            .unwrap();
+        let source_db =
+            thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db")).unwrap();
+        let target_db =
+            thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db")).unwrap();
         let shared_path = shared.path().to_string_lossy().into_owned();
         let source_vars = [
             ("THEGN_SESSION", shared_path.as_str()),
@@ -644,9 +641,7 @@ mod tests {
             ("SSH_AUTH_SOCK", "/tmp/source-agent.sock"),
         ];
         let clear = thegn_core::profile::switch_env_vars_to_clear(
-            source_vars
-                .iter()
-                .map(|(name, _)| (*name).to_string()),
+            source_vars.iter().map(|(name, _)| (*name).to_string()),
         );
         let mut child = std::process::Command::new("thegn");
         for (name, value) in source_vars {
@@ -719,11 +714,15 @@ mod tests {
             thegn_core::identity::resolve(&cfg, &cfg.profiles["personal"].identity)
                 .expect("target profile has its named identity");
         assert_eq!(
-            thegn_core::identity::resolved(source_identity).git_config.as_deref(),
+            thegn_core::identity::resolved(source_identity)
+                .git_config
+                .as_deref(),
             Some(source_git_config.to_string_lossy().as_ref())
         );
         assert_eq!(
-            thegn_core::identity::resolved(target_identity).git_config.as_deref(),
+            thegn_core::identity::resolved(target_identity)
+                .git_config
+                .as_deref(),
             Some(target_git_config.to_string_lossy().as_ref())
         );
         let target_credentials = thegn_core::profile::credential_env(target_profile.path(), None);
@@ -973,14 +972,14 @@ mod tests {
             data: thegn_core::config::DataMode::LocalExec,
             unresolved_selection: false,
         };
-        apply_zone(&db, &cfg, "/repo", &mut env);
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
         for index in 0..205 {
             db.put_notification("other", &format!("newer-{index}"), "newer", "/repo")
                 .unwrap();
         }
 
         env.sandbox.network_allow = vec!["blocked.example".into()];
-        apply_zone(&db, &cfg, "/repo", &mut env);
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
 
         let notes = db.get_all_notifications(usize::MAX).unwrap();
         let zone_notes = notes
@@ -1052,11 +1051,13 @@ mod tests {
             .unwrap()
         });
 
-        assert!(!resolved
-            .environment
-            .sandbox
-            .network_allow
-            .contains(&"blocked.example".to_owned()));
+        assert!(
+            !resolved
+                .environment
+                .sandbox
+                .network_allow
+                .contains(&"blocked.example".to_owned())
+        );
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("repo_trust read failed; deny-all"));
         assert!(log.contains("no such table: repo_trust"));

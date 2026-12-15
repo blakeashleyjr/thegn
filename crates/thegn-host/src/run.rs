@@ -1787,7 +1787,7 @@ impl SidebarState {
     /// rail mode; otherwise `[ui] sidebar_wide_ratio` of the window when
     /// expanded (Wide), else the user's nudged/dragged width — or, failing
     /// that, the `[ui] sidebar_width` resting default.
-    fn effective_cols(&self, cols: usize) -> usize {
+    pub(crate) fn effective_cols(&self, cols: usize) -> usize {
         match self.mode {
             crate::layout::SidebarMode::Rail => crate::layout::RAIL_COLS,
             _ if self.expanded => ((cols as f32 * crate::layout::sidebar_wide_ratio()) as usize)
@@ -26791,7 +26791,7 @@ async fn event_loop<T: Terminal>(
                                                     row,
                                                     &groups,
                                                     &model.sidebar_db_worktrees,
-                                                    active_repo,
+                                                    active_repo.as_deref(),
                                                 ) {
                                                     crate::panel::sections::my_work::EnterTarget::Jump(target) => {
                                                         let (hydrate, pending) = activate_row!(target);

@@ -3468,16 +3468,17 @@ impl ControlApi for DaemonService {
             check_pty_size(rows, cols)?;
             let tx = self.live_tx(session).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(SessionMsg::Attach {
-                client_id: client_id.to_string(),
-                kind,
-                rows,
-                cols,
-                history,
-                reply: reply_tx,
-            })
-            .await
-            .is_err()
+            if tx
+                .send(SessionMsg::Attach {
+                    client_id: client_id.to_string(),
+                    kind,
+                    rows,
+                    cols,
+                    history,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
             {
                 return Err(self.closed_session_error(session).await);
             }
@@ -3652,7 +3653,8 @@ impl ControlApi for DaemonService {
                 Lookup::Unknown => return Err(Self::not_found(session)),
             };
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(SessionMsg::Snapshot { reply: reply_tx })
+            if tx
+                .send(SessionMsg::Snapshot { reply: reply_tx })
                 .await
                 .is_err()
             {
@@ -8503,12 +8505,13 @@ mod tests {
         );
         svc.sessions.lock().await.insert("s1".into(), entry);
 
-        let mut send = tokio::spawn(async move {
-            svc.send_input("s1", b"injected".to_vec()).await
-        });
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
-            .await
-            .is_err());
+        let mut send =
+            tokio::spawn(async move { svc.send_input("s1", b"injected".to_vec()).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+                .await
+                .is_err()
+        );
         assert!(matches!(
             msg_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -8521,15 +8524,18 @@ mod tests {
         let (svc, _rx) = service_with_config(0, config);
         let (msg_tx, mut msg_rx) = mpsc::channel(4);
         let mut entry = shutdown_test_entry(msg_tx);
-        entry.draft.note_keys(b"unfinished", std::time::Instant::now());
+        entry
+            .draft
+            .note_keys(b"unfinished", std::time::Instant::now());
         svc.sessions.lock().await.insert("s1".into(), entry);
 
-        let mut send = tokio::spawn(async move {
-            svc.send_input("s1", b"injected".to_vec()).await
-        });
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
-            .await
-            .is_err());
+        let mut send =
+            tokio::spawn(async move { svc.send_input("s1", b"injected".to_vec()).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut send)
+                .await
+                .is_err()
+        );
         assert!(matches!(
             msg_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -10460,7 +10466,7 @@ mod tests {
         let (svc, _) = service_with_config(0, config);
         let now_ms = thegn_core::util::now_ms();
         let sha = "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901";
-        svc.with_db(|db| {
+        svc.with_db(move |db| {
             db.put_notification(
                 "agent_attention",
                 &thegn_core::approval_request::source_ref("linear:THE-1", "code", sha),
@@ -15552,7 +15558,8 @@ mod tests {
                 program: "sh".into(),
                 recipe: None,
                 forked_from: Some("source".into()),
-                handoff: Some(handoff.clone()),
+                handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),
+                prompt_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
@@ -15577,6 +15584,11 @@ mod tests {
         let (spawn_result, child_pid) = tokio::join!(spawn, wait_for_child);
         assert!(matches!(spawn_result, Err(ControlError::Conflict(_))));
         assert!(awaited_process_death(child_pid).await);
+        // The owner's drop removes the file on the blocking pool.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while handoff.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(
             !handoff.exists(),
             "a refused fork left its scrollback handoff behind"

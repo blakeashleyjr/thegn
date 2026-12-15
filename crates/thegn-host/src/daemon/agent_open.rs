@@ -1787,18 +1787,15 @@ mod tests {
         let mut codex_launch = launch("worker", "task");
         codex_launch.backend = Some("codex-backend".into());
         codex_launch.native_session_id = Some("native-codex".into());
-        let codex_config = config_with_backend(&config, "worker", "codex-backend")
-            .expect("select Codex backend");
+        let codex_config =
+            config_with_backend(&config, "worker", "codex-backend").expect("select Codex backend");
         assert_eq!(
             assign_native_session_id(&codex_config, &mut codex_launch, || Some([7; 16])),
             None
         );
-        let recipe = crate::daemon::fork::agent_recipe(
-            &codex_config,
-            &codex_launch,
-            &OpenSpec::default(),
-        )
-        .expect("Codex backend recipe");
+        let recipe =
+            crate::daemon::fork::agent_recipe(&codex_config, &codex_launch, &OpenSpec::default())
+                .expect("Codex backend recipe");
         assert!(matches!(
             recipe,
             thegn_core::session_fork::DaemonRecipe::Agent {
@@ -1814,17 +1811,14 @@ mod tests {
         config.agents[0].backends[0].harness = "claude".into();
         let mut claude_launch = launch("worker", "task");
         claude_launch.backend = Some("codex-backend".into());
-        let claude_config = config_with_backend(&config, "worker", "codex-backend")
-            .expect("select Claude backend");
+        let claude_config =
+            config_with_backend(&config, "worker", "codex-backend").expect("select Claude backend");
         let assigned =
             assign_native_session_id(&claude_config, &mut claude_launch, || Some([7; 16]))
                 .expect("Claude backend gets a minted identity");
-        let recipe = crate::daemon::fork::agent_recipe(
-            &claude_config,
-            &claude_launch,
-            &OpenSpec::default(),
-        )
-        .expect("Claude backend recipe");
+        let recipe =
+            crate::daemon::fork::agent_recipe(&claude_config, &claude_launch, &OpenSpec::default())
+                .expect("Claude backend recipe");
         assert!(matches!(
             recipe,
             thegn_core::session_fork::DaemonRecipe::Agent {
@@ -2363,7 +2357,7 @@ mod tests {
             worktree: Some(worktree_path.clone()),
             ..OpenSpec::default()
         };
-        let joined = |resolved: &LaunchSpec| resolved.argv.join(" ");
+        let joined = |resolved: &ResolvedLaunch| resolved.spec.argv.join(" ");
 
         // Interactive: nothing is vouched, and the caller's value must not
         // become either the command identity or the retained fork identity.
@@ -2376,7 +2370,7 @@ mod tests {
         assert!(
             !joined(&resolved).contains("--session-id"),
             "{:?}",
-            resolved.argv
+            resolved.spec.argv
         );
 
         // Headless without entropy: still nothing vouched, still no flag.
@@ -2387,7 +2381,7 @@ mod tests {
         assert!(
             !joined(&resolved).contains("caller-supplied"),
             "{:?}",
-            resolved.argv
+            resolved.spec.argv
         );
 
         // Headless with entropy: the minted id is the session identity.
@@ -2399,7 +2393,7 @@ mod tests {
         assert!(
             joined(&resolved).contains(&format!("--session-id {assigned}")),
             "{:?}",
-            resolved.argv
+            resolved.spec.argv
         );
     }
 
