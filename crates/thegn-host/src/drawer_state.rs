@@ -81,14 +81,24 @@ pub(crate) fn capture_group_identities(
     use thegn_core::store::WorkspaceStore;
 
     let Ok(rows) = db.worktrees() else { return };
-    for group in groups {
+    let mut rows_by_key = HashMap::new();
+    for row in &rows {
+        rows_by_key
+            .entry((row.tab_name.as_str(), row.worktree.as_str()))
+            .or_insert(row);
+    }
+    let mut ambient = HashMap::new();
+    // Group indexes to inspect, batched per repository root so a session with
+    // thousands of worktrees costs a constant number of git spawns per repo.
+    let mut by_root: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, group) in groups.iter_mut().enumerate() {
         group.git_identity = None;
         if group.kind == crate::session::GroupKind::Terminal || group.path.is_empty() {
             continue;
         }
-        let Some(row) = rows
-            .iter()
-            .find(|row| row.tab_name == group.name && row.worktree == group.path)
+        let Some(row) = rows_by_key
+            .get(&(group.name.as_str(), group.path.as_str()))
+            .copied()
         else {
             if group.kind == crate::session::GroupKind::Home {
                 let path = Path::new(&group.path);
@@ -98,13 +108,10 @@ pub(crate) fn capture_group_identities(
                 }) {
                     continue;
                 }
-                if let Ok(identity) = thegn_core::worktree::inspect_registered(path, path) {
-                    group.git_identity = Some(identity);
-                }
+                by_root.entry(group.path.clone()).or_default().push(index);
             }
             continue;
         };
-        let mut ambient = HashMap::new();
         if crate::hydrate::row_is_remote_effective(
             db,
             cfg,
@@ -115,15 +122,24 @@ pub(crate) fn capture_group_identities(
         ) {
             continue;
         }
-        let repo_root = Path::new(&row.repo_root);
-        let worktree = Path::new(&row.worktree);
-        let Some(expected) = thegn_core::repo::canonical_common_dir(repo_root).ok() else {
+        by_root
+            .entry(row.repo_root.clone())
+            .or_default()
+            .push(index);
+    }
+    for (root, indexes) in by_root {
+        let paths: Vec<&Path> = indexes
+            .iter()
+            .map(|&index| Path::new(groups[index].path.as_str()))
+            .collect();
+        // The batch verifies every identity against `root`'s common dir.
+        let Ok(identities) =
+            thegn_core::worktree::inspect_registered_many(Path::new(&root), &paths)
+        else {
             continue;
         };
-        if let Ok(identity) = thegn_core::worktree::inspect_registered(repo_root, worktree)
-            && identity.common_dir() == &expected
-        {
-            group.git_identity = Some(identity);
+        for (index, identity) in indexes.into_iter().zip(identities) {
+            groups[index].git_identity = identity.ok();
         }
     }
 }
@@ -1299,6 +1315,106 @@ mod tests {
     use thegn_core::store::WorkspaceStore;
 
     const TEST_PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+    /// Identity capture runs on the DB writer for every group of a session.
+    /// With one git inspection per group, a repository with thousands of
+    /// worktrees held the writer for minutes; the per-repository batch keeps
+    /// `git worktree list` at a fixed count however many groups there are.
+    #[cfg(unix)]
+    #[test]
+    fn group_identity_capture_spawns_git_per_repository_not_per_group() {
+        // Spawn stats are attributed by thread name; a named thread keeps
+        // sibling tests' git spawns out of the count.
+        std::thread::Builder::new()
+            .name("groupidprobe".into())
+            .spawn(|| {
+                crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+                group_identity_capture_spawn_probe();
+            })
+            .expect("spawn probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn group_identity_capture_spawn_probe() {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = std::fs::canonicalize(temp.path())
+            .expect("canonical fixture directory")
+            .join("repo");
+        std::fs::create_dir_all(&root).expect("create repository directory");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let db = thegn_core::db::Db::open_memory().expect("temporary database");
+        let cfg = thegn_core::config::Config::default();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut groups = Vec::new();
+        // Spawns this thread made during one capture, by git subcommand.
+        let capture = |groups: &mut Vec<crate::session::WorktreeGroup>| {
+            drop(thegn_core::git_spawn_stats::take_window());
+            capture_group_identities(&db, &cfg, groups);
+            thegn_core::git_spawn_stats::take_window()
+                .into_iter()
+                .filter(|(_, thread, _, _)| thread == "groupidprobe")
+                .map(|(_, _, sub, count)| (sub, count))
+                .collect::<Vec<_>>()
+        };
+        let mut observed = Vec::new();
+        for count in [2_usize, 12] {
+            while groups.len() < count {
+                let name = format!("feature-{}", groups.len());
+                let worktree = temp.path().join(&name);
+                let status = thegn_core::util::git_cmd(&root)
+                    .args(["worktree", "add", "-q", "-b", &name])
+                    .arg(&worktree)
+                    .arg("HEAD")
+                    .status()
+                    .expect("create linked checkout");
+                assert!(status.success());
+                let worktree_s = worktree.to_string_lossy().into_owned();
+                let tab = format!("repo/{name}");
+                db.put_worktree(&tab, &root_s, &worktree_s, &name, None, None)
+                    .expect("register fixture checkout");
+                groups.push(crate::session::WorktreeGroup::new(
+                    tab,
+                    crate::session::GroupKind::Branch,
+                    worktree_s,
+                ));
+            }
+            let spawns = capture(&mut groups);
+            assert!(
+                groups.iter().all(|group| group.git_identity.is_some()),
+                "every local registered group keeps a verified identity"
+            );
+            let worktree_lists: u64 = spawns
+                .iter()
+                .filter(|(sub, _)| sub == "worktree")
+                .map(|(_, n)| n)
+                .sum();
+            let total: u64 = spawns.iter().map(|(_, n)| n).sum();
+            observed.push((worktree_lists, total));
+        }
+        assert_eq!(observed[0].0, 2, "spawns per capture: {observed:?}");
+        assert_eq!(
+            observed[0], observed[1],
+            "git spawns must not grow with the group count"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_GIT_IDENTITY_OUTPUT: usize = 64 * 1024;
+/// Bound for `git worktree list --porcelain -z`. The listing grows with the
+/// number of registered worktrees (~160 bytes each), and real repositories
+/// carry thousands, so the single-path identity bound would refuse them all.
+/// Still a bounded read: 64 MiB covers hundreds of thousands of worktrees.
+const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = 64 * 1024 * 1024;
 const WORKTREE_MUTATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
@@ -139,21 +144,18 @@ pub fn inspect_registered(root: &Path, path: &Path) -> Result<GitWorktreeIdentit
     let requested = std::fs::canonicalize(path).map_err(|_| IdentityError::GitProbeFailed {
         operation: "canonicalize requested worktree",
     })?;
-    let porcelain = util::git_stdout_bounded(
-        root,
-        &["worktree", "list", "--porcelain", "-z"],
-        MAX_GIT_IDENTITY_OUTPUT,
-    )
-    .map_err(|error| {
-        tracing::debug!(
-            target: "thegn::worktree",
-            %error,
-            "git identity probe failed"
-        );
-        IdentityError::GitProbeFailed {
-            operation: "git worktree list --porcelain -z",
-        }
-    })?;
+    let porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|error| {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    %error,
+                    "git identity probe failed"
+                );
+                IdentityError::GitProbeFailed {
+                    operation: "git worktree list --porcelain -z",
+                }
+            })?;
     let entry = registered_entry(&parse_worktree_identity_records(&porcelain)?, &requested)?;
     let common_dir = repo::canonical_common_dir(entry.path.as_path())?;
     if common_dir != inspected_common {
@@ -177,14 +179,11 @@ pub fn inspect_registered(root: &Path, path: &Path) -> Result<GitWorktreeIdentit
             operation: "repository registration changed during worktree inspection",
         });
     }
-    let confirmed_porcelain = util::git_stdout_bounded(
-        root,
-        &["worktree", "list", "--porcelain", "-z"],
-        MAX_GIT_IDENTITY_OUTPUT,
-    )
-    .map_err(|_| IdentityError::GitProbeFailed {
-        operation: "git worktree list --porcelain -z",
-    })?;
+    let confirmed_porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|_| IdentityError::GitProbeFailed {
+                operation: "git worktree list --porcelain -z",
+            })?;
     let confirmed_entry = registered_entry(
         &parse_worktree_identity_records(&confirmed_porcelain)?,
         &requested,
@@ -255,6 +254,231 @@ fn registration_snapshot_consistent(
         });
     }
     Ok(())
+}
+
+/// [`inspect_registered`] for many paths of ONE repository, at a cost that
+/// does not grow with `paths`: the repository's common dir is resolved twice
+/// and `git worktree list` runs twice (before and after, for the same snapshot
+/// consistency check), whatever the number of paths. Each worktree's admin dir
+/// is resolved from its `.git` gitfile and the admin `commondir` file, exactly
+/// as Git does, instead of one `git rev-parse` per path.
+///
+/// Fail closed per path: an entry is `Ok` only under the same conditions
+/// [`inspect_registered`] accepts. `Err` for the whole call means the
+/// repository itself could not be inspected.
+#[cfg(unix)]
+pub fn inspect_registered_many(
+    root: &Path,
+    paths: &[&Path],
+) -> Result<Vec<Result<GitWorktreeIdentity, IdentityError>>, IdentityError> {
+    struct Pending {
+        requested: PathBuf,
+        entry: WorktreeIdentityRecord,
+        admin_dir: ExactPath,
+        stamp: Vec<u8>,
+    }
+
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let common = repo::canonical_common_dir(root)?;
+    let before = registered_index(root)?;
+    let pending: Vec<Result<Pending, IdentityError>> = paths
+        .iter()
+        .map(|path| {
+            let requested =
+                std::fs::canonicalize(path).map_err(|_| IdentityError::GitProbeFailed {
+                    operation: "canonicalize requested worktree",
+                })?;
+            let entry = indexed_entry(&before, &requested)?;
+            let admin_dir = gitfile_admin_dir(&entry.path, &common)?;
+            // Only the stamp bytes are kept: holding one handle per path would
+            // exhaust descriptors for thousands of worktrees. The stamp covers
+            // the creation time, so a recycled inode still changes it.
+            let stamp = util::git_admin_instance_stamp(admin_dir.as_path())
+                .ok_or(IdentityError::UnsupportedEncoding {
+                    kind: "Git admin instance",
+                })?
+                .as_bytes()
+                .to_vec();
+            Ok(Pending {
+                requested,
+                entry,
+                admin_dir,
+                stamp,
+            })
+        })
+        .collect();
+    if repo::canonical_common_dir(root)? != common {
+        return Err(IdentityError::GitProbeFailed {
+            operation: "repository registration changed during worktree inspection",
+        });
+    }
+    let after = registered_index(root)?;
+    Ok(pending
+        .into_iter()
+        .map(|pending| {
+            let pending = pending?;
+            let confirmed = indexed_entry(&after, &pending.requested)?;
+            registration_snapshot_consistent(&pending.entry, &confirmed)?;
+            if gitfile_admin_dir(&pending.entry.path, &common)? != pending.admin_dir {
+                return Err(IdentityError::GitProbeFailed {
+                    operation: "worktree admin identity changed during inspection",
+                });
+            }
+            let stamp_after = util::git_admin_instance_stamp(pending.admin_dir.as_path()).ok_or(
+                IdentityError::UnsupportedEncoding {
+                    kind: "Git admin instance",
+                },
+            )?;
+            if stamp_after.as_bytes() != pending.stamp.as_slice() {
+                return Err(IdentityError::GitProbeFailed {
+                    operation: "Git admin instance changed during inspection",
+                });
+            }
+            let generation = crate::identity::WorktreeGeneration::from_captured_instance_stamp(
+                stamp_after.as_bytes(),
+            )?;
+            Ok(GitWorktreeIdentity {
+                common_dir: common.clone(),
+                admin_dir: pending.admin_dir,
+                registered_path: pending.entry.path,
+                branch: pending.entry.branch,
+                generation,
+            })
+        })
+        .collect())
+}
+
+/// Non-Unix Git prints admin paths in a form `canonicalize` does not
+/// reproduce, so keep the per-path probe there.
+#[cfg(not(unix))]
+pub fn inspect_registered_many(
+    root: &Path,
+    paths: &[&Path],
+) -> Result<Vec<Result<GitWorktreeIdentity, IdentityError>>, IdentityError> {
+    Ok(paths
+        .iter()
+        .map(|path| inspect_registered(root, path))
+        .collect())
+}
+
+/// One parsed listing keyed by each registration's canonical path. `None`
+/// marks a path two registrations resolve to, which stays ambiguous.
+#[cfg(unix)]
+type RegisteredIndex = std::collections::HashMap<PathBuf, Option<WorktreeIdentityRecord>>;
+
+#[cfg(unix)]
+fn registered_index(root: &Path) -> Result<RegisteredIndex, IdentityError> {
+    let porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|error| {
+                tracing::debug!(target: "thegn::worktree", %error, "git identity probe failed");
+                IdentityError::GitProbeFailed {
+                    operation: "git worktree list --porcelain -z",
+                }
+            })?;
+    let mut index = RegisteredIndex::new();
+    for record in parse_worktree_identity_records(&porcelain)? {
+        let Ok(canonical) = std::fs::canonicalize(record.path.as_path()) else {
+            continue;
+        };
+        index
+            .entry(canonical)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(record));
+    }
+    Ok(index)
+}
+
+#[cfg(unix)]
+fn indexed_entry(
+    index: &RegisteredIndex,
+    requested: &Path,
+) -> Result<WorktreeIdentityRecord, IdentityError> {
+    match index.get(requested) {
+        None => Err(IdentityError::NotRegistered),
+        Some(None) => Err(IdentityError::Ambiguous {
+            kind: "Git worktree registration",
+        }),
+        Some(Some(entry)) => Ok(entry.clone()),
+    }
+}
+
+/// The admin dir `git rev-parse --path-format=absolute --git-dir` reports for
+/// `worktree`, resolved from the filesystem: a `.git` directory is its own
+/// admin dir, a `.git` file names it with `gitdir: <path>`. The admin dir must
+/// resolve to `common` through its `commondir` file (or be `common` itself),
+/// otherwise the checkout belongs to another repository.
+#[cfg(unix)]
+fn gitfile_admin_dir(worktree: &ExactPath, common: &ExactPath) -> Result<ExactPath, IdentityError> {
+    const OPERATION: &str = "resolve worktree admin directory";
+    let failed = || IdentityError::GitProbeFailed {
+        operation: OPERATION,
+    };
+    let dotgit = worktree.as_path().join(".git");
+    let metadata = std::fs::metadata(&dotgit).map_err(|_| failed())?;
+    let admin = if metadata.is_dir() {
+        dotgit
+    } else {
+        let contents = read_small_file(&dotgit).ok_or_else(failed)?;
+        let raw = contents
+            .strip_prefix(b"gitdir: ")
+            .map(trim_line_end)
+            .filter(|raw| !raw.is_empty())
+            .ok_or_else(failed)?;
+        // Relative gitfile paths resolve against the checkout, as in Git.
+        worktree.as_path().join(raw_path(raw))
+    };
+    let admin = std::fs::canonicalize(admin).map_err(|_| failed())?;
+    let admin_common = match read_small_file(&admin.join("commondir")) {
+        Some(contents) => {
+            let raw = trim_line_end(&contents);
+            if raw.is_empty() {
+                return Err(failed());
+            }
+            // `commondir` is relative to the admin dir (normally `../..`).
+            std::fs::canonicalize(admin.join(raw_path(raw))).map_err(|_| failed())?
+        }
+        None if !admin.join("commondir").exists() => admin.clone(),
+        None => return Err(failed()),
+    };
+    if admin_common.as_path() != common.as_path() {
+        return Err(IdentityError::GitProbeFailed {
+            operation: "repository changed during worktree inspection",
+        });
+    }
+    ExactPath::from_path(&admin)
+}
+
+/// Read a Git metadata file of at most 64 KiB; larger or unreadable is `None`.
+#[cfg(unix)]
+fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_GIT_IDENTITY_OUTPUT as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    (contents.len() <= MAX_GIT_IDENTITY_OUTPUT).then_some(contents)
+}
+
+/// A Git metadata path exactly as stored, relative or absolute.
+#[cfg(unix)]
+fn raw_path(raw: &[u8]) -> &Path {
+    use std::os::unix::ffi::OsStrExt as _;
+    Path::new(std::ffi::OsStr::from_bytes(raw))
+}
+
+/// Strip the trailing CR/LF Git itself ignores when reading a gitfile.
+#[cfg(unix)]
+fn trim_line_end(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    while end > 0 && matches!(raw[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &raw[..end]
 }
 
 fn exact_git_path(
@@ -3625,6 +3849,162 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// A repository with thousands of worktrees prints a listing far larger
+    /// than the single-path identity bound; it must still parse.
+    #[test]
+    fn porcelain_listing_of_thousands_of_worktrees_parses_within_the_bound() {
+        let mut porcelain = Vec::new();
+        for i in 0..2_000 {
+            porcelain.extend_from_slice(
+                format!(
+                    "worktree /home/user/.worktrees/repo/feature-{i:05}\0HEAD {i:040x}\0branch refs/heads/feature/{i:05}\0\0"
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(porcelain.len() > MAX_GIT_IDENTITY_OUTPUT);
+        assert!(porcelain.len() < MAX_GIT_WORKTREE_LIST_OUTPUT);
+        let records = parse_worktree_identity_records(&porcelain).unwrap();
+        assert_eq!(records.len(), 2_000);
+        assert_eq!(
+            records[1_999].branch.as_ref().unwrap().raw(),
+            b"feature/01999"
+        );
+    }
+
+    /// Register `count` linked worktrees by writing Git's own admin layout
+    /// (`worktrees/<id>/{gitdir,HEAD,commondir}`, the checkout's `.git` file
+    /// and a loose branch ref), which `git worktree list` reads back exactly
+    /// as it reads `git worktree add` output, without `count` checkouts.
+    #[cfg(unix)]
+    fn register_many_worktrees(repo: &Path, count: usize) -> Vec<PathBuf> {
+        let common = repo.join(".git");
+        let head = util::git_out(repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        (0..count)
+            .map(|i| {
+                let id = format!("many-{i:05}");
+                let worktree = repo.join(".many").join(&id);
+                let admin = common.join("worktrees").join(&id);
+                std::fs::create_dir_all(&worktree).unwrap();
+                std::fs::create_dir_all(&admin).unwrap();
+                std::fs::create_dir_all(common.join("refs/heads/many")).unwrap();
+                std::fs::write(
+                    admin.join("gitdir"),
+                    format!("{}/.git\n", worktree.display()),
+                )
+                .unwrap();
+                std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/many/{id}\n")).unwrap();
+                std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+                std::fs::write(
+                    worktree.join(".git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+                std::fs::write(
+                    common.join("refs/heads/many").join(&id),
+                    format!("{head}\n"),
+                )
+                .unwrap();
+                worktree
+            })
+            .collect()
+    }
+
+    /// Thousands of registered worktrees: the single-path probe no longer
+    /// trips the listing bound, and the batch resolves every identity with a
+    /// fixed number of git spawns, matching the single-path probe exactly.
+    #[cfg(unix)]
+    #[test]
+    fn inspect_registered_many_resolves_thousands_with_constant_git_spawns() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(scratch.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = scratch_cfg(&repo);
+        let added = allocate_worktree_path(&repo, "feat/real", &cfg).unwrap();
+        add_checked(&repo, "feat/real", "main", &added, &cfg).unwrap();
+        let many = register_many_worktrees(&repo, 2_000);
+        let listing =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
+        assert!(
+            listing.len() > MAX_GIT_IDENTITY_OUTPUT,
+            "fixture must exceed the old bound"
+        );
+
+        let alias = repo.join("real-alias");
+        symlink(&added, &alias).unwrap();
+        let mut paths: Vec<&Path> = vec![repo.as_path(), added.as_path(), alias.as_path()];
+        paths.extend(many.iter().map(PathBuf::as_path));
+        let missing = repo.join("not-a-worktree");
+        std::fs::create_dir(&missing).unwrap();
+        paths.push(missing.as_path());
+
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::git_spawn_stats::reset_for_test();
+        let (batch, spawns) = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("manywtprobe".into())
+                .spawn_scoped(scope, || {
+                    let batch = inspect_registered_many(&repo, &paths).unwrap();
+                    let spawns: Vec<_> = crate::git_spawn_stats::take_window()
+                        .into_iter()
+                        .filter(|(_, thread, _, _)| thread == "manywtprobe")
+                        .map(|(_, _, sub, count)| (sub, count))
+                        .collect();
+                    (batch, spawns)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let spawned = |sub: &str| -> u64 {
+            spawns
+                .iter()
+                .filter(|(label, _)| label == sub)
+                .map(|(_, count)| count)
+                .sum()
+        };
+        assert_eq!(spawned("worktree"), 2, "spawns: {spawns:?}");
+        assert_eq!(spawned("rev-parse"), 2, "spawns: {spawns:?}");
+        assert_eq!(spawns.iter().map(|(_, count)| count).sum::<u64>(), 4);
+
+        assert_eq!(batch.len(), paths.len());
+        assert!(matches!(
+            batch.last(),
+            Some(Err(IdentityError::NotRegistered))
+        ));
+        let refused: Vec<_> = batch[..batch.len() - 1]
+            .iter()
+            .enumerate()
+            .filter_map(|(index, identity)| identity.as_ref().err().map(|error| (index, error)))
+            .take(5)
+            .collect();
+        assert!(refused.is_empty(), "refused: {refused:?}");
+        for (index, path) in paths.iter().enumerate().take(5) {
+            assert_eq!(
+                batch[index].as_ref().unwrap(),
+                &inspect_registered(&repo, path).unwrap(),
+                "batch and single-path identity differ for {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            batch[1].as_ref().unwrap(),
+            batch[2].as_ref().unwrap(),
+            "a symlink alias resolves to the registered identity"
+        );
+        assert_eq!(
+            batch[1999].as_ref().unwrap().branch().unwrap().raw(),
+            b"many/many-01996"
+        );
+    }
+
     #[test]
     fn replacement_during_inspection_is_rejected_by_snapshot_consistency() {
         let repo = temp_repo("identity-replacement");
@@ -3644,12 +4024,9 @@ mod tests {
                 .success()
         );
         let requested = std::fs::canonicalize(&path).unwrap();
-        let before = util::git_stdout_bounded(
-            &repo,
-            &["worktree", "list", "--porcelain", "-z"],
-            MAX_GIT_IDENTITY_OUTPUT,
-        )
-        .unwrap();
+        let before =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
         let before = registered_entry(
             &parse_worktree_identity_records(&before).unwrap(),
             &requested,
@@ -3662,12 +4039,9 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let after = util::git_stdout_bounded(
-            &repo,
-            &["worktree", "list", "--porcelain", "-z"],
-            MAX_GIT_IDENTITY_OUTPUT,
-        )
-        .unwrap();
+        let after =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
         let after = registered_entry(
             &parse_worktree_identity_records(&after).unwrap(),
             &requested,
