@@ -34,11 +34,6 @@ fn merge_gone_listing(out: &mut Vec<WorktreeView>, mut gone: WorktreeView) {
 }
 
 /// All thegn-managed worktrees across known repos, with live git status.
-pub fn collect(cfg: &Config) -> Result<Vec<WorktreeView>> {
-    let db = Db::open()?;
-    collect_with_db(cfg, &db)
-}
-
 pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>> {
     let registry = db.worktrees()?;
     let meta: HashMap<String, (i64, String)> = registry
@@ -113,7 +108,7 @@ pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>
             .get(&row.repo_root)
             .cloned()
             .unwrap_or_else(|| repo::repo_name_from_path(Path::new(&row.repo_root)));
-        let mut gone = view(
+        let gone = view(
             &row.worktree,
             &row.branch,
             &workspace,

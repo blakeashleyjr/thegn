@@ -18,7 +18,6 @@ use thegn_core::git_run::{GitOutcome, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
-use thegn_core::store::WorktreeAuxStore;
 use thegn_core::wt_prune::{self, PruneDecision, PruneFacts};
 use thegn_core::{outln, util};
 
@@ -391,6 +390,7 @@ fn facts_for(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn facts_for_with_contained(
     path: &str,
     branch: &str,
@@ -460,7 +460,7 @@ fn facts_for_classified(
         path: path.to_string(),
         is_primary: Path::new(path) == root,
         is_target_branch: branch == target,
-        locked: !matches!(thegn_core::worktree::removal_refusal(root, dir), None),
+        locked: !thegn_core::worktree::removal_refusal(root, dir).is_none(),
         branch: branch_opt,
         ancestor_of_target,
         merged_into_any: false,
@@ -552,7 +552,7 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             Err(error) => anyhow::bail!("could not resolve prune base {name}: {error}"),
         }
     }
-    let default_branch = thegn_core::worktree::default_branch_checked(&root)?;
+    let default_branch = thegn_core::worktree::default_branch_checked(&root).map_err(anyhow::Error::msg)?;
     let mut protected_branches = vec![target_name.clone()];
     protected_branches.extend(merged_into_names.iter().cloned());
     protected_branches.push(default_branch);
@@ -1977,6 +1977,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             class,
         )
         .unwrap();
@@ -2094,11 +2095,17 @@ mod tests {
             target_ref.as_deref(),
             main.path(),
             &Db::open_memory().unwrap(),
-            true,
-            false,
-            false,
-            &HashMap::new(),
-            false,
+            ApplyOptions {
+                cherry_enabled: true,
+                contained_enabled: false,
+                ignore_thegn_metadata: false,
+                wip_enabled: false,
+                stale_wip: &HashMap::new(),
+                delete_branch_enabled: false,
+                merged_into_only: false,
+                merged_into_targets: &[],
+                protected_branches: &[],
+            },
             &mut |_, _| {
                 called = true;
                 Ok(())
@@ -2153,6 +2160,8 @@ mod tests {
                 target: Some("origin/main".into()),
                 apply: true,
                 json: true,
+                ignore_thegn_metadata: false,
+                merged_into: None,
             },
             root.to_path_buf(),
         )

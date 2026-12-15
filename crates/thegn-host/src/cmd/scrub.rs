@@ -272,16 +272,19 @@ fn parse_guard_location_bytes(line: &[u8]) -> Option<(&[u8], usize)> {
         let index = search + offset;
         let tail = &line[index + 1..];
         let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if digits > 0 && tail.get(digits) == Some(&b':') {
-            if let Ok(number) = std::str::from_utf8(&tail[..digits]).ok()?.parse() {
+        if digits > 0 && tail.get(digits) == Some(&b':')
+            && let Ok(number) = std::str::from_utf8(&tail[..digits]).ok()?.parse() {
                 return Some((&line[..index], number));
             }
-        }
         search = index + 1;
     }
     None
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI command runs off the compositor loop; a blocking git call is sanctioned here"
+)]
 fn tracked_files(root: &Path) -> Result<Vec<PathBuf>> {
     let output = thegn_core::util::git_cmd(root)
         .args(["ls-files", "-z"])
@@ -354,6 +357,10 @@ fn safe_text_file(root: &Path, path: &Path) -> Result<bool> {
     Ok(!bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI command runs off the compositor loop; a blocking git call is sanctioned here"
+)]
 fn is_dirty(root: &Path, path: &Path) -> Result<bool> {
     let rel = path.strip_prefix(root).context("path escaped worktree")?;
     let output = thegn_core::util::git_cmd(root)

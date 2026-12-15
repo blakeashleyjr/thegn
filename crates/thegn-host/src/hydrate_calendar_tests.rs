@@ -411,7 +411,7 @@ impl TmpDb {
         let path = self.dir.join("thegn.db");
         let old = std::mem::replace(&mut self.db, Db::open_memory().unwrap());
         drop(old);
-        self.db = Db::open_at(path).unwrap();
+        self.db = Db::open_at(&path).unwrap();
     }
 }
 

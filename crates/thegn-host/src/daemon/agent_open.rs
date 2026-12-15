@@ -1554,7 +1554,7 @@ mod tests {
                 None,
             )
             .expect("resolved backend launch");
-            let command = resolved.argv.join(" ");
+            let command = resolved.spec.argv.join(" ");
             assert!(command.contains(expected_command), "got {command}");
             if let Some(id) = assigned {
                 assert!(command.contains(&id), "assigned id missing from {command}");
@@ -1910,7 +1910,7 @@ mod tests {
         for (launch, id) in [(&first, &first_id), (&second, &second_id)] {
             let resolved = resolve(&config, &db, &spec, launch, None)
                 .expect("disposable Claude launch resolves");
-            let argv = resolved.argv.join(" ");
+            let argv = resolved.spec.argv.join(" ");
             assert!(
                 argv.contains(&format!("--session-id {id}")),
                 "assigned id must reach the launched process: {argv}"

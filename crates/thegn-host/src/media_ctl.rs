@@ -543,6 +543,11 @@ fn media_error_outcome(error: &thegn_media::MediaError) -> MediaOpOutcome {
         thegn_media::MediaError::Unavailable(_) | thegn_media::MediaError::Backend(_) => {
             MediaOpOutcome::Failed
         }
+        thegn_media::MediaError::Busy(_) => MediaOpOutcome::Busy,
+        thegn_media::MediaError::Timeout(_) => MediaOpOutcome::TimedOut,
+        thegn_media::MediaError::Cancelled(_) | thegn_media::MediaError::Shutdown(_) => {
+            MediaOpOutcome::Failed
+        }
     }
 }
 
@@ -990,7 +995,7 @@ pub(crate) fn spawn_media_playlist(
                 }
                 Err(error) => {
                     tracing::debug!(target: "thegn::media", %error, "media client unavailable");
-                    publish_outcome(media_error_outcome(&error), &outcome_waker);
+                    publish_outcome(MediaOpOutcome::Failed, &outcome_waker);
                 }
             }
         },

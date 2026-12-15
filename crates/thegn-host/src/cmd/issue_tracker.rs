@@ -436,8 +436,8 @@ pub fn run(
                 Ok(issue) => issue,
                 Err(error) => msg::die(&format!("issue tracker close failed: {error}")),
             };
-            if let Some(comment) = comment.filter(|body| !body.trim().is_empty()) {
-                if let Err(error) = runtime.block_on(router.add_comment_ref(&issue_ref, &comment)) {
+            if let Some(comment) = comment.filter(|body| !body.trim().is_empty())
+                && let Err(error) = runtime.block_on(router.add_comment_ref(&issue_ref, &comment)) {
                     outln!(
                         "Closed {} ({})",
                         msg::terminal_safe(&issue.number),
@@ -447,7 +447,6 @@ pub fn run(
                         "issue tracker close comment failed after closing: {error}"
                     ));
                 }
-            }
             outln!(
                 "Closed {} ({})",
                 msg::terminal_safe(&issue.number),

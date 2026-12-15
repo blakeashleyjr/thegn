@@ -4177,12 +4177,12 @@ impl ControlApi for DaemonService {
             }
 
             let last_good = cached.and_then(|(cache, cached_branch, fetched_at)| {
-                crate::ci_refresh::daemon_ci_cache_last_good(
+                (crate::ci_refresh::daemon_ci_cache_last_good(
                     &cached_branch,
                     branch.as_deref(),
                     &cache.context,
                     context.as_deref(),
-                ) && crate::ci_refresh::run_cache_covers(&cache, requested)
+                ) && crate::ci_refresh::run_cache_covers(&cache, requested))
                 .then_some(crate::ci_refresh::LastGoodRuns { cache, fetched_at })
             });
 
@@ -6115,7 +6115,7 @@ mod tests {
         let (svc, _events) = service_with_config(0, config);
         let path = worktree.path().to_string_lossy().into_owned();
         svc.with_db(move |db| {
-            db.set_ui_state("parity_degraded", &path, "x")?;
+            thegn_core::store::WorkspaceStore::set_ui_state(db, "parity_degraded", &path, "x")?;
             Ok(())
         })
         .await

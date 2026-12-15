@@ -751,7 +751,7 @@ fn clone_completion_marker_path(dest: &std::path::Path) -> std::path::PathBuf {
 
 fn clone_completion_marker_contents(dest: &std::path::Path) -> Option<(String, String)> {
     use std::io::Read as _;
-    let Ok(mut file) =
+    let Ok(file) =
         thegn_core::fsperm::open_regular_file_nofollow(&clone_completion_marker_path(dest))
     else {
         return None;
@@ -1019,8 +1019,7 @@ fn clone_workspace_repo_with_deadline(
         && cleanup_safe
         && let Some(staging) = staging
         && let Some(pin) = parent_pin.as_ref()
-    {
-        if let (Some(staging_name), Some(staging_handle)) = (
+        && let (Some(staging_name), Some(staging_handle)) = (
             staging.file_name().and_then(|name| name.to_str()),
             staging_pin.as_ref(),
         ) && pin
@@ -1029,7 +1028,6 @@ fn clone_workspace_repo_with_deadline(
         {
             remove_staging_through_pin(pin, staging_name);
         }
-    }
     if let Some((db, dest_key, pid)) = &provenance {
         record_clone_finished(db, dest_key, *pid, result.is_ok());
     }
@@ -1101,7 +1099,8 @@ fn promote_staged_clone(
 ) -> Result<()> {
     let staging = pin.path().join(staging_name);
     let dest = pin.path().join(dest_name);
-    let result = (|| {
+    
+    (|| {
         anyhow::ensure!(
             clone_transaction_paths_match(pin, pin.path(), staging_name, staging_handle)?,
             "workspace parent or staging directory changed while cloning; not promoted"
@@ -1125,10 +1124,13 @@ fn promote_staged_clone(
             }
         }
         match pin.rename_child_noreplace(staging_name, dest_name) {
-            Ok(()) => anyhow::ensure!(
-                pin.child_is_same_dir(dest_name, staging_handle)?,
-                "promoted workspace is not the validated staging directory"
-            ),
+            Ok(()) => {
+                anyhow::ensure!(
+                    pin.child_is_same_dir(dest_name, staging_handle)?,
+                    "promoted workspace is not the validated staging directory"
+                );
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::bail!(
                     "workspace destination appeared while cloning: {}; not replaced",
@@ -1139,8 +1141,7 @@ fn promote_staged_clone(
                 Err(error).with_context(|| format!("promote staged clone to {}", dest.display()))
             }
         }
-    })();
-    result
+    })()
 }
 
 /// Remove staging through the pinned parent: a path-based removal could miss
@@ -1159,6 +1160,7 @@ fn remove_staging_through_pin(pin: &thegn_core::fsperm::RootedDir, staging_name:
 
 /// Staging is retained until recovery can prove that the exact Git process
 /// group is gone. A host PID or a name-shaped directory is not that proof.
+#[cfg(test)]
 fn reclaim_stale_clone_staging(
     _parent: &std::path::Path,
     _name: &str,
@@ -1333,6 +1335,7 @@ fn read_clone_claim(parent: &thegn_core::fsperm::RootedDir, name: &str) -> Resul
     Ok((pid.parse()?, generation.parse()?))
 }
 
+#[cfg(test)]
 fn remove_partial_clone_dest(dest: &std::path::Path, dest_existed: bool) {
     if dest_existed {
         return;
@@ -3303,8 +3306,10 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     #[test]
     fn custom_clone_remote_name_is_used_for_url_reuse() {
         let temp = tempfile::tempdir().unwrap();
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.workspaces_dir = temp.path().to_string_lossy().into_owned();
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: temp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let url = "https://github.com/acme/custom-remote.git";
         let dest = workspace_clone_dest(url, &cfg).unwrap();
         std::fs::create_dir_all(&dest).unwrap();
@@ -4247,7 +4252,6 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     #[test]
     fn clone_claim_is_published_only_after_its_complete_token_is_synced() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(".ws.clone-claim");
 
         let pin = thegn_core::fsperm::open_rooted_dir(temp.path()).unwrap();
         create_clone_claim_atomically(&pin, ".ws.clone-claim", "4242 7", 7).unwrap();

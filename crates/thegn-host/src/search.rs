@@ -632,7 +632,7 @@ impl SearchOverlay {
                 continue;
             };
             self.preview.push(PreviewRow {
-                text: line.clone(),
+                text: line.to_string(),
                 hit: idx == selected.line_idx,
                 span: (idx == selected.line_idx)
                     .then_some(selected.span)

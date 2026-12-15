@@ -653,11 +653,7 @@ fn staging_region(
                 } else {
                     ""
                 };
-                if search.editing {
-                    format!("/{}{ellipsis}{suffix}", query)
-                } else {
-                    format!("/{}{ellipsis}{suffix}", query)
-                }
+                format!("/{query}{ellipsis}{suffix}")
             });
             let mut header = Vec::new();
             if let Some(status) = search_status {
@@ -2708,9 +2704,7 @@ mod tests {
         let m = model();
         let clipped_doc = staging::build(
             "src/a.rs",
-            &format!(
-                "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+prefix needle\n"
-            ),
+            "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+prefix needle\n",
         );
         let clipped_hit = super::super::gitui::stage_search_matches(&clipped_doc, "needle")[0];
         let mut clipped = ui(GitView::Staging);
@@ -2735,9 +2729,7 @@ mod tests {
 
         let unicode_doc = staging::build(
             "src/a.rs",
-            &format!(
-                "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+K needle\n"
-            ),
+            "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+K needle\n",
         );
         let unicode_hit = super::super::gitui::stage_search_matches(&unicode_doc, "needle")[0];
         let mut unicode = ui(GitView::Staging);

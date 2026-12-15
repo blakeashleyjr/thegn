@@ -1205,7 +1205,7 @@ pub(crate) fn mermaid_with_status(
         Ok(()) => Ok(RenderedRaster {
             raster: {
                 stage.verify()?;
-                read_mermaid_output(stage, "render.png", MAX_MERMAID_OUTPUT_BYTES)?
+                read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES)?
             },
             uncontained,
         }),

@@ -364,8 +364,8 @@ fn build_graph_with_loc_and_file_persist_hook(
                 if l.scope == thegn_svc::lsp::LocationScope::Outside {
                     continue;
                 }
-                let cpath = l.path;
                 let cline = l.line_1based();
+                let cpath = l.path;
                 // Skip self-references within the callee's own body.
                 if cpath == abs && ent.contains(cline) {
                     continue;

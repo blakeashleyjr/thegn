@@ -354,7 +354,7 @@ mod tests {
         draw_card(
             &mut s,
             r,
-            "provider ‮evil⁦ branch · שלום",
+            "provider \u{202e}evil\u{2066} branch · שלום",
             &CardStyle {
                 border: ColorAttribute::Default,
                 title: ColorAttribute::Default,

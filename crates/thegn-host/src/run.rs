@@ -13521,7 +13521,7 @@ async fn event_loop<T: Terminal>(
             }
             match doc {
                 GitDoc::Stage(state) => {
-                    dirty |= panel_ui.git.accept_stage_doc(state);
+                    panel_ui.git.accept_stage_doc(state);
                 }
                 GitDoc::CommitFiles { sha, result } => {
                     if !panel_ui.git.accept_commit_files(&sha, result) {
@@ -16999,6 +16999,7 @@ async fn event_loop<T: Terminal>(
                     // from cache whenever the panel is visible — cost stays ~0
                     // (cache reads + cold-miss-only fetch). Hidden panel: skip.
                     warm_git_summaries: want_panel,
+                    background_prefetch: false,
                 },
                 None,
             );

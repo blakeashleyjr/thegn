@@ -1941,6 +1941,29 @@ impl RootedDir {
     #[cfg(unix)]
     const REMOVE_TREE_MAX_DEPTH: usize = 128;
 
+    /// Remove one file entry relative to the held directory, without following
+    /// links. Returns false if the entry was already absent.
+    pub fn remove_file(&self, name: &str) -> std::io::Result<bool> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+            match unlinkat(&self.fd, name_path, UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => Ok(true),
+                Err(nix::errno::Errno::ENOENT) => Ok(false),
+                Err(error) => Err(nix_io_error(error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::remove_file(self.path.join(name_path)) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
     /// The path used to open this directory. The handle remains authoritative
     /// if the path is renamed or replaced.
     pub fn path(&self) -> &Path {

@@ -6,7 +6,6 @@ use thegn_core::db::{Db, LaneRow, NewLane};
 use thegn_core::lane_status::{StatusLane, StatusReport, lane_status};
 use thegn_core::outln;
 use thegn_core::pipeline_report::{display_cell, display_clip};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
@@ -521,7 +520,7 @@ mod tests {
         let path = temp.path().join("state.db");
         let db = Db::open_at(&path).unwrap();
         let mut ids = Vec::new();
-        for (index, (queue, state)) in [
+        for (index, (queue, _state)) in [
             ("alpha", "queued"),
             ("alpha", "running"),
             ("alpha", "done"),

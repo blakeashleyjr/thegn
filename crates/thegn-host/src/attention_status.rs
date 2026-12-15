@@ -774,7 +774,7 @@ mod tests {
             locations: &locations,
             branches: &std::collections::HashMap::from([(
                 path.to_string(),
-                "topic".to_string(),
+                crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
             )]),
         };
         let session = session_with(&[("app/c", path)]);
@@ -812,7 +812,7 @@ mod tests {
             locations: &locations,
             branches: &std::collections::HashMap::from([(
                 path.to_string(),
-                "topic".to_string(),
+                crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
             )]),
         };
         let session = session_with(&[("app/c", path)]);
@@ -842,7 +842,7 @@ mod tests {
             locations: &locations,
             branches: &std::collections::HashMap::from([(
                 path.to_string(),
-                "topic".to_string(),
+                crate::worktree_snapshot::BranchObservation::Branch("topic".into()),
             )]),
         };
         let session = session_with(&[("app/c", path)]);

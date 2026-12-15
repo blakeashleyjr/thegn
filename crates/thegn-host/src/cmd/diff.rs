@@ -128,6 +128,7 @@ pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
 }
 
 /// Resolve an exact selected ref to a commit without changing repository state.
+#[cfg(test)]
 pub(crate) fn resolve_comparison_ref(loc: &GitLoc, refname: &str) -> Result<String, String> {
     let expression = format!("{refname}^{{commit}}");
     loc.git_text(&["rev-parse", "--verify", "--quiet", &expression])

@@ -1444,6 +1444,7 @@ mod tests {
                     down_argv: Vec::new(),
                     scheme: "https".into(),
                     port: 3000,
+                    local_port: 3000,
                 },
             });
             let entered = Arc::new(std::sync::Barrier::new(2));
@@ -1687,6 +1688,7 @@ mod tests {
                 down_argv: Vec::new(),
                 scheme: "https".into(),
                 port: 443,
+                local_port: 443,
             },
         });
         let claimed = claim_teardown_for_stop(&shared).expect("claimed teardown");

@@ -1246,7 +1246,7 @@ fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() 
     // source session selector must be treated like the other source-profile
     // selectors so target startup can consult its own DB pointer.
     let clear = thegn_core::profile::switch_env_vars_to_clear(
-        ["THEGN_SESSION".to_string()].into_iter(),
+        ["THEGN_SESSION".to_string()],
     );
     assert!(clear.iter().any(|name| name == "THEGN_SESSION"));
     let mut child = std::process::Command::new("thegn");

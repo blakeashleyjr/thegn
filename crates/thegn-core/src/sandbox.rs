@@ -905,6 +905,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+impl std::error::Error for Refusal {}
+
 /// Why [`enter_argv`] refused to build a launch command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnterError {

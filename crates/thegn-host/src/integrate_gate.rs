@@ -867,9 +867,8 @@ impl Workspace {
                         Lock::acquire(&base.join("wt.lock")).context("gate lock unavailable")?;
                     Ok((parent, lock, base.clone()))
                 })()
-                .map_err(|error| {
-                    warn_reusable_gate_admission_unavailable(base, &error);
-                    error
+                .inspect_err(|error| {
+                    warn_reusable_gate_admission_unavailable(base, error);
                 })
                 .ok()
             });

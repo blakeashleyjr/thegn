@@ -6,7 +6,7 @@
 //! keyring custody — are here; the pure merge/aggregate/filter they rely on is
 //! in `thegn_core` (unit-tested).
 
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};

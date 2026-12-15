@@ -1821,18 +1821,6 @@ pub fn stage_search_matches(doc: &StageDoc, query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Pick the next or previous search hit, wrapping and preserving the cursor on no hits.
-pub fn stage_search_target(
-    doc: &StageDoc,
-    query: &str,
-    cursor: usize,
-    forward: bool,
-    include_current: bool,
-) -> Option<usize> {
-    let matches = stage_search_matches(doc, query);
-    crate::diff_view::search_target(&matches, cursor, forward, include_current)
-}
-
 /// Messages that need the Full layout (modal flows + marks).
 fn needs_full(msg: &GitMsg) -> bool {
     matches!(

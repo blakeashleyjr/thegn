@@ -36,6 +36,7 @@ fn model_scan<G: GitBackend>(git: &G, locs: &[GitLoc]) {
     }
 }
 
+#[allow(clippy::disallowed_macros)] // paired timings are reported on stderr
 fn bench_git_hot(c: &mut Criterion) {
     // Build one fixture per worktree count up front; the ops are read-only so a
     // single fixture is reused across all iterations.

@@ -1,8 +1,10 @@
 //! Pure extraction of useful diagnostics from a completed runner log.
 
+#[cfg(test)]
 use thegn_core::pipeline_report::display_clip;
 
 /// Bounded summary of a nextest, clippy, or panic log.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct JobFailureReport {
     pub failing_tests: Vec<String>,
@@ -10,6 +12,7 @@ pub struct JobFailureReport {
 }
 
 /// Extract failure names and first diagnostic lines without executing a job.
+#[cfg(test)]
 pub fn parse_job_failures(log: &str) -> JobFailureReport {
     const MAX_ITEMS: usize = 12;
     let mut report = JobFailureReport {

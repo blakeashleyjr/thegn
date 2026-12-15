@@ -1497,13 +1497,7 @@ pub(crate) fn git_listing_probe(
         thegn_core::util::worktree_branches(Path::new(repo_root))
             .map(|worktrees| worktrees.into_iter().map(|(path, _branch)| path).collect())
     });
-    match listed {
-        // git could not be asked (repo root gone, not a repo, git missing).
-        None => None,
-        // Structural comparison, not `starts_with`: component equality absorbs a
-        // trailing slash and a doubled separator without inventing a prefix rule.
-        Some(paths) => Some(paths.iter().any(|p| Path::new(p) == Path::new(worktree))),
-    }
+    listed.as_mut().map(|paths| paths.iter().any(|p| Path::new(p) == Path::new(worktree)))
 }
 
 /// One stat in the steady state. A linked worktree is alive only while its

@@ -1771,7 +1771,7 @@ pub fn resolve_mcp_env(value: &str, consumer: &str) -> Result<String, String> {
     resolve_ref_for(&reference, consumer).ok_or_else(|| match &reference {
         SecretRef::Keyring { account } => format!(
             "keyring entry `{account}` is not set — add it with \
-             `printf %s "$TOKEN" | thegn mcp secret set {account}` (agents never see the value)"
+             `printf %s \"$TOKEN\" | thegn mcp secret set {account}` (agents never see the value)"
         ),
         _ => format!(
             "secret ref `{}` is unreadable, unset, or empty",
