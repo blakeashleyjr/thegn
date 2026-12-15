@@ -12856,6 +12856,18 @@ async fn event_loop<T: Terminal>(
             lsp_visible.rebuilt(&active_root);
             dirty = true;
         }
+        // Slot lifecycle changes can happen without a hydration swap (root
+        // retirement, shutdown, or a same-key restart). Refresh the active
+        // root's copied snapshot every loop turn so the rendered row tracks
+        // those transitions and drops expired Closed states.
+        let active_root = active_tab_path(&session);
+        if let Some(states) = lsp_supervisor.handle().slot_states(&active_root)
+            && lsp_diags.set_slot_states(&active_root, states)
+        {
+            lsp_diags.merge_into(&active_root, &mut model.panel.diagnostics);
+            lsp_visible.rebuilt(&active_root);
+            dirty = true;
+        }
         // Off-loop worktree-rename completions (audit run.rs:12131/12147).
         while let Ok(done) = rename_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Other);
@@ -19299,6 +19311,12 @@ async fn event_loop<T: Terminal>(
         let timeout = crate::idle_poll::fold_deadline(
             timeout,
             tab_lift.and_then(crate::chrome::tab_lift_deadline),
+            std::time::Instant::now(),
+        );
+        let active_root = active_tab_path(&session);
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            lsp_supervisor.handle().next_slot_state_expiry(&active_root),
             std::time::Instant::now(),
         );
         let mut polled = match pending_input.pop_front() {
