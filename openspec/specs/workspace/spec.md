@@ -283,6 +283,18 @@ unchanged, and recovery MUST read the journal without following a symlink.
 - **THEN** the common directory mode remains unchanged and the journal is
   published and recovered through the private owner-only directory
 
+### Requirement: Failed creation placeholders restore a nearby focus
+
+When a focused worktree creation placeholder is removed after failure, thegn
+SHALL focus the preceding worktree group when one exists, rather than the
+unrelated group shifted into the removed placeholder's index.
+
+#### Scenario: Failed focused placeholder has a preceding group
+
+- **WHEN** a focused creation placeholder between its home group and a sibling
+  fails
+- **THEN** focus returns to the preceding home group
+
 ### Requirement: Worktree lifecycle hooks run at defined points
 
 thegn SHALL run configured `[hooks]` command lists at worktree lifecycle

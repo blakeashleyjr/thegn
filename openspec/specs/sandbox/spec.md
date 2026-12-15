@@ -1551,6 +1551,13 @@ retryable). Retrying a failed host resumes from the failed step.
 - **THEN** its cached state, inventory, and events are cleared while the stored
   host definition remains available for the next probe and provision
 
+#### Scenario: Re-probe progress is visible and recovery restarts backoff
+
+- **WHEN** a failed host is manually re-probed and reports progress, then
+  reaches Ready before failing retryably again
+- **THEN** the panel shows the active re-probe progress, and the later failure
+  waits through the first heal backoff interval
+
 ### Requirement: Hosts are addable without editing configuration
 
 thegn SHALL let a user add a host by typing its target (`user@host[:port]`

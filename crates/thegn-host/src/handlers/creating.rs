@@ -377,7 +377,10 @@ pub(crate) fn abort_gen(
         }
         // Keep `active` pointing at the same group it did before the removal
         // shifted indices (land one earlier if it *was* the tab).
-        if session.active > i || session.active >= session.worktrees.len() {
+        if session.active > i
+            || (session.active == i && i > 0)
+            || session.active >= session.worktrees.len()
+        {
             session.active = session.active.saturating_sub(1);
         }
     }
@@ -1145,6 +1148,50 @@ mod tests {
             None,
         );
         assert!(session.worktrees.iter().any(|g| g.name == "repo/b"));
+    }
+
+    /// A focused placeholder opens directly after its home group; when it fails
+    /// with a sibling after it, focus lands one earlier (home), not on the
+    /// unrelated sibling that slid into the removed index.
+    #[test]
+    fn abort_gen_of_the_active_middle_tab_lands_one_earlier() {
+        let _isolated = crate::testenv::IsolatedState::new();
+        let mut session = Session::default();
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut loading = LoadingState::default();
+        let mut creating_tabs: HashSet<Key> = HashSet::new();
+        let mut gen_tab: GenTab = HashMap::new();
+        for name in ["repo/home", "repo/other"] {
+            session.worktrees.push(WorktreeGroup::new(
+                name.to_string(),
+                GroupKind::Branch,
+                format!("/wt/{name}"),
+            ));
+        }
+        session.worktrees.insert(
+            1,
+            WorktreeGroup::new("repo/new".to_string(), GroupKind::Branch, "/wt/new"),
+        );
+        session.active = 1;
+        creating_tabs.insert(("repo/new".to_string(), 0));
+        gen_tab.insert(3, ("repo/new".to_string(), 0));
+
+        abort_gen(
+            &mut session,
+            &mut model,
+            &mut sb,
+            &mut loading,
+            &mut creating_tabs,
+            &mut gen_tab,
+            3,
+        );
+
+        assert_eq!(session.worktrees.len(), 2);
+        assert_eq!(
+            session.worktrees[session.active].name, "repo/home",
+            "focus lands one earlier, not on the sibling"
+        );
     }
 
     /// The optimistic placeholder opened at Submit records the wizard's host pick

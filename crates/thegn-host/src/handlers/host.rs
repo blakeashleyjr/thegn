@@ -33,6 +33,8 @@ pub(crate) struct HostDrainOutcome {
     /// A host just reached Ready: clear failed-materialize marks so blocked
     /// tabs re-probe on the next turn.
     pub any_ready: bool,
+    /// Hosts that reached Ready during this drain, preserving event order.
+    pub ready_hosts: Vec<String>,
     /// The per-drain cap left events queued: the loop re-arms its one shared
     /// wake so the rest are applied next turn (lossless, never dropped).
     pub more: bool,
@@ -77,6 +79,11 @@ impl HostRuntime {
                     let v = self.state.entry(host).or_default();
                     v.steps = steps;
                     v.provisioning = true;
+                    // A re-probe/re-provision of a previously-ready host is no
+                    // longer "ready" until its new drive reports `Done(Ok)`;
+                    // a stale flag made `status_line` and `merge_live` show
+                    // "ready" over the live step progress.
+                    v.ready = false;
                     v.failed = None;
                 }
                 HostUiEvent::NeedsConsent { host, runtime } => {
@@ -85,13 +92,14 @@ impl HostRuntime {
                     }
                 }
                 HostUiEvent::Done { host, result } => {
-                    let v = self.state.entry(host).or_default();
+                    let v = self.state.entry(host.clone()).or_default();
                     v.provisioning = false;
                     match result {
                         Ok(()) => {
                             v.ready = true;
                             v.failed = None;
                             out.any_ready = true;
+                            out.ready_hosts.push(host);
                         }
                         Err(f) => {
                             v.ready = false;
@@ -120,6 +128,7 @@ impl HostRuntime {
             let out = self.drain(true, &mut budget, &mut rotation);
             merged.dirty |= out.dirty;
             merged.any_ready |= out.any_ready;
+            merged.ready_hosts.extend(out.ready_hosts);
             if !out.more {
                 break;
             }
@@ -129,6 +138,7 @@ impl HostRuntime {
         let last = self.drain(overlay_open, &mut budget, &mut rotation);
         merged.dirty |= last.dirty;
         merged.any_ready |= last.any_ready;
+        merged.ready_hosts.extend(last.ready_hosts);
         merged.consent = last.consent;
         merged
     }
@@ -630,6 +640,28 @@ mod tests {
             rt.status_line("host:a").as_deref(),
             Some("transfer image — 412 MiB / 1.9 GiB")
         );
+    }
+
+    #[test]
+    fn reprobe_of_a_ready_host_shows_progress_not_ready() {
+        let (mut rt, tx) = runtime_with(vec![HostUiEvent::Done {
+            host: "host:a".into(),
+            result: Ok(()),
+        }]);
+        rt.drain_all(false);
+        assert_eq!(rt.status_line("host:a").as_deref(), Some("ready"));
+        tx.send(HostUiEvent::Progress {
+            host: "host:a".into(),
+            steps: vec![ProvisionStepView {
+                label: "connect".into(),
+                state: crate::agent::ProvisionState::Active,
+                detail: None,
+            }],
+        })
+        .unwrap();
+        rt.drain_all(false);
+        assert!(!rt.state["host:a"].ready, "a new drive clears ready");
+        assert_eq!(rt.status_line("host:a").as_deref(), Some("connect"));
     }
 
     #[test]
