@@ -51,6 +51,17 @@ preserves those results: `thegn env pull --worktree <path>` or
 - **WHEN** Doctor reports Vercel lifecycle verification status
 - **THEN** it SHALL state the verification limitation without calling Vercel experimental
 
+### Requirement: Doctor marks unavailable UDisks temperatures
+
+When Doctor reports Linux disk health from UDisks2, a drive with no valid
+temperature reading SHALL display `n/a` for temperature.
+
+#### Scenario: UDisks has no valid temperature reading
+
+- **WHEN** all UDisks temperature properties are unavailable or report an
+  unknown value
+- **THEN** Doctor SHALL display `n/a` for that drive's temperature
+
 ### Requirement: Doctor flags path settings with control characters
 
 Doctor SHALL flag configured filesystem path settings containing control
