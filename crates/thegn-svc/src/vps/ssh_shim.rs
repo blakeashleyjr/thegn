@@ -109,13 +109,74 @@ pub(crate) async fn read_head_limited<R: AsyncRead + Unpin>(
     Ok((bytes.len() <= max).then_some(bytes))
 }
 
+/// Exit status and the separate output streams of one stdin-fed script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawOutput {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl RawOutput {
+    /// Both streams, stdout first, for diagnostics.
+    fn combined(&self) -> String {
+        let mut bytes = self.stdout.clone();
+        bytes.extend_from_slice(&self.stderr);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Spawn `argv` and stream `script` to its stdin, collecting stdout and stderr
+/// separately (file reads return stdout alone; stderr is diagnostics only).
+async fn run_script(argv: &[String], script: &str) -> Result<RawOutput> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("ssh: empty command"))?;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ssh")?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
+    let payload = script.as_bytes().to_vec();
+    // Feed stdin concurrently with output collection (a large script must
+    // not deadlock against a filling stdout pipe).
+    let feeder = tokio::spawn(async move {
+        let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early; wait_with_output reports it
+        let _ = stdin.shutdown().await; // best-effort: same
+    });
+    let out = child.wait_with_output().await.context("ssh wait")?;
+    let _ = feeder.await; // best-effort: feeder has no panic path worth surfacing here
+    Ok(RawOutput {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+/// A remote `cat`'s result as file bytes: stdout only, so a warning on stderr
+/// can never be appended to the file contents.
+fn read_result(path: &str, raw: RawOutput) -> Result<Vec<u8>> {
+    if raw.code == 0 {
+        Ok(raw.stdout)
+    } else {
+        Err(anyhow!("read {path}: exit {}", raw.code))
+    }
+}
+
 /// Normalize a provider-exec argv into one shell script. The provisioning
 /// pipeline always sends `["/bin/sh", "-lc", script]`; anything else is
-/// quote-joined verbatim. Pure (unit-tested).
+/// quote-joined verbatim. Only a program named exactly `sh` is unwrapped: the
+/// script then runs under the remote `/bin/sh -s`, so unwrapping `bash -c`
+/// (or `zsh`, `fish`, `ssh`, ...) would run it under the wrong interpreter.
+/// Pure (unit-tested).
 pub fn script_from_argv(argv: &[String]) -> String {
     match argv {
         [sh, flag, script]
-            if (sh.ends_with("sh") || sh == "sh") && (flag == "-lc" || flag == "-c") =>
+            if (sh == "sh" || sh.ends_with("/sh")) && (flag == "-lc" || flag == "-c") =>
         {
             script.clone()
         }
@@ -244,35 +305,13 @@ impl SshShim {
     /// loses its operand). File writes embed their payload *inside* the script as
     /// base64 (see [`write`](Self::write)), so there is never a second stdin
     /// channel to multiplex.
-    async fn run_raw(&self, full_script: &str) -> Result<(i32, Vec<u8>)> {
+    async fn run_raw(&self, full_script: &str) -> Result<RawOutput> {
         self.prepare_known_hosts()?;
         let mut argv = self.base_argv()?;
         argv.push("--".into());
         argv.push("/bin/sh".into());
         argv.push("-s".into());
-        let mut child = tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("spawn ssh")?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
-        let payload = full_script.as_bytes().to_vec();
-        // Feed stdin concurrently with output collection (a large script must
-        // not deadlock against a filling stdout pipe).
-        let feeder = tokio::spawn(async move {
-            let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early; wait_with_output reports it
-            let _ = stdin.shutdown().await; // best-effort: same
-        });
-        let out = child.wait_with_output().await.context("ssh wait")?;
-        let _ = feeder.await; // best-effort: feeder has no panic path worth surfacing here
-        let mut combined = out.stdout;
-        if !out.stderr.is_empty() {
-            combined.extend_from_slice(&out.stderr);
-        }
-        Ok((out.status.code().unwrap_or(-1), combined))
+        run_script(&argv, full_script).await
     }
 
     /// One-shot exec: `(exit_code, combined output)` — the pipeline's
@@ -350,12 +389,8 @@ impl SshShim {
     /// contract: a missing marker must be an error, not empty bytes).
     pub async fn read(&self, path: &str) -> Result<Vec<u8>> {
         let p = thegn_core::util::sh_quote(path);
-        let (code, out) = self.run_raw(&format!("cat {p}\n")).await?;
-        if code == 0 {
-            Ok(out)
-        } else {
-            Err(anyhow!("read {path}: exit {code}"))
-        }
+        let raw = self.run_raw(&format!("cat {p}\n")).await?;
+        read_result(path, raw)
     }
 
     /// Read a remote file's bytes, refusing one larger than `max` bytes. The
@@ -428,13 +463,14 @@ impl SshShim {
         let b64 = base64::engine::general_purpose::STANDARD.encode(data);
         let script =
             format!("mkdir -p {dir} && printf %s {b64} | base64 -d > {p} && chmod {mode} {p}");
-        let (code, out) = self.run_raw(&script).await?;
-        if code == 0 {
+        let raw = self.run_raw(&script).await?;
+        if raw.code == 0 {
             Ok(())
         } else {
             Err(anyhow!(
-                "write {path}: exit {code}: {}",
-                String::from_utf8_lossy(&out)
+                "write {path}: exit {}: {}",
+                raw.code,
+                raw.combined()
             ))
         }
     }
@@ -443,23 +479,24 @@ impl SshShim {
     pub async fn list_dir(&self, path: &str) -> Result<Vec<crate::provider::FileEntry>> {
         let p = thegn_core::util::sh_quote(path);
         let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n'");
-        let (code, out) = self.run_raw(&format!("{script}\n")).await?;
-        if code != 0 {
-            return Err(anyhow!("list {path}: exit {code}"));
+        let raw = self.run_raw(&format!("{script}\n")).await?;
+        if raw.code != 0 {
+            return Err(anyhow!("list {path}: exit {}", raw.code));
         }
-        Ok(parse_find_listing(&String::from_utf8_lossy(&out)))
+        Ok(parse_find_listing(&String::from_utf8_lossy(&raw.stdout)))
     }
 
     /// Delete a remote path recursively (idempotent).
     pub async fn delete(&self, path: &str) -> Result<()> {
         let p = thegn_core::util::sh_quote(path);
-        let (code, out) = self.run_raw(&format!("rm -rf {p}\n")).await?;
-        if code == 0 {
+        let raw = self.run_raw(&format!("rm -rf {p}\n")).await?;
+        if raw.code == 0 {
             Ok(())
         } else {
             Err(anyhow!(
-                "delete {path}: exit {code}: {}",
-                String::from_utf8_lossy(&out)
+                "delete {path}: exit {}: {}",
+                raw.code,
+                raw.combined()
             ))
         }
     }
@@ -616,6 +653,68 @@ pub fn parse_find_listing(out: &str) -> Vec<crate::provider::FileEntry> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct FakeSsh {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        original_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeSsh {
+        fn drop(&mut self) {
+            // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+            unsafe {
+                if let Some(path) = self.original_path.take() {
+                    std::env::set_var("PATH", path);
+                } else {
+                    std::env::remove_var("PATH");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    static FAKE_SSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn fake_ssh() -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = FAKE_SSH_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ssh");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) printf 'f\\t3\\tfoo\\n'; printf 'f\\t99\\tfrom-stderr\\n' >&2 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let original_path = std::env::var_os("PATH");
+        let mut path = dir.path().as_os_str().to_os_string();
+        path.push(":");
+        if let Some(original) = &original_path {
+            path.push(original);
+        }
+        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+        unsafe { std::env::set_var("PATH", path) };
+        FakeSsh {
+            _lock: lock,
+            _dir: dir,
+            original_path,
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_shim() -> SshShim {
+        SshShim {
+            name: "fake-ssh-public-ops".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/tmp/fake-ssh-key".into(),
+        }
+    }
+
     #[test]
     fn ssh_shim_windows_returns_none() {
         assert_eq!(
@@ -710,6 +809,90 @@ mod tests {
         // Anything else is quote-joined so spaces survive.
         let argv = vec!["git".to_string(), "log".to_string(), "a b".to_string()];
         assert_eq!(script_from_argv(&argv), "git log 'a b'");
+    }
+
+    #[test]
+    fn script_from_argv_runs_non_sh_shells_under_their_own_interpreter() {
+        for shell in [
+            "bash",
+            "/bin/bash",
+            "zsh",
+            "/usr/bin/fish",
+            "ssh",
+            "dash-ish",
+        ] {
+            let argv = vec![
+                shell.to_string(),
+                "-c".to_string(),
+                "[[ -n x ]]".to_string(),
+            ];
+            assert_eq!(
+                script_from_argv(&argv),
+                format!("{} -c '[[ -n x ]]'", thegn_core::util::sh_quote(shell)),
+                "{shell} must not be unwrapped into /bin/sh"
+            );
+        }
+        let argv = vec![
+            "/usr/bin/sh".to_string(),
+            "-c".to_string(),
+            "true".to_string(),
+        ];
+        assert_eq!(script_from_argv(&argv), "true");
+    }
+
+    #[test]
+    fn read_returns_stdout_only_and_never_appends_stderr() {
+        let raw = RawOutput {
+            code: 0,
+            stdout: b"{\"marker\":1}".to_vec(),
+            stderr: b"bash: warning: setlocale: LC_ALL\n".to_vec(),
+        };
+        assert_eq!(read_result("/m", raw).unwrap(), b"{\"marker\":1}");
+        let missing = RawOutput {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"cat: /m: No such file\n".to_vec(),
+        };
+        assert!(read_result("/m", missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_script_keeps_stdout_and_stderr_apart() {
+        if !cfg!(unix) || !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let argv = vec!["/bin/sh".to_string(), "-s".to_string()];
+        let raw = run_script(&argv, "printf FILE; printf WARN >&2; exit 0\n")
+            .await
+            .unwrap();
+        assert_eq!(raw.code, 0);
+        assert_eq!(raw.stdout, b"FILE");
+        assert_eq!(raw.stderr, b"WARN");
+        assert_eq!(read_result("/f", raw.clone()).unwrap(), b"FILE");
+        assert_eq!(raw.combined(), "FILEWARN");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_read_returns_only_fake_ssh_stdout() {
+        let _fake_ssh = fake_ssh();
+        let bytes = fake_shim().read("/remote/file").await.unwrap();
+        assert_eq!(bytes, b"file-bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_list_dir_ignores_fake_ssh_stderr() {
+        let _fake_ssh = fake_ssh();
+        let entries = fake_shim().list_dir("/remote").await.unwrap();
+        assert_eq!(
+            entries,
+            vec![crate::provider::FileEntry {
+                name: "foo".into(),
+                is_dir: false,
+                size: 3,
+            }]
+        );
     }
 
     #[test]
