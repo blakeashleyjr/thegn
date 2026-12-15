@@ -345,16 +345,19 @@ impl HostStore for Db {
     /// Remove a host row + its inventory + events (the `host rm` action;
     /// on-host artifacts are the caller's job).
     fn host_delete(&self, id: &HostId) -> Result<()> {
-        self.conn().execute(
+        // One transaction: a failure part-way must not strand a host row
+        // whose inventory and event trail are already gone.
+        let tx = self.conn().unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM host_inventory WHERE host_id=?1",
             params![id.as_str()],
         )?;
-        self.conn().execute(
+        tx.execute(
             "DELETE FROM host_events WHERE host_id=?1",
             params![id.as_str()],
         )?;
-        self.conn()
-            .execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
+        tx.execute("DELETE FROM hosts WHERE host_id=?1", params![id.as_str()])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -658,7 +661,9 @@ impl HostStore for Db {
         let rows = stmt.query_map(params![id.as_str(), limit as i64], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        // Propagate row and cursor errors (as `hosts_all` does) rather than
+        // silently returning a truncated trail.
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 
@@ -1063,6 +1068,54 @@ mod tests {
         assert!(db.host_get(&a).unwrap().is_none());
         assert!(db.host_events_recent(&a, 10).unwrap().is_empty());
         assert_eq!(db.hosts_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn host_delete_is_atomic_when_the_row_delete_fails() {
+        let db = db();
+        let id = HostId::named("box");
+        db.host_checkpoint(&id, "box", "ssh", &HostState::Ready, None, 1)
+            .unwrap();
+        db.host_event(&id, "provision", "kept", 2).unwrap();
+        db.host_inventory_put(&InventoryEntry {
+            key: InventoryKey {
+                host: id.clone(),
+                kind: ArtifactKind::Image,
+                digest: Digest::parse(D1).unwrap(),
+                arch: Arch::Amd64,
+            },
+            ref_name: "base".into(),
+            present_at: 3,
+            verified_at: Some(3),
+            size_bytes: None,
+        })
+        .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_host_delete BEFORE DELETE ON hosts
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(db.host_delete(&id).is_err());
+        // A failed removal must not leave a half-deleted host: the row, its
+        // inventory and its event trail all survive together.
+        assert!(db.host_get(&id).unwrap().is_some());
+        assert_eq!(db.host_inventory(&id).unwrap().len(), 1);
+        assert_eq!(db.host_events_recent(&id, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn host_events_recent_reports_unreadable_rows_instead_of_dropping_them() {
+        let db = db();
+        let id = HostId::named("box");
+        db.host_event(&id, "provision", "readable", 1).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO host_events (host_id, at, step, detail) VALUES (?1, 2, 'deliver', X'00ff')",
+                params![id.as_str()],
+            )
+            .unwrap();
+        assert!(db.host_events_recent(&id, 10).is_err());
     }
 
     #[test]
