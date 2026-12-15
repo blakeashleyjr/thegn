@@ -14,7 +14,8 @@ chunk boundaries on Unicode scalar values so a UTF-16 conversion never meets
 half a surrogate pair. Decoding SHALL remove every request-prefixed entry from
 the supplied environment before it validates anything, including when decoding
 fails, so the request and any proxy URL or lease token it carries never reach
-the workload environment.
+the workload environment. A decoded request SHALL include an MXC policy if and
+only if its mode is `mxc`, and any CPU rate SHALL be in `1..=10000`.
 
 #### Scenario: Request transport is bounded and scrubbed
 
@@ -28,6 +29,13 @@ the workload environment.
   index, oversized or not valid JSON
 - **THEN** decoding fails with a fixed error that carries no request content,
   and all request-prefixed values are already removed from the environment
+
+#### Scenario: Invalid sandbox policy constraints are rejected
+
+- **WHEN** an MXC request omits its policy, a Job request carries an MXC policy,
+  or a request has a CPU rate outside `1..=10000`
+- **THEN** decoding fails with a fixed policy validation error after removing
+  all request-prefixed values from the environment
 
 ### Requirement: Windows argv quoting matches the Windows parser contract
 
