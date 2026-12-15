@@ -1672,6 +1672,8 @@ command = "git diff"
 # precedence (never overrides a bundle value), only after you allow-list it (the
 # switcher prompts), and credential-shaped keys (*_TOKEN/*_KEY/*_SECRET/
 # *_PASSWORD) are always dropped — a repo `.env` can never inject a token.
+# Only regular files up to 1 MiB are read; FIFOs, devices, and final symlinks
+# are refused.
 
 # ── Zones ───────────────────────────────────────────────────────────────────
 # A zone is a named group of workspaces INSIDE one profile that provides a soft,

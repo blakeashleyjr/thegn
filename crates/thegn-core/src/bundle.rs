@@ -1378,11 +1378,52 @@ pub fn allow_dotenv(db: &Db, path: &str, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Largest worktree `.env` that is read at all.
+const MAX_DOTENV_BYTES: u64 = 1 << 20;
+
+/// Read a worktree `.env` only when it is a regular file within
+/// `MAX_DOTENV_BYTES`. The file comes from the repository, so a FIFO (whose
+/// open would block) or any final symlink is skipped. The open is non-blocking
+/// and the type is checked on the opened handle, so the path cannot be swapped
+/// between the check and the read.
+fn read_dotenv(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let path_metadata = std::fs::symlink_metadata(path).ok()?;
+    if path_metadata.file_type().is_symlink() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(
+            nix::fcntl::OFlag::O_NONBLOCK.bits() | nix::fcntl::OFlag::O_NOFOLLOW.bits(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DOTENV_BYTES {
+        return None;
+    }
+    let mut content = String::new();
+    file.take(MAX_DOTENV_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_DOTENV_BYTES).then_some(content)
+}
+
 /// Fold an allow-listed worktree `.env` into `overrides` at lowest precedence:
 /// credential-shaped keys dropped, existing (bundle-set) keys never overridden.
 fn fold_dotenv(db: &Db, worktree: &str, overrides: &mut BTreeMap<String, String>) {
     let path = std::path::Path::new(worktree).join(".env");
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(content) = read_dotenv(&path) else {
         return;
     };
     let path_s = path.to_string_lossy();
@@ -2566,6 +2607,77 @@ mod tests {
         let r = compose(&cfg, &db, &wt, None, None);
         assert_eq!(get(&r.overrides, "EDITOR"), Some("vim"));
         std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// Regression: `.env` was read with `read_to_string` before the allow-list
+    /// check, so a locally created FIFO (or a symlink to `/dev/zero`) hung or
+    /// exhausted memory on every launch in that worktree.
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_that_is_not_a_bounded_regular_file_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        nix::unistd::mkfifo(&wt.join(".env"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let wt = wt.to_string_lossy().into_owned();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wt_fifo = wt.clone();
+        std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut cfg = Config::default();
+            let mut b = bundle_with_env(&[("FOO", "frombundle")]);
+            b.dotenv = true;
+            cfg.bundle.insert("work".into(), b);
+            set_active(&db, Bind::Global, &wt_fifo, None, "work").unwrap();
+            tx.send(compose(&cfg, &db, &wt_fifo, None, None)).ok();
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("compose must not block on a FIFO .env");
+        assert_eq!(get(&r.overrides, "FOO"), Some("frombundle"));
+
+        // An allow-listed .env past the size cap is not folded either.
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let mut b = bundle_with_env(&[]);
+        b.dotenv = true;
+        cfg.bundle.insert("work".into(), b);
+        set_active(&db, Bind::Global, &wt, None, "work").unwrap();
+        let env = std::path::Path::new(&wt).join(".env");
+        std::fs::remove_file(&env).unwrap();
+        let content = format!("BIG=1\n#{}\n", "x".repeat(1 << 20));
+        std::fs::write(&env, &content).unwrap();
+        allow_dotenv(&db, &env.to_string_lossy(), &content).unwrap();
+        let r = compose(&cfg, &db, &wt, None, None);
+        assert_eq!(get(&r.overrides, "BIG"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlisted_dotenv_symlink_to_regular_file_is_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let target = root.path().join("ordinary.env");
+        let content = "EDITOR=vim\n";
+        std::fs::write(&target, content).unwrap();
+        let env = wt.join(".env");
+        symlink(&target, &env).unwrap();
+
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let mut b = bundle_with_env(&[]);
+        b.dotenv = true;
+        cfg.bundle.insert("work".into(), b);
+        let wt = wt.to_string_lossy().into_owned();
+        set_active(&db, Bind::Global, &wt, None, "work").unwrap();
+        allow_dotenv(&db, &env.to_string_lossy(), content).unwrap();
+
+        let resolved = compose(&cfg, &db, &wt, None, None);
+        assert_eq!(get(&resolved.overrides, "EDITOR"), None);
     }
 
     #[test]
