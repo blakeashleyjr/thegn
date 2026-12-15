@@ -179,6 +179,12 @@ pub enum EscalationReason {
         /// The stage whose output cannot be validated.
         stage: String,
     },
+    /// A passing validation is required, but the stage has no validation tasks
+    /// to produce the required result.
+    ValidationTasksMissing {
+        /// The stage whose `validate` list is empty.
+        stage: String,
+    },
     /// The chart names a `next` stage that is not configured — config drifted
     /// under a running pipeline.
     StageMissing {
@@ -196,6 +202,7 @@ impl EscalationReason {
             Self::AwaitingApproval { .. } => "awaiting-approval",
             Self::HandoffIncomplete { .. } => "handoff-incomplete",
             Self::ValidationNotPermitted { .. } => "validation-not-permitted",
+            Self::ValidationTasksMissing { .. } => "validation-tasks-missing",
             Self::StageMissing { .. } => "stage-missing",
         }
     }
@@ -229,6 +236,10 @@ impl EscalationReason {
                 "stage {stage} requires a passing validation result, but \
                  [pipeline.supervisor] validate_on_exit is false so nothing will ever record \
                  one — set validate_on_exit = true, or drop the {:?} requirement",
+                Requirement::ValidationGreen.as_str()
+            ),
+            Self::ValidationTasksMissing { stage } => format!(
+                "stage {stage} requires {:?}, but its `validate` list has no entries; add a validation task or remove the requirement",
                 Requirement::ValidationGreen.as_str()
             ),
             Self::StageMissing { name } => {
@@ -460,7 +471,20 @@ fn plan_one(
         return hold(row, "the row's stage is not in the configured chart");
     };
 
-    // 5. Validation: is anything still owed for the lane's CURRENT tip?
+    // 5. A recorded child at a different stage means this row handed the lane
+    //    on. Keep using that durable handoff even if the chart's `next` changes
+    //    while the child runs. Same-stage children can be chunks or retries and
+    //    do not prove a handoff. Several rows of one lane share a worktree, so
+    //    re-validating here could run tasks in the child's live tree.
+    if lane
+        .child_stages
+        .iter()
+        .any(|child_stage| child_stage != &lane.stage)
+    {
+        return hold(row, "a later stage has already been dispatched");
+    }
+
+    // 6. Validation: is anything still owed for the lane's CURRENT tip?
     if sup.validate_on_exit {
         match validation_state(lane, stage.validate_tasks().as_slice()) {
             ValidationState::Owed(tasks) => {
@@ -486,7 +510,7 @@ fn plan_one(
         }
     }
 
-    // 6. Where does this lane go next?
+    // 7. Where does this lane go next?
     match stage.next_name() {
         Some(next_name) => {
             let Some(next) = pipeline.stage(next_name) else {
@@ -497,9 +521,6 @@ fn plan_one(
                     },
                 };
             };
-            if lane.child_stages.iter().any(|c| c == next_name) {
-                return hold(row, "the next stage has already been dispatched");
-            }
             if lane.status != AgentDispatchStatus::Done {
                 return hold(row, "the stage is not closed yet, so nothing follows it");
             }
@@ -640,8 +661,15 @@ fn check(
             // establishes nothing, so a lane whose tests never ran must not
             // advance as though they had. Delegating to `validation_state`
             // keeps both rules defined in exactly one place.
+            //
+            // And a stage that declares NO tasks has validated nothing: the
+            // vacuous `AllGreen` must not satisfy a gate that asks for a
+            // passing result (config validation refuses that chart, but a
+            // config can be loaded without an explicit validate pass, and the
+            // spec says such a lane does not move).
             Requirement::ValidationGreen => {
-                matches!(validation_state(lane, declared), ValidationState::AllGreen)
+                !declared.is_empty()
+                    && matches!(validation_state(lane, declared), ValidationState::AllGreen)
             }
             Requirement::Approval => lane_state_for(
                 lane.approval.as_ref(),
@@ -652,7 +680,7 @@ fn check(
             .is_live(),
         };
         if !ok {
-            return Err(unmet(lane, req, sup));
+            return Err(unmet(lane, req, declared, sup));
         }
         met.push(req);
     }
@@ -664,16 +692,26 @@ fn check(
 /// A missing approval is categorically different from a missing artifact: the
 /// first is the pipeline working as designed and waiting for a person, the
 /// second is a broken handoff. Only the first rings the doorbell.
-fn unmet(lane: &LaneFacts, req: Requirement, sup: &Supervisor) -> EscalationReason {
+fn unmet(
+    lane: &LaneFacts,
+    req: Requirement,
+    declared: &[&str],
+    sup: &Supervisor,
+) -> EscalationReason {
     match req {
         Requirement::Approval => EscalationReason::AwaitingApproval {
             stage: lane.stage.clone(),
             commit_sha: lane.head_sha.clone(),
         },
-        // Reachable only with `validate_on_exit = false` (config validation
-        // refuses that combination, but a config can be loaded without an
-        // explicit validate pass). Calling it a broken handoff would point the
-        // reader at the work instead of at the setting.
+        Requirement::ValidationGreen if declared.is_empty() => {
+            EscalationReason::ValidationTasksMissing {
+                stage: lane.stage.clone(),
+            }
+        }
+        // With tasks declared, config validation refuses this combination,
+        // but a chart can be loaded without an explicit validate pass.
+        // Calling it a broken handoff would point the reader at the work
+        // instead of at the setting.
         Requirement::ValidationGreen if !sup.validate_on_exit => {
             EscalationReason::ValidationNotPermitted {
                 stage: lane.stage.clone(),
@@ -2009,6 +2047,9 @@ mod tests {
             EscalationReason::ValidationNotPermitted {
                 stage: "code".into(),
             },
+            EscalationReason::ValidationTasksMissing {
+                stage: "code".into(),
+            },
             EscalationReason::StageMissing { name: "n".into() },
         ];
         let mut rt: Vec<&str> = reasons.iter().map(EscalationReason::token).collect();
@@ -2021,5 +2062,83 @@ mod tests {
         }
         // Exactly one reason is a request for judgement.
         assert_eq!(reasons.iter().filter(|r| r.wants_primary()).count(), 1);
+    }
+
+    // --- HUNT-core-74 regressions --------------------------------------------
+
+    #[test]
+    fn validation_green_is_not_met_by_a_stage_that_declares_no_tasks() {
+        // `code` validates nothing, `review` asks for a passing result. The
+        // vacuous AllGreen must not authorize the advance as `validation:green`.
+        let code = stage("code", Some("review"));
+        let mut review = stage("review", None);
+        review.requires = vec!["validation:green".into()];
+        let chart = Pipeline {
+            stages: vec![code, review],
+            ..Default::default()
+        };
+        for validate_on_exit in [true, false] {
+            let s = Supervisor {
+                validate_on_exit,
+                ..sup()
+            };
+            let action = plan(&[lane("code")], &chart, &s, NOW).pop().unwrap();
+            assert!(
+                !action.is_mutating(),
+                "validate_on_exit={validate_on_exit}: nothing was validated, yet {action:?}"
+            );
+            match action {
+                SuperviseAction::Escalate { why, .. } => {
+                    assert_eq!(why.token(), "validation-tasks-missing");
+                    let message = why.explain();
+                    assert!(message.contains("code"), "{message}");
+                    assert!(message.contains("validate"), "{message}");
+                    assert!(message.contains("no entries"), "{message}");
+                }
+                other => panic!("expected configuration escalation, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_advanced_row_is_not_revalidated_when_the_shared_lane_moves() {
+        // The child stage shares this row's worktree and has committed, so the
+        // tip moved past the parent's green record. The parent has handed the
+        // lane on: it must not run tasks in the child's live worktree.
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", OLD)];
+        l.child_stages = vec!["review".into()];
+        let action = one(l);
+        assert_eq!(action.token(), "hold", "{action:?}");
+        assert!(matches!(
+            action,
+            SuperviseAction::Hold {
+                why: "a later stage has already been dispatched",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_recorded_stage_handoff_still_guards_validation_after_the_chart_changes() {
+        // `code` dispatched `review` into the shared worktree. If the chart
+        // changes `code.next` to `verify` while review is running, the
+        // recorded stage handoff must still prevent validation in that tree.
+        let mut l = lane("code");
+        l.validations = vec![green("nextest", OLD)];
+        l.child_stages = vec!["review".into()];
+        let mut p = chart();
+        p.stages[0].next = Some("verify".into());
+        p.stages.push(stage("verify", None));
+
+        let action = plan(&[l], &p, &sup(), NOW).pop().unwrap();
+        assert_eq!(action.token(), "hold", "{action:?}");
+        assert!(matches!(
+            action,
+            SuperviseAction::Hold {
+                why: "a later stage has already been dispatched",
+                ..
+            }
+        ));
     }
 }

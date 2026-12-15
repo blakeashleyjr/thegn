@@ -77,6 +77,7 @@ const ESCALATION_TOKENS: &[&str] = &[
     "awaiting-approval",
     "handoff-incomplete",
     "validation-not-permitted",
+    "validation-tasks-missing",
     "stage-missing",
 ];
 
@@ -386,6 +387,7 @@ mod tests {
             },
             EscalationReason::StageMissing { name: "x".into() },
             EscalationReason::ValidationNotPermitted { stage: "s".into() },
+            EscalationReason::ValidationTasksMissing { stage: "s".into() },
         ];
         for why in reasons {
             assert!(ESCALATION_TOKENS.contains(&why.token()), "{}", why.token());

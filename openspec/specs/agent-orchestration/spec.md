@@ -551,6 +551,13 @@ requirement.
   result is an environment failure
 - **THEN** the transition is refused, because "not a failure" is not "passed"
 
+#### Scenario: A stage that validates nothing does not count as a pass
+
+- **WHEN** a stage requires a passing validation result and its parent stage
+  declares no validation tasks
+- **THEN** the transition is refused rather than authorized by an empty set of
+  results
+
 ### Requirement: The supervisor's decisions are inspectable before anything is switched on
 
 thegn SHALL provide a read-only surface that reports, for every pipeline lane,
@@ -589,6 +596,20 @@ change.
 - **THEN** the lane is left alone, because absence of an exit record means
   unknown rather than finished
 
+#### Scenario: A row that already handed its lane on is not re-validated
+
+- **WHEN** a row's next stage has already been dispatched and that child's
+  commits move the shared lane tip past the row's recorded validation
+- **THEN** the row is left alone, so no validation runs in a worktree the
+  child's worker may still be writing
+
+#### Scenario: A recorded stage handoff survives a chart change
+
+- **WHEN** a row has a recorded child at a different stage, the chart changes
+  the row's `next` stage, and the child shares the lane worktree
+- **THEN** the row is left alone, so it cannot validate the child's live tree;
+  same-stage chunk and retry children do not count as stage handoffs
+
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 
 thegn SHALL reject, at explicit config validation, a validation step that does
@@ -605,6 +626,19 @@ command execution from configuration.
   it declares nothing to validate
 - **THEN** config validation fails, naming both stages, rather than the
   configuration being accepted and its lanes silently never moving
+
+If a chart reaches the supervisor without explicit config validation, a
+`validation:green` escalation for an empty parent `validate` list SHALL name
+the parent stage and report the missing task entries as a configuration error,
+regardless of `validate_on_exit`.
+
+#### Scenario: A runtime empty validation list is reported as configuration
+
+- **WHEN** a stage requires `validation:green` but its parent stage has no
+  `validate` entries and config validation was skipped
+- **THEN** the supervisor names the parent stage and empty `validate` list
+  instead of describing an incomplete handoff or suggesting that validation
+  be enabled without any tasks to run
 
 #### Scenario: A misspelled requirement is refused with the known values
 
