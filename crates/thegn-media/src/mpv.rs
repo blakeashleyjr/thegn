@@ -30,6 +30,9 @@ const MAX_REASON: usize = 120;
 /// Per-request ceiling: a wedged mpv must not hang the poller.
 #[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Keep the second loop write inside the host's five-second operation budget,
+/// even when the first write takes its full per-request timeout, with 500 ms left.
+const LOOP_SECOND_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// One playlist reply can be large, but a single line must remain bounded.
 #[allow(dead_code)]
@@ -388,8 +391,22 @@ impl MediaBackend for MpvIpc {
             };
             self.command(json!(["set_property", "loop-file", file]))
                 .await?;
-            self.command(json!(["set_property", "loop-playlist", playlist]))
-                .await
+            match tokio::time::timeout(
+                LOOP_SECOND_WRITE_TIMEOUT,
+                self.command(json!(["set_property", "loop-playlist", playlist])),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|error| {
+                    MediaError::Backend(format!(
+                        "mpv loop mode partially applied; second write outcome may be unknown: {error}"
+                    ))
+                }),
+                Err(_) => Err(MediaError::Backend(
+                    "mpv loop mode partially applied; second write outcome is unknown because it timed out"
+                        .into(),
+                )),
+            }
         })
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
@@ -707,6 +724,51 @@ pub(super) mod socket_tests {
         (dir, mpv, seen)
     }
 
+    pub(super) fn serve_delayed<F>(handler: F) -> (tempfile::TempDir, MpvIpc, Seen)
+    where
+        F: Fn(&Value) -> Option<(Duration, Vec<String>)> + Send + Sync + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpv.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let seen: Seen = Arc::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (rd, mut wr) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(rd).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let cmd = req["command"].clone();
+                seen2.lock().unwrap().push(cmd.clone());
+                if let Some((delay, lines)) = handler(&cmd) {
+                    tokio::time::sleep(delay).await;
+                    if lines.is_empty() {
+                        std::future::pending::<()>().await;
+                    }
+                    for reply in lines {
+                        if wr
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mpv = MpvIpc::new(path.to_string_lossy().into_owned());
+        (dir, mpv, seen)
+    }
+
     pub(super) fn ok(data: Value) -> String {
         json!({"request_id": 1, "error": "success", "data": data}).to_string()
     }
@@ -888,17 +950,83 @@ pub(super) mod socket_tests {
 
     #[tokio::test]
     async fn set_loop_writes_both_properties() {
-        let (_d, mpv, seen) = serve(|_| Some(vec![ok_nodata()]));
+        let (_d, mpv, seen) = serve(|cmd| {
+            if cmd[0] == "set_property" {
+                Some(vec![ok_nodata()])
+            } else {
+                Some(vec![err("unsupported command")])
+            }
+        });
         mpv.set_loop(LoopMode::Track).await.unwrap();
         mpv.set_loop(LoopMode::Playlist).await.unwrap();
         mpv.set_loop(LoopMode::None).await.unwrap();
-        let s = seen.lock().unwrap().clone();
+        let s = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "set_property")
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(s[0], json!(["set_property", "loop-file", "inf"]));
         assert_eq!(s[1], json!(["set_property", "loop-playlist", "no"]));
         assert_eq!(s[2], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[3], json!(["set_property", "loop-playlist", "inf"]));
         assert_eq!(s[4], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[5], json!(["set_property", "loop-playlist", "no"]));
+    }
+
+    #[tokio::test]
+    async fn set_loop_reports_partial_failure_when_second_write_fails() {
+        let (_d, mpv, seen) = serve(|cmd| {
+            if cmd[1] == "loop-playlist" {
+                Some(vec![err("write failed")])
+            } else {
+                Some(vec![ok_nodata()])
+            }
+        });
+
+        assert!(matches!(
+            mpv.set_loop(LoopMode::Track).await,
+            Err(MediaError::Backend(message))
+                if message.contains("partially applied") && message.contains("write failed")
+        ));
+        let commands = seen.lock().unwrap().clone();
+        assert_eq!(
+            commands,
+            vec![
+                json!(["set_property", "loop-file", "inf"]),
+                json!(["set_property", "loop-playlist", "no"]),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_loop_reports_stalled_second_write_within_operation_budget() {
+        let (_dir, mpv, seen) = serve_delayed(|cmd| {
+            if cmd[1] == "loop-file" {
+                Some((Duration::from_millis(2_500), vec![ok_nodata()]))
+            } else {
+                Some((Duration::ZERO, Vec::new()))
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let result = mpv.set_loop(LoopMode::Track).await;
+        let elapsed = start.elapsed();
+
+        assert!(matches!(
+            result,
+            Err(MediaError::Backend(message))
+                if message.contains("partially applied") && message.contains("outcome is unknown")
+        ));
+        assert!(elapsed < crate::MEDIA_OP_BUDGET);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[
+                json!(["set_property", "loop-file", "inf"]),
+                json!(["set_property", "loop-playlist", "no"]),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -321,7 +321,7 @@ const NO_CAPS: MediaCaps = MediaCaps {
 /// across sources on the player name:
 ///
 /// 1. **priority** — the first whose player equals or contains a configured
-///    `players_priority` entry;
+///    nonempty `players_priority` entry;
 /// 2. **sticky-active** — keep the last-shown player while it stays playing/paused;
 /// 3. **first playing** in child order;
 /// 4. **sticky-present** — keep the last-shown player if still present at all
@@ -418,6 +418,14 @@ mod tests {
 
     #[test]
     fn empty_priority_does_not_match_every_source() {
+        let c = [("mpd", STOPPED), ("spotify", PLAYING)];
+        let pri = vec![String::new()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+
+    fn empty_priority_entry_does_not_pin_first_source() {
         let c = [("mpd", STOPPED), ("spotify", PLAYING)];
         let pri = vec![String::new()];
         assert_eq!(choose_state(&c, &pri, None), Some(1));
