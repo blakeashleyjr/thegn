@@ -246,6 +246,21 @@ members is refused unless forced (which unassigns its members first).
 - **WHEN** a worktree's filesystem path resembles a zone name
 - **THEN** its zone is determined solely by recorded membership, not the path
 
+### Requirement: Clone provenance retains in-progress records
+
+The workspace clone provenance ledger SHALL retain every row in the `cloning`
+state during pruning, including the row just begun. A local process-ID probe
+MUST NOT decide whether an in-progress row is safe to delete because PID
+namespaces can make a live owner appear absent. In-progress records remain
+available until finalized or reconciled.
+
+#### Scenario: A new clone and other in-progress clones survive pruning under clock skew
+
+- **WHEN** a new clone begins while terminal provenance rows have future
+  `started_at` timestamps and other provenance rows remain in `cloning`
+- **THEN** the new row and all other `cloning` rows survive pruning until each
+  can be finalized or reconciled, even when the owner PID probe returns false
+
 ### Requirement: Workspace clone initializes submodules through the shared seam
 
 Workspace creation SHALL perform its ordinary superproject clone and then

@@ -632,10 +632,10 @@ pub(crate) fn place(
                                 thegn_core::msg::warn(&format!("placement: {why}"));
                                 Ok(None)
                             }
-                            _ => {
-                                thegn_core::msg::warn(
-                                    "placement: compute cap reached; queued (paid lanes paused)",
-                                );
+                            ComputeVerdict::Queue(why) => {
+                                thegn_core::msg::warn(&format!(
+                                    "placement: {why}; queued (paid lanes paused)"
+                                ));
                                 crate::autoscale::queue_worktree(worktree);
                                 Ok(None)
                             }
