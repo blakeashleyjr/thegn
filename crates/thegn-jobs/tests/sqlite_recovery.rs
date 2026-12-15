@@ -415,7 +415,10 @@ fn cancellation_and_publication_have_one_jobs_authority_winner() {
     let recovered = Queue::open_with_clock(&path, || 10).unwrap();
     let state = recovered.history("run").unwrap()[0].state.clone();
     assert!(matches!(state.as_str(), "cancelled" | "committed"));
-    assert_eq!(recovered.artifacts("run").unwrap().is_empty(), !published);
+    // The winner decides the recorded state. The publish carries no artifacts,
+    // so the artifact list stays empty either way.
+    assert_eq!(state == "committed", published);
+    assert!(recovered.artifacts("run").unwrap().is_empty());
 }
 
 #[test]

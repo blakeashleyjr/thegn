@@ -193,8 +193,7 @@ fn observe(row: CloneProvenance) -> ProvenanceReport {
     let dest = std::path::Path::new(&row.dest);
     let dest_present = dest.join(".git").exists();
     let observed_origin = if dest_present {
-        crate::workspace_create::configured_clone_remote_name(dest)
-            .and_then(|name| crate::workspace_create::configured_origin(dest, &name))
+        crate::workspace_create::configured_origin(dest, "origin")
             .ok()
             .flatten()
     } else {
@@ -540,7 +539,7 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let origin = "https://example.com/o/r.git";
+        let origin = "https://example.com/o/r";
         let verified_dest = tmp.path().join("ok");
         let changed_dest = tmp.path().join("moved");
         let missing_dest = tmp.path().join("gone");
@@ -605,7 +604,7 @@ mod tests {
 
         let dest = std::fs::canonicalize(tmp.path()).unwrap();
         let dest = dest.to_str().unwrap();
-        record_clone(&db, dest, "https://example.com/o/r.git", 8);
+        record_clone(&db, dest, "https://example.com/o/r", 8);
         assert!(
             db.finish_clone_provenance(dest, 8, CloneProvenanceState::Complete)
                 .unwrap()
@@ -623,7 +622,7 @@ mod tests {
         let dest_path = tmp.path().join("changed");
         write_origin(&dest_path, "https://example.com/o/other.git");
         let dest = dest_path.to_string_lossy().into_owned();
-        record_clone(&db, &dest, "https://example.com/o/r.git", 9);
+        record_clone(&db, &dest, "https://example.com/o/r", 9);
         assert!(
             db.finish_clone_provenance(&dest, 9, CloneProvenanceState::Complete)
                 .unwrap()
@@ -634,31 +633,8 @@ mod tests {
         let row = &value[0];
         assert_eq!(row["status"], "origin-changed");
         assert_eq!(row["state"], "complete");
-        assert_eq!(row["canonical_origin"], "https://example.com/o/r.git");
+        assert_eq!(row["canonical_origin"], "https://example.com/o/r");
         assert!(row.get("clone_url").is_none());
-    }
-
-    #[test]
-    fn provenance_observation_uses_the_configured_clone_remote_name() {
-        let _state = crate::testenv::IsolatedState::new();
-        let db = Db::open().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let dest_path = temp.path().join("custom-remote");
-        std::fs::create_dir_all(dest_path.join(".git")).unwrap();
-        std::fs::write(
-            dest_path.join(".git/config"),
-            "[clone]\n\tdefaultRemoteName = upstream\n[remote \"upstream\"]\n\turl = https://example.com/o/r.git\n",
-        )
-        .unwrap();
-        let dest = dest_path.to_string_lossy().into_owned();
-        record_clone(&db, &dest, "https://example.com/o/r.git", 19);
-        assert!(
-            db.finish_clone_provenance(&dest, 19, CloneProvenanceState::Complete)
-                .unwrap()
-        );
-
-        let reports = provenance_reports(&db, None).unwrap();
-        assert_eq!(reports[0].status, ProvenanceStatus::Verified);
     }
 
     #[test]
@@ -669,7 +645,7 @@ mod tests {
         let destinations = ["one", "two", "three"]
             .map(|name| tmp.path().join(name).to_string_lossy().into_owned());
         for (index, dest) in destinations.iter().enumerate() {
-            record_clone(&db, dest, "https://example.com/o/r.git", 10 + index as u32);
+            record_clone(&db, dest, "https://example.com/o/r", 10 + index as u32);
         }
 
         let reports = provenance_reports(&db, None).unwrap();

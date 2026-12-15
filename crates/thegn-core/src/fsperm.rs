@@ -1941,29 +1941,6 @@ impl RootedDir {
     #[cfg(unix)]
     const REMOVE_TREE_MAX_DEPTH: usize = 128;
 
-    /// Remove one file entry relative to the held directory, without following
-    /// links. Returns false if the entry was already absent.
-    pub fn remove_file(&self, name: &str) -> std::io::Result<bool> {
-        let name_path = single_component(name)?;
-        #[cfg(unix)]
-        {
-            use nix::unistd::{UnlinkatFlags, unlinkat};
-            match unlinkat(&self.fd, name_path, UnlinkatFlags::NoRemoveDir) {
-                Ok(()) => Ok(true),
-                Err(nix::errno::Errno::ENOENT) => Ok(false),
-                Err(error) => Err(nix_io_error(error)),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            match std::fs::remove_file(self.path.join(name_path)) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            }
-        }
-    }
-
     /// The path used to open this directory. The handle remains authoritative
     /// if the path is renamed or replaced.
     pub fn path(&self) -> &Path {
@@ -1993,122 +1970,6 @@ impl RootedDir {
             Ok(RootedDir {
                 path: self.path.clone(),
             })
-        }
-    }
-
-    /// Create a new owner-only child directory without accepting a preexisting
-    /// entry. The returned handle pins the exact directory created here.
-    pub fn create_child_dir_exclusive(&self, name: &str) -> std::io::Result<RootedDir> {
-        let name_path = single_component(name)?;
-        #[cfg(unix)]
-        {
-            use nix::fcntl::{OFlag, openat};
-            use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
-
-            mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)).map_err(nix_io_error)?;
-            let fd = openat(
-                &self.fd,
-                name_path,
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(map_directory_open_error)?;
-            let stat = fstat(&fd).map_err(nix_io_error)?;
-            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "created child is not a directory",
-                ));
-            }
-            Ok(RootedDir {
-                path: self.path.join(name_path),
-                fd,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name_path;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "handle-relative exclusive directory creation is unavailable",
-            ))
-        }
-    }
-
-    /// Return whether a named child is still the directory held by `child`.
-    pub fn child_is_same_dir(&self, name: &str, child: &RootedDir) -> std::io::Result<bool> {
-        let name_path = single_component(name)?;
-        #[cfg(unix)]
-        {
-            use nix::sys::stat::{SFlag, fstat, fstatat};
-            let held = fstat(&child.fd).map_err(nix_io_error)?;
-            let named = match fstatat(
-                &self.fd,
-                name_path,
-                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-            ) {
-                Ok(stat) => stat,
-                Err(nix::errno::Errno::ENOENT) => return Ok(false),
-                Err(error) => return Err(nix_io_error(error)),
-            };
-            Ok(
-                SFlag::from_bits_truncate(named.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR
-                    && held.st_dev == named.st_dev
-                    && held.st_ino == named.st_ino,
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (name_path, child);
-            Ok(false)
-        }
-    }
-
-    /// Set permission bits on the directory held by this handle.
-    pub fn set_mode(&self, mode: u32) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use nix::sys::stat::{Mode, fchmod};
-            fchmod(&self.fd, Mode::from_bits_truncate(mode)).map_err(nix_io_error)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = mode;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "handle-relative permission changes are unavailable",
-            ))
-        }
-    }
-
-    /// Exclusively create an owner-only regular file relative to this held
-    /// directory. The file is fully reserved before its caller writes bytes.
-    pub fn create_owner_only_exclusive(&self, name: &str) -> std::io::Result<std::fs::File> {
-        let name_path = single_component(name)?;
-        #[cfg(unix)]
-        {
-            use nix::fcntl::{OFlag, openat};
-            use nix::sys::stat::Mode;
-            let fd = openat(
-                &self.fd,
-                name_path,
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            )
-            .map_err(nix_io_error)?;
-            Ok(std::fs::File::from(fd))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name_path;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "handle-relative exclusive file creation is unavailable",
-            ))
         }
     }
 
@@ -2668,7 +2529,8 @@ impl RootedDir {
 
     /// Rename one child to another without replacing an existing destination.
     ///
-    /// Platforms without an atomic no-replace rename fail closed.
+    /// The portable fallback checks that the destination is absent before
+    /// renaming, but that check and rename are not atomic.
     pub fn rename_child_noreplace(&self, from: &str, to: &str) -> std::io::Result<()> {
         let from_path = single_component(from)?;
         let to_path = single_component(to)?;
@@ -2683,27 +2545,49 @@ impl RootedDir {
                 to_path,
                 RenameFlags::RENAME_NOREPLACE,
             ) {
-                Ok(()) => Ok(()),
-                Err(nix::errno::Errno::EEXIST) => Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "rename destination already exists",
-                )),
-                Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS) => {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "atomic no-replace rename is unavailable",
-                    ))
+                Ok(()) => return Ok(()),
+                Err(nix::errno::Errno::EEXIST) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
                 }
-                Err(error) => Err(nix_io_error(error)),
+                Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS) => {}
+                Err(error) => return Err(nix_io_error(error)),
             }
         }
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        #[cfg(unix)]
         {
-            let _ = (from_path, to_path);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "atomic no-replace rename is unavailable",
-            ))
+            use nix::fcntl::{AtFlags, renameat};
+            use nix::sys::stat::fstatat;
+
+            match fstatat(&self.fd, to_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
+                }
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(error) => return Err(nix_io_error(error)),
+            }
+            renameat(&self.fd, from_path, &self.fd, to_path).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            let from_path = self.path.join(from_path);
+            let to_path = self.path.join(to_path);
+            match std::fs::symlink_metadata(&to_path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            std::fs::rename(from_path, to_path)
         }
     }
 
