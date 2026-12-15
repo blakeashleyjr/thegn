@@ -12,8 +12,11 @@ Linear: THE-312
 - Return a generic parameter error without echoing caller-provided paths.
 - Keep accepted responses below the shared 64 MiB frame limit, including worst-
   case JSON escaping of path strings.
+- Bound per-connection outbound notification frames and queues, pace aggregate
+  notification wire bytes, and fairly service process and filesystem streams.
+- Keep replies and process-exit control ahead of queued notifications, and wake
+  notification producers when the connection closes.
 
 ## Non-goals
 
-- Cross-process admission accounting, native-provider aggregate limits, and
-  credit-based flow control for streaming process notifications.
+- Cross-process admission accounting and native-provider aggregate limits.

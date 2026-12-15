@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
     Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel,
 };
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -42,9 +42,9 @@ const MAX_QUEUED_BRIDGE_WORK: usize = 32;
 const MAX_QUEUED_WAIT: Duration = Duration::from_secs(20);
 /// Per-stream capture ceiling. Readers continue draining after this limit.
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
-/// Worst-case JSON escaping expands captured control bytes sixfold. Five
-/// commands × two streams × the capture limit stays below the 64 MiB frame cap.
-const MAX_BATCH_CMDS: usize = 5;
+/// Worst-case JSON escaping expands captured control bytes sixfold. Four
+/// results, including both stdout representations, stay below the 64 MiB cap.
+const MAX_BATCH_CMDS: usize = 4;
 /// Per-command limits keep OS argument/environment blocks comfortably below ARG_MAX.
 const MAX_ARGV_ITEMS: usize = 256;
 const MAX_ARGV_BYTES: usize = 256 * 1024;
@@ -55,6 +55,15 @@ const MAX_PROC_PATHS: usize = 1024;
 const MAX_PROC_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Per-process client backlog: 256 × 8 KiB output chunks (about 2 MiB).
 const PROC_EVENT_DEPTH: usize = 256;
+/// Aggregate queued plus in-flight notification bytes for one bridge connection.
+const MAX_NOTIFICATION_BYTES: usize = 256 * 1024;
+/// Keep one noisy proc channel from occupying the whole notification budget.
+const MAX_NOTIFICATION_STREAM_BYTES: usize = 64 * 1024;
+/// Aggregate notification wire throughput, including JSON and framing bytes.
+const NOTIFICATION_BYTES_PER_SECOND: usize = 256 * 1024;
+/// Control frames have their own queue and are always selected before notifications.
+const MAX_CONTROL_QUEUE_BYTES: usize = framing::MAX_FRAME_LEN + framing::MAX_HEADER_BYTES;
+const MAX_CONTROL_QUEUE_WAIT: Duration = Duration::from_secs(1);
 /// Stateful notification producers are bounded per connection.
 #[cfg(not(test))]
 const MAX_WATCHERS_PER_CONNECTION: usize = 16;
@@ -498,6 +507,8 @@ struct ProcExitNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcEvent {
     /// A chunk of output. `stream` is `"stdout"` or `"stderr"`; `data` is raw bytes.
+    /// Streamed stderr preserves child bytes and is not redacted because it is
+    /// application output rather than a bridge-generated diagnostic.
     Out { stream: String, data: Vec<u8> },
     /// The process exited with this code (`-1` if killed/unknown).
     Exit { code: i32 },
@@ -1549,10 +1560,303 @@ fn reader_loop(
 /// `proc.list`) run on their own thread so a slow git command doesn't
 /// head-of-line-block the *concurrent* requests the host issues (the panel /
 /// sidebar git fan-out across scoped threads) — responses are id-correlated, so
-/// out-of-order completion is fine and the shared writer is mutex-guarded. The
-/// writer is shared between the request loop, those exec threads, and the
+/// out-of-order completion is fine and the writer uses a per-connection
+/// dispatcher. It is shared between the request loop, those exec threads, and the
 /// `fs.watch` background watcher threads (which push `fs.event` notifications).
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+type SharedWriter = Arc<OutboundWriter>;
+
+struct OutboundQueue {
+    control: VecDeque<Vec<u8>>,
+    notifications: HashMap<String, VecDeque<Vec<u8>>>,
+    fair_order: VecDeque<String>,
+    control_bytes: usize,
+    notification_bytes: usize,
+    notification_stream_bytes: HashMap<String, usize>,
+    notification_waiters: usize,
+    closed: bool,
+    next_notification_at: Instant,
+}
+
+struct OutboundWriter {
+    state: Mutex<OutboundQueue>,
+    changed: Condvar,
+    cancel: Arc<AtomicBool>,
+}
+
+impl OutboundWriter {
+    fn new(writer: impl Write + Send + 'static, cancel: Arc<AtomicBool>) -> SharedWriter {
+        let outbound = Arc::new(Self {
+            state: Mutex::new(OutboundQueue {
+                control: VecDeque::new(),
+                notifications: HashMap::new(),
+                fair_order: VecDeque::new(),
+                control_bytes: 0,
+                notification_bytes: 0,
+                notification_stream_bytes: HashMap::new(),
+                notification_waiters: 0,
+                closed: false,
+                next_notification_at: Instant::now(),
+            }),
+            changed: Condvar::new(),
+            cancel,
+        });
+        let dispatcher = outbound.clone();
+        let writer: Box<dyn Write + Send> = Box::new(writer);
+        if thegn_core::thread_name::try_spawn_named("thegn-br-write", move || {
+            dispatch_outbound(dispatcher, writer)
+        })
+        .is_err()
+        {
+            outbound.close();
+        }
+        outbound
+    }
+
+    fn send_control(&self, frame: Vec<u8>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + MAX_CONTROL_QUEUE_WAIT;
+        if frame.len() > MAX_CONTROL_QUEUE_BYTES {
+            return;
+        }
+        while !state.closed
+            && state.control_bytes > 0
+            && state.control_bytes.saturating_add(frame.len()) > MAX_CONTROL_QUEUE_BYTES
+        {
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() {
+                tracing::warn!(target: "thegn::bridge", "control frame dropped after outbound queue wait limit");
+                return;
+            }
+        }
+        if state.closed {
+            return;
+        }
+        state.control_bytes = state.control_bytes.saturating_add(frame.len());
+        state.control.push_back(frame);
+        self.changed.notify_all();
+    }
+
+    fn send_notification(&self, stream: String, frame: Vec<u8>) -> bool {
+        self.send_notification_cancellable(stream, frame, None)
+    }
+
+    fn send_notification_cancellable(
+        &self,
+        stream: String,
+        frame: Vec<u8>,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        if frame.len() > MAX_NOTIFICATION_STREAM_BYTES {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed || cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return false;
+            }
+            let stream_bytes = state
+                .notification_stream_bytes
+                .get(&stream)
+                .copied()
+                .unwrap_or(0);
+            if state.notification_bytes.saturating_add(frame.len()) <= MAX_NOTIFICATION_BYTES
+                && stream_bytes.saturating_add(frame.len()) <= MAX_NOTIFICATION_STREAM_BYTES
+            {
+                state.notification_bytes += frame.len();
+                let queue_was_empty = state
+                    .notifications
+                    .get(&stream)
+                    .is_none_or(|queue| queue.is_empty());
+                if queue_was_empty {
+                    state.fair_order.push_back(stream.clone());
+                }
+                *state
+                    .notification_stream_bytes
+                    .entry(stream.clone())
+                    .or_default() += frame.len();
+                state
+                    .notifications
+                    .entry(stream)
+                    .or_default()
+                    .push_back(frame);
+                self.changed.notify_all();
+                return true;
+            }
+            state.notification_waiters += 1;
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, RELAY_DRAIN_BOUND)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            state.notification_waiters = state.notification_waiters.saturating_sub(1);
+            if timeout.timed_out() {
+                return false;
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.cancel.store(true, Ordering::Release);
+        state.control.clear();
+        state.notifications.clear();
+        state.fair_order.clear();
+        state.control_bytes = 0;
+        state.notification_bytes = 0;
+        state.notification_stream_bytes.clear();
+        self.changed.notify_all();
+    }
+
+    fn drain_notification_stream(&self, stream: &str, deadline: Instant) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.notification_stream_bytes.contains_key(stream)
+            && Instant::now() < deadline
+            && !state.closed
+        {
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+        let queued_bytes = state
+            .notifications
+            .remove(stream)
+            .map(|queue| queue.iter().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
+        state.fair_order.retain(|queued| queued != stream);
+        state.notification_bytes = state.notification_bytes.saturating_sub(queued_bytes);
+        let remaining = state
+            .notification_stream_bytes
+            .get(stream)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(queued_bytes);
+        if remaining == 0 {
+            state.notification_stream_bytes.remove(stream);
+        } else {
+            state
+                .notification_stream_bytes
+                .insert(stream.to_owned(), remaining);
+        }
+        self.changed.notify_all();
+        queued_bytes
+    }
+
+    fn drain_control_until(&self, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.control_bytes > 0 && Instant::now() < deadline && !state.closed {
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        state.closed || state.control_bytes == 0
+    }
+}
+
+fn dispatch_outbound(outbound: SharedWriter, mut writer: Box<dyn Write + Send>) {
+    loop {
+        let (frame, notification_stream) = {
+            let mut state = outbound
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if state.closed {
+                    return;
+                }
+                if let Some(frame) = state.control.pop_front() {
+                    break (frame, None);
+                }
+                let Some(stream) = state.fair_order.front().cloned() else {
+                    state = outbound
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                let deadline = state.next_notification_at;
+                if Instant::now() < deadline {
+                    let (next, _) = outbound
+                        .changed
+                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = next;
+                    continue;
+                }
+                let queue = state.notifications.get_mut(&stream);
+                let Some(frame) = queue.and_then(VecDeque::pop_front) else {
+                    state.fair_order.pop_front();
+                    state.notifications.remove(&stream);
+                    continue;
+                };
+                state.fair_order.pop_front();
+                if state
+                    .notifications
+                    .get(&stream)
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    state.fair_order.push_back(stream.clone());
+                } else {
+                    state.notifications.remove(&stream);
+                }
+                let interval = notification_interval(frame.len());
+                state.next_notification_at =
+                    state.next_notification_at.max(Instant::now()) + interval;
+                break (frame, Some(stream));
+            }
+        };
+
+        if writer
+            .write_all(&frame)
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            outbound.close();
+            return;
+        }
+        let mut state = outbound
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(stream) = notification_stream {
+            state.notification_bytes = state.notification_bytes.saturating_sub(frame.len());
+            let remove_stream =
+                if let Some(bytes) = state.notification_stream_bytes.get_mut(&stream) {
+                    *bytes = bytes.saturating_sub(frame.len());
+                    *bytes == 0
+                } else {
+                    false
+                };
+            if remove_stream {
+                state.notification_stream_bytes.remove(&stream);
+            }
+        } else {
+            state.control_bytes = state.control_bytes.saturating_sub(frame.len());
+        }
+        outbound.changed.notify_all();
+    }
+}
+
+fn notification_interval(frame_bytes: usize) -> Duration {
+    Duration::from_nanos(
+        (frame_bytes as u128)
+            .saturating_mul(1_000_000_000)
+            .checked_div(NOTIFICATION_BYTES_PER_SECOND as u128)
+            .unwrap_or(0)
+            .min(u64::MAX as u128) as u64,
+    )
+}
 
 /// A live streaming child. Its stdin is owned by a dedicated per-channel writer
 /// thread; `proc.stdin` just hands bytes to that thread over a **bounded** channel
@@ -1670,14 +1974,14 @@ pub enum ProcKillOutcome {
 type ProcRegistry = Arc<Mutex<HashMap<u64, ProcState>>>;
 
 pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
-    let writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
     // Live fs.watch watchers by watch_id, kept alive until fs.unwatch or the
     // connection ends.
     let mut watchers: HashMap<u64, RecommendedWatcher> = HashMap::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let writer = OutboundWriter::new(writer, cancel.clone());
     // Live streaming processes (proc.spawn), keyed by channel id.
     let procs: ProcRegistry = Arc::new(Mutex::new(HashMap::new()));
     let git_owners = Arc::new(Mutex::new(git_owner::Owners::default()));
-    let cancel = Arc::new(AtomicBool::new(false));
     let mut reader = FramedReader::new(reader);
     loop {
         let body = match reader.read_message() {
@@ -1839,6 +2143,10 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
             }
         }
     }
+    if !writer.drain_control_until(Instant::now() + MAX_CONTROL_QUEUE_WAIT) {
+        tracing::warn!(target: "thegn::bridge", "connection close reached control drain deadline");
+    }
+    writer.close();
     cancel.store(true, Ordering::Release);
     git_owners
         .lock()
@@ -1866,11 +2174,11 @@ fn teardown_procs(procs: &ProcRegistry) {
 fn proc_spawn_response(req: &Request, writer: &SharedWriter, procs: &ProcRegistry) -> Response {
     let p: SpawnParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
-        Err(e) => return resp_err(req.id, format!("bad proc.spawn params: {e}")),
+        Err(_) => return resp_err(req.id, "bad proc.spawn params".into()),
     };
     match do_spawn(p, writer.clone(), procs.clone()) {
         Ok(()) => resp_ok(req.id, serde_json::json!({})),
-        Err(e) => resp_err(req.id, format!("proc.spawn failed: {e}")),
+        Err(_) => resp_err(req.id, "proc.spawn failed".into()),
     }
 }
 
@@ -1904,9 +2212,7 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
     }
     // Lead a fresh process group so termination reaches the whole tree.
     crate::plugin::proc::set_process_group(&mut c);
-    let mut child = c
-        .spawn()
-        .with_context(|| format!("spawn {}", p.argv.join(" ")))?;
+    let mut child = c.spawn().context("spawn command")?;
     let pid = child.id();
     let (Some(stdout), Some(stderr), Some(stdin)) =
         (child.stdout.take(), child.stderr.take(), child.stdin.take())
@@ -1918,20 +2224,23 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
     // Stream stdout + stderr as proc.out notifications. A relay thread that
     // fails to start would leave a channel that silently drops output, so reap
     // the child and fail the spawn instead of registering a dead channel.
-    let out_relay = match spawn_stream_relay(stdout, chan, "stdout", writer.clone()) {
-        Ok(h) => h,
-        Err(e) => {
-            kill_and_reap(&mut child);
-            return Err(e).context("spawn bridge proc relay thread");
-        }
-    };
-    let err_relay = match spawn_stream_relay(stderr, chan, "stderr", writer.clone()) {
-        Ok(h) => h,
-        Err(e) => {
-            kill_and_reap(&mut child);
-            return Err(e).context("spawn bridge proc relay thread");
-        }
-    };
+    let relay_cancel = Arc::new(AtomicBool::new(false));
+    let out_relay =
+        match spawn_stream_relay(stdout, chan, "stdout", writer.clone(), relay_cancel.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(e).context("spawn bridge proc relay thread");
+            }
+        };
+    let err_relay =
+        match spawn_stream_relay(stderr, chan, "stderr", writer.clone(), relay_cancel.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(e).context("spawn bridge proc relay thread");
+            }
+        };
     // A dedicated writer thread owns stdin: proc.stdin bytes arrive over a bounded
     // channel, so the blocking pipe write happens here, never on the serve read
     // loop. The thread ends when the sender drops (ProcState removed) or the pipe
@@ -1967,7 +2276,8 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
     // reaps the leader, lets the relays drain (bounded), then announces
     // proc.exit and deregisters exactly this generation.
     let slot = Arc::new(Mutex::new(Some(child)));
-    let (slot2, ctl2, procs2) = (slot.clone(), ctl.clone(), procs.clone());
+    let (slot2, ctl2, procs2, relay_cancel2) =
+        (slot.clone(), ctl.clone(), procs.clone(), relay_cancel);
     let waiter = thegn_core::thread_name::try_spawn_named("thegn-br-pwait", move || {
         let relays = [out_relay, err_relay];
         // Err = no WNOWAIT support: fall through to a plain reap.
@@ -2009,15 +2319,24 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
         while relays.iter().any(|h| !h.is_finished()) && Instant::now() < drain_deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let mut relays_stopped = true;
+        if relays.iter().any(|h| !h.is_finished()) {
+            relay_cancel2.store(true, Ordering::Release);
+        }
         for h in relays {
             if h.is_finished() {
                 let _ = h.join(); // best-effort: relay panic must not block exit report
+            } else {
+                relays_stopped = false;
             }
         }
-        {
-            let mut map = procs2.lock().unwrap();
-            if map.get(&chan).is_some_and(|s| Arc::ptr_eq(&s.ctl, &ctl2)) {
-                map.remove(&chan);
+        for stream in ["stdout", "stderr"] {
+            let dropped = writer.drain_notification_stream(
+                &format!("proc:{chan}:{stream}"),
+                Instant::now() + RELAY_DRAIN_BOUND,
+            );
+            if dropped > 0 {
+                tracing::warn!(target: "thegn::bridge", chan, stream, dropped, "discarded queued process output at relay drain deadline");
             }
         }
         let note = serde_json::json!({
@@ -2026,6 +2345,13 @@ fn do_spawn(p: SpawnParams, writer: SharedWriter, procs: ProcRegistry) -> Result
         });
         write_frame(&writer, &note);
         ctl2.set(ProcPhase::Announced(code));
+        let exit_delivered = writer.drain_control_until(Instant::now() + RELAY_DRAIN_BOUND);
+        if relays_stopped && exit_delivered {
+            let mut map = procs2.lock().unwrap();
+            if map.get(&chan).is_some_and(|s| Arc::ptr_eq(&s.ctl, &ctl2)) {
+                map.remove(&chan);
+            }
+        }
     });
     if let Err(e) = waiter {
         // The closure (and its relay handles) was dropped; the Child is still in
@@ -2066,6 +2392,7 @@ fn spawn_stream_relay(
     chan: u64,
     stream: &'static str,
     writer: SharedWriter,
+    cancel: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     thegn_core::thread_name::try_spawn_named(relay_thread_name(stream), move || {
         let mut buf = [0u8; 8192];
@@ -2081,7 +2408,15 @@ fn spawn_stream_relay(
                             data: B64.encode(&buf[..n]),
                         },
                     });
-                    write_frame(&writer, &note);
+                    if !write_process_notification(
+                        &writer,
+                        format!("proc:{chan}:{stream}"),
+                        &note,
+                        &cancel,
+                    ) {
+                        tracing::warn!(target: "thegn::bridge", chan, stream, "process output relay stopped after bounded notification backpressure");
+                        break;
+                    }
                 }
             }
         }
@@ -2187,21 +2522,69 @@ fn resp_err(id: u64, msg: String) -> Response {
 
 /// Frame + write any serializable message (Response or a notification).
 fn write_frame(w: &SharedWriter, msg: &impl Serialize) {
-    let Ok(s) = serde_json::to_string(msg) else {
+    let Ok(value) = serde_json::to_value(msg) else {
         return;
     };
-    if let Ok(mut g) = w.lock() {
-        let _ = g.write_all(&framing::encode(&s)).and_then(|_| g.flush()); // best-effort: peer may be gone; connection is dead either way
+    let Ok(s) = serde_json::to_string(&value) else {
+        return;
+    };
+    if s.len() > framing::MAX_FRAME_LEN {
+        if let Ok(response) = serde_json::from_value::<Response>(value) {
+            let bounded = resp_err(
+                response.id,
+                "bridge response exceeds the frame limit".into(),
+            );
+            if let Ok(body) = serde_json::to_string(&bounded) {
+                w.send_control(framing::encode(&body));
+            }
+        } else {
+            tracing::warn!(target: "thegn::bridge", "dropping outbound notification over the frame limit");
+        }
+        return;
     }
+    w.send_control(framing::encode(&s));
+}
+
+fn write_notification(w: &SharedWriter, stream: String, msg: &impl Serialize) -> bool {
+    let Ok(s) = serde_json::to_string(msg) else {
+        return false;
+    };
+    if s.len() > MAX_NOTIFICATION_STREAM_BYTES {
+        tracing::debug!(target: "thegn::bridge", "notification frame exceeds stream budget");
+        return false;
+    }
+    let sent = w.send_notification(stream, framing::encode(&s));
+    if !sent {
+        tracing::trace!(
+            target: "thegn::bridge",
+            "notification closed or exceeded its frame budget"
+        );
+    }
+    sent
+}
+
+fn write_process_notification(
+    w: &SharedWriter,
+    stream: String,
+    msg: &impl Serialize,
+    cancel: &AtomicBool,
+) -> bool {
+    let Ok(body) = serde_json::to_string(msg) else {
+        return false;
+    };
+    if body.len() > MAX_NOTIFICATION_STREAM_BYTES {
+        return false;
+    }
+    w.send_notification_cancellable(stream, framing::encode(&body), Some(cancel))
 }
 
 fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
     match serde_json::from_value::<ExecParams>(req.params.clone()) {
         Ok(p) => match do_exec(&p, cancel) {
             Ok(r) => resp_ok(req.id, r),
-            Err(e) => resp_err(req.id, e.to_string()),
+            Err(_) => resp_err(req.id, "bridge exec failed".into()),
         },
-        Err(e) => resp_err(req.id, format!("bad exec params: {e}")),
+        Err(_) => resp_err(req.id, "bad exec params".into()),
     }
 }
 
@@ -2217,17 +2600,19 @@ fn batch_deadline(req: &Request) -> Instant {
 fn exec_batch_response(req: &Request, cancel: &Arc<AtomicBool>, batch_end: Instant) -> Response {
     let p: BatchParams = match serde_json::from_value(req.params.clone()) {
         Ok(p) => p,
-        Err(e) => return resp_err(req.id, format!("bad exec.batch params: {e}")),
+        Err(_) => return resp_err(req.id, "bad exec.batch params".into()),
     };
     if p.cmds.len() > MAX_BATCH_CMDS {
         return resp_err(req.id, "bad exec.batch params: too many commands".into());
     }
-    if let Some(error) = p
-        .cmds
+    if p.cmds
         .iter()
-        .find_map(|argv| check_command_shape(argv, &p.env).err())
+        .any(|argv| check_command_shape(argv, &p.env).is_err())
     {
-        return resp_err(req.id, format!("bad exec.batch params: {error}"));
+        return resp_err(
+            req.id,
+            "bad exec.batch params: command shape exceeds bridge limits".into(),
+        );
     }
     // The client stops waiting after its own deadline and never cancels us,
     // so the whole batch shares one budget: past it, remaining commands are
@@ -2513,8 +2898,22 @@ fn flush_watch_events(
 
 fn write_fs_event(writer: &SharedWriter, watch_id: u64, mut note: FsEventNote) {
     note.watch_id = watch_id;
-    let frame = serde_json::json!({ "method": "fs.event", "params": note });
-    write_frame(writer, &frame);
+    let frame = fs_event_value(note);
+    write_notification(writer, format!("fs:{watch_id}"), &frame);
+}
+
+fn fs_event_value(note: FsEventNote) -> serde_json::Value {
+    let watch_id = note.watch_id;
+    let mut frame = serde_json::json!({ "method": "fs.event", "params": note });
+    let encoded_len =
+        serde_json::to_string(&frame).map_or(usize::MAX, |body| framing::encode(&body).len());
+    if encoded_len > MAX_NOTIFICATION_STREAM_BYTES {
+        frame = serde_json::json!({
+            "method": "fs.event",
+            "params": FsEventNote { watch_id, paths: Vec::new(), kind: "refresh".into() },
+        });
+    }
+    frame
 }
 
 /// Whether a changed path should refresh the chrome — real worktree edits, plus
@@ -2807,6 +3206,227 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
+    struct PausingWriter {
+        entered: Sender<()>,
+        resume: Receiver<()>,
+        frames: Sender<Vec<u8>>,
+        first_write: bool,
+    }
+
+    impl Write for PausingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.first_write {
+                self.first_write = false;
+                self.entered.send(()).unwrap();
+                self.resume.recv().unwrap();
+            }
+            self.frames.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn paused_writer() -> (PausingWriter, Receiver<()>, Sender<()>, Receiver<Vec<u8>>) {
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let (frames_tx, frames_rx) = channel();
+        (
+            PausingWriter {
+                entered: entered_tx,
+                resume: resume_rx,
+                frames: frames_tx,
+                first_write: true,
+            },
+            entered_rx,
+            resume_tx,
+            frames_rx,
+        )
+    }
+
+    fn wait_for_notification_waiter(outbound: &OutboundWriter) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if outbound
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .notification_waiters
+                > 0
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "producer did not reach capacity wait"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    struct FailingWriter {
+        entered: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    struct ChannelWriter(Sender<Vec<u8>>);
+
+    impl Write for ChannelWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "test receiver closed")
+            })?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.entered.send(()).unwrap();
+            self.resume.recv().unwrap();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed test peer",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn outbound_notifications_are_round_robin_and_control_has_priority() {
+        let (sink, entered, resume, frames) = paused_writer();
+        let outbound = OutboundWriter::new(sink, Arc::new(AtomicBool::new(false)));
+        assert!(outbound.send_notification("warm".into(), vec![b'w']));
+        entered.recv().unwrap();
+
+        assert!(outbound.send_notification("stream-a".into(), vec![b'a']));
+        assert!(outbound.send_notification("stream-a".into(), vec![b'A']));
+        assert!(outbound.send_notification("stream-b".into(), vec![b'b']));
+        outbound.send_control(vec![b'c']);
+        resume.send(()).unwrap();
+
+        assert_eq!(frames.recv().unwrap(), b"w");
+        assert_eq!(frames.recv().unwrap(), b"c");
+        assert_eq!(frames.recv().unwrap(), b"a");
+        assert_eq!(frames.recv().unwrap(), b"b");
+        assert_eq!(frames.recv().unwrap(), b"A");
+        outbound.close();
+    }
+
+    #[test]
+    fn outbound_notification_budget_includes_in_flight_bytes_and_close_releases_waiters() {
+        let (sink, entered, resume, _frames) = paused_writer();
+        let outbound = OutboundWriter::new(sink, Arc::new(AtomicBool::new(false)));
+        let frame = vec![b'x'; MAX_NOTIFICATION_STREAM_BYTES / 4];
+        assert!(outbound.send_notification("busy".into(), frame.clone()));
+        entered.recv().unwrap();
+        for _ in 1..(MAX_NOTIFICATION_STREAM_BYTES / frame.len()) {
+            assert!(outbound.send_notification("busy".into(), frame.clone()));
+        }
+        for stream in ["stream-two", "stream-three", "stream-four"] {
+            for _ in 0..(MAX_NOTIFICATION_STREAM_BYTES / frame.len()) {
+                assert!(outbound.send_notification(stream.into(), frame.clone()));
+            }
+        }
+        {
+            let state = outbound.state.lock().unwrap();
+            let queued_bytes = state
+                .notifications
+                .values()
+                .flat_map(|queue| queue.iter())
+                .map(Vec::len)
+                .sum::<usize>();
+            assert_eq!(queued_bytes, MAX_NOTIFICATION_BYTES - frame.len());
+            assert_eq!(
+                state.notification_stream_bytes.get("busy").copied(),
+                Some(MAX_NOTIFICATION_STREAM_BYTES)
+            );
+            assert_eq!(state.notification_bytes, MAX_NOTIFICATION_BYTES);
+        }
+
+        let blocked = outbound.clone();
+        let waiter =
+            std::thread::spawn(move || blocked.send_notification("stream-five".into(), vec![b'y']));
+        wait_for_notification_waiter(&outbound);
+        outbound.close();
+        assert!(!waiter.join().unwrap());
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn outbound_notification_deadline_uses_the_exact_framed_byte_budget() {
+        assert_eq!(
+            notification_interval(NOTIFICATION_BYTES_PER_SECOND),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            notification_interval(MAX_NOTIFICATION_STREAM_BYTES),
+            Duration::from_millis(250)
+        );
+        const { assert!(MAX_NOTIFICATION_STREAM_BYTES <= framing::MAX_FRAME_LEN) };
+    }
+
+    #[test]
+    fn outbound_dispatch_paces_actual_frames_after_one_immediate_burst() {
+        let (frames_tx, frames_rx) = channel();
+        let outbound =
+            OutboundWriter::new(ChannelWriter(frames_tx), Arc::new(AtomicBool::new(false)));
+        let body =
+            serde_json::json!({ "method": "fs.event", "params": { "path": "x".repeat(16_000) } });
+        let encoded = framing::encode(&serde_json::to_string(&body).unwrap());
+        let frame_bytes = encoded.len();
+        assert!(outbound.send_notification("fs:rate-test".into(), encoded.clone()));
+        assert!(outbound.send_notification("fs:rate-test".into(), encoded));
+
+        let first = frames_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let first_at = Instant::now();
+        assert!(first.len() <= MAX_NOTIFICATION_STREAM_BYTES);
+        assert!(frames_rx.recv_timeout(Duration::from_millis(5)).is_err());
+        let second = frames_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(second.len() <= MAX_NOTIFICATION_STREAM_BYTES);
+        assert!(
+            first_at.elapsed()
+                >= notification_interval(frame_bytes).saturating_sub(Duration::from_millis(5))
+        );
+        outbound.close();
+    }
+
+    #[test]
+    fn outbound_writer_failure_releases_notification_waiters() {
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outbound = OutboundWriter::new(
+            FailingWriter {
+                entered: entered_tx,
+                resume: resume_rx,
+            },
+            cancel.clone(),
+        );
+        let frame = vec![b'x'; MAX_NOTIFICATION_STREAM_BYTES / 4];
+        assert!(outbound.send_notification("busy".into(), frame.clone()));
+        entered_rx.recv().unwrap();
+        for _ in 1..(MAX_NOTIFICATION_STREAM_BYTES / frame.len()) {
+            assert!(outbound.send_notification("busy".into(), frame.clone()));
+        }
+        let blocked = outbound.clone();
+        let waiter =
+            std::thread::spawn(move || blocked.send_notification("busy".into(), vec![b'y']));
+        wait_for_notification_waiter(&outbound);
+        resume_tx.send(()).unwrap();
+        assert!(!waiter.join().unwrap());
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
     const TOKEN: &str = "ghp_aaaaaaaaaaaaaaaaaaaaaaaa";
     const SECRET_OUTPUT_SCRIPT: &str = "printf '%s\\n' 'fatal: GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaa' 'remote: https://user:hunter2pass@example.com/x.git' >&2; printf '%s\\n' 'ghp_aaaaaaaaaaaaaaaaaaaaaaaa'";
 
@@ -2900,11 +3520,55 @@ mod tests {
     }
 
     #[test]
+    fn fs_event_with_expanding_paths_emits_bounded_refresh_signal() {
+        let note = FsEventNote {
+            watch_id: 17,
+            paths: vec!["\"".repeat(MAX_FS_EVENT_PATH_BYTES)],
+            kind: "modify".into(),
+        };
+        let value = fs_event_value(note);
+        let body = serde_json::to_string(&value).unwrap();
+        assert_eq!(value["params"]["kind"], "refresh");
+        assert!(framing::encode(&body).len() <= MAX_NOTIFICATION_STREAM_BYTES);
+    }
+
+    #[test]
+    fn batch_worst_case_serialization_fits_the_frame_body_limit() {
+        let bytes = vec![0; MAX_CAPTURE_BYTES];
+        let text = "\0".repeat(MAX_CAPTURE_BYTES);
+        let result = ExecResult {
+            stdout: text.clone(),
+            stdout_b64: Some(B64.encode(&bytes)),
+            stderr: text,
+            exit: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let response = resp_ok(1, vec![result; MAX_BATCH_CMDS]);
+        let body = serde_json::to_string(&response).unwrap();
+        assert!(body.len() <= framing::MAX_FRAME_LEN);
+        assert!(framing::encode(&body).len() <= framing::MAX_FRAME_LEN + framing::MAX_HEADER_BYTES);
+    }
+
+    #[test]
+    fn rejected_exec_params_do_not_echo_payload_values() {
+        let secret = "synthetic-secret-value";
+        let request = Request {
+            id: 1,
+            method: "exec".into(),
+            params: serde_json::json!({ "argv": secret, "env": [] }),
+        };
+        let response = exec_response(&request, &Arc::new(AtomicBool::new(false)));
+        let diagnostic = response.err.unwrap_or_default();
+        assert!(diagnostic.contains("bad exec params"));
+        assert!(!diagnostic.contains(secret));
+    }
+
+    #[test]
     fn fs_event_flusher_exits_when_its_watcher_sender_drops() {
         let coalescer = Arc::new(Mutex::new(FsCoalescer::default()));
         let (nudge_tx, nudge_rx) = sync_channel(1);
-        let output: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
-        let writer: SharedWriter = Arc::new(Mutex::new(output));
+        let writer = OutboundWriter::new(Vec::<u8>::new(), Arc::new(AtomicBool::new(false)));
         let coalescer_for_thread = coalescer.clone();
         let writer_for_thread = writer.clone();
         let flusher = std::thread::Builder::new()
@@ -2915,6 +3579,7 @@ mod tests {
         flusher
             .join()
             .expect("flusher exits after sender disconnects");
+        writer.close();
     }
 
     #[test]
