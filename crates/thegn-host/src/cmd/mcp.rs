@@ -2379,7 +2379,6 @@ mod tests {
         "sessions.search",
         "worktrees.list",
         "worktrees.sandbox_profile",
-        "preview.fetch",
         "git.status",
         "merge.list",
         "leases.list",
@@ -2543,7 +2542,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 34);
+        assert_eq!(READ_CAPS.len(), 33);
     }
 
     #[test]

@@ -1796,7 +1796,6 @@ async fn read_scope_covers_exactly_the_read_surface() {
         ("GET", "/v1/git/status?worktree=%2Fw"),
         ("GET", "/v1/merge/list?worktree=%2Fw"),
         ("GET", "/v1/pr/status"),
-        ("POST", "/v1/preview/fetch"),
     ] {
         assert_eq!(
             call(&r, method, path, Some(&read)).await,
@@ -1835,7 +1834,7 @@ async fn fleet_list_is_read_scoped_and_never_reaches_the_api_without_it() {
 }
 
 #[tokio::test]
-async fn preview_fetch_is_rejected_without_read_scope_before_the_api() {
+async fn preview_fetch_requires_exec_scope_before_the_api() {
     let r = rig(false);
     let none = token(&r, "");
     assert_eq!(
@@ -1846,10 +1845,24 @@ async fn preview_fetch_is_rejected_without_read_scope_before_the_api() {
 
     let read = token(&r, "read");
     assert_eq!(
-        call(&r, "POST", "/v1/preview/fetch", Some(&read)).await,
-        StatusCode::OK
+        router(r.state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/preview/fetch")
+                    .header("authorization", format!("Bearer {read}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"url":"http://127.0.0.1:2375/containers/json"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
     );
-    assert_eq!(r.api.calls(), ["preview_fetch"]);
+    assert!(r.api.calls().is_empty());
 }
 
 #[tokio::test]
@@ -1872,9 +1885,9 @@ async fn preview_fetch_authenticates_before_decoding_its_bounded_body() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(r.api.calls().is_empty());
 
-    let read = token(&r, "read");
+    let exec = token(&r, "exec");
     let response = router(r.state.clone())
-        .oneshot(request(&read))
+        .oneshot(request(&exec))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -4225,9 +4238,9 @@ async fn removed_browser_route_is_stably_unknown_while_preview_remains_available
     );
     assert_eq!(r.api.calls(), calls_before_removed_route);
 
-    let read = token(&r, "read");
+    let exec = token(&r, "exec");
     assert_eq!(
-        call(&r, "POST", "/v1/preview/fetch", Some(&read)).await,
+        call(&r, "POST", "/v1/preview/fetch", Some(&exec)).await,
         StatusCode::OK
     );
     assert_eq!(
@@ -4451,7 +4464,7 @@ fn audit_capture_survives_callsite_registered_on_another_thread() {
     assert_eq!(recs[0].get("probe").map(String::as_str), Some("the-3416"));
 }
 
-/// Every mutating control call, the network-reaching read-scoped preview fetch,
+/// Every mutating control call, the network-reaching exec-scoped preview fetch,
 /// and every scope rejection emits one structured audit record on
 /// `thegn::control::audit`, naming the caller, capability, resource and outcome
 /// — never a secret.
@@ -4478,8 +4491,9 @@ async fn mutating_calls_and_rejections_emit_audit_records() {
         call(&r, "GET", "/v1/sessions", Some(&read)).await,
         StatusCode::OK
     );
+    let exec = token(&r, "exec");
     assert_eq!(
-        call(&r, "POST", "/v1/preview/fetch", Some(&read)).await,
+        call(&r, "POST", "/v1/preview/fetch", Some(&exec)).await,
         StatusCode::OK
     );
 
