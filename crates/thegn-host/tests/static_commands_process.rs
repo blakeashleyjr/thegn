@@ -669,7 +669,6 @@ fn doctor_json_schema() {
             "calendar_diagnostics",
             "channel",
             "compiler_cache",
-            "codex_cloud_exec",
             "completions",
             "config",
             "config_health",
@@ -814,15 +813,6 @@ fn doctor_json_schema() {
     );
     assert!(report["update"].is_null() || report["update"].is_object());
     assert!(report["probe"].is_null() || report["probe"].is_object());
-    assert!(report["codex_cloud_exec"]["supported"].is_boolean());
-    assert!(
-        report["codex_cloud_exec"]["version"].is_string()
-            || report["codex_cloud_exec"]["version"].is_null()
-    );
-    assert!(
-        report["codex_cloud_exec"]["reason"].is_string()
-            || report["codex_cloud_exec"]["reason"].is_null()
-    );
     assert!(report["replay"]["enabled"].is_boolean());
     assert!(report["replay"]["max_bytes_per_pane"].is_number());
     assert!(report["replay"]["max_duration_secs"].is_number());
@@ -848,55 +838,6 @@ fn doctor_json_schema() {
                     && row["env_keys"].is_array()
                     && row["permissions"].is_array()))
     }));
-    fixture.close();
-}
-
-#[test]
-#[cfg(unix)]
-fn doctor_codex_cloud_probe_uses_the_production_text_and_json_paths() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut fixture = Fixture::new();
-    let config = fixture.path("doctor-codex.toml");
-    fs::write(&config, "[update]\ncheck = false\n").unwrap();
-    let binary = fixture.path("empty-path/codex");
-
-    for (help, expected_supported, expected_reason) in [
-        ("printf '%s\\n' '  --cloud' '  --json'", true, None),
-        ("printf '%s\\n' '  --cloud'", false, Some("--json")),
-    ] {
-        fs::write(
-            &binary,
-            format!(
-                "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then printf '%s\\n' 'codex-cli 0.176.1'; elif [ \"$#\" -eq 3 ] && [ \"$1\" = \"exec\" ] && [ \"$2\" = \"resume\" ] && [ \"$3\" = \"--help\" ]; then {help}; else exit 64; fi\n"
-            ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&binary).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&binary, permissions).unwrap();
-
-        let text = fixture.run(&["doctor"], Some(&config), false);
-        success(&text);
-        let text_report = text.stdout;
-        let json = fixture.run(&["doctor", "--json"], Some(&config), false);
-        success(&json);
-        let report: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
-        let probe = &report["codex_cloud_exec"];
-
-        assert_eq!(probe["supported"], expected_supported);
-        assert!(text_report.contains(if expected_supported {
-            "available (Codex 0.176.1)"
-        } else {
-            "unavailable"
-        }));
-        if let Some(reason) = expected_reason {
-            assert_eq!(probe["reason"].as_str(), Some(reason));
-            assert!(text_report.contains(reason));
-        } else {
-            assert!(probe["reason"].is_null());
-        }
-    }
     fixture.close();
 }
 
