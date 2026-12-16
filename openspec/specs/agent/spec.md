@@ -546,7 +546,10 @@ reimplementation of that path. A recognized provider id MUST resolve even when
 no matching `[[agents]]` entry exists; an unknown name MUST be an error, never
 a guessed command. When a prompt is given the launch defaults to the harness's
 headless form (overridable), with the prompt passed under the agent-task
-engine's shell-quoting contract.
+engine's shell-quoting contract. Agent resolution and sandbox/provider
+preparation SHALL run outside the daemon's shared database mutex. Roster
+validation and native session-id assignment may use that mutex, but a slow
+launch MUST NOT block unrelated control-plane database calls.
 
 #### Scenario: A daemon-launched agent equals a TUI-launched agent
 
@@ -554,6 +557,12 @@ engine's shell-quoting contract.
 - **THEN** the spawned process has the same sandbox, credentials, and
   environment as if the agent were launched from the worktree wizard, and the
   worktree's agent binding is recorded when requested
+
+#### Scenario: Slow launch preparation does not block database calls
+
+- **WHEN** an agent launch is waiting for sandbox or provider preparation
+- **THEN** unrelated daemon database calls, including session listing, can
+  complete while that preparation is in progress
 
 #### Scenario: A bare provider id works without config
 

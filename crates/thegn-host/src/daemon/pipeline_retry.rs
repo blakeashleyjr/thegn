@@ -978,6 +978,8 @@ mod tests {
             layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: crate::daemon::service::LaunchPreparationLocks::new(),
             accepting: AtomicBool::new(true),
             session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(

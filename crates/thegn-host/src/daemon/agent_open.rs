@@ -15,7 +15,7 @@
 //! environment is not the caller's and nothing had composed the credentials.
 //!
 //! So this module does not reimplement any of it. It resolves the command and
-//! then calls [`crate::agent::launch_spec_full`] — literally the function the
+//! then calls `crate::agent::launch_spec_full` — literally the function the
 //! new-worktree wizard calls — which needs no `Session` and no `Panes`, opens
 //! its own DB handle, and returns an argv that is already sandbox-wrapped and
 //! already CPU-capped. A daemon-launched agent and a TUI-launched agent are the
@@ -36,6 +36,18 @@ use thegn_core::store::WorkspaceStore;
 use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
+
+/// Run launch preparation on a blocking thread without holding the daemon's
+/// shared DB mutex. Resolvers open any DB connection they need themselves.
+pub(crate) async fn resolve_off_db_lock<T, F>(resolve: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve)
+        .await
+        .context("launch resolution task failed")?
+}
 
 /// The worktree an [`OpenSpec`] launches in (`worktree`, else `cwd`).
 pub(crate) fn spec_worktree(spec: &OpenSpec) -> Option<String> {
@@ -258,6 +270,10 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
+pub(crate) fn ensure_configured_tool(cfg: &Config, name: &str) -> Result<()> {
+    configured_tool_command(cfg, name).map(|_| ())
+}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -312,6 +328,15 @@ fn validate_fork_harness(
         );
     }
     Ok(())
+}
+
+pub(crate) fn ensure_fork_admissible(
+    cfg: &Config,
+    launch: &AgentLaunch,
+    source_harness: &str,
+) -> Result<()> {
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)
 }
 
 fn resolve_inner(
