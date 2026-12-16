@@ -253,7 +253,7 @@ pub struct IssueFilter {
     pub project_id: Option<String>,
     /// Optional Linear team key or ID; overrides the configured team.
     pub team: Option<String>,
-    /// Optional labels that an issue must have (provider-specific).
+    /// Optional provider-specific labels; an issue may match any supplied label.
     pub labels: Vec<String>,
     /// Optional repository scope as `"owner/repo"` — used by the GitHub Issues
     /// backend to restrict to one repo (the repo-scoped "My Work" feed). Other

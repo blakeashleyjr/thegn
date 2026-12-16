@@ -34,11 +34,16 @@ as partial.
 - **THEN** the Linear request includes both filters as well as the configured
   team and requested status filters
 
-#### Scenario: An explicit team overrides the configured team
+#### Scenario: An explicit team stays within the configured pin
 
 - **WHEN** a caller supplies a team key to `issues.list`
-- **THEN** Linear lists that team instead of the account's configured team
+- **THEN** Linear lists that team only when it matches the effective configured
+  team pin, or when no team pin exists
+- **AND** a conflicting request is rejected before the tracker is queried
 - **AND** the requested states, labels, project and query still apply
+
+Multiple supplied labels use any-match semantics: an issue is included when it
+has at least one of the requested label names.
 
 #### Scenario: A caller requests an issue limit above one provider page
 
@@ -167,18 +172,18 @@ the failure detail.
 - **WHEN** the label action receives `-` or `- `
 - **THEN** it reports that the label is empty without calling the provider
 
-### Requirement: Issue list control surfaces share a cursor contract
+### Requirement: Daemon issue list continuation is explicit
 
-The HTTP, gRPC, CLI/API, MCP, and plugin surfaces SHALL accept an optional
-opaque cursor and return a cursor when another page is available. Replies
-SHALL preserve the shared `complete` state. Omitting a cursor SHALL retain the
-first-page behavior for existing callers.
+The daemon's merged multi-account `issues.list` route SHALL reject a nonempty
+cursor until it can preserve continuation state for every account. It SHALL
+report provider or aggregate truncation through `complete: false` and
+`incomplete`. Omitting a cursor SHALL retain first-page behavior.
 
-#### Scenario: A caller continues an issue listing
+#### Scenario: A caller requests unsupported continuation
 
-- **WHEN** a caller supplies the cursor from an `issues.list` reply
-- **THEN** the next page uses the same filter and returns its cursor and
-  completeness state through the same surface
+- **WHEN** a caller supplies a nonempty cursor to the daemon `issues.list`
+- **THEN** the request returns a typed invalid-argument error explaining that
+  continuation is unsupported
 
 #### Scenario: An explicitly empty cursor is rejected
 

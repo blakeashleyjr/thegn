@@ -1499,36 +1499,7 @@ impl ControlClient {
                 Some(super::ControlErrorCode::BadRequest),
             )));
         }
-        let mut path = String::from("/v1/issues");
-        let mut params: Vec<String> = Vec::new();
-        if !filter.statuses.is_empty() {
-            let csv = filter
-                .statuses
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            params.push(format!("status={csv}"));
-        }
-        if filter.limit > 0 {
-            params.push(format!("limit={}", filter.limit));
-        }
-        if let Some(project) = filter.project_id.as_deref() {
-            params.push(format!("project={}", percent_encode(project)));
-        }
-        if let Some(query) = filter.query.as_deref() {
-            params.push(format!("query={}", percent_encode(query)));
-        }
-        if let Some(cursor) = filter.cursor.as_deref() {
-            params.push(format!("cursor={}", percent_encode(cursor)));
-        }
-        if let Some(repo) = repo {
-            params.push(format!("repo={}", percent_encode(repo)));
-        }
-        if !params.is_empty() {
-            path.push('?');
-            path.push_str(&params.join("&"));
-        }
+        let path = issue_list_path(filter, repo);
         let v = self.request_long("GET", &path, None).await?;
         Ok(serde_json::from_value(v)?)
     }
@@ -2104,6 +2075,47 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+fn issue_list_path(filter: &thegn_core::issue::IssueFilter, repo: Option<&str>) -> String {
+    let mut path = String::from("/v1/issues");
+    let mut params: Vec<String> = Vec::new();
+    if !filter.statuses.is_empty() {
+        let csv = filter
+            .statuses
+            .iter()
+            .map(|status| status.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        params.push(format!("status={csv}"));
+    }
+    if let Some(team) = filter.team.as_deref() {
+        params.push(format!("team={}", percent_encode(team)));
+    }
+    if !filter.labels.is_empty() {
+        let labels = filter.labels.join(",");
+        params.push(format!("label={}", percent_encode(&labels)));
+    }
+    if filter.limit > 0 {
+        params.push(format!("limit={}", filter.limit));
+    }
+    if let Some(project) = filter.project_id.as_deref() {
+        params.push(format!("project={}", percent_encode(project)));
+    }
+    if let Some(query) = filter.query.as_deref() {
+        params.push(format!("query={}", percent_encode(query)));
+    }
+    if let Some(cursor) = filter.cursor.as_deref() {
+        params.push(format!("cursor={}", percent_encode(cursor)));
+    }
+    if let Some(repo) = repo {
+        params.push(format!("repo={}", percent_encode(repo)));
+    }
+    if !params.is_empty() {
+        path.push('?');
+        path.push_str(&params.join("&"));
+    }
+    path
 }
 
 fn with_repo_query(mut path: String, repo: Option<&str>) -> String {
@@ -2711,6 +2723,21 @@ mod tests {
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
+
+    #[test]
+    fn issue_list_path_preserves_linear_team_and_label_filters() {
+        let path = issue_list_path(
+            &thegn_core::issue::IssueFilter {
+                team: Some("THE".into()),
+                labels: vec!["Dogfood".into(), "needs review".into()],
+                ..Default::default()
+            },
+            None,
+        );
+
+        assert!(path.contains("team=THE"), "{path}");
+        assert!(path.contains("label=Dogfood%2Cneeds%20review"), "{path}");
+    }
 
     #[tokio::test]
     async fn start_attach_publishes_hello_before_buffered_snapshot() {

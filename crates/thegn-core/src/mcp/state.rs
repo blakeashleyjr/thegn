@@ -444,8 +444,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
     },
     StateToolSpec {
         cap: "issues.list",
-        description: "List tracker issues matching optional status, project, query, and \
-                      limit filters. Pass the returned cursor to fetch the next page. \
+        description: "List tracker issues matching optional status, team, labels, project, query, and \
+                      limit filters. Cursor continuation is currently unsupported. \
                       Read-only; requires a running daemon.",
         args: &[
             ArgSpec {
@@ -453,6 +453,18 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Comma-separated status names",
+            },
+            ArgSpec {
+                name: "team",
+                kind: ArgKind::String,
+                required: false,
+                description: "Linear team key or ID, within the configured team pin",
+            },
+            ArgSpec {
+                name: "label",
+                kind: ArgKind::String,
+                required: false,
+                description: "Comma-separated Linear label names; matches any supplied name",
             },
             ArgSpec {
                 name: "limit",
@@ -476,7 +488,7 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 name: "cursor",
                 kind: ArgKind::String,
                 required: false,
-                description: "Opaque cursor returned by the previous page",
+                description: "Reserved; nonempty continuation is currently rejected",
             },
             ArgSpec {
                 name: "repo",

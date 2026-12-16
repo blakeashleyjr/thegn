@@ -1862,9 +1862,9 @@ pub(super) async fn zone_assign(
 /// Unknown query parameters and status names are rejected. `repo`, when
 /// present, applies that repository's `[issues]` overlay (a filesystem path on
 /// the daemon host).
-/// `team` selects a Linear team key or ID; `label` accepts comma-separated
-/// Linear label names. `cursor`, when present, continues a previous page with
-/// the same filters.
+/// `team` selects a Linear team key or ID within the configured team pin;
+/// `label` accepts comma-separated Linear label names and matches any supplied
+/// name. Cursor continuation is currently unsupported by the daemon route.
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
@@ -1882,7 +1882,7 @@ pub struct IssuesQuery {
     team: Option<String>,
     #[serde(default)]
     label: Option<String>,
-    /// Opaque cursor returned by the previous `issues.list` page.
+    /// Reserved continuation cursor; nonempty values are currently rejected.
     #[serde(default)]
     cursor: Option<String>,
     /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
@@ -2063,10 +2063,14 @@ mod issue_status_filter_tests {
     fn unsupported_issue_list_parameters_are_rejected() {
         assert!(
             serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
-                "team": "THE"
+                "unexpected": "value"
             }))
             .is_err()
         );
+        assert!(serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+            "team": "THE"
+        }))
+        .is_ok());
     }
 }
 

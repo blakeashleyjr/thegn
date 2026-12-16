@@ -223,7 +223,7 @@ preview` renders an app-tab fixture or recorded trace with no plugin process
 
 The `issues.list` capability (`thegn api call issues.list` or HTTP `GET
 /v1/issues`) returns `issues`, an optional `cursor`, `complete` and
-`incomplete`. Pass the cursor with the same filters to continue a listing. A partial or failed
+`incomplete`. Cursor continuation is currently rejected by the daemon. A partial or failed
 account is listed with its account, provider, kind and reason; validated rows
 from a partial account are kept. `complete` is true only when all accounts
 answer fully, and the call fails only if every configured account fails.
@@ -239,10 +239,14 @@ read is also reported as a partial account and keeps those rows (reason
 `Jira listing response byte cap reached` or
 `Jira search response byte cap reached`); if the cap is crossed before any
 rows have been read, the operation returns an error.
-Linear accepts `team` to override the configured team, `state` (an alias for
+Linear accepts `team` within the configured team pin, `state` (an alias for
 `status`, such as `backlog,todo`), and `label` (comma-separated label names),
 alongside `limit`, `project` and `query`. The list follows provider pages up
 to the requested limit; a provider safety cap is reported in `incomplete`.
+When several labels are supplied, an issue matching any one of them is
+included. A configured team pin is a ceiling: a request cannot select a
+different team. Cursor continuation is currently rejected by the daemon;
+the response reports provider and aggregate truncation through `incomplete`.
 For example, `thegn api call issues.list --params
 '{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
 lists matching issues from the THE team.

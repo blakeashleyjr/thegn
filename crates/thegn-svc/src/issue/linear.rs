@@ -713,6 +713,10 @@ fn is_uuid(value: &str) -> bool {
             .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
+fn team_pin_requires_lookup(requested: Option<&str>, configured: Option<&str>) -> bool {
+    matches!((requested, configured), (Some(requested), Some(configured)) if requested != configured)
+}
+
 #[cfg(test)]
 fn build_list_query(filter: &IssueFilter, team_id: Option<&str>) -> String {
     build_list_page_query(filter, team_id, None, page_size(filter.limit))
@@ -1053,6 +1057,14 @@ impl IssueBackend for LinearBackend {
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
+            if let Some(requested) = filter.team.as_deref()
+                && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
+                && !self.has_team_key(requested).await?
+            {
+                return Err(IssueError::unsupported(
+                    "requested Linear team conflicts with the configured team pin",
+                ));
+            }
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
@@ -1085,6 +1097,14 @@ impl IssueBackend for LinearBackend {
         Box::pin(async move {
             if filter.repo.is_some() {
                 return Err(IssueError::unsupported("Linear repository issue filter"));
+            }
+            if let Some(requested) = filter.team.as_deref()
+                && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
+                && !self.has_team_key(requested).await?
+            {
+                return Err(IssueError::unsupported(
+                    "requested Linear team conflicts with the configured team pin",
+                ));
             }
             let http = self.http()?;
             let mut op = http.operation();
@@ -1770,10 +1790,9 @@ mod tests {
                 labels: vec!["Dogfood".into()],
                 ..Default::default()
             },
-            Some("AGE"),
+            None,
         );
         assert!(query.contains(r#"team: { key: { eq: "THE" } }"#), "{query}");
-        assert!(!query.contains(r#"team: { key: { eq: "AGE" } }"#), "{query}");
         assert!(
             query.contains(r#"labels: { some: { name: { in: ["Dogfood"] } } }"#),
             "{query}"
@@ -1800,6 +1819,55 @@ mod tests {
             query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
             "{query}"
         );
+    }
+
+    #[test]
+    fn requested_team_must_remain_within_the_configured_team_pin() {
+        assert!(!team_pin_requires_lookup(Some("THE"), Some("THE")));
+        assert!(team_pin_requires_lookup(Some("AGE"), Some("THE")));
+        assert!(!team_pin_requires_lookup(Some("THE"), None));
+    }
+
+    #[tokio::test]
+    async fn request_for_a_different_team_is_rejected_by_the_configured_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |_request: Request| {
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let payload = json!({"data":{"teams":{"nodes":[{"id":"age-id","key":"AGE"}]}}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("the-id".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let result = backend
+            .list_issues(&IssueFilter {
+                team: Some("AGE".into()),
+                ..Default::default()
+            })
+            .await;
+
+        assert!(matches!(result, Err(IssueError::Unsupported(_))));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -2374,6 +2442,7 @@ mod tests {
         let filter = IssueFilter {
             statuses: vec![IssueStatus::Todo],
             project_id: Some("runtime".into()),
+            labels: vec!["Dogfood".into(), "priority".into()],
             query: Some("sandbox".into()),
             ..Default::default()
         };
@@ -2397,6 +2466,9 @@ mod tests {
             for query in queries.iter() {
                 assert!(query.contains(r#"state: { type: { in: ["unstarted"] } }"#));
                 assert!(query.contains(r#"project: { name: { eq: "runtime" } }"#));
+                assert!(query.contains(
+                    r#"labels: { some: { name: { in: ["Dogfood", "priority"] } } }"#
+                ));
                 assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
                 assert!(query.contains(r#"team: { key: { eq: "THE" } }"#));
             }

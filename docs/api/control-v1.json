@@ -2633,7 +2633,6 @@
             "string",
             "null"
           ],
-          "description": "Comma-separated Linear label names.",
           "default": null
         },
         "cursor": {
@@ -2641,7 +2640,7 @@
             "string",
             "null"
           ],
-          "description": "Opaque cursor returned by the previous `issues.list` page.",
+          "description": "Reserved continuation cursor; nonempty values are currently rejected.",
           "default": null
         },
         "repo": {
@@ -2653,7 +2652,7 @@
           "default": null
         }
       },
-      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor\nfilters a batch by, plus optional repo context. Statuses is a\ncomma-separated list of the snake_case status ids (`todo,in_progress`), or\n`open` for backlog, todo, and in-progress issues. `state` is an alias for\n`status`. Linear accepts `team` to override the configured team and `label`\nas comma-separated label names. Unknown query parameters and status names\nare rejected. `repo`, when present, applies that repository's `[issues]`\noverlay (a filesystem path on the daemon host). `cursor`, when present,\ncontinues a previous page with the same filters."
+      "description": "Query params for `issues.list` — a subset of `IssueFilter` a supervisor\nfilters a batch by, plus optional repo context. Statuses is a\ncomma-separated list of the snake_case status ids (`todo,in_progress`), or\n`open` for backlog, todo, and in-progress issues; `state` aliases `status`.\nUnknown query parameters and status names are rejected. `repo`, when\npresent, applies that repository's `[issues]` overlay (a filesystem path on\nthe daemon host).\n`team` selects a Linear team key or ID within the configured team pin;\n`label` accepts comma-separated Linear label names and matches any supplied\nname. Cursor continuation is currently unsupported by the daemon route."
     },
     "IssueRepoQuery": {
       "type": "object",
