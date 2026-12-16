@@ -76,8 +76,10 @@ well-formed top-level `Include` arguments, including double-quoted paths with
 spaces. It SHALL decline to prepare the generated config when an `Include`
 occurs inside a `Host` or `Match` section, because flattening can change the
 scope and keeping the directive live can reference a file unavailable in the
-sandbox. It SHALL preserve a top-level include directive whose arguments it
-cannot safely parse.
+sandbox. After inlining each top-level include, it SHALL restore the all-host
+scope before processing following top-level directives, because included files
+may end inside a `Host` or `Match` section. It SHALL preserve a top-level
+include directive whose arguments it cannot safely parse.
 
 #### Scenario: Quoted top-level include is available to sandboxed SSH
 

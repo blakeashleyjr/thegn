@@ -27,14 +27,10 @@
 //!    key files at their symlink-target paths, so the `$HOME`-mounted symlinks
 //!    resolve inside the sandbox without exposing any other secret.
 
+use crate::fsperm::ensure_private_dir_beneath;
 use crate::sandbox::Mount;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static SSH_CONFIG_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Materialize a flattened, user-owned copy of `~/.ssh/config` under the
 /// state dir. Returns its path (which is also its in-sandbox path, since it
@@ -53,53 +49,10 @@ pub fn prepare_ssh_config() -> Option<String> {
 /// Testable core of [`prepare_ssh_config`]: explicit home and state dirs.
 pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let flattened = flattened_config(home)?;
-    let dir = state.join("thegn/sandbox");
-    std::fs::create_dir_all(&dir).ok()?;
-    let out = dir.join("ssh_config");
-    let (temp, mut file) = open_private_ssh_config_temp(&dir)?;
-    if file.write_all(flattened.as_bytes()).is_err() {
-        drop(file);
-        if let Err(e) = std::fs::remove_file(&temp) {
-            tracing::warn!(
-                target: "thegn::sandbox",
-                error = %e,
-                "failed to remove incomplete ssh config"
-            );
-        }
-        return None;
-    }
-    drop(file);
-    if std::fs::rename(&temp, &out).is_err() {
-        if let Err(e) = std::fs::remove_file(&temp) {
-            tracing::warn!(
-                target: "thegn::sandbox",
-                error = %e,
-                "failed to remove temporary ssh config"
-            );
-        }
-        return None;
-    }
+    std::fs::create_dir_all(state).ok()?;
+    let dir = ensure_private_dir_beneath(state, Path::new("thegn/sandbox")).ok()?;
+    let out = dir.write_owner_only_atomic("ssh_config", flattened.as_bytes()).ok()?;
     Some(out.to_string_lossy().into_owned())
-}
-
-fn open_private_ssh_config_temp(dir: &Path) -> Option<(PathBuf, std::fs::File)> {
-    for _ in 0..16 {
-        let id = SSH_CONFIG_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temp = dir.join(format!("ssh_config.tmp.{}.{}", std::process::id(), id));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temp) {
-            Ok(file) => return Some((temp, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
 }
 
 /// Read `<home>/.ssh/config` and inline its `Include` directives.
@@ -130,9 +83,11 @@ pub fn identity_mounts(covered_dests: &[String]) -> Vec<Mount> {
 
 /// Testable core of [`identity_mounts`]: explicit home dir.
 pub fn identity_mounts_at(home: &Path, covered: &[String]) -> Vec<Mount> {
+    let original = std::fs::read_to_string(home.join(".ssh/config")).ok();
     let flattened = flattened_config(home);
+    let config = flattened.as_deref().or(original.as_deref());
     let mut out: Vec<Mount> = Vec::new();
-    for cand in identity_candidates(home, flattened.as_deref()) {
+    for cand in identity_candidates(home, config) {
         if let Some((dest, host)) = out_of_tree_target(&cand, covered)
             && !out.iter().any(|m| m.dest == dest)
         {
@@ -222,21 +177,27 @@ fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String
         // Not a symlink: a regular covered file (or a dangling path) — either
         // way there is nothing to mount.
         let target = std::fs::read_link(&cur).ok()?;
-        let abs = if target.is_absolute() {
-            normalize(&target)
+        let referenced = if target.is_absolute() {
+            target
         } else {
-            normalize(&std::fs::canonicalize(cur.parent()?).ok()?.join(target))
+            cur.parent()?.join(target)
         };
-        if is_covered(&abs, covered) {
-            cur = abs;
+        // Canonicalize its parent so symlinked directory components are
+        // resolved before `..`, without following a symlink at the final
+        // component. Retain the spelling ssh follows for later hops and the
+        // mount destination.
+        let resolved = std::fs::canonicalize(referenced.parent()?).ok()?
+            .join(referenced.file_name()?);
+        if is_covered_resolved(&referenced, &resolved, covered) {
+            cur = referenced;
             continue;
         }
-        let host = std::fs::canonicalize(&abs).ok()?;
+        let host = std::fs::canonicalize(&referenced).ok()?;
         if !host.is_file() {
             return None;
         }
         return Some((
-            abs.to_string_lossy().into_owned(),
+            referenced.to_string_lossy().into_owned(),
             host.to_string_lossy().into_owned(),
         ));
     }
@@ -257,25 +218,13 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
     Some((key, rest))
 }
 
-fn is_covered(path: &Path, covered: &[String]) -> bool {
-    covered.iter().any(|c| path.starts_with(c))
-}
-
-/// Lexical normalization (no filesystem access): resolves `.` and `..`
-/// components so covered-prefix checks work on relative symlink targets.
-fn normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+fn is_covered_resolved(referenced: &Path, resolved: &Path, covered: &[String]) -> bool {
+    covered.iter().any(|path| {
+        let covered_path = Path::new(path);
+        std::fs::canonicalize(covered_path)
+            .map(|canonical| resolved.starts_with(canonical))
+            .unwrap_or_else(|_| referenced.starts_with(covered_path))
+    })
 }
 
 /// True when `path` is a connectable unix socket. Used to drop a dead
@@ -343,15 +292,13 @@ fn flatten_ssh_config(
     read: &dyn Fn(&str) -> Vec<String>,
     depth: u8,
 ) -> Option<String> {
-    let mut remaining = 256usize;
-    flatten_ssh_config_inner(content, read, depth, &mut remaining)
+    flatten_ssh_config_inner(content, read, depth)
 }
 
 fn flatten_ssh_config_inner(
     content: &str,
     read: &dyn Fn(&str) -> Vec<String>,
     depth: u8,
-    remaining: &mut usize,
 ) -> Option<String> {
     let mut out = String::new();
     let mut conditional = false;
@@ -382,14 +329,13 @@ fn flatten_ssh_config_inner(
                 .expect("writing to String cannot fail");
             for token in tokens {
                 for body in read(&token) {
-                    if *remaining == 0 {
-                        return None;
-                    }
-                    *remaining -= 1;
-                    out.push_str(&flatten_ssh_config_inner(&body, read, depth + 1, remaining)?);
+                    out.push_str(&flatten_ssh_config_inner(&body, read, depth + 1)?);
                     if !out.ends_with('\n') {
                         out.push('\n');
                     }
+                    // OpenSSH restores the enclosing scope after each
+                    // included file, including individual glob matches.
+                    out.push_str("Host *\n");
                 }
             }
         } else {
@@ -601,6 +547,25 @@ mod tests {
     }
 
     #[test]
+    fn flatten_ssh_restores_top_level_scope_after_included_host_blocks() {
+        let out = flatten_ssh_config(
+            "Include extra\nPort 2222\n",
+            &|_| {
+                vec![
+                    "Host a\nUser alice\n".to_string(),
+                    "Host b\nUser bob\n".to_string(),
+                ]
+            },
+            0,
+        )
+        .unwrap();
+        let resets: Vec<usize> = out.match_indices("Host *").map(|(index, _)| index).collect();
+        let port = out.find("Port 2222").unwrap();
+        assert_eq!(resets.len(), 2, "each glob match restores scope: {out:?}");
+        assert!(resets[1] < port, "top-level directive remained scoped: {out:?}");
+    }
+
+    #[test]
     fn flatten_ssh_bounds_self_referential_include_globs() {
         let reads = std::cell::Cell::new(0usize);
         let flattened = flatten_ssh_config(
@@ -613,6 +578,36 @@ mod tests {
         );
         assert!(flattened.is_none());
         assert!(reads.get() <= 16);
+    }
+
+    #[test]
+    fn flatten_ssh_stops_sibling_glob_branches_after_depth_overflow() {
+        let sibling_reads = std::cell::Cell::new(0usize);
+        let flattened = flatten_ssh_config(
+            "Include multi sibling\n",
+            &|token| match token {
+                "multi" => vec!["Include recurse\n".to_string(), "Include leaf\n".to_string()],
+                "recurse" => vec!["Include recurse\n".to_string()],
+                "sibling" | "leaf" => {
+                    sibling_reads.set(sibling_reads.get() + 1);
+                    vec!["User unexpected\n".to_string()]
+                }
+                _ => Vec::new(),
+            },
+            0,
+        );
+        assert!(flattened.is_none());
+        assert_eq!(sibling_reads.get(), 0);
+    }
+
+    #[test]
+    fn flatten_ssh_accepts_more_than_256_nonrecursive_include_bodies() {
+        let flattened = flatten_ssh_config(
+            "Include many\n",
+            &|_| (0..257).map(|n| format!("User user{n}\n")).collect(),
+            0,
+        );
+        assert!(flattened.is_some());
     }
 
     #[test]
@@ -657,14 +652,29 @@ mod tests {
     }
 
     #[test]
-    fn ssh_config_temp_file_is_private_before_writing() {
-        let root = scratch("private-temp");
-        let (path, file) = open_private_ssh_config_temp(&root).unwrap();
-        assert_eq!(path.parent(), Some(root.as_path()));
+    fn prepare_ssh_config_replaces_hostile_leaf_without_following_it() {
+        let root = scratch("prepare-replacement");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(ssh.join("config"), "Host *\nUser safe\n").unwrap();
+        let state = root.join("state");
+        let sandbox_state = state.join("thegn/sandbox");
+        fs::create_dir_all(&sandbox_state).unwrap();
+        let victim = root.join("victim");
+        fs::write(&victim, "Host *\nProxyCommand unsafe\n").unwrap();
+        symlink(&victim, sandbox_state.join("ssh_config")).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        drop(file);
-        fs::remove_file(path).unwrap();
+        fs::set_permissions(&sandbox_state, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let out = prepare_ssh_config_at(&home, &state).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "Host *\nUser safe\n");
+        assert_eq!(
+            fs::read_to_string(victim).unwrap(),
+            "Host *\nProxyCommand unsafe\n"
+        );
+        assert_eq!(fs::metadata(&sandbox_state).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(out).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
@@ -773,8 +783,46 @@ mod tests {
 
         let covered = vec![s(&home)];
         let (dest, host) = out_of_tree_target(&home.join(".ssh/id_rsa"), &covered).unwrap();
-        assert_eq!(dest, s(&secrets.join("key")));
+        assert_eq!(dest, s(&home.join(".ssh/../secrets/key")));
         assert_eq!(host, s(&fs::canonicalize(secrets.join("key")).unwrap()));
+    }
+
+    #[test]
+    fn out_of_tree_target_preserves_symlinked_tmp_spelling_for_covered_hops() {
+        let root = scratch("symlinked-parent-covered");
+        let physical = root.join("physical");
+        let alias = root.join("tmp");
+        let home = alias.join("home");
+        let out = alias.join("outside");
+        fs::create_dir_all(physical.join("home/.ssh")).unwrap();
+        fs::create_dir_all(physical.join("home/secrets")).unwrap();
+        fs::create_dir_all(physical.join("outside")).unwrap();
+        symlink(&physical, &alias).unwrap();
+        fs::write(out.join("key"), "SECRET").unwrap();
+        symlink(out.join("key"), home.join("secrets/key")).unwrap();
+        symlink(Path::new("../secrets/key"), home.join(".ssh/id_ed25519")).unwrap();
+
+        let covered = vec![s(&home)];
+        let (dest, host) = out_of_tree_target(&home.join(".ssh/id_ed25519"), &covered).unwrap();
+        assert_eq!(dest, s(&out.join("key")));
+        assert_eq!(host, s(&fs::canonicalize(physical.join("outside/key")).unwrap()));
+    }
+
+    #[test]
+    fn out_of_tree_target_resolves_dotdot_after_symlinked_directory_components() {
+        let root = scratch("symlink-component-dotdot");
+        let ssh = root.join("home/.ssh");
+        let other = root.join("other");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(root.join("key"), "SECRET").unwrap();
+        fs::write(ssh.join("key"), "WRONG").unwrap();
+        symlink(&other, ssh.join("jump")).unwrap();
+        symlink(Path::new("jump/../key"), ssh.join("id_rsa")).unwrap();
+
+        let (dest, host) = out_of_tree_target(&ssh.join("id_rsa"), &[]).unwrap();
+        assert_eq!(dest, s(&ssh.join("jump/../key")));
+        assert_eq!(host, s(&fs::canonicalize(root.join("key")).unwrap()));
     }
 
     #[test]
@@ -834,9 +882,26 @@ mod tests {
     }
 
     #[test]
-    fn normalize_resolves_dots_lexically() {
-        assert_eq!(normalize(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
-        assert_eq!(normalize(Path::new("/a/../../b")), Path::new("/b"));
+    fn identity_mounts_discover_direct_identity_when_scoped_include_declines() {
+        let root = scratch("identity-declined-include");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        let secret = root.join("secrets/work-key");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(&secret, "SECRET").unwrap();
+        symlink(&secret, ssh.join("work-key")).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "IdentityFile ~/.ssh/work-key\nHost work\nInclude extra\n",
+        )
+        .unwrap();
+        fs::write(ssh.join("extra"), "User alice\n").unwrap();
+
+        let mounts = identity_mounts_at(&home, &[s(&home)]);
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].dest, s(&secret));
+        assert_eq!(mounts[0].host, s(&fs::canonicalize(secret).unwrap()));
     }
 
     #[test]
