@@ -211,31 +211,49 @@ fn classify_branch_with_contained(
     target: &str,
     contained: bool,
 ) -> MergeClass {
-    // The bounded rev-list count is checked before `git cherry` is run.
     if branch.is_empty() {
         return MergeClass::Unknown;
     }
-    let git = GitLoc::Local(dir.to_path_buf());
     let candidate_tip = match branch_tip(dir, branch) {
         Ok(Some(tip)) => tip,
         _ => return MergeClass::Unknown,
     };
-    let target_tip = match git.git_text(&["rev-parse", "--verify", "-q", target]) {
+    let target_tip = match GitLoc::Local(dir.to_path_buf())
+        .git_text(&["rev-parse", "--verify", "-q", target])
+    {
         Ok(tip) => tip,
         Err(_) => return MergeClass::Unknown,
     };
+    classify_branch_from_tips(
+        dir,
+        &candidate_tip,
+        &target_tip,
+        contained,
+        Some(util::git_is_ancestor(dir, &candidate_tip, &target_tip) == Some(true)),
+    )
+}
+
+fn classify_branch_from_tips(
+    dir: &Path,
+    candidate_tip: &str,
+    target_tip: &str,
+    contained: bool,
+    ancestor: Option<bool>,
+) -> MergeClass {
+    // The bounded rev-list count is checked before `git cherry` is run.
+    let git = GitLoc::Local(dir.to_path_buf());
     if candidate_tip == target_tip {
         return MergeClass::Empty;
     }
-    if util::git_is_ancestor(dir, &candidate_tip, &target_tip) == Some(true) {
+    if ancestor == Some(true) {
         return MergeClass::Ancestor;
     }
     if contained
-        && contained_by_refs(dir, &candidate_tip, &merged_local_refs(dir, &target_tip)).is_some()
+        && contained_by_refs(dir, candidate_tip, &merged_local_refs(dir, target_tip)).is_some()
     {
         return MergeClass::Contained;
     }
-    match git.git_text(&["merge-base", &target_tip, &candidate_tip]) {
+    match git.git_text(&["merge-base", target_tip, candidate_tip]) {
         Ok(base) if !base.is_empty() => {}
         _ => return MergeClass::Unknown,
     }
@@ -257,7 +275,7 @@ fn classify_branch_with_contained(
     if count > MAX_CHERRY_COMMITS {
         return MergeClass::Unknown;
     }
-    match git.git_text(&["cherry", &target_tip, &candidate_tip]) {
+    match git.git_text(&["cherry", target_tip, candidate_tip]) {
         Ok(output)
             if output.lines().count() == count
                 && output.lines().all(|line| line.starts_with('-')) =>
@@ -432,9 +450,48 @@ fn facts_for_classified(
     let candidate_tip = branch_opt
         .as_deref()
         .and_then(|branch| branch_tip(dir, branch).ok().flatten());
-    let ancestor_of_target = candidate_tip
-        .as_deref()
-        .is_some_and(|tip| util::git_is_ancestor(dir, tip, target) == Some(true))
+    let target_tip = GitLoc::Local(dir.to_path_buf())
+        .git_text(&["rev-parse", "--verify", "-q", target])
+        .map_err(|error| anyhow!("git rev-parse --verify -q {target}: {error}"))
+        .with_context(|| format!("reading target ref {target}"))?;
+    let ancestor_from_inventory = merge_class == MergeClass::Contained
+        || candidate_tip
+            .as_deref()
+            .is_some_and(|tip| util::git_is_ancestor(dir, tip, target) == Some(true));
+    facts_for_tips(
+        path,
+        branch,
+        target,
+        root,
+        provider_sandbox,
+        cherry_enabled,
+        contained_enabled,
+        ignore_thegn_metadata,
+        merge_class,
+        candidate_tip,
+        &target_tip,
+        ancestor_from_inventory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn facts_for_tips(
+    path: &str,
+    branch: &str,
+    target: &str,
+    root: &Path,
+    provider_sandbox: bool,
+    cherry_enabled: bool,
+    contained_enabled: bool,
+    ignore_thegn_metadata: bool,
+    merge_class: MergeClass,
+    candidate_tip: Option<String>,
+    target_tip: &str,
+    ancestor_from_inventory: bool,
+) -> Result<PruneFacts> {
+    let dir = Path::new(path);
+    let branch_opt = (!branch.is_empty()).then(|| branch.to_string());
+    let ancestor_of_target = ancestor_from_inventory
         || (contained_enabled && merge_class == MergeClass::Contained);
     let status = GitLoc::Local(dir.to_path_buf())
         .git_text(&[
@@ -448,12 +505,8 @@ fn facts_for_classified(
     let only_thegn_dirty = wt_prune::only_thegn_dirt(&status, ignore_thegn_metadata);
     let dirty_path = wt_prune::status_dirty_path(&status, ignore_thegn_metadata);
     let tree_clean = dirty_path.is_none();
-    let target_tip = GitLoc::Local(dir.to_path_buf())
-        .git_text(&["rev-parse", "--verify", "-q", target])
-        .map_err(|error| anyhow!("git rev-parse --verify -q {target}: {error}"))
-        .with_context(|| format!("reading target ref {target}"))?;
     let tip_equals_target = match branch_opt.as_deref() {
-        Some(branch) => branch_tip(dir, branch)?.is_some_and(|tip| tip == target_tip),
+        Some(_) => candidate_tip.as_deref().is_some_and(|tip| tip == target_tip),
         None => false,
     };
     Ok(PruneFacts {
@@ -496,6 +549,94 @@ fn gather_candidate<T>(
         Err(_) if !path.is_dir() => Err("missing".to_string()),
         Err(error) => Err(format!("broken: {error:#}")),
     }
+}
+
+#[derive(Clone, Debug)]
+struct PruneWorktree {
+    path: String,
+    branch: String,
+    exists: bool,
+    created_at: i64,
+}
+
+/// Read only this repository's Git worktree list and attach registry ages.
+/// The general `wt list` collector also measures status and ahead/behind for
+/// every known repository, which is unnecessary work for a prune inventory.
+fn prune_worktrees(cfg: &Config, db: &Db, root: &Path) -> Result<Vec<PruneWorktree>> {
+    let listed = util::worktree_branches(root)
+        .ok_or_else(|| anyhow!("could not read git worktree list for {}", root.display()))?;
+    let root_s = root.to_string_lossy().into_owned();
+    let rows = db.worktrees()?;
+    let registry: HashMap<String, i64> = rows
+        .iter()
+        .filter(|row| row.repo_root.as_str() == root_s.as_str())
+        .map(|row| (row.worktree.clone(), row.created_at))
+        .collect();
+    let is_managed = |path: &str, branch: &str| {
+        path.starts_with(&cfg.worktrees_dir)
+            || path.contains("/.worktrees/")
+            || branch.starts_with(&cfg.branch_prefix)
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, branch) in listed {
+        let branch = branch.unwrap_or_default();
+        if path.as_str() == root_s || !is_managed(&path, &branch) {
+            continue;
+        }
+        seen.insert(path.clone());
+        out.push(PruneWorktree {
+            exists: Path::new(&path).is_dir(),
+            created_at: registry.get(&path).copied().unwrap_or_default(),
+            path,
+            branch,
+        });
+    }
+    for row in rows {
+        if row.repo_root.as_str() == root_s.as_str()
+            && !seen.contains(&row.worktree)
+            && !Path::new(&row.worktree).is_dir()
+            && missing_row_skip_reason(cfg, &row).is_none()
+        {
+            out.push(PruneWorktree {
+                path: row.worktree,
+                branch: row.branch,
+                exists: false,
+                created_at: row.created_at,
+            });
+        }
+    }
+    out.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(out)
+}
+
+/// Read branch tips and merged branch names once, then use lookups while
+/// classifying the worktree rows.
+fn branch_inventory(
+    root: &Path,
+    target: &str,
+) -> Result<(HashMap<String, String>, std::collections::HashSet<String>)> {
+    let git = GitLoc::Local(root.to_path_buf());
+    let refs = git.git_text(&[
+        "for-each-ref",
+        "--format=%(refname:short)%00%(objectname)",
+        "refs/heads",
+    ])?;
+    let tips = refs
+        .lines()
+        .filter_map(|line| {
+            let (branch, tip) = line.split_once('\0')?;
+            Some((branch.to_string(), tip.trim().to_string()))
+        })
+        .collect();
+    let merged = merged_branch_names(root, target)?;
+    Ok((tips, merged))
+}
+
+fn merged_branch_names(root: &Path, target: &str) -> Result<std::collections::HashSet<String>> {
+    let merged = GitLoc::Local(root.to_path_buf())
+        .git_text(&["branch", "--format=%(refname:short)", "--merged", target])?;
+    Ok(merged.lines().map(str::to_owned).collect())
 }
 
 pub fn run(cfg: &Config, args: PruneArgs) -> Result<()> {
@@ -577,6 +718,20 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             None => Db::open_memory()?,
         }
     };
+    let worktrees = prune_worktrees(cfg, &db, &root)?;
+    let candidate_count = worktrees.len();
+    thegn_core::msg::info(&format!(
+        "Inspecting {candidate_count} worktrees for prune..."
+    ));
+    let (branch_tips, merged_branches) = if args.missing {
+        (HashMap::new(), std::collections::HashSet::new())
+    } else {
+        branch_inventory(&root, &target)?
+    };
+    let mut merged_into_branches = std::collections::HashSet::new();
+    for base in &merged_into_targets {
+        merged_into_branches.extend(merged_branch_names(&root, base)?);
+    }
     let mut branches: Vec<(String, String, Option<String>)> = Vec::new();
     let mut classes: HashMap<String, MergeClass> = HashMap::new();
     let mut contained_refs: HashMap<String, String> = HashMap::new();
@@ -593,9 +748,13 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
     } else {
         Vec::new()
     };
-    for worktree in super::list::collect_with_db(cfg, &db)? {
-        if worktree.repo != root_s {
-            continue;
+    for (index, worktree) in worktrees.into_iter().enumerate() {
+        if index > 0 && (index % 25 == 0 || index + 1 == candidate_count) {
+            thegn_core::msg::info(&format!(
+                "Inspected {}/{} worktrees for prune",
+                index + 1,
+                candidate_count
+            ));
         }
         if !worktree.exists {
             if args.missing {
@@ -615,17 +774,29 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             continue;
         }
         let gathered = gather_candidate(Path::new(&worktree.path), || {
-            let tip = branch_tip(Path::new(&worktree.path), &worktree.branch)?;
+            let tip = branch_tips.get(&worktree.branch).cloned();
             let provider_sandbox = !matches!(
                 crate::provider_git::bound_offline(cfg, &worktree.path),
                 Ok(crate::provider_git::OfflineBinding::Unbound)
             );
-            let mut class = classify_branch_with_contained(
-                Path::new(&worktree.path),
-                &worktree.branch,
-                &target,
-                false,
-            );
+            let mut class = if merged_branches.contains(&worktree.branch) {
+                MergeClass::Ancestor
+            } else if args.cherry || args.contained {
+                match tip.as_deref() {
+                    Some(tip) => classify_branch_from_tips(
+                        Path::new(&worktree.path),
+                        tip,
+                        &target,
+                        false,
+                        Some(false),
+                    ),
+                    None => MergeClass::Unknown,
+                }
+            } else if tip.as_deref() == Some(target.as_str()) {
+                MergeClass::Empty
+            } else {
+                MergeClass::Unique
+            };
             let containing_ref = if args.contained {
                 tip.as_deref()
                     .and_then(|tip| contained_by_refs(&root, tip, &containment_refs))
@@ -636,7 +807,7 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 class = MergeClass::Contained;
             }
             let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
-            let mut facts = facts_for_classified(
+            let mut facts = facts_for_tips(
                 &worktree.path,
                 &worktree.branch,
                 &target,
@@ -646,10 +817,11 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 args.contained,
                 args.ignore_thegn_metadata,
                 class,
+                tip.clone(),
+                &target,
+                merged_branches.contains(&worktree.branch),
             )?;
-            facts.merged_into_any = tip.as_deref().is_some_and(|tip| {
-                merged_into_any(Path::new(&worktree.path), tip, &merged_into_targets)
-            });
+            facts.merged_into_any = merged_into_branches.contains(&worktree.branch);
             if args.merged_into.is_some() {
                 facts.ancestor_of_target = false;
                 facts.patch_equivalent = false;
@@ -734,6 +906,12 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             .iter()
             .map(|(p, b, _)| (p.as_str(), b.as_str()))
             .collect();
+        let apply_total = plan
+            .iter()
+            .filter(|(_, decision)| matches!(decision, PruneDecision::Remove { .. }))
+            .count();
+        thegn_core::msg::info(&format!("Applying prune to {apply_total} eligible worktrees..."));
+        let mut apply_progress = 0usize;
         let out = apply_plan_with_options(
             &plan,
             &tips,
@@ -755,6 +933,12 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 protected_branches: &protected_branches,
             },
             &mut |path, del| {
+                apply_progress += 1;
+                if apply_progress % 25 == 0 || apply_progress == apply_total {
+                    thegn_core::msg::info(&format!(
+                        "Processed {apply_progress}/{apply_total} prune removals"
+                    ));
+                }
                 let branch = branch_of.get(path).copied().unwrap_or_default();
                 let planned_tip = tips.get(path).cloned().flatten();
                 let revalidate = || -> std::result::Result<(), String> {
@@ -1569,6 +1753,66 @@ mod tests {
         git(p, &["config", "user.name", "t"]);
         git(p, &["commit", "--allow-empty", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn branch_inventory_batches_tips_and_merged_classification() {
+        let repo = repo();
+        git(repo.path(), &["branch", "merged-copy", "main"]);
+        git(repo.path(), &["switch", "-c", "unmerged-copy"]);
+        git(repo.path(), &["commit", "--allow-empty", "-q", "-m", "unmerged"]);
+
+        let (tips, merged) = branch_inventory(repo.path(), "main").unwrap();
+
+        assert!(merged.contains("main"));
+        assert!(merged.contains("merged-copy"));
+        assert!(!merged.contains("unmerged-copy"));
+        assert!(tips.contains_key("main"));
+        assert!(tips.contains_key("merged-copy"));
+        assert!(tips.contains_key("unmerged-copy"));
+    }
+
+    #[test]
+    fn prune_worktree_inventory_is_limited_to_managed_checkouts_in_the_repo() {
+        let repo = repo();
+        let stem = repo.path().file_name().unwrap().to_string_lossy();
+        let managed_root = repo.path().parent().unwrap().join(format!("{stem}-managed"));
+        let managed = managed_root.join("worktree");
+        let unmanaged = repo.path().parent().unwrap().join(format!("{stem}-unmanaged"));
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tg/managed",
+                managed.to_str().unwrap(),
+            ],
+        );
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "unmanaged",
+                unmanaged.to_str().unwrap(),
+            ],
+        );
+        let cfg = Config {
+            worktrees_dir: managed_root.to_string_lossy().into_owned(),
+            branch_prefix: "tg/".into(),
+            ..Config::default()
+        };
+
+        let worktrees = prune_worktrees(&cfg, &Db::open_memory().unwrap(), repo.path()).unwrap();
+
+        assert_eq!(worktrees.len(), 1);
+        assert_eq!(worktrees[0].path, managed.to_string_lossy().as_ref());
+        assert_eq!(worktrees[0].branch, "tg/managed");
     }
 
     #[test]

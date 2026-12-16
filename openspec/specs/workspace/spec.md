@@ -657,6 +657,21 @@ sandbox binding, and branch-tip stability.
   branch as its upstream
 - **THEN** the lane is not kept solely because of that upstream configuration
 
+### Requirement: Worktree prune batches repository inventory
+
+`thegn wt prune --merged` SHALL read the selected repository's Git worktree
+inventory once and read its merged local branches once, then classify those
+rows in memory. Prune SHALL report inventory and apply progress while processing
+large worktree sets. `--missing`, `--contained`, `--wip`, and `--merged-into`
+SHALL use the selected repository's inventory rather than collecting status and
+ahead/behind facts for every known repository.
+
+#### Scenario: Large merged inventory reports progress
+
+- **WHEN** prune inspects a repository with many managed worktrees
+- **THEN** it reports progress during inventory and uses one worktree listing
+  and one merged-branch listing for the selected repository
+
 ### Requirement: Worktree pruning recognizes contained trees and missing rows
 
 `thegn wt prune --merged --contained` SHALL allow a branch when merging its tip

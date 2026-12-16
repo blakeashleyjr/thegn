@@ -295,6 +295,9 @@ for every knob.
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
 `unknown`. It removes ancestor worktrees by default and leaves their branches.
+Prune reads the selected repository's worktree and merged-branch inventories
+once, reports progress while it inspects and applies a large plan, and keeps
+per-worktree safety checks immediately before removal.
 Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
