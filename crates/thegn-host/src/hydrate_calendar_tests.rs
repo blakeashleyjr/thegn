@@ -42,6 +42,35 @@ fn navigation_a_b_c_only_c_is_current() {
 }
 
 #[test]
+fn month_request_fences_are_bounded_to_recent_months() {
+    let mut first = None;
+    let mut latest = None;
+    for index in 0..40 {
+        let month = (2100 + index, 1);
+        let request = register_month_request(month);
+        first.get_or_insert((month, request));
+        latest = Some((month, request));
+    }
+
+    let requests = calendar_requests()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(requests.latest.len() <= MAX_TRACKED_MONTH_REQUESTS);
+    let (first_month, first_request) = first.expect("the loop registers a request");
+    assert!(!request_is_latest(
+        &requests.latest,
+        first_month,
+        first_request
+    ));
+    let (latest_month, latest_request) = latest.expect("the loop registers a request");
+    assert!(request_is_latest(
+        &requests.latest,
+        latest_month,
+        latest_request
+    ));
+}
+
+#[test]
 fn a_superseded_month_fetch_delivers_nothing_and_never_opens_db() {
     let month = (2072, 4);
     let request = register_month_request(month);
