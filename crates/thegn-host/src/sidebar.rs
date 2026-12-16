@@ -1137,6 +1137,7 @@ pub fn build_rows(
     } else if view.lead_setup_row {
         push_lead_setup_section(&mut rows, view.lead_disabled_reason.as_deref());
     }
+    let lead_len = rows.len();
 
     // Every ordering key the computed sorts read, in one place: the live status
     // maps, or the frozen snapshot while the user is navigating the bar (see
@@ -1155,21 +1156,16 @@ pub fn build_rows(
     }
 
     // Index the DB rows once. `build_rows` runs on every tab/worktree switch
-    // AND on every filter keystroke, and the per-group / per-folder lookups
-    // below were linear rescans of `db_worktrees` — O(groups × worktrees) per
-    // rebuild. `or_insert` keeps `.find()`'s first-match semantics.
+    // AND on every filter keystroke, and the per-group lookups below were
+    // linear rescans of `db_worktrees` — O(groups × worktrees) per rebuild.
+    // `or_insert` keeps `.find()`'s first-match semantics.
     let mut db_by_tab: std::collections::HashMap<&str, &DbWorktree> =
         std::collections::HashMap::with_capacity(db_worktrees.len());
-    let mut db_by_folder: std::collections::HashMap<i64, Vec<&DbWorktree>> =
-        std::collections::HashMap::new();
     // Per-slug rows keep `db_worktrees`' order (the DB's position ordering).
     let mut db_by_slug: std::collections::HashMap<&str, Vec<&DbWorktree>> =
         std::collections::HashMap::new();
     for w in db_worktrees {
         db_by_tab.entry(w.tab_name.as_str()).or_insert(w);
-        if let Some(fid) = w.folder_id {
-            db_by_folder.entry(fid).or_default().push(w);
-        }
         db_by_slug.entry(w.slug.as_str()).or_default().push(w);
     }
     // The persisted DB paths cover pipeline worktrees whose rows have aged out
@@ -1526,31 +1522,9 @@ pub fn build_rows(
         for folder in workspace_folders {
             let folder_key = format!("{repo_slug}/folder:{}", folder.folder_id);
             let folder_collapsed = view.collapsed.contains(&folder_key);
-            let mut child_count = 0usize;
-            if let Some(filed) = filed_in_folders.get(&folder.folder_id) {
-                child_count = filed.len();
-            }
-            // Also count DB-registered (unloaded) worktrees filed to this folder
-            // (indexed lookup), so the count stays accurate when the workspace
-            // is dormant.
-            for w in db_by_folder
+            let child_count = filed_in_folders
                 .get(&folder.folder_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
-                if !view.flat
-                    && pipeline_paths.contains(&crate::sidebar_pipeline::path_identity(&w.path))
-                {
-                    continue;
-                }
-                let already_counted = filed_in_folders
-                    .get(&folder.folder_id)
-                    .map(|v| v.iter().any(|g| g.label == w.branch))
-                    .unwrap_or(false);
-                if !already_counted {
-                    child_count += 1;
-                }
-            }
+                .map_or(0, Vec::len);
             rows.push(SidebarRow {
                 folder_gone: false,
                 pin_key: folder_key.clone(),
@@ -1799,7 +1773,7 @@ pub fn build_rows(
 
     fold::rollup_batch_stats(&mut rows);
 
-    apply_pins(&mut rows, &view.pins);
+    apply_pins(&mut rows, &view.pins, lead_len);
     apply_row_limits(&mut rows, view);
     apply_filter(&mut rows, &view.filter);
     rows
@@ -1841,7 +1815,12 @@ fn push_other_group(
     view: &ViewState,
     mk_row: &dyn Fn(&Group, u8, String) -> SidebarRow,
 ) {
-    let others: Vec<&Group> = groups.iter().filter(|g| g.external).collect();
+    // A gone row renders at the repository tail whatever its classification;
+    // listing it here too would emit it twice under one pin key.
+    let others: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.external && !g.folder_gone)
+        .collect();
     if others.is_empty() {
         return;
     }
@@ -2532,12 +2511,16 @@ fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freez
 /// Operates hierarchically: workspace blocks reorder among workspaces, and
 /// within each workspace its worktree blocks reorder among worktrees — so a
 /// pinned worktree rises within its repo, and a pinned workspace rises overall.
-fn apply_pins(rows: &mut Vec<SidebarRow>, pins: &[String]) {
+fn apply_pins(rows: &mut Vec<SidebarRow>, pins: &[String], lead_len: usize) {
     if pins.is_empty() {
         return;
     }
-    let original = std::mem::take(rows);
-    *rows = reorder_level(original, pins);
+    // The LEAD section is pinned above every workspace (docs/help/lead.md):
+    // it leads the list and never takes part in the reorder, or a pinned
+    // workspace block would float above it. Use the captured boundary so a
+    // real workspace named `lead` stays in the reorderable workspace section.
+    let rest = rows.split_off(lead_len);
+    rows.extend(reorder_level(rest, pins));
 }
 
 /// Reorder a contiguous run of rows whose first element is at the run's minimum
@@ -2658,6 +2641,10 @@ fn apply_filter(rows: &mut [SidebarRow], filter: &str) {
                 if keep[i] {
                     if let Some(w) = last_workspace {
                         keep[w] = true; // surface the parent repo header
+                    } else if let Some(s) = last_section {
+                        // Flat layout: no repo header, the WORKTREES banner
+                        // is the parent (as TERMINALS is for a terminal).
+                        keep[s] = true;
                     }
                     // A filed worktree (depth 2) also surfaces its folder
                     // header so it isn't shown parentless; a loose worktree
@@ -4950,23 +4937,28 @@ mod tests {
     #[test]
     fn worktree_with_orphaned_folder_id_falls_back_to_loose() {
         // Regression: a worktree whose `folder_id` points at a folder that is
-        // NOT in this workspace's folder set (e.g. a merge-queue `file_into`
-        // that recorded the folder under a `repo_path` string that doesn't
-        // byte-match the workspace's, so the header is filtered out) must still
-        // render — as a loose row — never vanish.
-        let (s, ws, mut dbw, folders) = folder_fixture();
-        // The worktree is filed into folder 1, but the only folder row we pass
-        // belongs to a DIFFERENT repo_path, so it yields no header here.
+        // NOT in this workspace's folder set (for example, an id owned by a
+        // different workspace) must still render — as a loose row — never vanish.
+        let (s, ws, mut dbw, _) = folder_fixture();
+        // The worktree is filed into folder 1, but that folder belongs to web,
+        // so it yields no header under app and the worktree falls back to loose.
         dbw[0].folder_id = Some(1);
+        let ws = [
+            ws[0].clone(),
+            (
+                "web".to_string(),
+                "web".to_string(),
+                "repo".to_string(),
+                "/repos/web".to_string(),
+            ),
+        ];
         let mismatched = vec![thegn_core::models::FolderRow {
             folder_id: 1,
-            repo_path: "/some/other/path".into(),
+            repo_path: "/repos/web".into(),
             name: "Backend".into(),
             position: 0,
             created_at: 0,
         }];
-        let _ = folders; // fixture's matching folder intentionally unused here.
-
         let rows = build_rows(
             &s,
             &ws,
@@ -4976,11 +4968,16 @@ mod tests {
             &mismatched,
             &[],
         );
-        // No folder header renders (repo_path mismatch)…
+        // The folder header belongs to web, not app…
         assert!(
-            !rows.iter().any(|r| r.kind == RowKind::Folder),
-            "mismatched folder must not render a header"
+            !rows.iter().any(|r| r.kind == RowKind::Folder && r.workspace_slug == "app"),
+            "a folder owned by web must not render under app"
         );
+        let web_folder = rows
+            .iter()
+            .find(|r| r.kind == RowKind::Folder && r.workspace_slug == "web")
+            .expect("the owning workspace renders its folder");
+        assert_eq!(web_folder.child_count, 0, "foreign worktree is not its child");
         // …but the filed worktree is still visible, as a loose (depth 1) row.
         let feat = rows
             .iter()
@@ -7348,5 +7345,133 @@ mod tests {
             .collect();
         assert!(labels.contains("tg/b161-b161-lane03"));
         assert!(labels.len() >= 50, "every worktree is its own row");
+    }
+
+    // --- HUNT-host-175 regressions -------------------------------------------
+
+    #[test]
+    fn folder_count_does_not_double_count_a_worktree_whose_branch_moved() {
+        // `DbWorktree::branch` is the LIVE git branch; after a `git checkout`
+        // inside the filed worktree it no longer equals the tab label.
+        let (s, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].branch = "feat-renamed".into();
+        let rows = build_rows(
+            &s,
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        let filed = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.depth == 2)
+            .count();
+        assert_eq!(filed, 1);
+        assert_eq!(folder.child_count, 1, "one filed worktree, not two");
+    }
+
+    #[test]
+    fn folder_count_excludes_a_gone_worktree_rendered_at_the_tail() {
+        let (_, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].folder_gone = true;
+        // Dormant workspace: every row comes from the registry.
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.kind == RowKind::Worktree && r.depth == 2),
+            "the gone row is not filed under the folder"
+        );
+        assert_eq!(folder.child_count, 0);
+    }
+
+    #[test]
+    fn gone_external_worktree_renders_once_at_the_tail_in_group_mode() {
+        let ws = app_workspace();
+        let dbw = vec![DbWorktree {
+            external: true,
+            folder_gone: true,
+            ..db_row("app", "ext-gone")
+        }];
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &view_with(ExternalWorktrees::Group),
+            &no_activity(),
+            &dbw,
+            &[],
+            &[],
+        );
+        let hits: Vec<&SidebarRow> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.pin_key == "app/ext-gone")
+            .collect();
+        assert_eq!(hits.len(), 1, "one row per worktree identity");
+        assert_eq!(hits[0].depth, 1, "gone rows live at the repository tail");
+        assert!(!rows.iter().any(|r| r.kind == RowKind::OtherGroup));
+    }
+
+    #[test]
+    fn pinned_workspace_never_floats_above_the_lead_section() {
+        let s = session(vec![tab("app/home", "/repos/app")], 0);
+        let ws = vec![
+            (
+                "lead".to_string(),
+                "lead".to_string(),
+                "repo".to_string(),
+                "/repos/lead".to_string(),
+            ),
+            (
+                "web".to_string(),
+                "web".to_string(),
+                "repo".to_string(),
+                "/repos/web".to_string(),
+            ),
+        ];
+        for (lead_enabled, lead_setup_row) in [(true, false), (false, true)] {
+            let view = ViewState {
+                lead_enabled,
+                lead_setup_row,
+                pins: vec!["web".into()],
+                ..Default::default()
+            };
+            let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &[]);
+            assert_eq!(rows[0].label, "LEAD");
+            assert_eq!(rows[1].workspace_slug, "lead/row");
+            let first_workspace = rows
+                .iter()
+                .find(|row| row.kind == RowKind::Workspace)
+                .expect("workspace rows follow the LEAD section");
+            assert_eq!(first_workspace.label, "web", "the pin floats web first");
+        }
+    }
+
+    #[test]
+    fn flat_filter_keeps_the_worktrees_banner_over_its_matches() {
+        let s = session(
+            vec![tab("app/home", "/repos/app"), tab("app/feat", "/wt/feat")],
+            0,
+        );
+        let view = ViewState {
+            flat: true,
+            filter: "feat".into(),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &app_workspace(), &view, &no_activity(), &[], &[], &[]);
+        let banner = rows.iter().find(|r| r.label == "WORKTREES").unwrap();
+        assert!(rows.iter().any(|r| r.label == "feat" && r.visible));
+        assert!(banner.visible, "a visible match keeps its section banner");
     }
 }
