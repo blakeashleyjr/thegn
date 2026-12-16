@@ -72,8 +72,19 @@ and verify that application writes stay within the isolated XDG directories and
 that no process created by the run survives quit. This gate is tracked by
 THE-3011.
 
+Before creating a release tag, the pre-push `just smoke` gate SHALL run the
+first-run smoke and its harness regression test on both Linux and macOS. Linux
+SHALL use the network-isolated smoke container; macOS SHALL run the smoke
+natively.
+
 #### Scenario: first-run startup escapes its fixture
 
 - **WHEN** the release binary cannot complete the welcome and normal quit flow,
   writes outside its XDG directories, or leaves a run-owned process alive
 - **THEN** release validation fails
+
+#### Scenario: first-run smoke fails before tagging
+
+- **WHEN** a maintainer runs the pre-push smoke gate on Linux or macOS
+- **THEN** the built-binary smoke and first-run harness regression test run
+  before the gate succeeds

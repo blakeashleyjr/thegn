@@ -1210,6 +1210,8 @@ sprites-live-recycle:
 
 # Hermetic end-to-end test against the debug binary.
 smoke: build
+    #!/usr/bin/env bash
+    set -euo pipefail
     ./test/install-plan.sh
     ./test/check-glibc-floor-test.sh
     ./test/make-app.sh
@@ -1217,6 +1219,34 @@ smoke: build
     ./test/instance-lifecycle.sh
     ./test/smoke.sh {{bin}}
     ./test/pty-smoke.sh {{bin}}
+    # Run the release first-run smoke and its harness regression test before
+    # tagging. Linux needs the same constrained container as release.yml;
+    # macOS runs natively so sandbox-exec and the Darwin PTY behavior are covered.
+    case "$(uname -s)" in
+      Linux)
+        docker build --file scripts/first-run-smoke.Containerfile --tag thegn-first-run-smoke scripts
+        docker run --rm --network none --read-only \
+          --tmpfs /run/thegn:rw,nosuid,nodev,size=64m \
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn \
+          --volume "$PWD:/src:ro" --workdir /src \
+          thegn-first-run-smoke "{{bin}}"
+        docker run --rm --network none --read-only \
+          --tmpfs /run/thegn:rw,exec,nosuid,nodev,size=64m \
+          --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
+          --env THEGN_FIRST_RUN_ROOT=/run/thegn \
+          --volume "$PWD:/src:ro" --workdir /src --entrypoint bash \
+          thegn-first-run-smoke test/first-run-smoke-test.sh
+        ;;
+      Darwin)
+        bash scripts/first-run-smoke.sh "{{bin}}"
+        bash test/first-run-smoke-test.sh
+        ;;
+      *)
+        echo "first-run smoke supports Linux and macOS" >&2
+        exit 1
+        ;;
+    esac
 
 # Sandbox integration tests: require podman (or docker) to be available.
 # Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
