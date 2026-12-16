@@ -3,17 +3,57 @@
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use thegn_core::testenv::state_env_all;
 
 struct Fixture {
+    daemon: OwnedChild,
     _root: tempfile::TempDir,
     root: PathBuf,
     repo: PathBuf,
     remote_home: PathBuf,
     log: PathBuf,
     dtach_log: PathBuf,
+}
+
+struct OwnedChild(Child);
+
+impl Drop for OwnedChild {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture owns and reaps its daemon child"
+    )]
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _waited = self.0.wait();
+    }
+}
+
+impl OwnedChild {
+    fn wait_until_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "fixture polls and reaps its observer child"
+            )]
+            match self.0.try_wait().expect("poll attached client") {
+                Some(status) => return status,
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                None => {
+                    let _killed = self.0.kill();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "fixture reaps timed out observer"
+                    )]
+                    let status = self.0.wait().expect("reap timed out attach client");
+                    panic!("attached client timed out; after kill it exited {status}");
+                }
+            }
+        }
+    }
 }
 
 impl Fixture {
@@ -29,23 +69,29 @@ impl Fixture {
         for dir in [&repo, &bin, &remote_home, &remote_bin] {
             std::fs::create_dir_all(dir).expect("create fixture directory");
         }
+        std::fs::create_dir_all(root.join("runtime")).expect("create fixture runtime directory");
         let log = root.join("ssh-argv.log");
         let dtach_log = root.join("dtach.log");
         let ssh = format!(
             concat!(
-                "#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$SSH_LOG\"\nprintf '\\0' >> \"$SSH_LOG\"\n\n",
+                "#!/bin/sh\ni=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i + 1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\n",
                 "host_seen=0\nfor arg in \"$@\"; do\n",
                 "  if [ \"$host_seen\" = 1 ]; then [ \"$arg\" = -- ] && continue; remote=\"${{remote:+$remote }}$arg\"; fi\n",
                 "  [ \"$arg\" = example-host ] && host_seen=1\ndone\n",
                 "[ \"$host_seen\" = 1 ] || exit 91\n",
-                "HOME={remote_home}\nPATH={remote_bin}:/usr/bin:/bin\nDTACH_LOG={dtach_log}\nexport HOME PATH DTACH_LOG\n",
-                "exec /bin/sh -c \"$remote\"\n",
+                "HOME={remote_home}\nPATH={remote_path}\nDTACH_LOG={dtach_log}\nTMPDIR={remote_tmp}\nexport HOME PATH DTACH_LOG TMPDIR\n",
+                "case \"$remote\" in '/bin/sh -lc '* ) body=${{remote#'/bin/sh -lc '}}; eval \"$body\" ;; * ) exec /bin/sh -c \"$remote\" ;; esac\n",
             ),
             remote_home = remote_home.display(),
-            remote_bin = remote_bin.display(),
+            remote_path = format!(
+                "{}:{}",
+                remote_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
             dtach_log = dtach_log.display(),
+            remote_tmp = root.join("remote-tmp").display(),
         );
-        let unexpected = "#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$SSH_LOG\"\nprintf '\\0' >> \"$SSH_LOG\"\nprintf 'unexpected transfer invocation\\n' >&2\nexit 91\n";
+        let unexpected = "#!/bin/sh\nprintf 'unexpected transfer invocation\\n' >&2\nexit 91\n";
         for (dir, name, contents) in [
             (&bin, "ssh", ssh.as_str()),
             (&bin, "scp", unexpected),
@@ -64,11 +110,12 @@ impl Fixture {
         .expect("write fake dtach");
         std::fs::set_permissions(&dtach, std::fs::Permissions::from_mode(0o755))
             .expect("make fake dtach executable");
+        let ps = remote_bin.join("ps");
+        std::fs::write(&ps, "#!/bin/sh\nexit 0\n").expect("write bounded process-list shim");
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755))
+            .expect("make process-list shim executable");
 
-        let init = thegn_core::util::git_cmd(&repo)
-            .args(["init", "-b", "main"])
-            .output()
-            .expect("initialize fixture repository");
+        let init = git(&repo, &["init", "-b", "main"]);
         assert!(
             init.status.success(),
             "git init: {}",
@@ -82,24 +129,38 @@ impl Fixture {
             &["add", "README.md"][..],
             &["commit", "-m", "initial"][..],
         ] {
-            let output = thegn_core::util::git_cmd(&repo)
-                .args(args)
-                .output()
-                .expect("prepare fixture repository");
+            let output = git(&repo, args);
             assert!(
                 output.status.success(),
                 "git {args:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        Fixture {
+        let daemon = OwnedChild(
+            Command::new(env!("CARGO_BIN_EXE_thegn"))
+                .env_clear()
+                .envs(state_env_all(&root))
+                .env("XDG_RUNTIME_DIR", root.join("runtime"))
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .current_dir(&repo)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .arg("daemon")
+                .spawn()
+                .expect("spawn fixture daemon"),
+        );
+        let fixture = Fixture {
+            daemon,
             _root: temp,
             root,
             repo,
             remote_home,
             log,
             dtach_log,
-        }
+        };
+        fixture.wait_daemon();
+        fixture
     }
     fn command(&self, args: &[&str]) -> Command {
         let bin = self.root.join("bin");
@@ -123,7 +184,10 @@ impl Fixture {
         command
     }
     fn run(&self, args: &[&str]) -> Output {
-        #[expect(clippy::disallowed_methods, reason = "process integration test owns the CLI child")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "process integration test owns the CLI child"
+        )]
         let output = self.command(args).output().expect("run real thegn CLI");
         assert!(
             output.status.success(),
@@ -135,6 +199,7 @@ impl Fixture {
         output
     }
     fn lifecycle(&self) -> (String, Vec<Vec<String>>) {
+        let _keep_daemon = &self.daemon;
         self.run(&[
             "env",
             "create",
@@ -143,6 +208,8 @@ impl Fixture {
             "ssh",
             "--ssh-host",
             "example-host",
+            "--transport",
+            "ssh",
         ]);
         let config = self.root.join(".config/thegn/config.toml");
         let mut document = std::fs::read_to_string(&config)
@@ -166,7 +233,7 @@ impl Fixture {
             .expect("open config created by env create");
         config_file
             .write_all(
-                b"\n[sandbox]\nenabled = false\n\n[[agents]]\nname = \"fixture-shell\"\ncommand = \"sh\"\n",
+                b"\n[env.ssh-life.sandbox]\nbackend = \"none\"\n\n[[agents]]\nname = \"fixture-shell\"\ncommand = \"sh\"\n",
             )
             .expect("append fixture shell agent");
         let opened = self.run(&[
@@ -184,6 +251,22 @@ impl Fixture {
             .as_str()
             .expect("opened session id")
             .to_string();
+        self.run(&[
+            "session",
+            "send",
+            "--session",
+            &session,
+            "echo SSH_LIFECYCLE_EXEC",
+            "--enter",
+        ]);
+        let attached = self
+            .command(&["session", "attach", "--session", &session])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("reattach to existing session");
+        let mut attached = OwnedChild(attached);
+        self.wait_remote_marker(&session);
         let reattached = self.run(&[
             "session",
             "open",
@@ -195,32 +278,31 @@ impl Fixture {
         ]);
         let reattached_info: serde_json::Value =
             serde_json::from_slice(&reattached.stdout).expect("reattached session JSON");
-        let reattached_id = reattached_info["id"]
-            .as_str()
-            .expect("reattached session id");
-        self.run(&["session", "close", reattached_id]);
-        self.run(&[
-            "session",
-            "send",
-            &session,
-            "echo SSH_LIFECYCLE_EXEC",
-            "--enter",
-        ]);
-        let mut attached = self
-            .command(&["session", "attach", "--session", &session])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("reattach to existing session");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        self.run(&["session", "send", &session, "git -c user.name=Fixture -c user.email=fixture@example.invalid add README.md && git -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -m ssh-lifecycle; exit", "--enter"]);
-        #[expect(clippy::disallowed_methods, reason = "process integration test reaps its attach client")]
-        let _attach_status = attached.wait().expect("wait for attached client");
+        assert_eq!(reattached_info["id"].as_str(), Some(session.as_str()));
+        self.run(&["session", "send", "--session", &session, "git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null add README.md && git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --allow-empty -m ssh-lifecycle; exit", "--enter"]);
+        let _attach_status = attached.wait_until_exit(Duration::from_secs(20));
         assert!(
             _attach_status.success(),
             "reattached client failed: {_attach_status}"
         );
+        let remote = self.remote_checkout();
+        let remote_head = git(&remote, &["rev-parse", "HEAD"]);
+        assert!(remote_head.status.success(), "remote HEAD lookup failed");
+        let remote_head = String::from_utf8_lossy(&remote_head.stdout)
+            .trim()
+            .to_string();
+        let initial_head = git(&self.repo, &["rev-parse", "HEAD"]);
+        assert_ne!(
+            String::from_utf8_lossy(&initial_head.stdout).trim(),
+            remote_head
+        );
         self.run(&["env", "pull", "--worktree", &wt]);
+        let local_head = git(&self.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&local_head.stdout).trim(),
+            remote_head,
+            "env pull must advance the local worktree to the remote commit"
+        );
 
         let commands = self.read_log();
         let seed = commands
@@ -254,22 +336,69 @@ impl Fixture {
         );
         (wt, commands)
     }
-    fn read_log(&self) -> Vec<Vec<String>> {
-        let bytes = std::fs::read(&self.log).unwrap_or_default();
-        let mut records = Vec::new();
-        let mut start = 0;
-        while let Some(offset) = bytes[start..].windows(2).position(|pair| pair == [0, 0]) {
-            let end = start + offset;
-            records.push(
-                bytes[start..end]
-                    .split(|byte| *byte == 0)
-                    .filter(|arg| !arg.is_empty())
-                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                    .collect(),
+
+    fn wait_daemon(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "readiness probe owns and reaps CLI child"
+            )]
+            let result = self.command(&["session", "list", "--json"]).output();
+            if result.is_ok_and(|output| output.status.success()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture daemon did not become ready"
             );
-            start = end + 2;
+            std::thread::sleep(Duration::from_millis(50));
         }
-        records
+    }
+
+    fn wait_remote_marker(&self, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "session readiness probe owns and reaps CLI child"
+            )]
+            let output = self
+                .command(&["session", "snapshot", "--text", id])
+                .output();
+            if output.is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout).contains("SSH_LIFECYCLE_EXEC")
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "remote session did not execute marker"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn read_log(&self) -> Vec<Vec<String>> {
+        let prefix = format!("{}.call.", self.log.display());
+        let mut calls: Vec<_> = std::fs::read_dir(&self.root)
+            .expect("read fixture invocation directory")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        calls.sort_by_key(|entry| entry.file_name());
+        calls
+            .into_iter()
+            .map(|entry| {
+                let bytes = std::fs::read(entry.path().join("argv")).expect("read exact ssh argv");
+                let mut args: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+                if args.last().is_some_and(|arg| arg.is_empty()) {
+                    args.pop();
+                }
+                args.into_iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect()
+            })
+            .collect()
     }
     fn remote_checkout(&self) -> PathBuf {
         let base = self.remote_home.join("thegn-worktrees");
@@ -286,6 +415,23 @@ impl Fixture {
             })
             .collect()
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixture owns and reaps the Git setup child"
+)]
+fn git(repo: &Path, args: &[&str]) -> Output {
+    thegn_core::util::git_cmd(repo)
+        .args(args)
+        .env("HOME", repo.parent().unwrap_or(repo))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("run fixture Git command")
 }
 
 fn find_git_dir(root: &Path) -> Option<PathBuf> {
@@ -309,7 +455,10 @@ fn ssh_lifecycle_happy_path() {
     let fixture = Fixture::new();
     let (worktree, commands) = fixture.lifecycle();
     let mut rm = fixture.command(&["wt", "rm", &worktree, "--yes"]);
-    #[expect(clippy::disallowed_methods, reason = "process integration test owns the CLI child")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process integration test owns the CLI child"
+    )]
     let output = rm.output().expect("remove worktree through the real CLI");
     assert!(
         output.status.success(),
@@ -378,7 +527,10 @@ fn ssh_lifecycle_wt_rm_cleans_remote_dir() {
         "seeded remote git directory exists"
     );
     let mut output = fixture.command(&["wt", "rm", &worktree, "--yes"]);
-    #[expect(clippy::disallowed_methods, reason = "process integration test owns the CLI child")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process integration test owns the CLI child"
+    )]
     let result = output
         .output()
         .expect("remove worktree through the real CLI");
