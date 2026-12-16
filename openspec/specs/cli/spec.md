@@ -496,7 +496,11 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
 - **THEN** the command refuses before the session is opened, names the active
-  dispatch row id, and launches no worker
+  dispatch row id, names `thegn dispatch reap --apply` for a vanished worker,
+  and launches no worker
+- **AND** when reap cannot safely close that row, it names the row-specific
+  `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
+  recovery command for an operator who has confirmed the session is gone
 
 #### Scenario: A late tracking refusal reports cleanup outcome
 

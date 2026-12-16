@@ -1373,6 +1373,61 @@ impl Db {
         self.cas_dispatch_status(run.id, Some(run), None, expected, status, note)
     }
 
+    /// Compare-and-set a run's status only while the latest dispatch note is
+    /// still the daemon park observed by the caller.
+    pub fn compare_and_set_dispatch_status_run_note_fenced(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        expected: AgentDispatchStatus,
+        status: AgentDispatchStatus,
+        expected_latest_note_id: i64,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, status) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: status,
+            }));
+        }
+        let note = note
+            .map(crate::pipeline_report::note_text)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+             AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker' \
+             AND ?6=(SELECT id FROM agent_dispatch_notes \
+             WHERE dispatch_id=?2 ORDER BY id DESC LIMIT 1) \
+             AND EXISTS(SELECT 1 FROM agent_dispatch_notes \
+             WHERE id=?6 AND dispatch_id=?2 AND text LIKE 'reaped (daemon): %')",
+            rusqlite::params![
+                status.as_str(),
+                run.id,
+                expected.as_str(),
+                run.session_id,
+                run.run_gen,
+                expected_latest_note_id,
+            ],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        if let Some(note) = note {
+            tx.execute(
+                "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![run.id, util::now_ms(), note],
+            )?;
+        }
+        resolve_lane_attention(&tx, run.id, status)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Compare-and-set a run's status only while both its launch identity and
     /// the done-gate evidence still match the snapshot used by the caller.
     pub fn compare_and_set_dispatch_status_run_fenced(
