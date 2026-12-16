@@ -7,6 +7,19 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.178] — 2026-12-17
+
+### Fixed
+
+- A running thegn no longer exhausts the GitHub API quota. CI cache reads ran `gh api user` for every worktree on every refresh (about 10,000 calls an hour); the account is now looked up once per 10 minutes and not at all while GitHub is rate-limiting.
+- The daemon gives in-flight control requests 10 seconds to finish on shutdown, and `thegn daemon stop` waits long enough for it.
+- Agent sessions open for the right worktree when several launch at once, and named agent launches keep their identity.
+- Sandboxed agents get the SSH config and host keys they need, CPU caps stay within what systemd accepts, and secrets stay owned by the daemon until a pane has started.
+- Git reads on the host never touch a nested submodule's working tree.
+- A dirty worktree is never force-removed, and prune stages and targets the right branch.
+- The SSH config snapshot never copies a private key.
+- Fixes from bug hunts in remote polling and sync, image paste into remote panes, the PR queue, the calendar and CI drill-down, search, previews, the MCP proxy, plugins, integration queues, release retries and the Sprites exec bridge.
+
 ## [0.1.0-alpha.177] — 2026-12-16
 
 ### Fixed
