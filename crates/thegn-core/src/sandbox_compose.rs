@@ -489,6 +489,27 @@ pub struct ComposeGuard {
 impl ComposeGuard {
     /// Local host paths Compose must not make reachable to a sandbox service.
     pub fn for_host(extra: &[PathBuf]) -> Self {
+        Self::for_host_from(
+            &crate::util::xdg_state_home(),
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            extra,
+        )
+    }
+
+    fn for_host_from(
+        state_home: &Path,
+        home: Option<std::ffi::OsString>,
+        runtime: Option<std::ffi::OsString>,
+        extra: &[PathBuf],
+    ) -> Self {
+        // An empty variable is unset, as in `control_dirs_from`; otherwise
+        // `"".join("thegn")` protects a cwd-relative `thegn` instead.
+        let non_empty =
+            |value: Option<std::ffi::OsString>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = non_empty(home);
+        let runtime = non_empty(runtime);
+        let (home, runtime) = (home.as_deref(), runtime.as_deref());
         let mut protected = Vec::new();
         let mut classes = Vec::new();
         {
@@ -496,13 +517,10 @@ impl ComposeGuard {
                 protected.push(path);
                 classes.push(class.to_owned());
             };
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-            for (index, path) in crate::sandbox_runtime_escape::thegn_control_paths(
-                &crate::util::xdg_state_home(),
-                runtime.as_deref(),
-            )
-            .into_iter()
-            .enumerate()
+            for (index, path) in
+                crate::sandbox_runtime_escape::thegn_control_paths(state_home, runtime)
+                    .into_iter()
+                    .enumerate()
             {
                 add(
                     path,
@@ -513,8 +531,7 @@ impl ComposeGuard {
                     },
                 );
             }
-            if let Some(home) = std::env::var_os("HOME") {
-                let home = PathBuf::from(home);
+            if let Some(home) = home {
                 for path in [
                     ".ssh",
                     ".aws",
@@ -528,11 +545,7 @@ impl ComposeGuard {
                     add(home.join(path), "credential");
                 }
             }
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            for path in crate::sandbox_runtime_escape::engine_socket_paths(
-                home.as_deref(),
-                runtime.as_deref(),
-            ) {
+            for path in crate::sandbox_runtime_escape::engine_socket_paths(home, runtime) {
                 add(path, "engine socket");
             }
             for path in extra {
@@ -669,6 +682,8 @@ fn protected_binds_with_classes(
             }));
         }
         if crate::sandbox_mounts::path_reaches_protected(Path::new(&source), protected) {
+            // Classify by the entry the source actually reaches, not by the
+            // first classifiable entry in the whole protected list.
             let class = protected
                 .iter()
                 .position(|entry| {
@@ -677,8 +692,11 @@ fn protected_binds_with_classes(
                         std::slice::from_ref(entry),
                     )
                 })
-                .and_then(|index| classes.get(index))
-                .cloned()
+                .map(|index| {
+                    classes.get(index).cloned().unwrap_or_else(|| {
+                        protected_path_class(std::slice::from_ref(&protected[index]))
+                    })
+                })
                 .unwrap_or_else(|| protected_path_class(protected));
             return Ok(Some(ComposeBindRefusal {
                 service,
@@ -1951,9 +1969,27 @@ fn pin_inspected_config(
     static PIN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let directory =
         crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-labels"))?;
-    let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pinned_name = format!("{project}.{}.{}.pinned.json", std::process::id(), sequence);
-    let pinned = directory.write_owner_only_atomic(&pinned_name, output.as_bytes())?;
+    let pinned = loop {
+        let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("l{:x}{sequence:x}.pinned.json", std::process::id());
+        let mut file = match directory.create_owner_only_exclusive(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        use std::io::Write as _;
+        if let Err(error) = file
+            .write_all(output.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            if directory.remove_file(&name).is_err() {
+                tracing::debug!(name, "unable to remove incomplete pinned Compose config");
+            }
+            return Err(error.into());
+        }
+        break directory.path().join(name);
+    };
     let up = target.control_argv(&pinned_up_argv(
         target,
         project,
@@ -2381,34 +2417,35 @@ mod tests {
 
     #[test]
     fn compose_guard_list_unchanged() {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let runtime = PathBuf::from("/run/user/42");
+        let home = PathBuf::from("/home/u");
         let extra = PathBuf::from("/tmp/extra-control.sock");
-        let guard = ComposeGuard::for_host(std::slice::from_ref(&extra));
+        let guard = ComposeGuard::for_host_from(
+            Path::new("/state"),
+            Some(home.clone().into_os_string()),
+            Some(runtime.clone().into_os_string()),
+            std::slice::from_ref(&extra),
+        );
 
-        let mut expected = vec![(crate::util::xdg_state_home().join("thegn"), "thegn state")];
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("thegn"), "thegn runtime"));
-        }
-        if let Some(home) = &home {
-            for path in [
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".config/gh",
-                ".kube",
-                ".docker",
-                ".netrc",
-                ".git-credentials",
-            ] {
-                expected.push((home.join(path), "credential"));
-            }
+        let mut expected = vec![
+            (PathBuf::from("/state/thegn"), "thegn state"),
+            (runtime.join("thegn"), "thegn runtime"),
+        ];
+        for path in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gh",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+        ] {
+            expected.push((home.join(path), "credential"));
         }
         // Snapshot of the engine-socket entries `for_host` listed inline before
         // they moved to `engine_socket_paths`; do not derive this from it.
-        if let Some(home) = &home {
-            expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
-        }
+        expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
         for path in [
             "/var/run/docker.sock",
             "/run/docker.sock",
@@ -2417,9 +2454,7 @@ mod tests {
         ] {
             expected.push((PathBuf::from(path), "engine socket"));
         }
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("podman/podman.sock"), "engine socket"));
-        }
+        expected.push((runtime.join("podman/podman.sock"), "engine socket"));
         expected.push((extra, "control socket"));
 
         assert_eq!(
@@ -4201,6 +4236,93 @@ mod tests {
             Err(error) => assert!(error.to_string().contains("no source file")),
             Ok(_) => panic!("missing Compose source file must refuse pinning"),
         }
+    }
+
+    // Regression: two concurrent launches of one project shared
+    // `<project>.pinned.json`, so the first to finish deleted the file the
+    // second had not yet handed to `compose up`.
+    #[test]
+    fn pin_inspected_config_gives_each_launch_its_own_file() {
+        let state = crate::testenv::IsolatedState::new();
+        let state_home = state.state_home();
+        std::fs::create_dir_all(&state_home).expect("isolated state home exists");
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+        };
+        let compose = ComposeSpec {
+            files: vec!["/workspace/project/compose.yml".into()],
+            service: Some("app".into()),
+            run_services: Vec::new(),
+        };
+        let project = "p".repeat(243);
+        let first = pin_inspected_config(&state_home, &project, &target, &compose, "{\"a\":1}")
+            .expect("first launch pins");
+        let second = pin_inspected_config(&state_home, &project, &target, &compose, "{\"b\":2}")
+            .expect("second launch pins");
+        let (first, second) = (first.file.unwrap(), second.file.unwrap());
+        assert_ne!(first, second);
+        std::fs::remove_file(&first).expect("first launch cleans up its own file");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "{\"b\":2}");
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".json"),
+            "the stale-label sweep still matches pinned files"
+        );
+        assert!(second.file_name().unwrap().to_string_lossy().len() <= 255);
+    }
+
+    // Regression: an empty `HOME` or `XDG_RUNTIME_DIR` produced cwd-relative
+    // protected entries (`thegn`, `.ssh`, `podman/podman.sock`), which
+    // `path_reaches_protected` resolves against the process cwd.
+    #[test]
+    fn compose_guard_treats_empty_home_and_runtime_dir_as_unset() {
+        let guard =
+            ComposeGuard::for_host_from(Path::new("/state"), Some("".into()), Some("".into()), &[]);
+        for unwanted in ["thegn", ".ssh", "podman/podman.sock"] {
+            assert!(!guard.protected.contains(&PathBuf::from(unwanted)));
+        }
+        assert_eq!(guard.protected.len(), guard.classes.len());
+        let unset = ComposeGuard::for_host_from(Path::new("/state"), None, None, &[]);
+        assert_eq!(guard.protected, unset.protected);
+        assert_eq!(guard.classes, unset.classes);
+
+        let set = ComposeGuard::for_host_from(
+            Path::new("/state"),
+            Some("/home/u".into()),
+            Some("/run/user/42".into()),
+            &[],
+        );
+        assert!(set.protected.contains(&PathBuf::from("/run/user/42/thegn")));
+        assert!(set.protected.contains(&PathBuf::from("/home/u/.ssh")));
+    }
+
+    // Regression: without per-entry classes the refusal named the class of the
+    // first classifiable protected entry (`.ssh` → "credential") even when the
+    // bind reached a different entry.
+    #[test]
+    fn protected_binds_classifies_by_the_entry_the_source_reaches() {
+        let protected = vec![
+            PathBuf::from("/home/u/.ssh"),
+            PathBuf::from("/srv/state/thegn"),
+        ];
+        let json = protected_json(
+            serde_json::json!({"type":"bind","source":"/srv/state/thegn/run","target":"/x"}),
+        );
+        let refusal = protected_binds(&json, &protected)
+            .unwrap()
+            .expect("state bind is refused");
+        assert_eq!(refusal.class, "thegn state");
+        let json = protected_json(
+            serde_json::json!({"type":"bind","source":"/home/u/.ssh","target":"/x"}),
+        );
+        assert_eq!(
+            protected_binds(&json, &protected).unwrap().unwrap().class,
+            "credential"
+        );
     }
 
     #[test]

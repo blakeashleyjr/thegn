@@ -292,7 +292,14 @@ fn normalize(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.sort_by_key(|path| path.components().count());
     let mut normalized: Vec<PathBuf> = Vec::new();
     for dir in dirs {
-        if !normalized.iter().any(|parent| dir.starts_with(parent)) {
+        if !normalized.iter().any(|parent| {
+            dir.starts_with(parent)
+                && canonicalize_with_missing_tail(&dir)
+                    .zip(canonicalize_with_missing_tail(parent))
+                    .is_some_and(|(resolved_dir, resolved_parent)| {
+                        resolved_dir.starts_with(resolved_parent)
+                    })
+        }) {
             normalized.push(dir);
         }
     }
@@ -601,6 +608,44 @@ mod tests {
         actual.sort();
         expected.sort();
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_symlinked_socket_dir_survives_lexical_parent_normalization() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = root.path().join("runtime");
+        let runtime_control = runtime.join("thegn");
+        std::fs::create_dir_all(&runtime_control).unwrap();
+        let resolved_control = root.path().join("outside/socket-dir");
+        std::fs::create_dir_all(&resolved_control).unwrap();
+        let published = runtime_control.join("published");
+        symlink(&resolved_control, &published).unwrap();
+
+        let controls = control_dirs_from(Some(runtime.into_os_string()), &[published.clone()]);
+        assert!(controls.contains(&runtime_control));
+        assert!(controls.contains(&published));
+
+        let (translated, refusal) = in_sandbox_paths(
+            &controls,
+            &[(resolved_control.as_path(), Path::new("/socket"))],
+        );
+        assert_eq!(refusal, None);
+        assert_eq!(translated, paths(&["/socket"]));
+        assert_eq!(
+            plan(
+                &translated,
+                &[Path::new("/socket")],
+                &[Path::new("/socket")],
+                &|path| path == Path::new("/socket"),
+            ),
+            MaskPlan::Refuse(ControlExposure {
+                control_dir: PathBuf::from("/socket"),
+                visible_through: PathBuf::from("/socket"),
+            })
+        );
     }
 
     #[test]
