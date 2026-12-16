@@ -76,12 +76,18 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
     "-U3",
 ];
 
-/// F18 audit: UI Git reads must not invoke repository-configured hooks. Local
+/// F18 audit: UI Git reads must not invoke repository-configured hooks or
+/// inherit automatic submodule recursion from repository config. Local
 /// commands get the shared fsmonitor override from `util::git_cmd`; remote
 /// commands preserve this runner's existing argv contract.
-const READ_ONLY_CONFIG: &[&str] = &["-c", "core.hooksPath=/dev/null"];
+const READ_ONLY_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "submodule.recurse=false",
+];
 
-fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Remote and provider locations run git on the remote host through their
     // own exec contract, which expects the caller's argv unchanged; the fence
     // protects the local host's git, so it applies to local locations only.
@@ -91,6 +97,36 @@ fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     let mut argv: Vec<&'a str> = Vec::with_capacity(READ_ONLY_CONFIG.len() + args.len());
     argv.extend(READ_ONLY_CONFIG.iter().copied());
     argv.extend(args.iter().copied());
+    // Git may inspect a gitlink's worktree while collecting status/diff data,
+    // which can start nested Git and load sandbox-controlled config. Status
+    // keeps recorded pointer changes; worktree diffs ignore all submodule
+    // state. Cached diffs read only the superproject index and need no filter.
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let cached_diff = command == "diff"
+            && args
+                .iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+                .any(|arg| *arg == "--cached");
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = argv
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(argv.len());
+            argv.insert(end, policy);
+        }
+    }
     argv
 }
 
@@ -483,16 +519,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn glyph_reads(&self, loc: &GitLoc) -> GlyphReads {
         self.glyph_reads_with_submodules(loc, true)
     }
-    /// Sidebar reads with an explicit submodule-state policy.  The ordinary
-    /// `glyph_reads` API keeps its historical behavior for callers that do not
-    /// have config context; host hydration uses this switch so `[git]
-    /// submodules = "off"` really avoids the recursive status read.
+    /// Sidebar reads with an explicit submodule-state policy. Host hydration
+    /// uses this switch so `[git] submodules = "off"` avoids the additional
+    /// gitlink metadata read.
     fn glyph_reads_with_submodules(&self, loc: &GitLoc, include_submodules: bool) -> GlyphReads {
         local_glyph_reads(self, loc, include_submodules)
     }
-    /// Recursive gitlink state plus targeted dirty/untracked evidence. The
-    /// default is the bounded CLI provider; native backends may override it
-    /// without changing callers.
+    /// Top-level gitlink state from superproject metadata. Nested worktree
+    /// cleanliness is unknown unless an authorized sandbox read supplies it.
     fn submodule_states(&self, loc: &GitLoc) -> Result<Vec<thegn_core::submodule::SubmoduleState>> {
         submodule::states(loc)
     }
@@ -2478,12 +2512,19 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
     if let Some(b) = crate::bridge::for_loc(loc) {
         let branch_range = base.as_ref().map(|b| format!("{b}...HEAD"));
         let mut specs: Vec<Vec<&str>> = vec![
-            vec!["status", "--porcelain=v1", "-z", "--no-renames"],
+            vec![
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+            ],
             vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
             GLYPH_BRANCH_ARGV.to_vec(),
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
             vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2499,6 +2540,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             let idx = specs.len();
             specs.push(vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2521,10 +2563,13 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             specs.push(vec!["log", "-1", "--format=%ct%x00%an%x00%s", "HEAD"]);
             idx
         };
-        let submodule_status_idx = include_submodules.then_some(specs.len());
-        if include_submodules {
-            specs.push(vec!["submodule", "status", "--recursive"]);
-        }
+        let gitlinks_idx = if include_submodules {
+            let idx = specs.len();
+            specs.push(vec!["ls-files", "--stage", "-z", "--"]);
+            Some(idx)
+        } else {
+            None
+        };
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
             .iter()
@@ -2551,25 +2596,20 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 } else {
                     Ok(None)
                 };
-                let submodule_dirty = if let Some(idx) = submodule_status_idx {
-                    match r.get(idx) {
-                        Some(res) if res.exit == 0 && r[0].exit == 0 => {
-                            submodule::dirty_from_outputs(&res.stdout, &r[0].stdout)
-                                .map_err(|e| anyhow::anyhow!(e))
-                        }
-                        Some(res) if res.exit != 0 => Err(anyhow::anyhow!(
-                            "git submodule status failed: {}",
+                let submodule_dirty = match gitlinks_idx {
+                    None => Ok(false),
+                    Some(idx) => match r.get(idx) {
+                        Some(res) if res.exit == 0 => submodule::parse_stage_gitlinks(&res.stdout)
+                            .map(|gitlinks| !gitlinks.is_empty())
+                            .map_err(|error| anyhow::anyhow!(error)),
+                        Some(res) => Err(anyhow::anyhow!(
+                            "git ls-files --stage failed: {}",
                             res.stderr.trim()
                         )),
-                        Some(_) => {
-                            Err(anyhow::anyhow!("git status failed: {}", r[0].stderr.trim()))
-                        }
                         None => Err(anyhow::anyhow!(
-                            "git submodule status result missing from batch"
+                            "git ls-files --stage result missing from batch"
                         )),
-                    }
-                } else {
-                    Ok(false)
+                    },
                 };
                 let status = if r[0].exit == 0 {
                     parse_status_porcelain(&r[0].stdout)
@@ -4001,8 +4041,92 @@ mod tests {
                 &["status", "--porcelain=v1"]
             ),
             // `util::git_cmd` adds the fsmonitor override for every local
-            // command, so the read fence only carries the hooks guard.
-            vec!["-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1"]
+            // command, so the read fence carries the hooks and recursion guards.
+            vec![
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
+                "status",
+                "--porcelain=v1",
+                "--ignore-submodules=dirty",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_does_not_run_clean_filters_from_a_submodule_config() {
+        let dir = tempfile::tempdir().unwrap();
+        super::testutil::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        let loc = GitLoc::for_worktree(dir.path());
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        super::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        super::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        super::testutil::git_in(
+            &sub,
+            &[
+                "config",
+                "filter.canary.clean",
+                &format!("sh '{}'", filter.display()),
+            ],
+        );
+        std::fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        super::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        super::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+        std::fs::write(sub.join("pointer-change.txt"), "new commit\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "pointer-change.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "advance pointer"]);
+        let next_sha = super::run(&GitLoc::Local(sub.clone()), &["rev-parse", "HEAD"]).unwrap();
+        super::testutil::git_in(
+            dir.path(),
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},sub", next_sha.trim()),
+            ],
+        );
+
+        CliGit.status(&loc).unwrap();
+        CliGit.submodule_diffs(&loc, "HEAD").unwrap();
+        let states = CliGit.submodule_states(&loc).unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(
+            states[0].dirty,
+            "uninspected nested state must be conservative"
+        );
+        assert_eq!(
+            states[0].pointer,
+            thegn_core::submodule::SubmodulePointer::Moved,
+            "staged gitlink pointer changes must survive the read fence"
+        );
+        let glyphs = CliGit.glyph_reads_with_submodules(&loc, true);
+        assert!(
+            glyphs.uncommitted.is_ok(),
+            "working-tree numstat should remain readable"
+        );
+
+        assert!(
+            !marker.exists(),
+            "host Git reads must not run nested clean filters"
         );
     }
 

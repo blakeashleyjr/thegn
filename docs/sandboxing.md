@@ -94,8 +94,10 @@ These are accepted limits of the commit-only mounts:
   `refs/heads/main`; host code that later commits, merges or fast-forwards in
   that worktree must verify `HEAD` is the lane branch first.
 - The writable index and worktree let a sandbox plant a gitlink whose
-  `<sub>/.git` points at its own git dir. Host git in a sandboxed worktree must
-  run with `--ignore-submodules` and `-c core.fsmonitor=false`.
+  `<sub>/.git` points at its own git dir. Host Git reads in sandboxed worktrees
+  disable submodule recursion and ignore submodule worktree state. Repository-
+  controlled config can also select executable filters, fsmonitor hooks,
+  textconv, and diff drivers; read paths must fence those execution surfaces.
 
 The runtime directory and the daemon's control socket are masked inside
 sandboxes, so a sandbox cannot reach them (THE-2009, THE-2011).

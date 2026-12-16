@@ -1411,8 +1411,48 @@ impl GitLoc {
         args: &[&str],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<String, crate::git_run::GitTextError> {
+        let guarded = if self.is_remote() {
+            args.to_vec()
+        } else {
+            let mut guarded = vec![
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
+            ];
+            guarded.extend_from_slice(args);
+            if let Some(command_index) = args
+                .iter()
+                .position(|arg| matches!(*arg, "status" | "diff"))
+            {
+                let command = args[command_index];
+                let cached_diff = command == "diff"
+                    && args
+                        .iter()
+                        .skip(command_index + 1)
+                        .take_while(|arg| **arg != "--")
+                        .any(|arg| *arg == "--cached");
+                let policy = if command == "status" {
+                    Some("--ignore-submodules=dirty")
+                } else if cached_diff {
+                    None
+                } else {
+                    Some("--ignore-submodules=all")
+                };
+                if let Some(policy) = policy {
+                    let end = guarded
+                        .iter()
+                        .position(|arg| *arg == "--")
+                        .unwrap_or(guarded.len());
+                    guarded.insert(end, policy);
+                }
+            }
+            guarded
+        };
         self.git_run(
-            args,
+            &guarded,
             &crate::git_run::GitPolicy::read(GITLOC_READ_DEADLINE),
             cancel,
         )

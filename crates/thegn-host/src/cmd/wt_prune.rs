@@ -584,9 +584,20 @@ fn facts_for_tips(
     } else {
         String::new()
     };
-    let only_thegn_dirty = wt_prune::only_thegn_dirt(&status, ignore_thegn_metadata);
+    // A gitlink's nested worktree is never inspected (host reads fence
+    // submodule state), so its cleanliness is unknown and never clean.
+    let has_gitlinks = if inspect_status {
+        let gitlinks = GitLoc::Local(dir.to_path_buf())
+            .git_text(&["ls-files", "--stage", "-z", "--"])
+            .map_err(|error| anyhow!("git ls-files --stage: {error}"))?;
+        has_gitlink_entry(&gitlinks)
+    } else {
+        false
+    };
+    let only_thegn_dirty =
+        !has_gitlinks && wt_prune::only_thegn_dirt(&status, ignore_thegn_metadata);
     let dirty_path = wt_prune::status_dirty_path(&status, ignore_thegn_metadata);
-    let tree_clean = dirty_path.is_none();
+    let tree_clean = dirty_path.is_none() && !has_gitlinks;
     let tip_equals_target = match branch_opt.as_deref() {
         Some(_) => candidate_tip
             .as_deref()
@@ -668,6 +679,17 @@ fn stage_after_verified_filter_absence<T>(
 ) -> std::result::Result<T, String> {
     require_verified_filter_absence(probe)?;
     Ok(stage())
+}
+
+fn has_gitlink_entry(entries: &str) -> bool {
+    entries
+        .split('\0')
+        .any(|entry| entry.starts_with("160000 "))
+}
+
+fn status_tree_is_clean(status: &str, gitlinks: &str, ignore_thegn_metadata: bool) -> bool {
+    wt_prune::status_dirty_path(status, ignore_thegn_metadata).is_none()
+        && !has_gitlink_entry(gitlinks)
 }
 
 /// Gather one registered worktree without letting a damaged checkout abort the
@@ -1212,6 +1234,15 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                                 "--untracked-files=all",
                             ])
                             .map_err(|error| error.to_string())?;
+                        let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
+                            .git_text(&["ls-files", "--stage", "-z", "--"])
+                            .map_err(|error| error.to_string())?;
+                        if has_gitlink_entry(&gitlinks) {
+                            return Err(
+                                "uninspected gitlinks appeared immediately before worktree teardown"
+                                    .into(),
+                            );
+                        }
                         if wt_prune::only_thegn_dirt(&status, args.ignore_thegn_metadata) {
                             remove_thegn_metadata(path).map_err(|error| error.to_string())?;
                         } else if wt_prune::status_dirty_path(&status, args.ignore_thegn_metadata)
@@ -1862,6 +1893,7 @@ fn apply_plan_with_options(
                 "--no-renames",
                 "--untracked-files=all",
             ]);
+            let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"]);
             if !matches!(head.as_deref(), Ok(head) if head == expected_head)
                 || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
                 || head_tip.as_ref().ok().and_then(|tip| {
@@ -1873,9 +1905,12 @@ fn apply_plan_with_options(
                 }) != Some(true)
                 || !has_expected_parent
                 || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
-                || status
-                    .map(|s| wt_prune::status_dirty_path(&s, ignore_thegn_metadata).is_some())
-                    .unwrap_or(true)
+                || match (status, gitlinks) {
+                    (Ok(status), Ok(gitlinks)) => {
+                        !status_tree_is_clean(&status, &gitlinks, ignore_thegn_metadata)
+                    }
+                    _ => true,
+                }
             {
                 out.skipped.push((
                     path.clone(),
@@ -1937,6 +1972,16 @@ fn report_apply_progress(progress: usize, total: usize) {
 mod tests {
     use super::*;
     use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+
+    #[test]
+    fn gitlink_entries_keep_prune_cleanliness_unknown() {
+        assert!(has_gitlink_entry("160000 abcdef0123456789\tmodules/lib\0"));
+        assert!(!has_gitlink_entry("100644 abcdef0123456789\tREADME.md\0"));
+        assert!(!status_tree_is_clean(
+            "",
+            "160000 abcdef0123456789 0\tmodules/lib\0"
+        ));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         assert!(

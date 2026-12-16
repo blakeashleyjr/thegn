@@ -2636,9 +2636,44 @@ pub(crate) fn git_text_local(
     worktree: &std::path::Path,
     args: &[&str],
 ) -> std::result::Result<String, thegn_core::git_run::GitTextError> {
+    let mut guarded = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    guarded.extend_from_slice(args);
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let cached_diff = command == "diff"
+            && args
+                .iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+                .any(|arg| *arg == "--cached");
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = guarded
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(guarded.len());
+            guarded.insert(end, policy);
+        }
+    }
     thegn_core::git_run::git_run(
         worktree,
-        args,
+        &guarded,
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &NO_CANCEL,
     )

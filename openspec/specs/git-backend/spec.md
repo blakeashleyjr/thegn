@@ -463,10 +463,40 @@ unreadable or failed HEAD probe.
 ### Requirement: Submodule state is a bounded provider read
 
 When strict `.gitmodules` metadata is present, the service Git adapter SHALL
-derive registered/initialized/dirty/conflicted gitlink state, recorded pointer
-changes, and direction/summary facts from bounded local Git operations. The
+derive registered/initialized top-level gitlink state, recorded pointer
+changes, and direction/summary facts from bounded local Git operations. It
+SHALL NOT inspect nested submodule worktrees for dirty or untracked state. The
 read MUST be skipped when metadata is absent and MUST NOT fetch missing
 submodule commits.
+
+Host Git reads of a sandbox-writable worktree SHALL disable automatic
+submodule recursion and ignore submodule worktree dirtiness for status and diff
+collection, while preserving staged gitlink pointer changes. Submodule state
+scans SHALL use superproject gitlinks and registration metadata without
+launching nested Git. Because nested worktree cleanliness and checked-out
+revisions are not inspected, the service SHALL report that state conservatively
+as dirty or unknown; callers that authorize teardown or attest cleanliness
+SHALL refuse to treat uninspected gitlinks as clean.
+
+#### Scenario: Sandboxed submodule filters do not run on the host
+
+- **WHEN** a sandbox plants a submodule with a configured clean filter and the
+  host refreshes status or submodule state
+- **THEN** neither read executes the nested clean filter
+
+#### Scenario: Recorded pointer changes survive the worktree-state fence
+
+- **WHEN** a registered gitlink's index pointer differs from the superproject
+  commit
+- **THEN** the service reports the pointer change even though nested worktree
+  dirtiness is not inspected
+
+#### Scenario: Uninspected submodule state cannot authorize cleanup
+
+- **WHEN** a worktree contains a registered gitlink whose nested state was not
+  inspected in the sandbox
+- **THEN** cleanup and cleanliness attestations treat the worktree as dirty or
+  unknown
 
 #### Scenario: Metadata-free repositories pay no submodule read
 
