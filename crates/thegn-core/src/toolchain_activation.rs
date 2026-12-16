@@ -102,9 +102,10 @@ impl DetectedToolchainFiles {
         // mise treats commas as the only separators and preserves whitespace
         // inside each selector, so invalid tokens must not be normalized.
         for env in parse_mise_env_selection(mise_env).unwrap_or_default() {
-            let relative = format!("mise.{env}.toml");
-            if readable_regular_file(worktree, &relative).is_some() {
-                config_files.push(relative);
+            for relative in mise_env_config_names(&env) {
+                if readable_regular_file(worktree, &relative).is_some() {
+                    config_files.push(relative);
+                }
             }
         }
 
@@ -163,6 +164,25 @@ impl DetectedToolchainFiles {
     }
 }
 
+fn mise_env_config_names(env: &str) -> Vec<String> {
+    [
+        format!("mise.{env}.toml"),
+        format!("mise.{env}.local.toml"),
+        format!(".mise.{env}.toml"),
+        format!(".mise.{env}.local.toml"),
+        format!("mise/config.{env}.toml"),
+        format!("mise/config.{env}.local.toml"),
+        format!(".mise/config.{env}.toml"),
+        format!(".mise/config.{env}.local.toml"),
+        format!(".config/mise.{env}.toml"),
+        format!(".config/mise.{env}.local.toml"),
+        format!(".config/mise/config.{env}.toml"),
+        format!(".config/mise/config.{env}.local.toml"),
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn safe_env_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -203,6 +223,29 @@ fn is_config_name(path: &str) -> bool {
     path.strip_prefix("mise.")
         .and_then(|name| name.strip_suffix(".toml"))
         .is_some_and(safe_env_name)
+        || path
+            .strip_prefix("mise.")
+            .and_then(|name| name.strip_suffix(".local.toml"))
+            .is_some_and(safe_env_name)
+        || path
+            .strip_prefix(".mise.")
+            .and_then(|name| name.strip_suffix(".toml"))
+            .is_some_and(safe_env_name)
+        || path
+            .strip_prefix(".mise.")
+            .and_then(|name| name.strip_suffix(".local.toml"))
+            .is_some_and(safe_env_name)
+        || ["mise/config.", ".mise/config.", ".config/mise.", ".config/mise/config."]
+            .iter()
+            .any(|prefix| {
+                path.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(".toml"))
+                    .is_some_and(safe_env_name)
+                    || path
+                        .strip_prefix(prefix)
+                        .and_then(|name| name.strip_suffix(".local.toml"))
+                        .is_some_and(safe_env_name)
+            })
 }
 
 fn safe_leaf_toml(name: &str) -> bool {
@@ -741,6 +784,42 @@ mod tests {
         write(dir.path(), "mise.staging.toml", "edited");
         let edited = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
         assert_ne!(identity.hash, edited.hash);
+    }
+
+    #[test]
+    fn env_scoped_mise_variants_change_the_detected_trust_identity() {
+        let dir = temp("env-variants");
+        let names = [
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+        ];
+        for name in names {
+            write(dir.path(), name, "initial");
+        }
+        let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci"));
+        let expected = names
+            .iter()
+            .copied()
+            .chain(["mise.ci.toml"])
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            detected.config_files().iter().cloned().collect::<BTreeSet<_>>(),
+            expected
+        );
+        let before = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();
+        write(dir.path(), "mise/config.ci.local.toml", "changed");
+        let after = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();
+        assert_ne!(before.hash, after.hash);
     }
 
     #[test]

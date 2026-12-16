@@ -417,14 +417,33 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          [ ! -L \"$HOME/.thegn\" ] && [ ! -L \"$HOME/.thegn/synth\" ] && [ ! -L \"$d\" ] || fail 'thegn-synth: cache path changed'; \
          lk=\"$HOME/.thegn/synth/.{digest}.lease\"; \
          acquired=0; tries=0; \
+         thegn_reclaim_lease() {{ \
+           [ -d \"$lk\" ] || return 0; \
+           owner=; [ -f \"$lk/owner\" ] && IFS= read -r owner < \"$lk/owner\"; \
+           owner_live=1; \
+           case \"$owner\" in ''|*[!0123456789]*) owner_live=0 ;; *) kill -0 \"$owner\" 2>/dev/null || owner_live=0 ;; esac; \
+           old=$(find \"$lk\" -type d -mtime +0 -print -quit 2>/dev/null); \
+           if [ \"$owner_live\" = 0 ] || [ -n \"$old\" ]; then \
+             if mkdir \"$lk.reclaim\" 2>/dev/null; then \
+               owner=; [ -f \"$lk/owner\" ] && IFS= read -r owner < \"$lk/owner\"; \
+               owner_live=1; \
+               case \"$owner\" in ''|*[!0123456789]*) owner_live=0 ;; *) kill -0 \"$owner\" 2>/dev/null || owner_live=0 ;; esac; \
+               old=$(find \"$lk\" -type d -mtime +0 -print -quit 2>/dev/null); \
+               if [ \"$owner_live\" = 0 ] || [ -n \"$old\" ]; then rm -f \"$lk/owner\" && rmdir \"$lk\" 2>/dev/null || true; fi; \
+               rmdir \"$lk.reclaim\" 2>/dev/null || true; \
+             fi; \
+           fi; \
+         }}; \
          while [ \"$tries\" -lt 900 ]; do \
            if mkdir \"$lk\" 2>/dev/null; then acquired=1; break; fi; \
            [ ! -L \"$lk\" ] || fail 'thegn-synth: symlinked lease'; \
            [ -d \"$lk\" ] || fail 'thegn-synth: invalid lease'; \
+           thegn_reclaim_lease; \
            tries=$((tries + 1)); sleep 1; \
          done; \
          [ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; \
-         trap 'rmdir \"$lk\" 2>/dev/null || true' 0; \
+         printf '%s\\n' "$$" > "$lk/owner" || fail 'thegn-synth: lease owner write failed'; \
+         trap 'rm -f "$lk/owner"; rmdir "$lk" 2>/dev/null || true' 0; \
          trap 'exit 1' HUP INT TERM; \
          ready=\"$d/.thegn-ready\"; \
          manifest=\"$d/thegn-synth.digest\"; \
@@ -885,7 +904,13 @@ mod tests {
             s.contains("lease busy") && s.contains("invalid lease"),
             "{s}"
         );
-        assert!(s.contains("trap 'rmdir \"$lk\""), "{s}");
+        assert!(
+            s.contains("lease owner write failed") && s.contains("\"$$\" > \"$lk/owner\""),
+            "{s}"
+        );
+        assert!(s.contains("kill -0 \"$owner\"") && s.contains("-mtime +0"), "{s}");
+        assert!(s.contains("mkdir \"$lk.reclaim\"") && s.contains("rm -f \"$lk/owner\""), "{s}");
+        assert!(s.contains("trap 'rm -f \"$lk/owner\"; rmdir \"$lk\""), "{s}");
         assert!(!s.contains("flock unavailable"), "{s}");
         assert!(mkdir < lease && lease < flake_stage, "{s}");
         assert!(ready_reset < flake_publish, "{s}");

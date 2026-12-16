@@ -5,6 +5,9 @@
 
 use std::collections::BTreeMap;
 
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
 use crate::theme::{Hue, Palette, blend_over, contrast_ratio, extend_palette};
 use crate::theme_resolve::normalize_hex;
 use crate::theme_user::UserTheme;
@@ -254,25 +257,126 @@ pub fn convert_gogh(scheme: &GoghScheme) -> Result<UserTheme, ThemeImportError> 
 }
 
 fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| ThemeImportError::InvalidJson(error.to_string()))?;
-    let object = value.as_object().ok_or(ThemeImportError::NotAnObject)?;
-    let mut fields = BTreeMap::new();
-    for (key, value) in object {
-        if !FIELDS.contains(&key.as_str()) {
-            return Err(ThemeImportError::UnknownField(key.clone()));
+    let fields: JsonFields = serde_json::from_str(text).map_err(|error| {
+        let message = error.to_string();
+        if message.starts_with("THEGN_NOT_AN_OBJECT") {
+            return ThemeImportError::NotAnObject;
         }
-        if fields
-            .insert(key.clone(), value.as_str().map(str::to_owned))
-            .is_some()
-        {
-            return Err(ThemeImportError::DuplicateField(key.clone()));
+        for (marker, make_error) in [
+            ("THEGN_UNKNOWN_FIELD:", 0),
+            ("THEGN_DUPLICATE_FIELD:", 1),
+            ("THEGN_NON_STRING_FIELD:", 2),
+        ] {
+            if let Some(field) = message.strip_prefix(marker) {
+                let field = field.split(" at line ").next().unwrap_or(field).to_owned();
+                return match make_error {
+                    0 => ThemeImportError::UnknownField(field),
+                    1 => ThemeImportError::DuplicateField(field),
+                    _ => ThemeImportError::NonStringField(field),
+                };
+            }
         }
-        if !value.is_string() {
-            return Err(ThemeImportError::NonStringField(key.clone()));
-        }
-    }
+        ThemeImportError::InvalidJson(message)
+    })?;
+    let fields = fields.0;
     from_fields(fields)
+}
+
+struct JsonFields(BTreeMap<String, Option<String>>);
+
+impl<'de> Deserialize<'de> for JsonFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = JsonFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a flat Gogh JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !FIELDS.contains(&key.as_str()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "THEGN_UNKNOWN_FIELD:{key}"
+                        )));
+                    }
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "THEGN_DUPLICATE_FIELD:{key}"
+                        )));
+                    }
+                    let value = map.next_value::<serde_json::Value>()?;
+                    let Some(value) = value.as_str() else {
+                        return Err(serde::de::Error::custom(format!(
+                            "THEGN_NON_STRING_FIELD:{key}"
+                        )));
+                    };
+                    fields.insert(key, Some(value.to_owned()));
+                }
+                Ok(JsonFields(fields))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                Err(serde::de::Error::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom("THEGN_NOT_AN_OBJECT"))
+            }
+        }
+
+        deserializer.deserialize_any(FieldsVisitor)
+    }
 }
 
 fn parse_yaml(text: &str) -> Result<GoghScheme, ThemeImportError> {
@@ -536,6 +640,14 @@ mod tests {
         assert_eq!(theme.meta.variant.as_deref(), Some("light"));
         let palette = crate::theme_resolve::palette_from_user_theme(&theme).unwrap();
         assert!(luma(&palette.bg0) > luma(&palette.text));
+    }
+
+    #[test]
+    fn json_duplicate_fields_are_rejected() {
+        assert_eq!(
+            parse_gogh(br##"{"background":"#000000","background":"#ffffff"}"##),
+            Err(ThemeImportError::DuplicateField("background".into()))
+        );
     }
 
     #[test]

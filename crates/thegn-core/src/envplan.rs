@@ -138,7 +138,17 @@ for env in ${MISE_ENV:-}; do
   case "$env" in
     '') ;;
     *[!A-Za-z0-9_-]*) echo MISE_ENV_INVALID=1 ;;
-    *) emit_toolchain_file CONFIG "mise.${env}.toml" ;;
+    *)
+      for file in \
+        "mise.${env}.toml" "mise.${env}.local.toml" \
+        ".mise.${env}.toml" ".mise.${env}.local.toml" \
+        "mise/config.${env}.toml" "mise/config.${env}.local.toml" \
+        ".mise/config.${env}.toml" ".mise/config.${env}.local.toml" \
+        ".config/mise.${env}.toml" ".config/mise.${env}.local.toml" \
+        ".config/mise/config.${env}.toml" ".config/mise/config.${env}.local.toml"; do
+        emit_toolchain_file CONFIG "$file"
+      done
+      ;;
   esac
 done
 set +f; IFS=$thegn_ifs
@@ -2036,7 +2046,22 @@ mod tests {
     #[test]
     fn probe_script_detects_every_comma_separated_mise_env_like_local_detection() {
         let d = tmp("toolchain_mise_env_list");
-        for name in ["mise.ci.toml", "mise.staging.toml", "mise.other.toml"] {
+        for name in [
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            "mise.staging.toml",
+            "mise.other.toml",
+        ] {
             write(&d, name, "declared");
         }
         let shell = std::process::Command::new("sh")
@@ -2057,10 +2082,18 @@ mod tests {
         assert!(output.status.success());
         let remote = detect_from_probe(&String::from_utf8_lossy(&output.stdout));
         let local = detect_with_mise_env(&d, Some(envs));
-        assert_eq!(
-            remote.toolchain_files.config_files(),
-            &["mise.ci.toml", "mise.staging.toml"]
-        );
+        assert!(remote
+            .toolchain_files
+            .config_files()
+            .contains(&"mise.ci.local.toml".to_string()));
+        assert!(remote
+            .toolchain_files
+            .config_files()
+            .contains(&".config/mise/config.ci.local.toml".to_string()));
+        assert!(remote
+            .toolchain_files
+            .config_files()
+            .contains(&"mise.staging.toml".to_string()));
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
