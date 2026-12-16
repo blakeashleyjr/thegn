@@ -93,12 +93,17 @@ natively.
 
 The publication reconciliation operation SHALL load the approved release
 generation from the durable publication ledger and read each configured
-registry ref without pushing to either registry. It SHALL recover a missing
-ledger receipt through compare-and-swap only when the observed tip is the
-approved candidate and its target metadata matches the candidate bundle and
-release tag. A registry still at its approved old tip SHALL be reported as
-pending. A divergent tip, invalid candidate metadata, or unreadable registry
-SHALL be reported as a distinct machine-readable per-target state.
+registry ref without pushing to either registry. Each approved intent SHALL
+retain the metadata digests validated against the signed release manifest and,
+for AUR, the verified metadata sidecar. Reconciliation SHALL bind each readback
+endpoint to the intent's exact target repository and full ref, then recover a
+missing ledger receipt through compare-and-swap only when the observed tip is
+the approved candidate and its metadata matches both the candidate bundle and
+the retained digests. A registry still at its approved old tip, including an
+approved absent ref, SHALL be reported as pending. A divergent tip, invalid
+candidate metadata, unreadable registry, or failed receipt write SHALL be
+reported as a distinct machine-readable per-target state, preserving the
+observed OID when one was read.
 
 #### Scenario: Candidate was pushed but its receipt was lost
 

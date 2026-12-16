@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.parse
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -2760,10 +2761,15 @@ def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
             continue
         if generation is None:
             raise ReleaseError("publication ledger target intent has no generation")
-        if not isinstance(intent, dict) or set(intent) != {
+        intent_fields = {
             "old_oid", "candidate_oid", "target_repository", "target_ref",
-            "candidate_bundle", "outcome", "observed_oid", "observations"
-        }:
+            "candidate_bundle", "approved_blobs", "outcome", "observed_oid", "observations"
+        }
+        legacy_intent_fields = intent_fields - {"approved_blobs"}
+        if not isinstance(intent, dict) or set(intent) not in (
+            intent_fields,
+            legacy_intent_fields,
+        ):
             raise ReleaseError(f"publication ledger has an invalid {target} intent")
         if not isinstance(intent["candidate_oid"], str) or re.fullmatch(
             r"[0-9a-f]{40}|[0-9a-f]{64}", intent["candidate_oid"]
@@ -2789,6 +2795,22 @@ def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
             intent["observations"], list
         ):
             raise ReleaseError(f"publication ledger has invalid {target} recovery data")
+        if "approved_blobs" in intent:
+            expected_blobs = (
+                {"Formula/thegn.rb"}
+                if target == "homebrew"
+                else {"PKGBUILD", ".SRCINFO"}
+            )
+            approved_blobs = intent["approved_blobs"]
+            if (
+                not isinstance(approved_blobs, dict)
+                or set(approved_blobs) != expected_blobs
+                or any(
+                    not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
+                    for digest in approved_blobs.values()
+                )
+            ):
+                raise ReleaseError(f"publication ledger has invalid {target} approved metadata digests")
         try:
             if not base64.b64decode(intent["candidate_bundle"], validate=True):
                 raise ValueError("empty bundle")
@@ -2889,6 +2911,7 @@ def publication_ledger_intent(
     target_repository: str,
     target_ref: str,
     candidate_bundle: Path,
+    approved_blobs: Mapping[str, str],
 ) -> dict[str, Any]:
     if SHA256_RE.fullmatch(manifest_sha256) is None:
         raise ReleaseError("invalid publication ledger manifest SHA-256")
@@ -2905,6 +2928,16 @@ def publication_ledger_intent(
         r"refs/heads/(?!.*(?:\.\.|//|/\.|/\.lock$))[A-Za-z0-9._/-]+", target_ref
     ) is None:
         raise ReleaseError("invalid publication ledger target ref")
+    expected_blobs = (
+        {"Formula/thegn.rb"}
+        if target == "homebrew"
+        else {"PKGBUILD", ".SRCINFO"}
+    )
+    if set(approved_blobs) != expected_blobs or any(
+        not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
+        for digest in approved_blobs.values()
+    ):
+        raise ReleaseError(f"invalid approved {target} metadata digests")
     try:
         bundle_data = base64.b64encode(candidate_bundle.read_bytes()).decode("ascii")
     except OSError as error:
@@ -2940,6 +2973,7 @@ def publication_ledger_intent(
         "target_repository": target_repository,
         "target_ref": target_ref,
         "candidate_bundle": bundle_data,
+        "approved_blobs": dict(approved_blobs),
         "outcome": None,
         "observed_oid": None,
         "observations": [],
@@ -2963,7 +2997,7 @@ def publication_ledger_intent(
                 return False
             if any(current.get(field) != intent[field] for field in (
                 "old_oid", "candidate_oid", "target_repository", "target_ref",
-                "candidate_bundle"
+                "candidate_bundle", "approved_blobs"
             )):
                 raise ReleaseError(
                     f"publication intent for {target} is already fixed and cannot be replaced"
@@ -3086,6 +3120,50 @@ def _publication_candidate_blobs(
     return blobs
 
 
+def _publication_remote_repository(remote: str, target: str) -> str | None:
+    scp_match = re.fullmatch(r"(?:[^@/:]+@)?([^:/]+):(.+)", remote)
+    if scp_match is not None and "://" not in remote:
+        hostname, path = scp_match.groups()
+    else:
+        parsed = urllib.parse.urlsplit(remote)
+        hostname, path = parsed.hostname, parsed.path
+    if hostname is not None:
+        path = path.rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        parts = [part for part in path.split("/") if part]
+        if hostname == "aur.archlinux.org" and len(parts) == 1:
+            return f"archlinux/{parts[0]}"
+        trusted_github_hosts = {"github.com", "www.github.com"}
+        server_url = os.environ.get("GITHUB_SERVER_URL", "")
+        configured_host = urllib.parse.urlsplit(server_url).hostname
+        if configured_host:
+            trusted_github_hosts.add(configured_host)
+        if target == "homebrew" and hostname in trusted_github_hosts and len(parts) == 2:
+            return "/".join(parts)
+        return None
+    # Local paths are used by the bare-remote regression fixtures. Requiring
+    # the same owner/repository suffix keeps their identity check equivalent.
+    path = Path(remote)
+    if path.name.endswith(".git"):
+        path = path.with_name(path.name[:-4])
+    parts = path.parts
+    if target == "aur" and path.name == "thegn-bin":
+        return "archlinux/thegn-bin"
+    return "/".join(parts[-2:]) if len(parts) >= 2 else None
+
+
+def _listed_ref_oid(listing: str, expected_ref: str) -> str | None:
+    matches = []
+    for line in listing.splitlines():
+        fields = line.split("\t", 1)
+        if len(fields) == 2 and fields[1] == expected_ref:
+            matches.append(fields[0])
+    if len(matches) > 1:
+        raise ReleaseError("registry returned the approved ref more than once")
+    return matches[0] if matches else None
+
+
 def publication_reconcile(
     ledger_remote: str,
     *,
@@ -3105,22 +3183,61 @@ def publication_reconcile(
         if not isinstance(intent, dict):
             states[target] = {"state": "unconfigured"}
             continue
+        remote = remotes[target]
+        states[target] = {"state": "unreadable"}
         try:
-            _publication_candidate_blobs(
-                intent["candidate_bundle"],
-                candidate_oid=intent["candidate_oid"],
-                target=target,
-                tag=tag,
-            )
+            remote_repository = _publication_remote_repository(remote, target)
+            if remote_repository != intent["target_repository"]:
+                states[target] = {
+                    "state": "unreadable",
+                    "reason": "registry remote does not identify the approved repository",
+                }
+                continue
             with tempfile.TemporaryDirectory(prefix="thegn-publication-tip-") as temporary:
                 repository = Path(temporary)
                 _ledger_git("init", "--quiet", cwd=repository)
-                _ledger_git("remote", "add", "origin", remotes[target], cwd=repository)
+                _ledger_git("remote", "add", "origin", remote, cwd=repository)
                 listed = _ledger_git(
                     "ls-remote", "origin", intent["target_ref"], cwd=repository
                 )
-                observed_oid = listed.split()[0] if listed else ""
-                if observed_oid:
+                observed_oid = _listed_ref_oid(listed, intent["target_ref"])
+                if observed_oid is None or (
+                    observed_oid == intent["old_oid"]
+                    and observed_oid != intent["candidate_oid"]
+                ):
+                    states[target] = {"state": "pending", "observed_oid": observed_oid}
+                    continue
+                if observed_oid != intent["candidate_oid"]:
+                    states[target] = {"state": "divergent", "observed_oid": observed_oid}
+                    continue
+
+                try:
+                    if not isinstance(intent.get("approved_blobs"), dict):
+                        raise ReleaseError(
+                            f"approved {target} metadata digests are unavailable for this intent"
+                        )
+                    candidate_blobs = _publication_candidate_blobs(
+                        intent["candidate_bundle"],
+                        candidate_oid=intent["candidate_oid"],
+                        target=target,
+                        tag=tag,
+                    )
+                    actual_digests = {
+                        path: hashlib.sha256(content).hexdigest()
+                        for path, content in candidate_blobs.items()
+                    }
+                    if actual_digests != intent["approved_blobs"]:
+                        raise ReleaseError(
+                            f"approved {target} metadata does not match signed metadata digests"
+                        )
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "metadata_mismatch",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                try:
                     _ledger_git(
                         "fetch",
                         "--quiet",
@@ -3132,24 +3249,33 @@ def publication_reconcile(
                     fetched_oid = _ledger_git("rev-parse", "FETCH_HEAD", cwd=repository)
                     if fetched_oid != observed_oid:
                         raise ReleaseError("registry tip changed while it was being read")
-                    if observed_oid == intent["candidate_oid"]:
-                        for path, expected in _publication_candidate_blobs(
-                            intent["candidate_bundle"],
-                            candidate_oid=intent["candidate_oid"],
-                            target=target,
-                            tag=tag,
-                        ).items():
-                            actual = subprocess.run(
-                                ["git", "show", f"FETCH_HEAD:{path}"],
-                                cwd=repository,
-                                check=True,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                            ).stdout
-                            if actual != expected:
-                                raise ReleaseError(f"published {target} metadata differs at {path}")
-                if observed_oid == intent["candidate_oid"]:
-                    outcome = "unchanged" if observed_oid == intent["old_oid"] else "committed"
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "unreadable",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                try:
+                    for path, expected_digest in intent["approved_blobs"].items():
+                        actual = subprocess.run(
+                            ["git", "show", f"FETCH_HEAD:{path}"],
+                            cwd=repository,
+                            check=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        ).stdout
+                        if hashlib.sha256(actual).hexdigest() != expected_digest:
+                            raise ReleaseError(f"published {target} metadata differs at {path}")
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "metadata_mismatch",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                outcome = "unchanged" if observed_oid == intent["old_oid"] else "committed"
+                try:
                     publication_ledger_outcome(
                         ledger_remote,
                         tag=tag,
@@ -3158,23 +3284,20 @@ def publication_reconcile(
                         outcome=outcome,
                         observed_oid=observed_oid,
                     )
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
                     states[target] = {
-                        "state": "verified",
-                        "outcome": outcome,
+                        "state": "receipt_persistence_failed",
+                        "reason": str(error),
                         "observed_oid": observed_oid,
                     }
-                elif observed_oid and observed_oid == intent["old_oid"]:
-                    states[target] = {"state": "pending", "observed_oid": observed_oid}
-                else:
-                    states[target] = {"state": "divergent", "observed_oid": observed_oid or None}
+                    continue
+                states[target] = {
+                    "state": "verified",
+                    "outcome": outcome,
+                    "observed_oid": observed_oid,
+                }
         except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
-            reason = str(error)
-            state = (
-                "metadata_mismatch"
-                if "metadata" in reason or "formula" in reason
-                else "unreadable"
-            )
-            states[target] = {"state": state, "reason": reason}
+            states[target] = {"state": "unreadable", "reason": str(error)}
     return {"tag": tag, "generation": generation, "targets": states}
 
 
@@ -3527,6 +3650,14 @@ def _run(args: argparse.Namespace) -> None:
         print(f"{args.tag}: publication saga state {ledger['state']}")
         return
     if args.command == "publication-ledger-intent":
+        approved_blobs: dict[str, str] = {}
+        for item in args.approved_blob:
+            if "=" not in item:
+                raise ReleaseError("approved blob must use PATH=SHA256 syntax")
+            path, digest = item.split("=", 1)
+            if path in approved_blobs:
+                raise ReleaseError(f"duplicate approved blob path {path!r}")
+            approved_blobs[path] = digest
         identity = {
             "tag": args.tag,
             "tag_object": args.tag_object,
@@ -3547,6 +3678,7 @@ def _run(args: argparse.Namespace) -> None:
             target_repository=args.target_repository,
             target_ref=args.target_ref,
             candidate_bundle=args.candidate_bundle,
+            approved_blobs=approved_blobs,
         )
         print(json.dumps(ledger, sort_keys=True))
         return
@@ -3904,6 +4036,7 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_intent_parser.add_argument("--target-repository", required=True)
     ledger_intent_parser.add_argument("--target-ref", required=True)
     ledger_intent_parser.add_argument("--candidate-bundle", required=True, type=Path)
+    ledger_intent_parser.add_argument("--approved-blob", required=True, action="append")
     for command_name in ("publication-ledger-outcome", "publication-ledger-ready"):
         ledger_command = subparsers.add_parser(command_name)
         ledger_command.add_argument("--remote", required=True)
