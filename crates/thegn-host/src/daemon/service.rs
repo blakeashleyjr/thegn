@@ -10297,7 +10297,11 @@ mod tests {
             .expect("spawn daemon-backed child");
         assert_eq!(opened.honoured, vec!["secret_env_file_path"]);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !observed.is_file() && tokio::time::Instant::now() < deadline {
+        // The shell creates the file for `>` before `cat` writes into it, so
+        // wait for the whole line rather than for the file to exist.
+        while !std::fs::read_to_string(&observed).is_ok_and(|text| text.ends_with('\n'))
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(
