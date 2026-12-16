@@ -59,6 +59,11 @@ an explicit `[forward] browser` remains final.
   upgrades and HMR pass unmodified
 - **AND** the forward uses no agent forwarding or shared control master, binds
   loopback only, and never enables public sharing
+- **AND** the loopback `-L` supplied by thegn remains active under OpenSSH
+  option processing with the options thegn supplies; SSH configuration files
+  continue to apply, including any forwards they define, and an explicit
+  `ClearAllForwardings yes` in user configuration may clear the generated
+  forward
 - **AND** a preview action is blocked while the selected worktree's placement
   is unresolved or does not match the selected preview
 

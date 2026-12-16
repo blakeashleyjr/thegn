@@ -115,6 +115,8 @@ machine where the browser runs; a service’s remote loopback URL is not a
 client-reachable preview. Unsupported placements require the provider’s own
 authorized forwarding workflow or a browser on that host.
 SSH preview URLs use the client's loopback address and the selected app port.
+The selected preview forward binds only to client loopback; SSH configuration
+files remain active and may define additional SSH forwards.
 If a local port conflict remaps that port, configure a dev server's browser-
 facing WebSocket/HMR port accordingly (Vite: `server.hmr.clientPort`). Vite's
 `server.allowedHosts` checks hostnames, and IP addresses are allowed by default.
