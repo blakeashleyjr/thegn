@@ -4,6 +4,164 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn active_or_live_agent_worktrees_are_the_fresh_git_scope() {
+    let live_agents = std::collections::HashSet::from(["/repo/agent".to_string()]);
+
+    assert!(is_active_or_live_agent(
+        "/repo/active",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(is_active_or_live_agent(
+        "/repo/agent",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(!is_active_or_live_agent(
+        "/repo/dormant",
+        Some("/repo/active"),
+        &live_agents
+    ));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: isolated git worktree mutation, never on the event loop"
+)]
+#[test]
+fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
+    use thegn_core::store::WorkspaceStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let linked = temp.path().join("linked");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let output = thegn_core::util::git_cmd(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dormant",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&linked).unwrap();
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let repo_s = repo.to_string_lossy().into_owned();
+    let linked_s = linked.to_string_lossy().into_owned();
+    db.put_worktree("app/dormant", &repo_s, &linked_s, "dormant", None, None)
+        .unwrap();
+    let cfg = thegn_core::config::Config::default();
+
+    // The first dormant refresh observes Git's stale registration and caches it.
+    let (_initial_rows, _) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    git(&repo, &["worktree", "prune"]);
+
+    // A reconciliation refresh sees the external prune and retains the row as
+    // an explicitly forgettable missing checkout.
+    let (rows, observations) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        true,
+    );
+    assert!(
+        rows.iter()
+            .find(|row| row.path == linked_s)
+            .unwrap()
+            .folder_gone
+    );
+
+    let before = thegn_core::util::core_git_spawn_count();
+    for _ in 0..3 {
+        let (rows, _) = super::db_worktree_list_with_snapshot_scoped(
+            &db,
+            &cfg,
+            None,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert!(
+            rows.iter()
+                .find(|row| row.path == linked_s)
+                .unwrap()
+                .folder_gone
+        );
+    }
+    assert_eq!(
+        thegn_core::util::core_git_spawn_count() - before,
+        0,
+        "steady-state dormant refresh must preserve the cached missing-checkout status without Git"
+    );
+
+    let mut main_env_cfg = cfg.clone();
+    main_env_cfg.sandbox.main_env = "main-host".into();
+    let session = Session::default();
+    let lifecycle = thegn_core::config::LifecycleConfig::default();
+    let before_status = thegn_core::util::core_git_spawn_count();
+    for _ in 0..3 {
+        let _status = super::collect_sidebar_status(
+            &session,
+            &db,
+            &main_env_cfg,
+            &[],
+            &[],
+            &lifecycle,
+            &observations,
+        );
+    }
+    assert_eq!(
+        thegn_core::util::core_git_spawn_count() - before_status,
+        0,
+        "main_env must not probe Git for a dormant row during sidebar status refresh"
+    );
+
+    db.del_worktree(&linked_s).unwrap();
+    let (_empty_rows, _) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    assert!(
+        !super::stale_row_git_listing_cache()
+            .lock()
+            .unwrap()
+            .contains_key(&(repo_s, linked_s))
+    );
+}
+
+#[test]
 fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
     assert_eq!(
         parse_review_issue_id("pr:ghe@example-host|acme/widget#22"),

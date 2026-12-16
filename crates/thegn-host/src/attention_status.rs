@@ -156,14 +156,20 @@ struct CachedCiSignals {
 /// row: a local checkout (it has a `.git` entry) of registry repo `repo`
 /// shares that repo's main worktree, resolved once per repo through `roots`.
 /// Rows with no local checkout (remote, missing) or no registry repo resolve
-/// individually, exactly as [`crate::ci_refresh::ci_repo_root`] does.
+/// individually, exactly as `ci_repo_root` does.
 fn ci_key_repo_root(
     path: &str,
     repo: &str,
     roots: &mut HashMap<String, Option<std::path::PathBuf>>,
 ) -> std::path::PathBuf {
     let host_path = std::path::Path::new(path);
-    if !repo.is_empty() && std::fs::symlink_metadata(host_path.join(".git")).is_ok() {
+    if !repo.is_empty() {
+        if std::fs::symlink_metadata(host_path.join(".git")).is_err() && host_path.is_dir() {
+            // A dormant checkout can be partially removed while its registry
+            // branch and CI cache remain useful. Use the registered repo key
+            // without rediscovering a main worktree from a `.git`-less path.
+            return std::path::PathBuf::from(repo);
+        }
         let root = roots
             .entry(repo.to_string())
             .or_insert_with(|| thegn_core::repo::main_worktree(std::path::Path::new(repo)));
@@ -1925,5 +1931,19 @@ mod tests {
         let missing_s = missing.to_string_lossy().into_owned();
         assert_eq!(ci_key_repo_root(&missing_s, &repo_s, &mut roots), missing);
         assert_eq!(ci_key_repo_root(&linked_s, "", &mut roots), shared);
+
+        // A partially removed dormant checkout still has useful registry CI
+        // context. Its existing directory has no `.git`, so do not rediscover
+        // the repo by spawning Git from that remnant.
+        let remnant = temp.path().join("remnant");
+        std::fs::create_dir(&remnant).unwrap();
+        let remnant_s = remnant.to_string_lossy().into_owned();
+        let before = thegn_core::util::core_git_spawn_count();
+        assert_eq!(
+            ci_key_repo_root(&remnant_s, &repo_s, &mut roots),
+            repo,
+            "dormant partial-removal rows retain the registered CI repo key"
+        );
+        assert_eq!(thegn_core::util::core_git_spawn_count() - before, 0);
     }
 }

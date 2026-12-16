@@ -136,6 +136,31 @@ fn lead_terminal_close_refusal(
     .then_some("The Lead can't be closed from the sidebar")
 }
 
+fn delete_details_verified(session: &crate::session::Session, targets: &[usize]) -> bool {
+    let active_path = session.active_group().map(|group| group.path.as_str());
+    let live_agents = crate::agent_output::snapshot_live_agents();
+    let paths: Option<Vec<&str>> = targets
+        .iter()
+        .map(|&index| {
+            session
+                .worktrees
+                .get(index)
+                .map(|group| group.path.as_str())
+        })
+        .collect();
+    paths.is_some_and(|paths| delete_paths_verified(&paths, active_path, &live_agents))
+}
+
+fn delete_paths_verified(
+    paths: &[&str],
+    active_path: Option<&str>,
+    live_agents: &std::collections::BTreeSet<String>,
+) -> bool {
+    paths
+        .iter()
+        .all(|path| active_path == Some(*path) || live_agents.contains(*path))
+}
+
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
 /// *disambiguation* modal (close = safe default / delete = danger arm), so it
 /// ALWAYS opens regardless of `confirm_delete`. The dirty-tree variant
@@ -153,6 +178,14 @@ pub(crate) fn request_close_or_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<us
         return;
     }
     let (names, dirty_names) = target_names(&mut cx, &targets);
+    if !delete_details_verified(cx.session, &targets) {
+        *cx.active_menu = Some(menu::close_or_delete_unverified_menu(
+            names.len(),
+            &names.join(", "),
+        ));
+        *cx.pending = Some(group_names_for(cx.session, &targets));
+        return;
+    }
     let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
     *cx.active_menu = Some(if dirty_names.is_empty() {
         if let Some((placement, unpulled, provider)) = remote {
@@ -511,6 +544,14 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
 
     let (names, dirty_names) = target_names(&mut cx, &targets);
     let any_dirty = !dirty_names.is_empty();
+    if !delete_details_verified(cx.session, &targets) {
+        *cx.active_menu = Some(menu::delete_unverified_worktree_menu(
+            names.len(),
+            &names.join(", "),
+        ));
+        *cx.pending = Some(group_names_for(cx.session, &targets));
+        return;
+    }
     let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
 
     // Dirty ALWAYS confirms (safety net); clean confirms only when configured.
@@ -891,7 +932,8 @@ fn landing_for_slug(session: &crate::session::Session, slug: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::{
-        DeleteCtx, TargetState, close_failure_notice, close_groups_durably, group_names_for,
+        DeleteCtx, TargetState, close_failure_notice, close_groups_durably, delete_paths_verified,
+        group_names_for,
         hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice, landing_for_slug,
         lead_terminal_close_refusal, next_or_prev, pending_delete_refusal, pending_target_refusal,
         remote_delete_description, request_group_delete, resolve_group_indices, target_state,
@@ -901,6 +943,26 @@ mod tests {
 
     fn deleted(items: &[usize]) -> HashSet<usize> {
         items.iter().copied().collect()
+    }
+
+    #[test]
+    fn dormant_delete_details_are_unverified_until_active_or_agent_live() {
+        let live_agents = std::collections::BTreeSet::from(["/repo/agent".to_string()]);
+        assert!(!delete_paths_verified(
+            &["/repo/provider-dormant"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
+        assert!(delete_paths_verified(
+            &["/repo/active"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
+        assert!(delete_paths_verified(
+            &["/repo/agent"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
     }
 
     #[test]
