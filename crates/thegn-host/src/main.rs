@@ -46,6 +46,7 @@ mod caret;
 mod caret_ratchet_tests;
 mod center;
 mod channel_state;
+mod client_caps;
 mod chrome;
 mod chrome_text;
 mod ci_flight;

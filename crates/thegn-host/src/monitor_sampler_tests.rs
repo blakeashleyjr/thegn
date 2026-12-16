@@ -363,6 +363,30 @@ fn hidden_and_paused_use_untimed_parks_then_open_samples() {
 }
 
 #[test]
+fn hide_and_reopen_parks_and_reuses_the_visible_worker() {
+    let mut h = harness(false, false);
+    h.sampler.sync(Mode::Closed, demand());
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
+
+    h.sampler.sync(Mode::Open, demand());
+    wait_phase(&h, Phase::Waiting);
+    wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
+
+    h.sampler.sync(Mode::Hidden, demand());
+    wait_phase(&h, Phase::Parked);
+    assert_eq!(h.closes.load(Ordering::SeqCst), 0);
+    let samples_while_hidden = h.samples.load(Ordering::SeqCst);
+    h.sampler.sync(Mode::Open, demand());
+    wait_phase(&h, Phase::Waiting);
+    wait_until(|| h.samples.load(Ordering::SeqCst) > samples_while_hidden);
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(h.closes.load(Ordering::SeqCst), 0);
+
+    h.sampler.sync(Mode::Closed, demand());
+    wait_phase(&h, Phase::Stopped);
+}
+
+#[test]
 fn close_closes_once_and_wakes_for_loop_owned_reap() {
     let mut h = harness(false, false);
     h.sampler.sync(Mode::Open, demand());
