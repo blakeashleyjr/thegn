@@ -354,11 +354,25 @@ fn format_status(v: &StatusView) -> Vec<String> {
 /// Active dispatch rows that carry an automation rule.
 fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
     use thegn_core::store::NotificationStore;
+    const ACTIVE: [thegn_core::issue::AgentDispatchStatus; 5] = [
+        thegn_core::issue::AgentDispatchStatus::Queued,
+        thegn_core::issue::AgentDispatchStatus::Spawning,
+        thegn_core::issue::AgentDispatchStatus::Running,
+        thegn_core::issue::AgentDispatchStatus::WaitingHuman,
+        thegn_core::issue::AgentDispatchStatus::PrOpen,
+    ];
+    let (rows, truncated) = db.list_roster_dispatches_with_status(
+        &ACTIVE,
+        thegn_core::db::Db::ROSTER_ACTIVE_LIMIT,
+    )?;
+    if truncated {
+        anyhow::bail!(
+            "active dispatch roster exceeds the safety limit of {} rows",
+            thegn_core::db::Db::ROSTER_ACTIVE_LIMIT
+        );
+    }
     let mut out = Vec::new();
-    for row in db.list_dispatches()? {
-        if !row.status.is_active() {
-            continue;
-        }
+    for row in rows {
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
         if let Some(rule) = rule {
             out.push(LaneView {
