@@ -2802,7 +2802,8 @@ mod tests {
         };
         let t = Uploads(std::cell::RefCell::new(Vec::new()));
         seed(&t);
-        assert_eq!(t.0.borrow().len(), 1);
+        // No `origin`: the first seed uploads the tip pack and its boundary.
+        assert_eq!(t.0.borrow().len(), 2, "{:?}", t.0.borrow());
 
         // Already present: nothing is uploaded.
         t.0.borrow_mut().clear();
@@ -2819,7 +2820,10 @@ mod tests {
         assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
         let sent = t.0.borrow().clone();
         assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!((sent[0] as u64) < full_len, "thin {sent:?} vs full {full_len}");
+        assert!(
+            (sent[0] as u64) < full_len,
+            "thin {sent:?} vs full {full_len}"
+        );
 
         // A seed killed after `git init` leaves only `.git`: it is cleared and
         // the workdir seeds as if empty.
@@ -2840,7 +2844,7 @@ mod tests {
 
     #[test]
     fn parse_remote_repo_reads_each_marker() {
-        use super::{parse_remote_repo, RemoteRepo};
+        use super::{RemoteRepo, parse_remote_repo};
         assert_eq!(parse_remote_repo("TG-SEED-EMPTY\n"), RemoteRepo::Empty);
         assert_eq!(parse_remote_repo("TG-SEED-PRESENT"), RemoteRepo::Present);
         assert_eq!(
