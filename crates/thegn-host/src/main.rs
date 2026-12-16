@@ -1555,13 +1555,17 @@ mod user_error_tests {
 
     #[test]
     fn provider_seed_transport_cause_reaches_cli_error_message() {
-        let error = anyhow::Error::new(crate::provider_git::SeedFailure(
-            "upload repository pack failed: HTTP 413 entity too large".to_string(),
+        let error = anyhow::Error::new(crate::provider_git::SeedFailure::from_error(
+            anyhow::anyhow!("upload pack failed: HTTP 413 token=credential-secret"),
         ));
 
         let message = user_error_message(&error);
-        assert!(message.contains("HTTP 413 entity too large"), "{message}");
-        assert!(message.contains("Provider repository seeding failed"), "{message}");
+        assert!(message.contains("status 413"), "{message}");
+        assert!(!message.contains("credential-secret"), "{message}");
+        assert!(
+            message.contains("Provider repository seeding failed"),
+            "{message}"
+        );
     }
 
     #[test]

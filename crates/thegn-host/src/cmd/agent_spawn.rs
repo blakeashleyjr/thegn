@@ -64,7 +64,11 @@ pub(crate) struct SshAgentExecutableMissing {
 
 impl std::fmt::Display for SshAgentExecutableMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agent run: {} not found on SSH environment {}; install it on the remote host and retry", self.program, self.env)
+        write!(
+            f,
+            "agent run: {} not found on SSH environment {}; install it on the remote host and retry",
+            self.program, self.env
+        )
     }
 }
 
@@ -508,12 +512,17 @@ fn ssh_cli_preflight_error(
 fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> Option<String> {
     let command = if let Some(backend_name) = backend {
         let role = cfg.agents.iter().find(|role| role.name == agent)?;
-        let backend = role.backends.iter().find(|item| item.name == backend_name)?;
+        let backend = role
+            .backends
+            .iter()
+            .find(|item| item.name == backend_name)?;
         thegn_core::harness::harness(&backend.harness)?
             .interactive_command()
             .to_string()
     } else {
-        thegn_core::agent_task::effective_agent(cfg, agent, None).ok()?.command
+        thegn_core::agent_task::effective_agent(cfg, agent, None)
+            .ok()?
+            .command
     };
     let program = crate::pane::agent_program_name(&command, agent);
     safe_bare_word(&program).then_some(program)
@@ -549,15 +558,25 @@ fn emit_wait_failure(json: bool, error: &anyhow::Error) -> Result<i32> {
         crate::cmd::emit_json(&wait_failure_json(error))?;
         Ok(crate::cmd::EXIT_ERROR)
     } else {
-        Err(anyhow::anyhow!("{}", sanitize(&format!("{error:#}"))))
+        Err(anyhow::anyhow!("{}", wait_failure_message(error)))
     }
 }
 
 fn wait_failure_json(error: &anyhow::Error) -> serde_json::Value {
     serde_json::json!({
         "error": "agent_run_failed",
-        "message": sanitize(&format!("{error:#}")),
+        "message": wait_failure_message(error),
     })
+}
+
+fn wait_failure_message(error: &anyhow::Error) -> String {
+    if let Some(failure) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::provider_git::SeedFailure>())
+    {
+        return sanitize(&format!("Provider repository seeding failed: {failure}"));
+    }
+    sanitize(&format!("{error:#}"))
 }
 
 fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
@@ -1093,7 +1112,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     )
-    .await {
+    .await
+    {
         Ok(observed) => observed,
         Err(error) => return emit_wait_failure(json, &error),
     };
@@ -1197,7 +1217,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     Duration::from_secs(timeout_secs),
                     std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 )
-                .await {
+                .await
+                {
                     Ok(observed) => observed,
                     Err(error) => return emit_wait_failure(json, &error),
                 };
@@ -2024,9 +2045,9 @@ mod tests {
         credential_refusal, credential_refusal_blocking, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, fallback_json, local_fallback_env,
         model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, provider_sandbox_summary, pull_result, quota_retry_gate, remembered_consent,
-        run_harness, should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_failure_json,
+        process_exit_code, progress_line, provider_sandbox_summary, pull_result, quota_retry_gate,
+        remembered_consent, run_harness, should_stop_after_run, ssh_cli_preflight_error,
+        stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2242,7 +2263,8 @@ mod tests {
         let other_wt = state.root().join("other-wt");
         std::fs::create_dir_all(&other_wt).expect("other project directory");
         let other_wt = other_wt.to_string_lossy().into_owned();
-        db.set_worktree_env(&other_wt, "spr").expect("bind other project");
+        db.set_worktree_env(&other_wt, "spr")
+            .expect("bind other project");
         assert!(
             credential_refusal_blocking(&cfg, &other_wt, "claude")
                 .expect("check other project")
@@ -2288,7 +2310,10 @@ mod tests {
             credential_refusal(&cfg, &wt, retry),
         )
         .await;
-        assert!(retry.is_none(), "a refusal must stop before opening the next session");
+        assert!(
+            retry.is_none(),
+            "a refusal must stop before opening the next session"
+        );
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
 
         let failed_retry = quota_retry_gate(
@@ -2301,7 +2326,10 @@ mod tests {
             async { Err(anyhow::anyhow!("effective environment unavailable")) },
         )
         .await;
-        assert!(failed_retry.is_none(), "a check error skips retry instead of escaping");
+        assert!(
+            failed_retry.is_none(),
+            "a check error skips retry instead of escaping"
+        );
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
     }
 
@@ -2639,6 +2667,21 @@ mod tests {
         assert_eq!(
             emit_wait_failure(false, &error).unwrap_err().to_string(),
             "attach stream failed"
+        );
+    }
+
+    #[test]
+    fn provider_seed_cause_is_safe_and_visible_in_json_failure() {
+        let error = anyhow::Error::new(crate::provider_git::SeedFailure::from_error(
+            anyhow::anyhow!("upload failed: HTTP 413 token=credential-shaped-secret"),
+        ));
+        let value = wait_failure_json(&error);
+        assert!(value["message"].as_str().unwrap().contains("status 413"));
+        assert!(
+            !value["message"]
+                .as_str()
+                .unwrap()
+                .contains("credential-shaped-secret")
         );
     }
 

@@ -449,6 +449,7 @@ impl EnvProviderConfig {
             && self.template.is_empty()
             && self.provision_flake.is_empty()
             && self.workdir.is_empty()
+            && !self.seed_full_history
             && !self.auto_provision
             && !self.auto_checkpoint
             && self.nix_installer == NixInstaller::Official

@@ -1948,6 +1948,13 @@
       ]
     },
     {
+      "issue": "THE-3099",
+      "project": "Sandbox & Remote 01: Truth and fixes",
+      "changes": [
+        "fix-shallow-provider-seeding"
+      ]
+    },
+    {
       "issue": "THE-3109",
       "project": "Sandbox & Remote 00: Shared contracts",
       "changes": [

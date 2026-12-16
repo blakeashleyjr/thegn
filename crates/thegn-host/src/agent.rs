@@ -4196,14 +4196,14 @@ fn finish_provisioning_with_rollback(
         },
         Err(error) => match created_sandbox {
             Some(mut sandbox) => match sandbox.rollback() {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "{error:#}; newly created sandbox {} was destroyed after provisioning failed",
+                Ok(()) => Err(error.context(format!(
+                    "newly created sandbox {} was destroyed after provisioning failed",
                     sandbox.name
-                )),
-                Err(destroy_error) => Err(anyhow::anyhow!(
-                    "{error:#}; newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
+                ))),
+                Err(destroy_error) => Err(error.context(format!(
+                    "newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
                     sandbox.name
-                )),
+                ))),
             },
             None => Err(error),
         },

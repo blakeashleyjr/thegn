@@ -604,14 +604,17 @@ pub(crate) fn seed_from_bundle_with_history(
     branch: &str,
     full_history: bool,
 ) -> anyhow::Result<()> {
-    seed_from_bundle_with_reader_mode(
+    seed_from_bundle_with_reader(
         t,
         worktree,
         workdir,
         branch,
         MAX_SEED_BUNDLE_BYTES,
-        !full_history,
-        full_history,
+        if full_history {
+            SeedHistory::ProviderFull
+        } else {
+            SeedHistory::ProviderShallow
+        },
         read_seed_artifact,
     )
 }
@@ -633,30 +636,16 @@ pub(crate) fn seed_from_bundle_with(
         workdir,
         branch,
         MAX_SEED_BUNDLE_BYTES,
+        SeedHistory::Full,
         read_seed_artifact,
     )
 }
 
-fn seed_from_bundle_with_reader_mode(
-    t: &dyn SeedTransport,
-    worktree: &str,
-    workdir: &str,
-    branch: &str,
-    cap: u64,
-    shallow_by_default: bool,
-    full_history: bool,
-    read_artifact: impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<()> {
-    seed_from_bundle_with_reader_inner(
-        t,
-        worktree,
-        workdir,
-        branch,
-        cap,
-        shallow_by_default,
-        full_history,
-        &mut read_artifact,
-    )
+#[derive(Clone, Copy)]
+enum SeedHistory {
+    Full,
+    ProviderShallow,
+    ProviderFull,
 }
 
 fn seed_from_bundle_with_reader(
@@ -665,16 +654,17 @@ fn seed_from_bundle_with_reader(
     workdir: &str,
     branch: &str,
     cap: u64,
+    history: SeedHistory,
     read_artifact: impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<()> {
+    let mut read_artifact = read_artifact;
     seed_from_bundle_with_reader_inner(
         t,
         worktree,
         workdir,
         branch,
         cap,
-        false,
-        false,
+        history,
         &mut read_artifact,
     )
 }
@@ -685,45 +675,47 @@ fn seed_from_bundle_with_reader_inner(
     workdir: &str,
     branch: &str,
     cap: u64,
-    shallow_by_default: bool,
-    full_history: bool,
+    history: SeedHistory,
     read_artifact: &mut impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let mut tip = String::new();
     let result = (|| {
         let wt = Path::new(worktree);
         check_branch_name(wt, branch)?;
-        tip = branch_tip(wt, branch)?;
         let tmp = tempfile::Builder::new().prefix("tg-seed-").tempdir()?;
-        let source = if shallow_by_default {
+        let source = if matches!(history, SeedHistory::ProviderShallow)
+            && !shallow_boundary_path(wt)?.is_file()
+        {
             Some(shallow_source(wt, branch, &tmp)?)
         } else {
             None
         };
         let source = source.as_deref().unwrap_or(wt);
-        let shallow_path = git_read(source, &["rev-parse", "--git-path", "shallow"])?;
-        let shallow_path = Path::new(&shallow_path);
-        let shallow_path = if shallow_path.is_absolute() {
-            shallow_path.to_path_buf()
-        } else {
-            source.join(shallow_path)
-        };
-        if !full_history && shallow_path.is_file() {
+        tip = branch_tip(source, branch)?;
+        let shallow_path = shallow_boundary_path(source)?;
+        if shallow_path.is_file() {
             let pack = tmp.path().join("seed.pack");
             let boundaries = shallow_pack(source, &tip, &pack)?;
             let bytes = read_artifact(&pack, cap)?;
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
             let staged_shallow = syncstate::staged_artifact_path(&dir, "seed.shallow");
-            if let Err(error) = upload_artifact_chunked(t, &staged_pack, &bytes)
-                .with_context(|| format!("upload the repository pack to {staged_pack}"))
-                .and_then(|()| {
-                    upload_artifact_chunked(t, &staged_shallow, &boundaries)
-                        .with_context(|| {
-                            format!("upload the shallow boundary to {staged_shallow}")
-                        })
-                })
-            {
+            if let Err(error) = upload_seed_artifact(
+                t,
+                &staged_pack,
+                &bytes,
+                matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+            )
+            .with_context(|| format!("upload the repository pack to {staged_pack}"))
+            .and_then(|()| {
+                upload_seed_artifact(
+                    t,
+                    &staged_shallow,
+                    &boundaries,
+                    matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+                )
+                .with_context(|| format!("upload the shallow boundary to {staged_shallow}"))
+            }) {
                 // Nothing ran yet: a partial upload is useless, so do not
                 // leave it in the remote temp directory.
                 remove_stage_dir_with(t, &dir);
@@ -762,13 +754,18 @@ fn seed_from_bundle_with_reader_inner(
             return Ok(());
         }
         let bundle = tmp.path().join("seed.bundle");
-        bundle_branch(wt, branch, &bundle)?;
+        bundle_branch(source, branch, &bundle)?;
         let bytes = read_artifact(&bundle, cap)?;
 
         let dir = stage_dir_with(t)?;
         let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
-        if let Err(error) = upload_artifact_chunked(t, &staged, &bytes)
-            .with_context(|| format!("upload the repository bundle to {staged}"))
+        if let Err(error) = upload_seed_artifact(
+            t,
+            &staged,
+            &bytes,
+            matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+        )
+        .with_context(|| format!("upload the repository bundle to {staged}"))
         {
             remove_stage_dir_with(t, &dir);
             return Err(error);
@@ -808,20 +805,55 @@ fn seed_from_bundle_with_reader_inner(
         to: &tip,
         outcome: if result.is_ok() { "ok" } else { "error" },
     });
-    result.map_err(|error| SeedFailure(format!("{error:#}")).into())
+    result.map_err(|source| SeedFailure::from_error(source).into())
 }
 
-/// The cause is safe to show in the CLI and includes provider status/timeout details.
-#[derive(Debug)]
-pub(crate) struct SeedFailure(pub(crate) String);
+fn public_seed_diagnostic(error: &anyhow::Error) -> String {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    if message.contains("timeout") || message.contains("timed out") {
+        return "provider upload timed out".into();
+    }
+    for status in [
+        "400", "401", "403", "404", "408", "413", "429", "500", "502", "503", "504",
+    ] {
+        if message.contains(&format!("http {status}"))
+            || message.contains(&format!("status {status}"))
+        {
+            return format!("provider upload failed with status {status}");
+        }
+    }
+    if message.contains("too large") || message.contains("size limit") {
+        return "provider rejected the upload size".into();
+    }
+    "provider repository upload failed".into()
+}
 
-impl std::fmt::Display for SeedFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+#[derive(Debug)]
+pub(crate) struct SeedFailure {
+    pub(crate) public: String,
+    source: anyhow::Error,
+}
+
+impl SeedFailure {
+    pub(crate) fn from_error(source: anyhow::Error) -> Self {
+        Self {
+            public: public_seed_diagnostic(&source),
+            source,
+        }
     }
 }
 
-impl std::error::Error for SeedFailure {}
+impl std::fmt::Display for SeedFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.public)
+    }
+}
+
+impl std::error::Error for SeedFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 
 fn shallow_source(
     worktree: &Path,
@@ -836,6 +868,7 @@ fn shallow_source(
             OsStr::new("--quiet"),
             OsStr::new("--no-local"),
             OsStr::new("--depth=1"),
+            OsStr::new("--no-checkout"),
             OsStr::new("--branch"),
             OsStr::new(branch),
             OsStr::new("--"),
@@ -847,8 +880,31 @@ fn shallow_source(
     Ok(source)
 }
 
+fn shallow_boundary_path(worktree: &Path) -> anyhow::Result<PathBuf> {
+    let path = git_read(worktree, &["rev-parse", "--git-path", "shallow"])?;
+    let path = Path::new(&path);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        worktree.join(path)
+    })
+}
+
 fn upload_artifact_chunked(t: &dyn SeedTransport, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
     upload_artifact_chunked_with(t, path, bytes, SEED_UPLOAD_CHUNK_BYTES)
+}
+
+fn upload_seed_artifact(
+    t: &dyn SeedTransport,
+    path: &str,
+    bytes: &[u8],
+    chunked: bool,
+) -> anyhow::Result<()> {
+    if chunked {
+        upload_artifact_chunked(t, path, bytes)
+    } else {
+        t.write(path, bytes)
+    }
 }
 
 fn upload_artifact_chunked_with(
@@ -890,13 +946,8 @@ fn upload_artifact_chunked_with(
         .map(|part| thegn_core::util::sh_quote(part))
         .collect::<Vec<_>>()
         .join(" ");
-    let cleanup = parts
-        .iter()
-        .map(|part| thegn_core::util::sh_quote(part))
-        .collect::<Vec<_>>()
-        .join(" ");
     let script = format!(
-        "cat -- {quoted_parts} > {} && rm -f -- {cleanup}",
+        "cat -- {quoted_parts} > {} && rm -f -- {quoted_parts}",
         thegn_core::util::sh_quote(path)
     );
     let (code, output) = t.sh(&script).context("assemble uploaded seed chunks")?;
@@ -2496,6 +2547,7 @@ mod tests {
             "/workspace",
             "lane",
             0,
+            super::SeedHistory::ProviderShallow,
             |path, cap| {
                 pack_size.set(std::fs::metadata(path)?.len());
                 super::read_seed_artifact_with(path, cap, |_| {
@@ -2546,13 +2598,25 @@ mod tests {
         }
         assert_eq!(git(&source, &["rev-list", "--count", "HEAD"]), "3");
         let tip = branch_tip(&source, "lane").unwrap();
+        let linked = root.path().join("linked-source");
+        assert!(git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                &tip
+            ]
+        ));
         let sandbox = root.path().join("sandbox");
 
-        seed_from_bundle_with(
+        super::seed_from_bundle_with_history(
             &LocalSeedTransport,
-            source.to_str().unwrap(),
+            linked.to_str().unwrap(),
             sandbox.to_str().unwrap(),
             "lane",
+            false,
         )
         .unwrap();
 
@@ -2566,7 +2630,7 @@ mod tests {
         let full_sandbox = root.path().join("full-sandbox");
         super::seed_from_bundle_with_history(
             &LocalSeedTransport,
-            source.to_str().unwrap(),
+            linked.to_str().unwrap(),
             full_sandbox.to_str().unwrap(),
             "lane",
             true,
@@ -2577,6 +2641,97 @@ mod tests {
             git(&full_sandbox, &["rev-parse", "--is-shallow-repository"]),
             "false"
         );
+    }
+
+    #[test]
+    fn shallow_source_boundary_survives_both_history_settings() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "lane"]);
+        git(&origin, &["config", "user.name", "Seed Test"]);
+        git(&origin, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n", "third\n", "fourth\n"] {
+            std::fs::write(origin.join("seed.txt"), content).unwrap();
+            git(&origin, &["add", "seed.txt"]);
+            git(&origin, &["commit", "-q", "-m", content.trim()]);
+        }
+        let shallow = root.path().join("shallow");
+        let mut clone = thegn_core::util::git_cmd(&origin);
+        clone.args([
+            "clone",
+            "--depth",
+            "2",
+            "--no-checkout",
+            "--branch",
+            "lane",
+            &format!("file://{}", origin.display()),
+            shallow.to_str().unwrap(),
+        ]);
+        run(&mut clone);
+        let tip = branch_tip(&shallow, "lane").unwrap();
+        assert_eq!(git(&shallow, &["rev-list", "--count", "HEAD"]), "2");
+
+        for (full_history, name) in [(false, "default"), (true, "full-setting")] {
+            let sandbox = root.path().join(name);
+            super::seed_from_bundle_with_history(
+                &LocalSeedTransport,
+                shallow.to_str().unwrap(),
+                sandbox.to_str().unwrap(),
+                "lane",
+                full_history,
+            )
+            .unwrap();
+            assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+            assert_eq!(git(&sandbox, &["rev-list", "--count", "HEAD"]), "2");
+            assert_eq!(
+                git(&sandbox, &["rev-parse", "--is-shallow-repository"]),
+                "true"
+            );
+        }
+    }
+
+    #[test]
+    fn shallow_seed_preserves_existing_sandbox_descendant() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "lane"]);
+        git(&origin, &["config", "user.name", "Seed Test"]);
+        git(&origin, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n"] {
+            std::fs::write(origin.join("seed.txt"), content).unwrap();
+            git(&origin, &["add", "seed.txt"]);
+            git(&origin, &["commit", "-q", "-m", content.trim()]);
+        }
+        let sandbox = root.path().join("sandbox");
+        git(
+            &origin,
+            &[
+                "clone",
+                "--",
+                origin.to_str().unwrap(),
+                sandbox.to_str().unwrap(),
+            ],
+        );
+        git(&sandbox, &["config", "user.name", "Agent"]);
+        git(&sandbox, &["config", "user.email", "agent@example.invalid"]);
+        std::fs::write(sandbox.join("agent.txt"), "agent commit\n").unwrap();
+        git(&sandbox, &["add", "agent.txt"]);
+        git(&sandbox, &["commit", "-q", "-m", "agent commit"]);
+        let agent_tip = git(&sandbox, &["rev-parse", "HEAD"]);
+
+        super::seed_from_bundle_with_history(
+            &LocalSeedTransport,
+            origin.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            false,
+        )
+        .unwrap();
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), agent_tip);
     }
 
     #[test]
@@ -2627,7 +2782,7 @@ mod tests {
         fn write(&self, path: &str, _bytes: &[u8]) -> anyhow::Result<()> {
             let mut writes = self.writes.borrow_mut();
             writes.push(path.to_string());
-            if writes.len() == self.fail_at {
+            if writes.len() >= self.fail_at {
                 anyhow::bail!("upload interrupted at {}", writes.len())
             }
             Ok(())
@@ -2670,12 +2825,20 @@ mod tests {
                 fail_at,
                 ..FailingUploadTransport::default()
             };
-            let error =
-                seed_from_bundle_with(&transport, shallow.to_str().unwrap(), "/workspace", "lane")
-                    .unwrap_err();
+            let error = super::seed_from_bundle_with_history(
+                &transport,
+                shallow.to_str().unwrap(),
+                "/workspace",
+                "lane",
+                false,
+            )
+            .unwrap_err();
             let message = format!("{error:#}");
             assert!(message.contains("upload interrupted"), "{message}");
-            assert_eq!(transport.writes.borrow().len(), fail_at);
+            assert_eq!(
+                transport.writes.borrow().len(),
+                fail_at + super::SEED_UPLOAD_ATTEMPTS - 1
+            );
             assert!(transport.writes.borrow()[0].ends_with("/seed.pack"));
             if fail_at == 2 {
                 assert!(transport.writes.borrow()[1].ends_with("/seed.shallow"));
