@@ -671,12 +671,24 @@ the status line and restore the prior status when the pointer leaves.
 When a saved preset opens a new tab in the active worktree, the masthead tab
 strip SHALL immediately list that tab and mark it as active. The strip SHALL
 derive its labels and active index from the live session after tab creation.
+Tabs opened, resumed, or forked by an agent SHALL appear in the strip. A tab
+addition or rename SHALL be visible on the next rendered frame.
 
 #### Scenario: Opening a saved preset focuses a visible tab
 
 - **WHEN** a saved preset creates and focuses a new tab
 - **THEN** the next frame lists the new tab in the active worktree's strip
 - **AND** highlights the newly focused tab
+
+#### Scenario: A newly added or renamed tab repaints
+
+- **WHEN** a tab is added or renamed
+- **THEN** the next rendered frame shows the updated tab list
+
+#### Scenario: Agent launches update the strip
+
+- **WHEN** an agent opens, resumes, or forks a tab
+- **THEN** the next frame includes that tab alongside the existing tabs
 
 ### Requirement: A focused pane's split can be rotated
 

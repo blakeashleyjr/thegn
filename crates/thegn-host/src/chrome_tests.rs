@@ -3594,6 +3594,195 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
 }
 
 #[test]
+fn strip_lists_all_tabs_wide() {
+    let cases = [
+        (1, 40, vec!["1"]),
+        (1, 80, vec!["1"]),
+        (1, 120, vec!["1"]),
+        (5, 40, vec!["1", "2", "3", "4", "5"]),
+        (5, 80, vec!["1", "2", "3", "4", "5"]),
+        (5, 120, vec!["1", "2", "3", "4", "5"]),
+        (
+            30,
+            40,
+            vec!["‹23", "24", "25", "26", "27", "28", "29", "30"],
+        ),
+        (
+            30,
+            80,
+            vec![
+                "‹15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+                "27", "28", "29", "30",
+            ],
+        ),
+        (
+            30,
+            120,
+            vec![
+                "‹6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
+                "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+            ],
+        ),
+    ];
+    for (count, cols, expected_chips) in cases {
+        let model = FrameModel {
+            tabs: (0..count).map(|index| (index + 1).to_string()).collect(),
+            active_tab: count - 1,
+            ..FrameModel::default()
+        };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        let preset = theme::preset("light").expect("shipped theme preset");
+        with_test_palette(preset.clone(), || {
+            draw_center_tabs(&mut surface, strip, &model);
+            let row = lines(&surface).remove(0);
+            let mut expected_row = " ".to_string();
+            for (index, chip) in expected_chips.iter().enumerate() {
+                if index > 0 {
+                    expected_row.push(' ');
+                }
+                if chip.starts_with('‹') || chip.starts_with('+') {
+                    expected_row.push_str(chip);
+                } else {
+                    expected_row.push(' ');
+                    expected_row.push_str(chip);
+                    expected_row.push(' ');
+                }
+            }
+            expected_row.push_str(&" ".repeat(cols.saturating_sub(expected_row.chars().count())));
+            assert_eq!(row, expected_row, "{count} tabs at {cols} cols");
+
+            let active = expected_chips.last().unwrap();
+            assert!(
+                row.contains(*active),
+                "focused tab {active:?} missing from {row:?}"
+            );
+            let chips = strip_chip_layout(&model, strip);
+            let active_chip = chips
+                .iter()
+                .find(|chip| chip.tab_index == Some(model.active_tab))
+                .expect("the active tab is always painted");
+            let active_bg =
+                theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            let inactive_chip = chips.iter().find(|chip| {
+                chip.tab_index.is_some_and(|index| index != model.active_tab)
+            });
+            let cells = surface.screen_cells();
+            for cell in cells[0].iter().skip(active_chip.x).take(active_chip.width) {
+                assert_eq!(cell.attrs().background(), active_bg);
+            }
+            if let Some(inactive) = inactive_chip {
+                let inactive_bg = theme_color(slot_rgb(&preset, S::Panel));
+                for cell in cells[0].iter().skip(inactive.x).take(inactive.width) {
+                    assert_eq!(cell.attrs().background(), inactive_bg);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn strip_overflow_shows_plus_n() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 17,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 12,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is painted");
+    assert!(chips.iter().any(|chip| chip.text == "+29"));
+    let row = lines(&surface).remove(0);
+    assert!(row.contains("+29"));
+    assert!(
+        row.contains(active.text.as_str()),
+        "focused chip missing from {row:?}"
+    );
+}
+
+#[test]
+fn focused_tab_never_dropped_when_narrow() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 29,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    assert!(chips
+        .iter()
+        .any(|chip| chip.tab_index == Some(model.active_tab)));
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is laid out");
+    assert!(lines(&surface)[0].contains(active.text.as_str()));
+}
+
+#[test]
+fn strip_repaints_after_tab_added() {
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    let mut session = crate::session::Session {
+        id: "frame-refresh".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "app/home",
+            crate::session::GroupKind::Home,
+            "/tmp/app",
+        )],
+        active: 0,
+    };
+    let mut model = FrameModel::default();
+    let mut sidebar = crate::run::SidebarState::default();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let initial = lines(&surface).remove(0);
+
+    session.active_group_mut().unwrap().add_tab();
+    session.active_tab_mut().unwrap().title = "agent task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let added = lines(&surface).remove(0);
+    assert_ne!(initial, added);
+    assert!(added.contains("agent task"), "{added:?}");
+
+    session.active_tab_mut().unwrap().title = "renamed task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
+    draw_center_tabs(&mut surface, strip, &model);
+    let renamed = lines(&surface).remove(0);
+    assert_ne!(added, renamed);
+    assert!(renamed.contains("renamed task"), "{renamed:?}");
+}
+
+#[test]
 fn a_long_worktree_label_yields_cells_to_the_active_tab() {
     let model = FrameModel {
         worktree: format!(

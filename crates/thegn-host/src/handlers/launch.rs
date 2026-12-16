@@ -877,5 +877,24 @@ mod tests {
             ]
         );
         assert_eq!(model.active_tab, 3);
+
+        let chrome = crate::layout::compute(120, 20, true, true);
+        let mut surface = termwiz::surface::Surface::new(120, 20);
+        crate::chrome::render_tab(
+            &mut surface,
+            &chrome,
+            &crate::center::CenterTree::Leaf(0),
+            0,
+            &model,
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        let frame = surface.screen_chars_to_string();
+        assert!(
+            frame.contains(" 1  2  3  4 "),
+            "agent tabs missing from frame: {frame:?}"
+        );
     }
 }
