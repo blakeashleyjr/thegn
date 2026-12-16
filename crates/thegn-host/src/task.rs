@@ -4625,7 +4625,7 @@ fn parse_pytest_line(line: &str, source: &str) -> Option<ExtractedDiag> {
         let node_boundary = rest.find("::");
         let (path_part, msg) = match rest.find(" - ") {
             Some(reason_boundary)
-                if node_boundary.map_or(true, |node_boundary| reason_boundary > node_boundary) =>
+                if node_boundary.is_none_or(|node_boundary| reason_boundary > node_boundary) =>
             {
                 (
                     &rest[..reason_boundary],

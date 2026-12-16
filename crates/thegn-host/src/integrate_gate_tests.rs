@@ -90,7 +90,7 @@ fn reusable_gate_fallback_warning_renders_the_full_directory_error_chain() {
 #[test]
 fn gate_checkout_uses_absolute_registration_paths_when_git_prefers_relative_paths() {
     if !crate::platform::gate_path::verified_workspace_supported() {
-        eprintln!("skipping: verified workspaces are unsupported on this platform");
+        // Verified workspaces are unsupported on this platform: skip.
         return;
     }
     let f = Fixture::new();
@@ -113,11 +113,11 @@ fn gate_checkout_uses_absolute_registration_paths_when_git_prefers_relative_path
         baseline.join(gitdir_value)
     };
     let backlink = std::fs::read_to_string(admin.join("gitdir")).unwrap();
-    let relative_paths_written = !Path::new(gitdir_value).is_absolute()
-        && !Path::new(backlink.trim()).is_absolute();
+    let relative_paths_written =
+        !Path::new(gitdir_value).is_absolute() && !Path::new(backlink.trim()).is_absolute();
     git(&f.repo, &["worktree", "remove", "--force", baseline_s]);
     if !relative_paths_written {
-        eprintln!("skipping: test Git ignored worktree.useRelativePaths=true");
+        // The test Git ignored worktree.useRelativePaths=true: skip.
         return;
     }
 
@@ -125,8 +125,8 @@ fn gate_checkout_uses_absolute_registration_paths_when_git_prefers_relative_path
     config.gate_reuse_worktree = false;
 
     let workspace = Workspace::prepare(&f.repo, &f.first, &config).unwrap();
-    let gate_gitfile = std::fs::read_to_string(workspace.checkout.worktree.path().join(".git"))
-        .unwrap();
+    let gate_gitfile =
+        std::fs::read_to_string(workspace.checkout.worktree.path().join(".git")).unwrap();
     let gate_gitdir = gate_gitfile.strip_prefix("gitdir: ").unwrap().trim();
     let gate_backlink = std::fs::read_to_string(Path::new(gate_gitdir).join("gitdir")).unwrap();
     assert!(Path::new(gate_gitdir).is_absolute());
@@ -162,11 +162,19 @@ fn failed_native_prepare_records_the_registered_worktree_for_quarantine() {
     assert!(poisoned_gate_workspaces().iter().any(|(path, reason)| {
         path == &canonical_worktree && reason.contains("injected native preparation failure")
     }));
-    assert!(crate::integrate::gate_quarantines().iter().any(|(path, reason)| {
-        path == &canonical_worktree && reason.contains("injected native preparation failure")
-    }));
+    assert!(
+        crate::integrate::gate_quarantines()
+            .iter()
+            .any(|(path, reason)| {
+                path == &canonical_worktree
+                    && reason.contains("injected native preparation failure")
+            })
+    );
     let canonical_worktree_s = canonical_worktree.to_str().unwrap();
-    git(&f.repo, &["worktree", "remove", "--force", canonical_worktree_s]);
+    git(
+        &f.repo,
+        &["worktree", "remove", "--force", canonical_worktree_s],
+    );
     std::fs::remove_dir_all(canonical_worktree.parent().unwrap()).unwrap();
 }
 

@@ -34,11 +34,7 @@ pub(crate) fn stage_git_common_dir(worktree: &Path, mounts: &[Mount]) -> Option<
     // Compare like with like: `common` is canonical, so a worktree reached
     // through a symlink (`/tmp` on macOS, a symlinked `$HOME`) must be
     // canonicalized too, or a main checkout's own `.git` looks external.
-    let canonical_worktree = match std::fs::canonicalize(worktree) {
-        Ok(path) => Some(path),
-        Err(_) => None,
-    };
-    let Some(canonical_worktree) = canonical_worktree else {
+    let Ok(canonical_worktree) = std::fs::canonicalize(worktree) else {
         return Some(common);
     };
     let Ok(relative_common) = common.strip_prefix(&canonical_worktree) else {
@@ -293,8 +289,7 @@ mod tests {
             provider_homes: &[],
             callback_ok: true,
         };
-        let hold =
-            linux_hold("plan", &read_only_facts).expect("read-only Git dir holds launch");
+        let hold = linux_hold("plan", &read_only_facts).expect("read-only Git dir holds launch");
         assert!(hold.0.contains("cannot-write-git-metadata"));
 
         let alias_git_objects = worktree.join(".git/objects");

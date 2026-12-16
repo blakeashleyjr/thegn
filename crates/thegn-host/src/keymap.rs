@@ -614,12 +614,11 @@ fn resolved_chord_for_mode_with_layers(
                     .as_deref()
                     .and_then(|legacy| layer.normal.get(legacy))
             })
+            && !override_chord.chars().any(char::is_control)
+            && parse_chord(override_chord).is_ok()
         {
-            if !override_chord.chars().any(char::is_control) && parse_chord(override_chord).is_ok()
-            {
-                chord = Some(override_chord.clone());
-                overridden = true;
-            }
+            chord = Some(override_chord.clone());
+            overridden = true;
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -631,12 +630,11 @@ fn resolved_chord_for_mode_with_layers(
             t.get(canonical)
                 .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
                 .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
-        }) {
-            if !override_chord.chars().any(char::is_control) && parse_chord(override_chord).is_ok()
-            {
-                chord = Some(override_chord.clone());
-                overridden = true;
-            }
+        }) && !override_chord.chars().any(char::is_control)
+            && parse_chord(override_chord).is_ok()
+        {
+            chord = Some(override_chord.clone());
+            overridden = true;
         }
     }
     (chord.map(|c| c.replace(' ', "-")), overridden)

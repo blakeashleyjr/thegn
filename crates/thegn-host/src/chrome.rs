@@ -61,7 +61,7 @@ pub fn set_palette(p: theme::Palette) {
     if TEST_PALETTE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(current) = slot.as_mut() {
-            *current = (p.clone(), resolved.clone());
+            *current = (p.clone(), resolved);
             true
         } else {
             false

@@ -153,7 +153,16 @@ pub(crate) enum ShellActionLaunch {
 
 /// Result of carrying a planned shell action through its real host dispatch.
 pub(crate) enum ShellActionDispatch {
-    Pane(u32),
+    Pane(
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "the event loop only needs the placement; tests assert the pane id"
+            )
+        )]
+        u32,
+    ),
     Background,
     Failed,
 }

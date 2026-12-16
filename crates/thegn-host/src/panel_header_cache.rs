@@ -163,7 +163,7 @@ fn merge_lists_in(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = lru_key(&map, |row| row.used)
+        && let Some(oldest) = lru_key(map, |row| row.used)
     {
         map.remove(&oldest);
     }
@@ -243,7 +243,7 @@ fn merge_header_in(
     if !map.contains_key(path)
         && map.len() >= CACHE_CAPACITY
         && any_success
-        && let Some(oldest) = lru_key(&map, |row| row.used)
+        && let Some(oldest) = lru_key(map, |row| row.used)
     {
         map.remove(&oldest);
     }

@@ -1326,9 +1326,7 @@ pub(crate) fn pty_process_exited(pid: u32) -> io::Result<bool> {
 }
 
 pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> io::Result<bool> {
-    child
-        .process_id()
-        .map_or(Ok(false), pty_process_exited)
+    child.process_id().map_or(Ok(false), pty_process_exited)
 }
 
 #[cfg(test)]
@@ -1337,6 +1335,10 @@ mod pty_exit_tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
     fn exited_pty_leader_stays_waitable_through_final_group_signal() {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30 & exit 23"]);
@@ -1347,7 +1349,10 @@ mod pty_exit_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        assert!(!group.is_empty(), "background group member should survive leader exit");
+        assert!(
+            !group.is_empty(),
+            "background group member should survive leader exit"
+        );
         group.terminate();
         group.kill();
         assert!(pty_process_exited(leader.id()).expect("leader remains waitable"));
@@ -1356,7 +1361,10 @@ mod pty_exit_tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while !group.is_empty() {
-            assert!(Instant::now() < deadline, "surviving group member was not stopped");
+            assert!(
+                Instant::now() < deadline,
+                "surviving group member was not stopped"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }

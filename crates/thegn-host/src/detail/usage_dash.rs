@@ -437,6 +437,7 @@ fn proxy_spend_sections(r: &thegn_core::proxy::stats::Rollup) -> Vec<Section> {
 }
 
 /// Render provider groups in configured order, with actionable account rows.
+#[cfg(test)]
 fn usage_sections(
     p: &UsagePayload,
     tokens: Option<&TokenRollupView>,

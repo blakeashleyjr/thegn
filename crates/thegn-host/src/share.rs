@@ -1221,6 +1221,10 @@ fn supervise(
 
 /// Handle an error from the sidecar `serve up` seam. An unverified teardown
 /// retains the exact plan needed for a later Stop retry before reporting failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries the full sidecar share identity into the failure event"
+)]
 fn sidecar_serve_up_error_event(
     error: anyhow::Error,
     worktree: String,

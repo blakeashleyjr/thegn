@@ -335,11 +335,7 @@ fn parse_decisions(
             file.hunks
                 .iter()
                 .map(|hunk| format!("{}:{}", file.path, hunk.line))
-                .chain(
-                    file.inspection_error
-                        .is_some()
-                        .then(|| file.path.clone()),
-                )
+                .chain(file.inspection_error.is_some().then(|| file.path.clone()))
         })
         .collect();
     let mut decisions = std::collections::BTreeMap::new();
@@ -912,6 +908,7 @@ fn effective_remote_mode(
 
 /// `add`, with its human output suppressible so `drain --all --json` can enqueue
 /// without printing prose ahead of the single JSON document.
+#[cfg(test)]
 fn add_quiet(cfg: &Config, worktrees: Vec<String>, all: bool, quiet: bool) -> Result<()> {
     add_with(cfg, worktrees, all, quiet, None, false)
 }
@@ -1386,7 +1383,9 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             let observed = if active_error {
                 match db.observe_merge_claim(&it.worktree) {
                     Ok(observed) => Some(observed),
-                    Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),
+                    Err(error) => {
+                        return Err(drain_checked(json, || Err(error), super::emit_json)?);
+                    }
                 }
             } else {
                 None
@@ -2021,10 +2020,14 @@ mod queue_error_tests {
         error: anyhow::Error,
     ) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
         let mut docs = Vec::new();
-        let result = super::drain_checked(true, || Err(error), |doc| {
-            docs.push(doc.clone());
-            Ok(())
-        });
+        let result = super::drain_checked(
+            true,
+            || Err(error),
+            |doc| {
+                docs.push(doc.clone());
+                Ok(())
+            },
+        );
         (result, docs)
     }
 
@@ -2048,8 +2051,7 @@ mod queue_error_tests {
 
     #[test]
     fn outside_repository_refusal_emits_one_error_document_and_fails() {
-        let (result, docs) =
-            injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
+        let (result, docs) = injected_drain_failure(anyhow::anyhow!("not inside a git repository"));
         assert!(result.is_err());
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0]["error"]["kind"], "queue_unavailable");
@@ -2065,7 +2067,9 @@ mod queue_error_tests {
         assert!(body.contains(
             "Err(error) => return Err(drain_checked(json, || Err(error), super::emit_json)?),"
         ));
-        assert!(body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);"));
+        assert!(
+            body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);")
+        );
     }
 
     #[test]

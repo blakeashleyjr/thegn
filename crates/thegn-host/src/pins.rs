@@ -902,7 +902,7 @@ mod tests {
         let error = anyhow::anyhow!(
             "CreateProcessW `--token={secret}` in cwd `.` failed: missing (os error 2)"
         );
-        let diagnostic = format!("{}", pin_spawn_failure_cause(&error));
+        let diagnostic = pin_spawn_failure_cause(&error).to_string();
         assert!(diagnostic.contains("not found"), "{diagnostic}");
         assert!(!diagnostic.contains(secret), "{diagnostic}");
     }

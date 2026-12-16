@@ -787,9 +787,8 @@ impl NewWorktreeWizard {
                 KeyCode::Enter => {
                     let outcome = self.submit();
                     if outcome == WizardOutcome::Pending && util::slugify(&self.tail).is_empty() {
-                        self.name_error = Some(
-                            "branch name needs at least one ASCII letter or digit".into(),
-                        );
+                        self.name_error =
+                            Some("branch name needs at least one ASCII letter or digit".into());
                     }
                     outcome
                 }
@@ -1942,15 +1941,8 @@ pub fn run_worker(
         &choices,
         sandbox.location.as_deref(),
     ) {
-        let error = rollback_registered_creation(
-            cfg,
-            root,
-            &path,
-            &branch,
-            &path_s,
-            &db,
-            e.to_string(),
-        );
+        let error =
+            rollback_registered_creation(cfg, root, &path, &branch, &path_s, &db, e.to_string());
         fail(CreateStep::Register, error);
         return;
     }
@@ -2225,7 +2217,10 @@ mod tests {
 
         assert_eq!(branch, "topic-1");
         assert!(new_path.is_dir());
-        assert_eq!(test_git_out(&new_path, &["branch", "--show-current"]), "topic-1");
+        assert_eq!(
+            test_git_out(&new_path, &["branch", "--show-current"]),
+            "topic-1"
+        );
     }
 
     fn test_git_cmd(dir: &Path) -> std::process::Command {
@@ -2703,8 +2698,10 @@ mod tests {
         let mut sidebar = crate::run::SidebarState::default();
         let mut loading = crate::loading::track::LoadingTracker::default();
         let mut creating_tabs = std::collections::HashSet::new();
-        let mut inflight = crate::handlers::creating::InFlight::default();
-        inflight.wizard_gen = Some(7);
+        let mut inflight = crate::handlers::creating::InFlight {
+            wizard_gen: Some(7),
+            ..Default::default()
+        };
         inflight
             .progress
             .insert(7, CreationProgress::new(ctx.candidate.clone()));
@@ -3010,8 +3007,8 @@ mod tests {
                 .iter()
                 .position(|step| *step == CreateStep::Register)
                 .unwrap()]
-                .detail
-                .as_deref(),
+            .detail
+            .as_deref(),
             Some(expected.as_str())
         );
         assert!(expected.chars().count() <= 201);
@@ -3032,7 +3029,11 @@ mod tests {
             .position(|step| *step == CreateStep::SandboxPrep)
             .unwrap();
         assert_eq!(cp.to_load_steps()[step].detail, None);
-        cp.apply(CreateStep::SandboxPrep, StepState::Failed("unavailable".into()), None);
+        cp.apply(
+            CreateStep::SandboxPrep,
+            StepState::Failed("unavailable".into()),
+            None,
+        );
         assert_eq!(
             cp.to_load_steps()[step].detail.as_deref(),
             Some("unavailable")
@@ -3169,17 +3170,7 @@ mod tests {
             profile: Some(thegn_core::config::SandboxProfile::Sealed),
             agent: "shell".into(),
         };
-        register_worktree_row(
-            &db,
-            &cfg,
-            &repo,
-            "tab",
-            branch,
-            &path_s,
-            &choices,
-            None,
-        )
-        .unwrap();
+        register_worktree_row(&db, &cfg, &repo, "tab", branch, &path_s, &choices, None).unwrap();
         let _admission = crate::worktree_admission::DestroyLock::try_acquire(&[&path]).unwrap();
 
         let error = rollback_registered_creation(
@@ -3196,13 +3187,22 @@ mod tests {
         assert!(path.exists());
         assert!(worktree::BranchSet::load(&repo).taken(branch));
         assert_eq!(db.worktrees().unwrap().len(), 1);
-        assert_eq!(db.worktree_env(&path_s).unwrap().as_deref(), Some("selected-env"));
-        assert_eq!(db.worktree_sandbox(&path_s).unwrap().as_deref(), Some("podman"));
+        assert_eq!(
+            db.worktree_env(&path_s).unwrap().as_deref(),
+            Some("selected-env")
+        );
+        assert_eq!(
+            db.worktree_sandbox(&path_s).unwrap().as_deref(),
+            Some("podman")
+        );
         assert_eq!(
             db.worktree_sandbox_profile(&path_s).unwrap(),
             choices.profile
         );
-        assert_eq!(db.worktree_agent(&path_s).unwrap().as_deref(), Some("shell"));
+        assert_eq!(
+            db.worktree_agent(&path_s).unwrap().as_deref(),
+            Some("shell")
+        );
         drop(_admission);
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup
     }
@@ -3225,17 +3225,7 @@ mod tests {
             profile: None,
             agent: "shell".into(),
         };
-        register_worktree_row(
-            &db,
-            &cfg,
-            &repo,
-            "tab",
-            branch,
-            &path_s,
-            &choices,
-            None,
-        )
-        .unwrap();
+        register_worktree_row(&db, &cfg, &repo, "tab", branch, &path_s, &choices, None).unwrap();
 
         let error = rollback_registered_creation(
             &cfg,
@@ -3285,14 +3275,16 @@ mod tests {
         assert!(!expect_done(&events).spec.argv.is_empty());
         let completed_preps = events
             .iter()
-            .filter(|event| matches!(
-                event,
-                CreateEvent::Step {
-                    step: CreateStep::SandboxPrep,
-                    state: StepState::Done,
-                    ..
-                }
-            ))
+            .filter(|event| {
+                matches!(
+                    event,
+                    CreateEvent::Step {
+                        step: CreateStep::SandboxPrep,
+                        state: StepState::Done,
+                        ..
+                    }
+                )
+            })
             .count();
         assert_eq!(completed_preps, 1, "submitted profile reuses its prep");
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup

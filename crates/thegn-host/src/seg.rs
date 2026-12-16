@@ -944,6 +944,10 @@ mod tests {
     /// thread and growing memory without bound. The subprocess bounds that
     /// failure mode and is killed and reaped if wrapping stops making progress.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
     fn wrap_terminates_when_a_wide_glyph_cannot_fit_the_body() {
         const CHILD: &str = "THEGN_WRAP_TERMINATION_CHILD";
         let t = Tok::Slot(S::Text);

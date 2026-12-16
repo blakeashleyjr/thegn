@@ -930,6 +930,10 @@ fn seed_mq_commands(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "skill seeding runs from CLI and provisioning paths, never on the event loop"
+)]
 fn legacy_command_is_tracked(worktree: &Path, relative: &str) -> Result<bool, String> {
     let output = thegn_core::util::git_cmd(worktree)
         .args(["ls-files", "--error-unmatch", "--", relative])
@@ -940,10 +944,7 @@ fn legacy_command_is_tracked(worktree: &Path, relative: &str) -> Result<bool, St
     } else if output.status.code() == Some(1) {
         Ok(false)
     } else {
-        Err(format!(
-            "git ls-files failed with status {}",
-            output.status
-        ))
+        Err(format!("git ls-files failed with status {}", output.status))
     }
 }
 
@@ -1008,13 +1009,12 @@ fn exclude_locally(
     add_patterns: impl IntoIterator<Item = String>,
     remove_patterns: impl IntoIterator<Item = String>,
 ) -> Result<(), String> {
-    let git_dir = thegn_core::git_memo::git_dir(worktree)
-        .ok_or_else(|| {
-            format!(
-                "{}: could not resolve worktree Git directory",
-                worktree.display()
-            )
-        })?;
+    let git_dir = thegn_core::git_memo::git_dir(worktree).ok_or_else(|| {
+        format!(
+            "{}: could not resolve worktree Git directory",
+            worktree.display()
+        )
+    })?;
     let exclude = git_dir.join("info").join("exclude");
     if std::fs::symlink_metadata(&exclude).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!(
@@ -1225,12 +1225,22 @@ mod tests {
         dir
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
     fn git_output(worktree: &Path, args: &[&str]) -> std::process::Output {
-        thegn_core::util::git_cmd(worktree).args(args).output().unwrap()
+        thegn_core::util::git_cmd(worktree)
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     fn git_status(worktree: &Path) -> String {
-        let output = git_output(worktree, &["status", "--porcelain", "--untracked-files=all"]);
+        let output = git_output(
+            worktree,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
         assert!(output.status.success(), "git status failed: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
@@ -1550,11 +1560,16 @@ mod tests {
         cfg.skills.exclude = vec!["mq".into()];
         let report = seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
 
-        assert_eq!(std::fs::read(&tracked).unwrap(), MQ_COMMANDS[0].body.as_bytes());
+        assert_eq!(
+            std::fs::read(&tracked).unwrap(),
+            MQ_COMMANDS[0].body.as_bytes()
+        );
         assert!(!untracked.exists());
-        assert!(report.files.iter().any(|row| {
-            row.path.ends_with("mq-drain.md") && row.status == "removed_excluded"
-        }));
+        assert!(
+            report.files.iter().any(|row| {
+                row.path.ends_with("mq-drain.md") && row.status == "removed_excluded"
+            })
+        );
         assert!(!git_status(wt.path()).contains("mq-add.md"));
     }
 
@@ -1567,7 +1582,13 @@ mod tests {
         let sibling = sibling_root.path().join("sibling");
         let add = git_output(
             main.path(),
-            &["worktree", "add", "-b", "lane-sibling", sibling.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane-sibling",
+                sibling.to_str().unwrap(),
+            ],
         );
         assert!(add.status.success(), "git worktree add failed: {add:?}");
 

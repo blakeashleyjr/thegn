@@ -1352,6 +1352,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
     fn validation_environment_drops_a_sensitive_parent_token() {
         let output =
             std::process::Command::new(std::env::current_exe().expect("test executable path"))

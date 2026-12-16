@@ -150,6 +150,26 @@ pub(crate) fn close_tab(
     false
 }
 
+/// Smart "close this" (`Alt x`): close the focused pane when the active tab is
+/// split, otherwise close the tab. Returns `true` when the (tab) close was
+/// blocked (see [`close_tab`]).
+pub(crate) fn close_smart(
+    cx: &mut CloseCtx<'_>,
+    tab_state: &mut crate::handlers::tab_keys::TabScopedState<'_>,
+) -> bool {
+    let pane_count = cx
+        .session
+        .active_tab()
+        .map(|t| t.center.pane_ids().len())
+        .unwrap_or(0);
+    if pane_count > 1 {
+        close_pane(cx);
+        false
+    } else {
+        close_tab(cx, tab_state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,28 +228,14 @@ mod tests {
         }
         .on_tab_closed("app/home", gi, closed);
 
-        assert_eq!(loading_remote.get(&("app/home".to_string(), 0)), Some(&false));
-        assert_eq!(loading_remote.get(&("app/home".to_string(), 1)), Some(&true));
+        assert_eq!(
+            loading_remote.get(&("app/home".to_string(), 0)),
+            Some(&false)
+        );
+        assert_eq!(
+            loading_remote.get(&("app/home".to_string(), 1)),
+            Some(&true)
+        );
         assert_eq!(loading_remote.len(), 2, "closed tab state is removed");
-    }
-}
-
-/// Smart "close this" (`Alt x`): close the focused pane when the active tab is
-/// split, otherwise close the tab. Returns `true` when the (tab) close was
-/// blocked (see [`close_tab`]).
-pub(crate) fn close_smart(
-    cx: &mut CloseCtx<'_>,
-    tab_state: &mut crate::handlers::tab_keys::TabScopedState<'_>,
-) -> bool {
-    let pane_count = cx
-        .session
-        .active_tab()
-        .map(|t| t.center.pane_ids().len())
-        .unwrap_or(0);
-    if pane_count > 1 {
-        close_pane(cx);
-        false
-    } else {
-        close_tab(cx, tab_state)
     }
 }

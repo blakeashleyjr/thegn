@@ -153,11 +153,13 @@ pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result
 
 /// One registered compositor shutdown event (a signal or console-control
 /// stream), resolving when the event arrives.
+#[cfg(any(windows, test))]
 pub(crate) type ShutdownEvent = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Wait for the first registered event. Returns `false` at once when all
 /// registrations failed; the caller leaves graceful signal shutdown
 /// unavailable in that case.
+#[cfg(any(windows, test))]
 pub(crate) async fn first_shutdown_event(
     events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
 ) -> bool {
@@ -182,6 +184,7 @@ pub(crate) async fn first_shutdown_event(
 /// Production compositor path shared with the Windows registration seam.
 /// Keeps the shutdown flag clear when Tokio's process-wide console handler
 /// registration fails.
+#[cfg(any(windows, test))]
 pub(crate) async fn compositor_shutdown_event(
     flag: &std::sync::atomic::AtomicBool,
     events: Vec<(&'static str, std::io::Result<ShutdownEvent>)>,
@@ -1416,11 +1419,8 @@ pub fn redirect_stderr_to_logfile() -> Option<StderrGuard> {
     #[cfg(unix)]
     std::fs::create_dir_all(&state_home).ok()?;
     #[cfg(unix)]
-    thegn_core::fsperm::ensure_private_dir_beneath(
-        &state_home,
-        std::path::Path::new("thegn/logs"),
-    )
-    .ok()?;
+    thegn_core::fsperm::ensure_private_dir_beneath(&state_home, std::path::Path::new("thegn/logs"))
+        .ok()?;
     #[cfg(not(unix))]
     std::fs::create_dir_all(&dir).ok()?;
     let file = open_stderr_logfile(&dir).ok()?;
@@ -1431,10 +1431,16 @@ fn open_stderr_logfile(dir: &std::path::Path) -> std::io::Result<std::fs::File> 
     #[cfg(unix)]
     {
         let parent = dir.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log directory has no parent")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log directory has no parent",
+            )
         })?;
         let name = dir.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log directory has no name")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log directory has no name",
+            )
         })?;
         thegn_core::fsperm::ensure_private_dir_beneath(parent, std::path::Path::new(name))?;
         let pinned = thegn_core::fsperm::open_private_dir(dir)?;
@@ -1507,9 +1513,9 @@ impl InterruptGuard {
 
 #[cfg(test)]
 mod state_file_tests {
-    use super::{test_symlink, test_symlink_supported, write_state_file};
     #[cfg(unix)]
     use super::open_stderr_logfile;
+    use super::{test_symlink, test_symlink_supported, write_state_file};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 

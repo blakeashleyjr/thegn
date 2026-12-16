@@ -264,7 +264,7 @@ fn run_structural_results(
         let Some(content) = snapshots.get(&m.path) else {
             continue;
         };
-        if let Some(se) = SpanEdit::from_structural(&content, m) {
+        if let Some(se) = SpanEdit::from_structural(content, m) {
             by_file.entry(m.path.clone()).or_default().push(se);
         }
     }
