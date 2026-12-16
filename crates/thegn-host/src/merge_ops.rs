@@ -253,7 +253,7 @@ fn local_enqueue_snapshot_after(
                 && registration.admin_dir().as_path() == admin.as_path()
                 && registration
                     .branch()
-                    .is_some_and(|value| value.raw() == branch_ref.as_bytes()),
+                    .is_some_and(|value| value.raw() == branch.as_bytes()),
             "Git repository does not register this exact checkout and branch"
         );
         let identity = local_enqueue_identity(&canonical).map_err(|reason| {
