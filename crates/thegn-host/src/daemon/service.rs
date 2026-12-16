@@ -575,7 +575,9 @@ impl DaemonService {
             .layout_admissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if owners.get(&key).is_some_and(|owner| owner == &ctx.pairing_id)
+        if owners
+            .get(&key)
+            .is_some_and(|owner| owner == &ctx.pairing_id)
             && admissions.get(&key) == Some(&admission_id)
         {
             owners.remove(&key);
@@ -3674,38 +3676,25 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             // During teardown an id may briefly exist in both maps; the live
             // entry is the fresher answer.
-            let live = self
-                .sessions
-                .lock()
-                .await
-                .get(session)
-                .map(|entry| {
-                    let actor_identified = entry
-                        .live
-                        .lock()
-                        .map(|live| live.agent)
-                        .unwrap_or(false);
-                    (
-                        entry.meta.worktree.clone(),
-                        entry.meta.program.clone(),
-                        entry.meta.agent_launch || actor_identified,
-                    )
-                });
+            let live = self.sessions.lock().await.get(session).map(|entry| {
+                let actor_identified = entry.live.lock().map(|live| live.agent).unwrap_or(false);
+                (
+                    entry.meta.worktree.clone(),
+                    entry.meta.program.clone(),
+                    entry.meta.agent_launch || actor_identified,
+                )
+            });
             let (worktree, program, agent_launch, live) = match live {
-                Some((worktree, program, agent_launch)) => {
-                    (worktree, program, agent_launch, true)
-                }
+                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
-                        Some(tomb) => {
-                            (
-                                tomb.meta.worktree.clone(),
-                                tomb.meta.program.clone(),
-                                tomb.meta.agent_launch,
-                                false,
-                            )
-                        }
+                        Some(tomb) => (
+                            tomb.meta.worktree.clone(),
+                            tomb.meta.program.clone(),
+                            tomb.meta.agent_launch,
+                            false,
+                        ),
                         None => return Err(Self::not_found(session)),
                     }
                 }
@@ -6359,7 +6348,11 @@ mod tests {
         assert!(matches!(error, ControlError::Internal(_)));
         assert!(!error.to_string().contains("/private/state/thegn.db"));
         assert!(!error.to_string().contains("SQL detail"));
-        assert!(error.to_string().contains("check daemon logs and retry"));
+        assert!(
+            error
+                .to_string()
+                .contains("check daemon health with `thegn doctor` and retry")
+        );
     }
 
     #[cfg(unix)]

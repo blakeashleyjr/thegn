@@ -1386,8 +1386,22 @@ fn go_test_reruns_anchor_and_escape_test_ids() {
 
     let mut failed = tests_state(None, 0);
     failed.nodes = vec![
-        t_node("TestA", "TestA", 0, TestNodeKind::Test, TestState::Fail, None),
-        t_node("TestB", "TestB", 0, TestNodeKind::Test, TestState::Fail, None),
+        t_node(
+            "TestA",
+            "TestA",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestB",
+            "TestB",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
     ];
     let task = test_task_for_run(
         &failed,
@@ -1395,7 +1409,7 @@ fn go_test_reruns_anchor_and_escape_test_ids() {
         crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
     );
     assert!(
-        task.command.ends_with("-run '^(TestA|TestB)$'"),
+        task.command.ends_with("-run '^TestA$|^TestB$'"),
         "{}",
         task.command
     );
@@ -1424,7 +1438,8 @@ fn go_test_reruns_anchor_and_escape_test_ids() {
         crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
     );
     assert!(
-        task.command.ends_with("-run '^TestFoo$/^\\[case\\]\\(1\\)$|^TestOther$/^failed$'"),
+        task.command
+            .ends_with("-run '^TestFoo$/^\\[case\\]\\(1\\)$|^TestOther$/^failed$'"),
         "{}",
         task.command
     );
@@ -5556,7 +5571,7 @@ fn test_run_failed_covers_every_failure() {
         crate::panel::TestTask::new("go", "go test ./...", "go-test"),
     );
     assert!(
-        go.command.ends_with("-run '^(mod::a|mod::b|mod::c)$'"),
+        go.command.ends_with("-run '^mod::a$|^mod::b$|^mod::c$'"),
         "{}",
         go.command
     );

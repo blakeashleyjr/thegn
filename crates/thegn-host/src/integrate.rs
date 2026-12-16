@@ -6393,7 +6393,8 @@ mod tests {
         assert!(diagnostics.contains("[union provenance] target base base; sources"));
         assert!(diagnostics.contains("source-branch-00="));
         assert!(diagnostics.contains("[source list truncated]"));
-        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+        // The source line reserves the omission marker's room, so it fits whole.
+        assert!(diagnostics.ends_with("[source list truncated]\n"));
     }
 
     #[test]
@@ -6443,8 +6444,8 @@ mod tests {
         budget.record_exhaustion(&mut diagnostics);
 
         assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.contains("[diagnosis]"));
-        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+        // 48 bytes fit within the 60 left, so the line is kept whole, unmarked.
+        assert!(diagnostics.ends_with("[diagnosis] failure not localized within budget\n"));
         assert!(budget.exhausted_recorded);
     }
 

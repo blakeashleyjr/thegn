@@ -759,10 +759,7 @@ fn staging_region(
                     } else {
                         vec![spinner(ui.docs.tick, "file diff")]
                     };
-                    let hint = PanelRow::plain(Line::segs(vec![seg(
-                        g2(),
-                        "enter to stage lines",
-                    )]));
+                    let hint = PanelRow::plain(Line::segs(vec![seg(g2(), "enter to stage lines")]));
                     let mut rows = Vec::with_capacity(avail);
                     if avail == 0 {
                         return rows;
@@ -904,7 +901,7 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
                 files.push(file);
             }
             let path = match rest.rsplit_once("\" \"b/") {
-                Some((_, path)) => format!("\"b/{path}"),
+                Some((_, path)) => format!("\"{path}"),
                 None => match rest.rsplit_once(" b/") {
                     Some((_, path)) => path.to_string(),
                     None => rest.to_string(),
@@ -946,7 +943,10 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
 
 /// Decode a Git C-style quoted path when `core.quotePath` requires it.
 fn unquote_git_path(path: &str) -> String {
-    let Some(quoted) = path.strip_prefix('"').and_then(|path| path.strip_suffix('"')) else {
+    let Some(quoted) = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+    else {
         return path.to_string();
     };
     let bytes = quoted.as_bytes();
@@ -2362,14 +2362,27 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert_eq!(rows.len(), 5, "region stays within its row budget: {rendered}");
-        assert!(rendered.contains("@@ -0 +0 @@"), "first hunk is visible: {rendered}");
+        assert_eq!(
+            rows.len(),
+            5,
+            "region stays within its row budget: {rendered}"
+        );
+        assert!(
+            rendered.contains("@@ -0 +0 @@"),
+            "first hunk is visible: {rendered}"
+        );
         assert!(
             rendered.contains("enter to stage lines"),
             "stage hint stays visible: {rendered}"
         );
-        assert!(!rendered.contains("@@ -1 +1 @@"), "later hunks are windowed: {rendered}");
-        assert!(!rendered.contains("+line 0"), "only the first hunk header fits: {rendered}");
+        assert!(
+            !rendered.contains("@@ -1 +1 @@"),
+            "later hunks are windowed: {rendered}"
+        );
+        assert!(
+            !rendered.contains("+line 0"),
+            "only the first hunk header fits: {rendered}"
+        );
     }
 
     #[test]
@@ -2379,11 +2392,16 @@ mod tests {
         let u = ui(GitView::Files);
 
         let rows = staging_region(&m.panel, &u, true, 120, 1);
-        let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
+        let rendered = rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>();
 
         assert_eq!(
             rendered,
-            vec![String::from("working tree clean · select a commit for its diff")]
+            vec![String::from(
+                "working tree clean · select a commit for its diff"
+            )]
         );
     }
 
@@ -3173,10 +3191,7 @@ mod tests {
     fn stash_patch_respects_a_budget_smaller_than_its_header() {
         let m = model();
         let mut u = ui(GitView::Stash);
-        u.git.stash_diff = Some((
-            m.panel.stashes[0].sha.clone(),
-            "+patch line".into(),
-        ));
+        u.git.stash_diff = Some((m.panel.stashes[0].sha.clone(), "+patch line".into()));
 
         let rows = stash_region(&m.panel, &u, 3);
         let rendered = rows
@@ -3185,8 +3200,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert_eq!(rows.len(), 3, "region must honor its row budget: {rendered}");
-        assert!(!rendered.contains("patch line"), "no patch row fits: {rendered}");
+        assert_eq!(
+            rows.len(),
+            3,
+            "region must honor its row budget: {rendered}"
+        );
+        assert!(
+            !rendered.contains("patch line"),
+            "no patch row fits: {rendered}"
+        );
     }
 
     #[test]
@@ -3206,10 +3228,20 @@ mod tests {
         let u = ui(GitView::Stash);
 
         let rows = stash_region(&m.panel, &u, 3);
-        let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
+        let rendered = rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>();
 
-        assert_eq!(rows.len(), 3, "header must fit its region budget: {rendered:?}");
-        assert!(!rendered.iter().any(|line| line.contains("stash diff")), "{rendered:?}");
+        assert_eq!(
+            rows.len(),
+            3,
+            "header must fit its region budget: {rendered:?}"
+        );
+        assert!(
+            !rendered.iter().any(|line| line.contains("stash diff")),
+            "{rendered:?}"
+        );
     }
 
     #[test]

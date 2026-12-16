@@ -6029,9 +6029,10 @@ mod tests {
 
     #[test]
     fn close_is_bounded_idempotent_and_reaps_child_and_reader() {
-        // `sleep` ignores stdin; the reader ends once the kill closes stdout.
-        let mut cmd = Command::new("sleep");
-        cmd.arg("60");
+        // close() now lets the child's EOF handler run before any kill, so use a
+        // child that exits on stdin EOF (`cat`); a stdin-ignoring child only
+        // ends at the caller's deadline plus the reap fallback.
+        let cmd = Command::new("cat");
         let c = BridgeClient::spawn_typed(cmd).unwrap();
         let t = Instant::now();
         let r = c.close(Duration::from_secs(5));
