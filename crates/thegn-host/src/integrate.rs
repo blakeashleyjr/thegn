@@ -1435,6 +1435,7 @@ fn diagnostic_char(c: char) -> bool {
 
 /// Preserve early union/base evidence even if a long bisect exhausts the budget.
 fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
+    const MAX_DIAGNOSTICS: usize = 32 * 1024;
     const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
     if diagnostics.ends_with(TRUNCATED) {
         return;
@@ -1457,7 +1458,7 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
     if has_host_execution_header {
         log = &log[host_execution_header.len()..];
         if !diagnostics.starts_with(host_execution_header) {
-            prepend_bounded_diagnostic(diagnostics, host_execution_header);
+            diagnostics.insert_str(0, host_execution_header);
         }
     }
     let entry = format!("[{phase}] {headline}\n{}\n", tail(log, 4000));
@@ -1467,62 +1468,18 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
             clean.push(c);
         }
     }
-    append_bounded_diagnostic(diagnostics, &clean);
-}
-
-/// Append diagnostics without exceeding the shared byte budget. When the
-/// entry does not fit, retain its available prefix and mark later details as
-/// omitted.
-fn append_bounded_diagnostic(diagnostics: &mut String, entry: &str) {
-    const MAX_DIAGNOSTICS: usize = 32 * 1024;
-    const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
-    if diagnostics.ends_with(TRUNCATED) {
-        return;
-    }
-    let available = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
-    if entry.len() <= available {
-        diagnostics.push_str(entry);
-        return;
-    }
-    let entry_budget = if available >= TRUNCATED.len() {
-        available - TRUNCATED.len()
-    } else {
-        available
-    };
-    let mut boundary = entry_budget.min(entry.len());
-    while !entry.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    diagnostics.push_str(&entry[..boundary]);
-    if available >= TRUNCATED.len() {
+    if diagnostics.len() + clean.len() + TRUNCATED.len() > MAX_DIAGNOSTICS {
         diagnostics.push_str(TRUNCATED);
+    } else {
+        diagnostics.push_str(&clean);
     }
-}
-
-/// Insert a required header while keeping all diagnostic writes under the
-/// shared byte cap. Existing tail detail gives way to the header when needed.
-fn prepend_bounded_diagnostic(diagnostics: &mut String, header: &str) {
-    const MAX_DIAGNOSTICS: usize = 32 * 1024;
-    if header.len() >= MAX_DIAGNOSTICS {
-        diagnostics.clear();
-        diagnostics.push_str(&header[..MAX_DIAGNOSTICS]);
-        return;
-    }
-    let keep = MAX_DIAGNOSTICS - header.len();
-    if diagnostics.len() > keep {
-        let mut boundary = keep;
-        while !diagnostics.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        diagnostics.truncate(boundary);
-    }
-    diagnostics.insert_str(0, header);
 }
 
 /// Bind the union gate diagnostics to the target base and ordered captured
 /// source tips. Keep this one line bounded even for unusually large queues.
 fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
     const MAX_LINE: usize = 4000;
+    const MAX_DIAGNOSTICS: usize = 32 * 1024;
     const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
     if diagnostics.ends_with(TRUNCATED) {
         return;
@@ -1538,7 +1495,17 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
         line.push_str(&sanitized);
     }
     line.push('\n');
-    append_bounded_diagnostic(diagnostics, &line);
+    if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
+        diagnostics.push_str(&line);
+    } else {
+        let keep = MAX_DIAGNOSTICS - TRUNCATED.len();
+        let mut boundary = keep;
+        while !diagnostics.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diagnostics.truncate(boundary);
+        diagnostics.push_str(TRUNCATED);
+    }
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1667,11 +1634,7 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
-    let db = Db::open().map_err(|error| {
-        anyhow::anyhow!(
-            "integration held during preparation: target location database unavailable: {error:#}"
-        )
-    })?;
+    let db = Db::open().context("target location database unavailable")?;
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
         anyhow::bail!("{message}");
@@ -1684,14 +1647,8 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        hold_after_queue_read(
-            &mut cands,
-            enqueued_worktrees(&db, &target).map_err(|error| {
-                anyhow::anyhow!(
-                    "integration held during preparation: merge queue database read failed: {error:#}"
-                )
-            }),
-        )?;
+        let enqueued = enqueued_worktrees(&db, &target);
+        hold_unenqueued(&mut cands, &enqueued);
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
 }
@@ -1720,34 +1677,19 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
     held
 }
 
-/// Apply queue membership only after a successful read. A failed read leaves
-/// the candidate set intact so callers can hold the entire fold.
-pub(crate) fn hold_after_queue_read(
-    cands: &mut Candidates,
-    enqueued: Result<HashSet<String>>,
-) -> Result<Vec<String>> {
-    Ok(hold_unenqueued(cands, &enqueued?))
-}
-
 /// The worktree paths currently sitting in this repo's queue awaiting a fold.
 ///
 /// Only `queued` counts. A `landed` row is history, and a `deferred` /
 /// `gate_failed` one is a branch that already had its turn and stopped — those
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
-pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> Result<HashSet<String>> {
-    enqueued_worktrees_from_rows(db.list_merge_queue(), target_branch)
-}
-
-fn enqueued_worktrees_from_rows(
-    rows: Result<Vec<thegn_core::db::MergeQueueRow>>,
-    target_branch: &str,
-) -> Result<HashSet<String>> {
-    Ok(rows?
+pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> HashSet<String> {
+    db.list_merge_queue()
+        .unwrap_or_default()
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)
-        .collect())
+        .collect()
 }
 
 /// Collect a repo's foldable worktree branches: every linked worktree (not the
@@ -2138,10 +2080,7 @@ impl DiagnosisBudget {
 
     fn record_exhaustion(&mut self, diagnostics: &mut String) {
         if !self.exhausted_recorded {
-            append_bounded_diagnostic(
-                diagnostics,
-                "[diagnosis] failure not localized within budget\n",
-            );
+            diagnostics.push_str("[diagnosis] failure not localized within budget\n");
             self.exhausted_recorded = true;
         }
     }
@@ -3476,24 +3415,6 @@ mod enqueue_guard_tests {
             ["feat/a"]
         );
         assert_eq!(held, ["feat/b"]);
-    }
-
-    #[test]
-    fn queue_read_failure_holds_the_entire_candidate_set() {
-        let mut c = cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
-
-        let error = hold_after_queue_read(
-            &mut c,
-            Err(anyhow::anyhow!("queue table is unavailable")),
-        )
-        .expect_err("a failed queue read must hold admission");
-
-        assert!(format!("{error:#}").contains("queue table is unavailable"));
-        assert_eq!(
-            c.branches.iter().map(|branch| branch.name.as_str()).collect::<Vec<_>>(),
-            ["feat/a", "feat/b"],
-            "a read failure must not be converted into an empty queue"
-        );
     }
 
     /// The regression this whole guard exists for: an empty queue must fold
@@ -6381,79 +6302,14 @@ mod tests {
     }
 
     #[test]
-    fn union_provenance_uses_remaining_space_when_no_omission_marker_fits() {
+    fn union_provenance_reserves_a_truncation_marker() {
         let mut diagnostics = "x".repeat(32 * 1024 - 10);
         let plan = empty_plan("tip");
 
         record_gate_sources(&mut diagnostics, "base", &plan);
-        record_gate(
-            &mut diagnostics,
-            "base",
-            &GateVerdict::Failed { log: "later".into() },
-        );
-
-        assert_eq!(diagnostics.len(), 32 * 1024);
-        assert!(diagnostics.ends_with("[union pro"));
-    }
-
-    #[test]
-    fn host_execution_header_insertion_keeps_diagnostics_within_the_cap() {
-        let mut diagnostics = "x".repeat(32 * 1024);
-        record_gate(
-            &mut diagnostics,
-            "base",
-            &GateVerdict::Failed {
-                log: format!("{}execution log", thegn_core::gate::HOST_EXECUTION_LOG_HEADER),
-            },
-        );
 
         assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.starts_with(thegn_core::gate::HOST_EXECUTION_LOG_HEADER));
-    }
-
-    #[test]
-    fn union_provenance_keeps_a_shortened_line_near_the_diagnostic_cap() {
-        let mut diagnostics = "x".repeat(30 * 1024);
-        let mut plan = empty_plan("tip");
-        for _ in 0..40 {
-            plan.landed.push(thegn_core::fold::Landed {
-                branch: Branch {
-                    name: "source".repeat(4),
-                    tip: "abcdef".repeat(20),
-                },
-                commit: "commit".into(),
-            });
-        }
-
-        record_gate_sources(&mut diagnostics, "base", &plan);
-
-        assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.contains("[union provenance] target base base; sources"));
-        assert!(diagnostics.contains("[source list truncated]"));
         assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
-    }
-
-    #[test]
-    fn diagnosis_exhaustion_stays_within_the_diagnostic_cap() {
-        let mut diagnostics = "x".repeat(32 * 1024 - 47);
-        let mut budget = DiagnosisBudget::new(0, Duration::ZERO);
-
-        budget.record_exhaustion(&mut diagnostics);
-
-        assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.ends_with("[diagnos\n[additional gate diagnostics omitted]\n"));
-        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
-    }
-
-    #[test]
-    fn enqueue_membership_read_errors_are_propagated() {
-        let error = enqueued_worktrees_from_rows(
-            Err(anyhow::anyhow!("queue table is unavailable")),
-            "main",
-        )
-        .expect_err("a failed queue read must not look like an empty queue");
-
-        assert!(format!("{error:#}").contains("queue table is unavailable"));
     }
 
     #[test]

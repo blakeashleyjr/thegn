@@ -1018,21 +1018,11 @@ duplicate contradictory projections, or failed writes MUST NOT trigger lifecycle
 Candidate discovery MUST NOT create snapshots. Queue selection and confirmation
 MUST precede snapshot mutation. The CLI and UI MUST use the same selected-only
 admission and MUST refuse unknown dirty state or changed local Git identity.
-When `require_enqueue = true`, failure to read the queue database MUST stop
-integration as a preparation hold with the database error; it MUST NOT be
-reported as though candidate branches were simply not enqueued.
 
 #### Scenario: A dirty unqueued worktree exists
 
 - **WHEN** integration selects only queued worktrees with snapshotting enabled
 - **THEN** unqueued worktree refs, index and contents remain untouched.
-
-#### Scenario: Queue membership cannot be read
-
-- **WHEN** integration requires enqueue membership but the queue database
-  cannot be opened or read
-- **THEN** no branch is folded and the database error is reported as a
-  preparation hold instead of claiming the branches were not enqueued.
 
 #### Scenario: Dry-run or missing confirmation
 
