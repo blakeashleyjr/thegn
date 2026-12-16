@@ -372,6 +372,39 @@ fn an_empty_command_is_rejected() {
 }
 
 #[test]
+fn missing_executable_is_classified_before_spawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-plugin");
+    let err = spawn_ndjson(
+        &[missing.display().to_string()],
+        &BTreeMap::new(),
+        None,
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PluginError::Spawn(message) if message.starts_with(MISSING_EXECUTABLE_PREFIX)
+    ));
+}
+
+#[test]
+fn missing_path_program_is_classified_from_spawn_enoent() {
+    let program = format!("thegn-missing-plugin-{}", std::process::id());
+    let err = spawn_ndjson(
+        &[program],
+        &BTreeMap::new(),
+        None,
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PluginError::Spawn(message) if message.starts_with(MISSING_EXECUTABLE_PREFIX)
+    ));
+}
+
+#[test]
 fn errors_render_readably() {
     assert!(PluginError::Timeout(20).to_string().contains("20s"));
     assert!(

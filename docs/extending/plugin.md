@@ -13,6 +13,9 @@ a POSIX shell script with `printf` is enough.
    warning). Directory plugins
    default their `cwd` to their own directory. Re-invoking a running one-shot
    reports that the contribution is already running.
+   A one-shot executable that is missing at launch, or exits with code 127,
+   disables that plugin until config reload; `thegn doctor` reports missing
+   configured commands.
    Plugin IDs are 1–64 ASCII bytes from `[A-Za-z0-9._-]`; contribution and
    surface IDs are bounded to 1–128 ASCII bytes from `[A-Za-z0-9._/-]` with
    non-empty segments, and capability IDs use the bounded `kind:target` grammar.

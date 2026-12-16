@@ -2725,6 +2725,12 @@ fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
             gated_by,
             row["source"].as_str().unwrap_or(""),
         );
+        if let Some(status) = row["status"].as_str().filter(|status| *status != "ok") {
+            let safe = thegn_core::msg::terminal_safe(status);
+            let single_line = safe.replace(['\n', '\r', '\t'], " ");
+            let bounded: String = single_line.chars().take(200).collect();
+            outln!("    finding: {bounded}");
+        }
     }
 }
 
@@ -2785,6 +2791,32 @@ fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
     assert!(rows[1]["status"].as_str().unwrap().contains("network:any"));
     assert_eq!(rows[2]["trust"], "sandboxed");
     assert_eq!(rows[2]["containment"], containment);
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_doctor_reports_a_missing_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-plugin");
+    let command = serde_json::to_string(&missing.display().to_string()).unwrap();
+    let spec = toml::from_str::<thegn_core::plugin_api::PluginSpec>(&format!(
+        "id = \"missing\"\nname = \"missing\"\nversion = \"1\"\napi = \"0.3.0\"\ncommand = [{command}]"
+    ))
+    .unwrap();
+    let cfg = Config {
+        plugins: vec![spec],
+        ..Default::default()
+    };
+    let rows = plugin_trust_rows_with(
+        &cfg,
+        &tmp.path().join("config.toml"),
+        &thegn_svc::plugin::sandbox::Backend::Missing("test backend".into()),
+    );
+    assert!(rows.iter().any(|row| {
+        row["status"]
+            .as_str()
+            .is_some_and(|status| status.contains("command not found"))
+    }));
 }
 
 /// The effective launch view of every `[[agents]]` entry (harness, model, env

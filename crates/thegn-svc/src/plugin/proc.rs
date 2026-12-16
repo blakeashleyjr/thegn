@@ -88,6 +88,10 @@ pub enum PluginError {
     Protocol(String),
 }
 
+/// Prefix carried by spawn errors that mean the configured executable is
+/// absent. The host uses this to stop retrying a permanent one-shot failure.
+pub const MISSING_EXECUTABLE_PREFIX: &str = "executable not found: ";
+
 impl std::fmt::Display for PluginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -626,7 +630,13 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     set_process_group(&mut cmd);
     let timeout = timeout.min(MAX_RUN_TIMEOUT);
 
-    let mut child = cmd.spawn().map_err(|e| PluginError::Spawn(e.to_string()))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            PluginError::Spawn(format!("{MISSING_EXECUTABLE_PREFIX}{program}"))
+        } else {
+            PluginError::Spawn(error.to_string())
+        }
+    })?;
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

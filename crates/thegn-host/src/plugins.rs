@@ -936,6 +936,9 @@ impl PluginsHost {
                     return;
                 }
             };
+            if run.as_ref().is_err_and(permanent_missing_executable) {
+                lock(&late.disabled).insert(id.clone());
+            }
             drop(ticket);
             if late.drops(&id) {
                 tracing::debug!(target: "thegn::plugin", plugin = %id, "one-shot result dropped: plugin disabled or host stopped while it ran");
@@ -1320,6 +1323,9 @@ fn start_poll_worker(
             timeout,
             &cancel,
         );
+        if run.as_ref().is_err_and(permanent_missing_executable) {
+            lock(&worker_late.disabled).insert(plugin.clone());
+        }
         drop(ticket);
         if worker_late.drops(&plugin) {
             tracing::debug!(target: "thegn::plugin", plugin = %plugin, "one-shot result dropped: plugin disabled or host stopped while it ran");
@@ -1344,6 +1350,16 @@ fn start_poll_worker(
             report_poll_start_failure(failed_poll_starts, &job.plugin, &error, tx, waker);
             false
         }
+    }
+}
+
+fn permanent_missing_executable(error: &thegn_svc::plugin::PluginError) -> bool {
+    match error {
+        thegn_svc::plugin::PluginError::Exit { code: Some(127), .. } => true,
+        thegn_svc::plugin::PluginError::Spawn(message) => {
+            message.starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX)
+        }
+        _ => false,
     }
 }
 
