@@ -1658,7 +1658,7 @@ pub fn reviews(loc: &GitLoc) -> Result<String, GhError> {
 const CONVERSATION_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){\
 repository(owner:$owner,name:$name){pullRequest(number:$number){\
 comments(first:100){nodes{author{login} body createdAt}}\
-reviews(first:100){nodes{author{login} state body submittedAt}}\
+reviews(first:100){nodes{author{login} state body submittedAt} pageInfo{hasNextPage endCursor}}\
 reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved path line \
 comments(last:64){nodes{id author{login} body createdAt diffHunk}}}}}}}";
 

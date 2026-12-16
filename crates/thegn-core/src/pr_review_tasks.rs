@@ -295,45 +295,51 @@ pub fn reconcile_review_tasks(
     let prior_decision = existing.iter().find(|task| task.source_key == decision_key);
     // A PR-level requested-change body is a fallback only when the provider
     // supplied no thread objects at all. Real threads always own the work.
-    let decision = (snapshot.conversation.threads.is_empty())
-        .then(|| requested_change_review(snapshot))
-        .flatten();
-    if !has_unresolved_thread && let Some(review) = decision {
-        let source_revision = decision_revision(snapshot, review);
-        let content_revision = decision_content_revision(review);
-        if prior_decision.is_none_or(|task| {
-            task.source_revision != source_revision
-                && !(is_active_run(task.status)
-                    && task.pending_source_revision.as_deref() == Some(source_revision.as_str()))
-        }) {
-            let feedback = decision_feedback(snapshot, review);
-            plan.upserts.push(build_upsert(
+    // A partial review connection cannot establish whether a later page
+    // withdrew a request. Preserve existing fallback work until the history
+    // is complete, while still reconciling provider threads above.
+    if !snapshot.conversation.reviews_truncated {
+        let decision = (snapshot.conversation.threads.is_empty())
+            .then(|| requested_change_review(snapshot))
+            .flatten();
+        if !has_unresolved_thread && let Some(review) = decision {
+            let source_revision = decision_revision(snapshot, review);
+            let content_revision = decision_content_revision(review);
+            if prior_decision.is_none_or(|task| {
+                task.source_revision != source_revision
+                    && !(is_active_run(task.status)
+                        && task.pending_source_revision.as_deref()
+                            == Some(source_revision.as_str()))
+            }) {
+                let feedback = decision_feedback(snapshot, review);
+                plan.upserts.push(build_upsert(
+                    snapshot,
+                    &context,
+                    template,
+                    TaskDerivation {
+                        prior: prior_decision,
+                        source_key: decision_key,
+                        source_revision,
+                        content_revision,
+                        thread_id: "review_decision",
+                        path: "PR-level",
+                        line: None,
+                        feedback,
+                    },
+                )?);
+            }
+        } else if let Some(task) =
+            prior_decision.filter(|task| task.status != AgentDispatchStatus::Done)
+        {
+            plan.resolutions.push(resolution(
+                task,
                 snapshot,
                 &context,
-                template,
-                TaskDerivation {
-                    prior: prior_decision,
-                    source_key: decision_key,
-                    source_revision,
-                    content_revision,
-                    thread_id: "review_decision",
-                    path: "PR-level",
-                    line: None,
-                    feedback,
-                },
-            )?);
+                "review_decision",
+                "PR-level",
+                None,
+            ));
         }
-    } else if let Some(task) =
-        prior_decision.filter(|task| task.status != AgentDispatchStatus::Done)
-    {
-        plan.resolutions.push(resolution(
-            task,
-            snapshot,
-            &context,
-            "review_decision",
-            "PR-level",
-            None,
-        ));
     }
     Ok(plan)
 }
@@ -666,10 +672,31 @@ fn digest(canonical: &str) -> String {
     )
 }
 
-fn requested_change_review(snapshot: &PrReviewSnapshot) -> Option<&PrReview> {
-    snapshot.conversation.reviews.iter().rev().find(|review| {
-        review.state.eq_ignore_ascii_case("CHANGES_REQUESTED") && !review.body.trim().is_empty()
-    })
+/// The newest `CHANGES_REQUESTED` review with a body that still stands: its
+/// author has not since approved or had a review dismissed. A request the
+/// reviewer later withdrew by approving must not keep (re)queueing work on
+/// every head move. Reviews are in chronological order.
+pub fn requested_change_review(snapshot: &PrReviewSnapshot) -> Option<&PrReview> {
+    let reviews = &snapshot.conversation.reviews;
+    reviews
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, review)| {
+            review.state.eq_ignore_ascii_case("CHANGES_REQUESTED")
+                && !review.body.trim().is_empty()
+                && !reviews[index + 1..].iter().any(|later| {
+                    !review.author.trim().is_empty()
+                        && !later.author.trim().is_empty()
+                        && later
+                            .author
+                            .trim()
+                            .eq_ignore_ascii_case(review.author.trim())
+                        && (later.state.eq_ignore_ascii_case("APPROVED")
+                            || later.state.eq_ignore_ascii_case("DISMISSED"))
+                })
+        })
+        .map(|(_, review)| review)
 }
 
 fn decision_feedback(snapshot: &PrReviewSnapshot, review: &PrReview) -> String {
@@ -1085,6 +1112,103 @@ mod tests {
         assert_eq!(plan.upserts.len(), 1);
         assert_eq!(plan.upserts[0].event.thread_id, "review_decision");
         assert!(plan.upserts[0].prompt.contains("Location: PR-level"));
+    }
+
+    #[test]
+    fn a_change_request_the_reviewer_later_approved_is_not_work() {
+        let review = |author: &str, state: &str, body: &str| PrReview {
+            author: author.into(),
+            state: state.into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        let mut decision = snapshot(thread(false, "unused"));
+        decision.conversation.threads.clear();
+        decision.conversation.reviews = vec![
+            review("alice", "CHANGES_REQUESTED", "Please add a test"),
+            review("alice", "APPROVED", ""),
+        ];
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert!(plan.upserts.is_empty(), "the request was withdrawn");
+
+        // A Done decision task is not requeued when the head moves after the
+        // approval (the revision includes the head).
+        let mut requested = decision.clone();
+        requested.conversation.reviews.truncate(1);
+        let first = reconcile_review_tasks(&requested, context(), &[]).unwrap();
+        let prior = existing(&first.upserts[0], AgentDispatchStatus::Done);
+        decision.head_oid = "pushed-fix".into();
+        let plan = reconcile_review_tasks(&decision, context(), &[prior]).unwrap();
+        assert!(plan.upserts.is_empty());
+
+        // Another reviewer's approval does not withdraw alice's request.
+        decision.conversation.reviews[1].author = "bob".into();
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert_eq!(plan.upserts.len(), 1);
+        // A dismissed review withdraws it too.
+        decision.conversation.reviews[1] = review("alice", "DISMISSED", "");
+        let plan = reconcile_review_tasks(&decision, context(), &[]).unwrap();
+        assert!(plan.upserts.is_empty());
+    }
+
+    #[test]
+    fn authorless_later_review_cannot_withdraw_a_change_request() {
+        let mut requested = snapshot(thread(false, "unused"));
+        requested.conversation.threads.clear();
+        requested.conversation.reviews = vec![PrReview {
+            state: "CHANGES_REQUESTED".into(),
+            body: "Please add a test".into(),
+            ..Default::default()
+        }];
+        let first = reconcile_review_tasks(&requested, context(), &[]).unwrap();
+        let prior = existing(&first.upserts[0], AgentDispatchStatus::Queued);
+
+        requested.conversation.reviews.push(PrReview {
+            state: "APPROVED".into(),
+            ..Default::default()
+        });
+        assert!(requested_change_review(&requested).is_some());
+        let plan = reconcile_review_tasks(&requested, context(), &[prior]).unwrap();
+        assert!(plan.resolutions.is_empty(), "unknown reviewer cannot withdraw work");
+        assert!(plan.upserts.is_empty(), "the still-current request is unchanged");
+    }
+
+    #[test]
+    fn partial_github_review_page_preserves_fallback_task() {
+        let mut requested = snapshot(thread(false, "unused"));
+        requested.conversation.threads.clear();
+        requested.conversation.reviews = vec![PrReview {
+            author: "alice".into(),
+            state: "CHANGES_REQUESTED".into(),
+            body: "Please add a test".into(),
+            ..Default::default()
+        }];
+        let first = reconcile_review_tasks(&requested, context(), &[]).unwrap();
+        let prior = existing(&first.upserts[0], AgentDispatchStatus::Queued);
+
+        // Page 1 ends with Alice's request. An approval at review 101 is not
+        // present, so this provider response cannot justify resolving work.
+        let conversation = crate::forge::model::parse_conversation(&serde_json::json!({
+            "data": {"repository": {"pullRequest": {
+                "reviews": {
+                    "nodes": [{
+                        "author": {"login": "alice"},
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Please add a test"
+                    }],
+                    "pageInfo": {"hasNextPage": true, "endCursor": "review-100"}
+                },
+                "reviewThreads": {"nodes": []}
+            }}}
+        }));
+        assert!(conversation.reviews_truncated);
+        let partial = PrReviewSnapshot {
+            conversation,
+            ..requested
+        };
+        let plan = reconcile_review_tasks(&partial, context(), &[prior]).unwrap();
+        assert!(plan.upserts.is_empty());
+        assert!(plan.resolutions.is_empty());
     }
 
     #[test]
