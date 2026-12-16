@@ -551,6 +551,45 @@ pub(crate) fn chord_hint_for_mode_with_layers(
     mode: Mode,
     layers: &[thegn_core::config::KeybindConfig],
 ) -> Option<String> {
+    resolved_chord_for_mode_with_layers(id, mode, layers).0
+}
+
+/// All default chords for an action unless a config layer replaces them, in
+/// which case the single effective chord is returned.
+pub(crate) fn chord_hints_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<String> {
+    let (effective, overridden) = resolved_chord_for_mode_with_layers(id, mode, layers);
+    if overridden {
+        return effective.into_iter().collect();
+    }
+
+    let canonical_summon = id
+        .strip_prefix("summon-workspace-")
+        .map(|slot| format!("summon-project-{slot}"));
+    let canonical = canonical_summon
+        .as_deref()
+        .unwrap_or_else(|| canonical_action_id(id));
+    if let Some(spec) = action_spec(canonical) {
+        return spec
+            .default_chords
+            .iter()
+            .map(|chord| chord.replace(' ', "-"))
+            .collect();
+    }
+    summon_default_chord(canonical)
+        .map(|chord| chord.replace(' ', "-"))
+        .into_iter()
+        .collect()
+}
+
+fn resolved_chord_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> (Option<String>, bool) {
     let canonical_summon = id
         .strip_prefix("summon-workspace-")
         .map(|slot| format!("summon-project-{slot}"));
@@ -564,6 +603,7 @@ pub(crate) fn chord_hint_for_mode_with_layers(
         .and_then(|s| s.default_chords.first().copied())
         .map(str::to_string)
         .or_else(|| summon_default_chord(canonical));
+    let mut overridden = false;
     for layer in layers {
         if let Some(override_chord) = layer
             .normal
@@ -575,7 +615,12 @@ pub(crate) fn chord_hint_for_mode_with_layers(
                     .and_then(|legacy| layer.normal.get(legacy))
             })
         {
-            chord = Some(override_chord.clone());
+            if !override_chord.chars().any(char::is_control)
+                && parse_chord(override_chord).is_ok()
+            {
+                chord = Some(override_chord.clone());
+                overridden = true;
+            }
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -588,10 +633,15 @@ pub(crate) fn chord_hint_for_mode_with_layers(
                 .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
                 .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
         }) {
-            chord = Some(override_chord.clone());
+            if !override_chord.chars().any(char::is_control)
+                && parse_chord(override_chord).is_ok()
+            {
+                chord = Some(override_chord.clone());
+                overridden = true;
+            }
         }
     }
-    chord.map(|c| c.replace(' ', "-"))
+    (chord.map(|c| c.replace(' ', "-")), overridden)
 }
 
 impl Action {
@@ -2996,6 +3046,60 @@ mod tests {
         assert_eq!(
             chord_hint_for(&cfg, "summon-project-1").as_deref(),
             Some("Alt-z")
+        );
+    }
+
+    #[test]
+    fn multi_chord_defaults_remain_visible_unless_rebound() {
+        let cfg = thegn_core::config::Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Ctrl-Left", "Ctrl-h"]
+        );
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .insert("focus-left".into(), "Alt Left".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Alt-Left"]
+        );
+    }
+
+    #[test]
+    fn invalid_host_only_overrides_keep_the_last_valid_chord_or_defaults() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Ctrl bogus".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Shift-PageUp", "PageUp"]
+        );
+
+        let mut profile = thegn_core::config::KeybindConfig::default();
+        profile.insert("scroll-up".into(), "Alt p".into());
+        cfg.profiles.insert(
+            "mine".into(),
+            thegn_core::config::ProfileConfig {
+                keybinds: profile,
+                ..Default::default()
+            },
+        );
+        cfg.profile = "mine".into();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
+        );
+
+        cfg.keybinds
+            .insert("scroll-up".into(), "\u{1b}[31m".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
         );
     }
 

@@ -147,9 +147,11 @@ pub fn collect_with_layers(
             continue;
         }
         out.push(Binding {
-            chords: crate::keymap::chord_hint_for(cfg, spec.id)
-                .into_iter()
-                .collect(),
+            chords: crate::keymap::chord_hints_for_mode_with_layers(
+                spec.id,
+                crate::keymap::Mode::Normal,
+                layers,
+            ),
             id: spec.id.to_string(),
             label: spec.label.to_string(),
             zone: "global".to_string(),
@@ -247,6 +249,16 @@ mod tests {
         ] {
             assert!(b.iter().any(|x| x.id == id), "`{id}` folded in");
         }
+    }
+
+    #[test]
+    fn host_only_rows_include_all_default_chords() {
+        let bindings = collect(&Config::default());
+        let row = bindings
+            .iter()
+            .find(|binding| binding.id == "scroll-up")
+            .expect("scroll-up host binding listed");
+        assert_eq!(row.chords, vec!["Shift-PageUp", "PageUp"]);
     }
 
     /// Chordless host specs are kept as palette-only rather than dropped.

@@ -76,7 +76,8 @@ fn effective_layers(
 }
 
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
-/// table shows a single chord per row, with `—` for palette-only actions.
+/// chord column shows every chord, separated by ` / `, or `—` for palette-only
+/// actions.
 struct Row {
     chord: String,
     id: String,
@@ -102,14 +103,38 @@ fn collect_with_layers(
         .into_iter()
         .map(|b| Row {
             // Palette-only actions have no chord but are still bindable — list
-            // them so users can see the id they'd put in `[keybinds]`.
-            chord: b.chords.first().cloned().unwrap_or_else(|| "—".to_string()),
+            // them so users can see the id they'd put in `[keybinds]`. Keep
+            // every default chord on multi-chord host specs visible as well.
+            chord: display_chords(&b.chords),
             id: b.id,
             label: b.label,
             zone: b.zone,
             source: b.source.as_str(),
         })
         .collect()
+}
+
+fn display_chords(chords: &[String]) -> String {
+    if chords.is_empty() {
+        "—".to_string()
+    } else {
+        chords
+            .iter()
+            .map(|chord| {
+                chord
+                    .chars()
+                    .map(|c| {
+                        if c.is_control() {
+                            c.escape_default().to_string()
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
 }
 
 fn list(
@@ -324,6 +349,41 @@ mod tests {
             .find(|r| r.id == "toggle-sidebar")
             .expect("toggle-sidebar listed");
         assert_eq!(row.chord, "Ctrl-Alt-d");
+    }
+
+    #[test]
+    fn list_rows_display_every_chord() {
+        assert_eq!(
+            display_chords(&["Ctrl-Left".to_string(), "Ctrl-h".to_string()]),
+            "Ctrl-Left / Ctrl-h"
+        );
+    }
+
+    #[test]
+    fn list_rows_include_all_host_chords_and_rebind_to_one() {
+        let cfg = Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed");
+        assert_eq!(row.chord, "Shift-PageUp / PageUp");
+
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Alt u".into());
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed after rebind");
+        assert_eq!(row.chord, "Alt-u");
+    }
+
+    #[test]
+    fn list_display_escapes_terminal_control_characters() {
+        let rendered = display_chords(&["scroll\u{1b}[31m".to_string()]);
+        assert_eq!(rendered, "scroll\\u{1b}[31m");
+        assert!(!rendered.chars().any(char::is_control));
     }
 
     #[test]
