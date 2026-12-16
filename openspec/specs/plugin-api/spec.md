@@ -239,6 +239,15 @@ a helper inside containment that applies manifest values before executing the
 plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
 because they configure dynamic loaders.
 
+Every own path (the effective cwd, plugin directory and resolved program)
+SHALL be refused when it overlaps a hidden control or private directory or a
+canonical protected file masked by the sandbox. The only private-directory
+exception is a discovered directory plugin whose canonical directory is an
+immediate child of the canonical `<config>/plugins` directory; only paths
+inside that plugin directory may use the exception. A redirected `plugins`
+root does not qualify, and the exception does not apply to home, control
+directories, protected files or other private directories.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -254,6 +263,19 @@ because they configure dynamic loaders.
 - **AND** the plugin receives them only after the sandbox boundary is active
 - **AND** a sandboxed manifest with an `LD_*` or `DYLD_*` key is refused by
   specification validation
+
+#### Scenario: A plugin own path cannot re-expose a private directory
+
+- **WHEN** a plugin cwd or program path is inside or contains a hidden private
+  directory
+- **THEN** the plugin launch is refused before the path is bound read-only
+
+#### Scenario: A directory plugin re-exposes only its own config subtree
+
+- **WHEN** a discovered directory plugin's own path is inside its canonical
+  `<config>/plugins/<id>` directory
+- **THEN** the path may be bound read-only
+- **AND** another private directory remains hidden
 
 #### Scenario: A missing backend refuses with the escape hatch
 

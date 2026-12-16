@@ -174,7 +174,10 @@ read-only and its state directory read-write. On Linux the rest of the host is
 read-only and the plugin gets a private network namespace, PID namespace and
 session. On macOS the profile denies by default and grants only those paths
 plus read-only system paths (`sandbox::SANDBOX_EXEC_SYSTEM_PATHS`), keeps
-signals inside the sandbox, and denies sockets. `fs:/abs/path` and
+signals inside the sandbox, and denies sockets. Plugin cwd and program paths
+cannot overlap the hidden control or private directories. A directory plugin
+may bind paths inside its own canonical `<config>/plugins/<id>` directory;
+this does not expose other private directories. `fs:/abs/path` and
 `fs:rw:/abs/path` capabilities grant more paths, and `network:any` enables
 networking (IP only on macOS). Admission (`loader::native_trust_refusal`) and
 launch (`sandbox::resolve_launch`) both refuse, naming the missing piece and
