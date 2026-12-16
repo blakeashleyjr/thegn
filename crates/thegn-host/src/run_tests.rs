@@ -2213,6 +2213,21 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
     let mut sb = focused_state(&mut model, &session);
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+    crate::layout::set_window_cols(160);
+    let first_narrow = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(first_narrow, SidebarOutcome::Relayout));
+    assert_eq!(sb.width, Some(78), "nudge starts from the clamped resting width");
+    sb.width = Some(150);
+    let first_narrow_after_resize = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(first_narrow_after_resize, SidebarOutcome::Relayout));
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped stored width after a resize"
+    );
+    crate::layout::set_sidebar_width_cfg(None, None);
+    crate::layout::set_window_cols(0);
     // Narrow past the minimum: clamps at SIDEBAR_MIN_WIDTH.
     for _ in 0..20 {
         let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
@@ -2295,7 +2310,19 @@ fn configured_sidebar_width_and_wide_ratio_drive_effective_cols() {
 }
 
 #[test]
+fn configured_resting_sidebar_width_is_capped_at_half_the_window() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+
+    let sb = SidebarState::default();
+    assert_eq!(sb.effective_cols(160), 80);
+
+    crate::layout::set_sidebar_width_cfg(None, None);
+}
+
+#[test]
 fn effective_cols_per_sidebar_mode() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::layout::{RAIL_COLS, SIDEBAR_COLS, SidebarMode};
     let mut sb = SidebarState::default();
     // Full (default): the layout default width.

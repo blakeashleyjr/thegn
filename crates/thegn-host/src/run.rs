@@ -1804,7 +1804,8 @@ impl SidebarState {
                 .max(crate::layout::sidebar_default_cols()),
             _ => self
                 .width
-                .unwrap_or_else(crate::layout::sidebar_default_cols),
+                .unwrap_or_else(crate::layout::sidebar_default_cols)
+                .min((cols / 2).max(crate::layout::SIDEBAR_MIN_WIDTH)),
         }
     }
 
@@ -9603,8 +9604,17 @@ async fn event_loop<T: Terminal>(
                     &mut session,
                     &mut panes,
                     &model.sidebar_db_terminals,
-                    &pending_db_tx,
-                    &waker,
+                    || {
+                        let host = crate::lead::setup::RealHost {
+                            cfg: keymap.config(),
+                        };
+                        crate::lead::setup::Host::facts(&host)
+                    },
+                    |session, panes| {
+                        let choice = crate::lead::group::lead_choice();
+                        crate::handlers::terminal::persist(&choice, &pending_db_tx, &waker);
+                        crate::handlers::terminal::push_terminal_group(session, panes, &choice);
+                    },
                 )
             };
             match outcome {
