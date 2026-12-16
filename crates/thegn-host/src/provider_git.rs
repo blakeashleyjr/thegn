@@ -514,6 +514,140 @@ fn tip_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An anonymous fetch URL for `origin` that a sandbox can use, or `None`.
+/// scp-style and `ssh://` remotes become https (the sandbox has no ssh key);
+/// a URL carrying credentials is never forwarded.
+fn sandbox_fetch_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return (!authority.contains('@') && !authority.is_empty()).then(|| url.to_string());
+    }
+    if url.starts_with("file://") {
+        return Some(url.to_string());
+    }
+    let (host, path) = if let Some(rest) = url.strip_prefix("ssh://") {
+        let rest = rest.strip_prefix("git@").unwrap_or(rest);
+        let (authority, path) = rest.split_once('/')?;
+        (authority.split(':').next()?, path)
+    } else {
+        let rest = url.strip_prefix("git@")?;
+        rest.split_once(':')?
+    };
+    if host.is_empty() || host.contains('@') || path.is_empty() {
+        return None;
+    }
+    Some(format!("https://{host}/{path}"))
+}
+
+/// Where a sandbox can fetch most of `tip` itself: `origin`'s fetch URL and
+/// the newest commit of `tip`'s history that `origin` already has.
+fn remote_seed_base(worktree: &Path, tip: &str) -> Option<(String, String)> {
+    let url = sandbox_fetch_url(&git_read(worktree, &["remote", "get-url", "origin"]).ok()?)?;
+    [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ]
+    .iter()
+    .find_map(|r| {
+        git_read(worktree, &["merge-base", tip, r])
+            .ok()
+            .filter(|base| !base.is_empty())
+    })
+    .map(|base| (url, base))
+}
+
+/// Seed an empty sandbox workdir from the git remote plus a thin bundle: the
+/// sandbox fetches `base` at depth 1 from `url` itself, and only the commits
+/// `base..tip` cross the host-to-sandbox link (THE-3099: assume that link is
+/// slow). Any failure removes the half-built repository so the caller can
+/// fall back to uploading the tip. Returns the bytes uploaded.
+#[expect(clippy::too_many_arguments, reason = "one seeding step's inputs")]
+fn seed_from_remote(
+    t: &dyn SeedTransport,
+    wt: &Path,
+    tmp: &Path,
+    workdir: &str,
+    branch: &str,
+    tip: &str,
+    url: &str,
+    base: &str,
+    cap: u64,
+    read_artifact: &mut dyn FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<usize> {
+    let dir = stage_dir_with(t)?;
+    let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
+    let mut uploaded = 0;
+    if tip != base {
+        let bundle = tmp.join("seed.thin.bundle");
+        let refname = format!("refs/heads/{branch}");
+        let exclude = format!("^{base}");
+        git_write(
+            wt,
+            [
+                OsStr::new("bundle"),
+                OsStr::new("create"),
+                bundle.as_os_str(),
+                OsStr::new(&refname),
+                OsStr::new(&exclude),
+            ],
+            "git bundle create (thin)",
+        )?;
+        let bytes = read_artifact(&bundle, cap)?;
+        uploaded = bytes.len();
+        if let Err(error) = t
+            .write(&staged, &bytes)
+            .with_context(|| format!("upload the commits since {base} to {staged}"))
+        {
+            remove_stage_dir_with(t, &dir);
+            return Err(error);
+        }
+    }
+    let q = thegn_core::util::sh_quote;
+    let (wd, br, oid) = (q(workdir), q(branch), q(tip));
+    let apply = if tip == base {
+        String::new()
+    } else {
+        format!(
+            "git -C {wd} fetch -q --no-tags {bundle} {src} 2>&1 || fail bundle_fetch; ",
+            bundle = q(&staged),
+            src = q(&format!("refs/heads/{branch}:refs/thegn/seed")),
+        )
+    };
+    let script = format!(
+        "fail() {{ rm -rf -- {wd}/.git; rm -rf -- {dir}; printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
+         mkdir -p -- {wd} || fail workdir; \
+         [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+         git -C {wd} init -q 2>&1 || fail init; \
+         git -C {wd} fetch -q --depth=1 --no-tags {url} {base} 2>&1 || fail remote_fetch; \
+         {apply}\
+         git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
+         git -C {wd} update-ref -d refs/thegn/seed 2>/dev/null; \
+         git -C {wd} checkout -q {br} 2>&1 || fail checkout; \
+         [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] || fail verify; \
+         rm -rf -- {dir}; echo 'TG-SEED-OK remote'",
+        dir = q(&dir),
+        url = q(url),
+        base = q(base),
+    );
+    let (code, out) = t
+        .sh(&script)
+        .with_context(|| format!("seed {} repository from the git remote", t.label()))?;
+    if code != 0 {
+        let marker = out
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("TG-SEED-ERROR:"))
+            .unwrap_or("TG-SEED-ERROR:exec");
+        anyhow::bail!(
+            "seeding {workdir} from {url} failed ({marker}, exit {code}): {}",
+            crate::provision_recover::stderr_gist(&out)
+        );
+    }
+    Ok(uploaded)
+}
+
 /// Whether the remote `workdir` has no git repository yet, so a depth-1 seed
 /// cannot overwrite commits made there. Re-seeding an existing repository keeps
 /// the bundle path, which only fast-forwards.
@@ -754,6 +888,42 @@ fn seed_from_bundle_with_reader(
             let boundaries = shallow_pack(wt, &tip, &pack)?;
             Some((pack, boundaries))
         } else if tip_seed && remote_repo_absent(t, workdir)? {
+            // Prefer the sandbox fetching from the git remote itself: only the
+            // commits the remote lacks cross the (assumed slow) host link.
+            if let Some((url, base)) = remote_seed_base(wt, &tip) {
+                match seed_from_remote(
+                    t,
+                    wt,
+                    tmp.path(),
+                    workdir,
+                    branch,
+                    &tip,
+                    &url,
+                    &base,
+                    cap,
+                    &mut read_artifact,
+                ) {
+                    Ok(uploaded) => {
+                        tracing::info!(
+                            target: "thegn::git_audit",
+                            worktree,
+                            branch,
+                            to = %tip,
+                            base = %base,
+                            bytes = uploaded,
+                            outcome = "seeded",
+                            "sandbox repository seeded from the git remote plus local commits"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => tracing::warn!(
+                        target: "thegn::git_audit",
+                        worktree,
+                        error = %format!("{error:#}"),
+                        "seeding from the git remote failed; uploading the branch tip instead"
+                    ),
+                }
+            }
             let pack = tmp.path().join("seed.pack");
             tip_pack(wt, &tip, &pack)?;
             Some((pack, format!("{tip}\n").into_bytes()))
@@ -2505,6 +2675,127 @@ mod tests {
             sandbox_head,
             "{reseed:?}"
         );
+    }
+
+    /// THE-3099: with a reachable `origin`, the sandbox fetches the merge base
+    /// from the remote and only the local commits are uploaded; an unreachable
+    /// remote falls back to the tip pack and still seeds.
+    #[test]
+    fn tip_seed_fetches_from_the_remote_and_uploads_only_local_commits() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "user.name", "Seed Test"]);
+        git(&origin, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n"] {
+            std::fs::write(origin.join("seed.txt"), content).unwrap();
+            git(&origin, &["add", "seed.txt"]);
+            git(&origin, &["commit", "-q", "-m", content.trim()]);
+        }
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        let host = root.path().join("host");
+        let mut clone = thegn_core::util::git_cmd(root.path());
+        clone.args([
+            "clone",
+            "-q",
+            &format!("file://{}", origin.display()),
+            host.to_str().unwrap(),
+        ]);
+        run(&mut clone);
+        git(&host, &["checkout", "-q", "-b", "lane"]);
+        std::fs::write(host.join("local.txt"), "local\n").unwrap();
+        git(&host, &["add", "local.txt"]);
+        git(
+            &host,
+            &[
+                "-c",
+                "user.name=S",
+                "-c",
+                "user.email=s@example.invalid",
+                "commit",
+                "-qm",
+                "local",
+            ],
+        );
+        let tip = branch_tip(&host, "lane").unwrap();
+
+        let uploads = std::cell::RefCell::new(Vec::new());
+        struct Recording<'a>(&'a std::cell::RefCell<Vec<(String, usize)>>);
+        impl SeedTransport for Recording<'_> {
+            fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+                LocalSeedTransport.sh(script)
+            }
+            fn write(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+                self.0.borrow_mut().push((path.to_string(), bytes.len()));
+                LocalSeedTransport.write(path, bytes)
+            }
+            fn label(&self) -> String {
+                "recording".to_string()
+            }
+        }
+        let sandbox = root.path().join("sandbox");
+        super::seed_with_options(
+            &Recording(&uploads),
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD~1"]), base);
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("local.txt")).unwrap(),
+            "local\n"
+        );
+        let sent = uploads.borrow();
+        assert_eq!(sent.len(), 1, "only the thin bundle is uploaded: {sent:?}");
+        assert!(sent[0].0.ends_with("seed.bundle"), "{sent:?}");
+
+        // An unreachable remote falls back to uploading the tip pack.
+        git(
+            &host,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "file:///nonexistent/thegn-seed-origin",
+            ],
+        );
+        let fallback = root.path().join("fallback");
+        super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            fallback.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&fallback, &["rev-parse", "HEAD"]), tip);
+    }
+
+    #[test]
+    fn sandbox_fetch_url_rewrites_ssh_and_never_forwards_credentials() {
+        use super::sandbox_fetch_url;
+        assert_eq!(
+            sandbox_fetch_url("git@github.com:owner/repo.git").as_deref(),
+            Some("https://github.com/owner/repo.git")
+        );
+        assert_eq!(
+            sandbox_fetch_url("ssh://git@github.com:22/owner/repo.git").as_deref(),
+            Some("https://github.com/owner/repo.git")
+        );
+        assert_eq!(
+            sandbox_fetch_url("https://github.com/owner/repo").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert_eq!(
+            sandbox_fetch_url("https://user:token@github.com/owner/repo"),
+            None
+        );
+        assert_eq!(sandbox_fetch_url("/srv/repo.git"), None);
     }
 
     #[test]
