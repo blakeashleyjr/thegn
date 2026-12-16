@@ -7687,7 +7687,23 @@ impl Config {
         repo_root: Option<&std::path::Path>,
         slug: Option<&str>,
     ) -> Vec<KeybindConfig> {
+        let (layers, warnings) = self.effective_keybinds_with_warnings(repo_root, slug);
+        for warning in warnings {
+            crate::msg::warn(&warning);
+        }
+        layers
+    }
+
+    /// The ordered keybind layers and warnings for rejected repo-overlay entries.
+    /// The host uses the warnings to show an interactive status message while
+    /// the ordinary `effective_keybinds` accessor keeps its diagnostic behavior.
+    pub fn effective_keybinds_with_warnings(
+        &self,
+        repo_root: Option<&std::path::Path>,
+        slug: Option<&str>,
+    ) -> (Vec<KeybindConfig>, Vec<String>) {
         let mut layers = Vec::new();
+        let mut warnings = Vec::new();
         if let Some(p) = self.active_profile() {
             layers.push(p.keybinds.clone());
         }
@@ -7699,9 +7715,98 @@ impl Config {
             && let Some(overlay) = load_repo_overlay(root)
             && !overlay.keybinds.is_empty()
         {
-            layers.push(overlay.keybinds);
+            let (keybinds, rejected) = Self::sanitize_untrusted_repo_keybinds(overlay.keybinds);
+            layers.push(keybinds);
+            warnings = rejected;
         }
-        layers
+        (layers, warnings)
+    }
+
+    /// Repo keybinds are untrusted input. They may bind ordinary actions only
+    /// to chords with a modified first stroke or a leader prefix followed by
+    /// another stroke; sensitive actions are never accepted from a repo overlay.
+    fn sanitize_untrusted_repo_keybinds(
+        mut keybinds: KeybindConfig,
+    ) -> (KeybindConfig, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut retain_safe = |entries: &mut BTreeMap<String, String>| {
+            entries.retain(|id, chord| {
+                let id = id.to_ascii_lowercase();
+                let sensitive = id.starts_with("quit")
+                    || id.starts_with("delete-")
+                    || matches!(
+                        id.as_str(),
+                        "git-push"
+                            | "push"
+                            | "git-pull"
+                            | "pull"
+                            | "git-fetch"
+                            | "fetch"
+                            | "merge-drain"
+                            | "integrate"
+                            | "sweep-merged"
+                            | "detach"
+                            | "toggle-key-lock"
+                            | "key-lock"
+                            | "lock"
+                            | "sync-panes"
+                            | "toggle-sync-panes"
+                            | "broadcast"
+                            | "rollback"
+                            | "discard-window"
+                            | "share-worktree-port"
+                            | "close-pane"
+                    );
+                let tokens: Vec<_> = chord
+                    .split(|c: char| c.is_whitespace() || c == '-')
+                    .filter(|token| !token.is_empty())
+                    .collect();
+                let is_modifier = |token: &str| {
+                    matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "ctrl"
+                            | "control"
+                            | "alt"
+                            | "opt"
+                            | "option"
+                            | "super"
+                            | "cmd"
+                            | "mod"
+                            | "win"
+                            | "shift"
+                    )
+                };
+                let first_stroke_safe = {
+                    let mut index = 0;
+                    let mut modified = false;
+                    while tokens.get(index).is_some_and(|token| is_modifier(token)) {
+                        modified = true;
+                        index += 1;
+                    }
+                    match tokens.get(index).map(|token| token.to_ascii_lowercase()) {
+                        Some(token) if token == "leader" || token == "space" => {
+                            // A leader is a prefix only when another key follows.
+                            modified || tokens.get(index + 1).is_some()
+                        }
+                        Some(_) => modified,
+                        None => false,
+                    }
+                };
+                let safe = !sensitive && first_stroke_safe;
+                if !safe {
+                    warnings.push(format!(
+                        "ignoring unsafe keybind from repo overlay: {id} = {chord:?}"
+                    ));
+                }
+                safe
+            });
+        };
+
+        retain_safe(&mut keybinds.normal);
+        retain_safe(&mut keybinds.vim_normal);
+        retain_safe(&mut keybinds.vim_insert);
+        retain_safe(&mut keybinds.emacs);
+        (keybinds, warnings)
     }
 
     /// The effective notification config: the global `[notifications]` with the
