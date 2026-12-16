@@ -505,7 +505,7 @@ impl PipelineStage {
         self.exec_env
             .as_deref()
             .or(pipeline.exec_env.as_deref())
-            .map(|name| name.trim().to_string())
+            .map(|name| name.to_string())
     }
 }
 
@@ -515,7 +515,14 @@ pub(crate) fn effective_stage_launch(
     config: &Config,
     stage: &PipelineStage,
 ) -> Result<crate::agent_task::EffectiveAgent, String> {
-    crate::agent_task::effective_agent_with(config, &stage.agent, stage.stage_name(), &[], false)
+    let effective = crate::agent_task::effective_agent_with(
+        config,
+        &stage.agent,
+        stage.stage_name(),
+        &[],
+        false,
+    )?;
+    effective.permission_args().map(|_| effective)
 }
 
 impl Pipeline {

@@ -6,6 +6,40 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 ## Requirements
 
+### Requirement: Workflow configuration is format-neutral and preserves legacy pipeline charts
+
+The core configuration SHALL expose typed `[workflow]` and
+`[workflows.<name>]` values that deserialize through TOML, YAML, and JSON using
+the same serde schema. `Step`, `Transition`, and `Condition` SHALL reject
+unknown fields. A step's `next` SHALL accept either one destination name or an
+ordered list of `{ if, goto }` transitions. Legacy `[[pipeline.stages]]`
+configuration SHALL be projected into the reserved in-memory `pipeline`
+workflow, and user configuration SHALL NOT define `[workflows.pipeline]`.
+When no legacy stages exist, the reserved chart SHALL contain only the
+implement → review → gate → land path. Workflow kinds SHALL be `implement`,
+`review`, `docs`, `agent`, `gate`, `approval`, `lead_decision`, and `land`, with
+`custom` retained as an alias for `agent`. Steps SHALL support role, prompt,
+user-defined verdicts, block policy, failover, task and dependency fields.
+
+#### Scenario: Legacy stages appear in the reserved workflow chart
+
+- **WHEN** a configuration contains `[[pipeline.stages]]` and no named
+  `pipeline` workflow
+- **THEN** each legacy stage appears in order in the in-memory `pipeline`
+  workflow with its agent, prompt, validation tasks, requirements and next edge
+  preserved
+
+#### Scenario: User-defined reserved chart is rejected
+
+- **WHEN** a configuration defines `[workflows.pipeline]`
+- **THEN** workflow validation reports that `pipeline` is reserved
+
+#### Scenario: Shipped default remains minimal
+
+- **WHEN** no legacy pipeline stages are configured
+- **THEN** the reserved chart contains implement, review, gate and land in that
+  order, with each step transitioning to the next and land terminal
+
 ### Requirement: MCP can launch and durably track one configured agent
 
 thegn SHALL expose a write-scoped `agent.dispatch` MCP action that accepts a

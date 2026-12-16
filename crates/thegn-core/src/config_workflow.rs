@@ -245,7 +245,7 @@ pub fn desugar_legacy_pipeline(config: &crate::config::Config) -> Workflow {
                     tasks: stage.validate_tasks().into_iter().map(str::to_string).collect(),
                     next: stage.next_name().map(|name| Next::Step(name.to_string())),
                     legacy: Some(LegacyStepInputs {
-                        on_blocked: stage.on_blocked.clone(),
+                        on_blocked: stage.on_blocked,
                         concurrency: stage.concurrency,
                         timeout_secs: stage.timeout_secs,
                         exec_env: stage.effective_exec_env(pipeline),
@@ -800,9 +800,18 @@ mod tests {
             if active && let Some(comment) = line.strip_prefix('#') {
                 let source = comment.strip_prefix(' ').unwrap_or(comment);
                 let candidate = source.trim_start();
+                let is_header = if let Some(rest) = candidate.strip_prefix("[[") {
+                    rest.find("]]")
+                        .is_some_and(|end| header_suffix_is_valid(&rest[end + 2..]))
+                } else if let Some(rest) = candidate.strip_prefix('[') {
+                    rest.find(']')
+                        .is_some_and(|end| header_suffix_is_valid(&rest[end + 1..]))
+                } else {
+                    false
+                };
                 let is_config = in_multiline
-                    || candidate.starts_with('[')
-                    || candidate.starts_with('{')
+                    || is_header
+                    || (candidate.starts_with('{') && candidate.contains('='))
                     || candidate.starts_with('}')
                     || candidate.starts_with(']')
                     || candidate.starts_with(',')
@@ -825,6 +834,11 @@ mod tests {
             }
         }
         section
+    }
+
+    fn header_suffix_is_valid(suffix: &str) -> bool {
+        let suffix = suffix.trim();
+        suffix.is_empty() || suffix.starts_with('#')
     }
 
     #[test]
@@ -1476,6 +1490,8 @@ goto = "review"
             validate_on_exit = false
             advance = true
             land = false
+            approval_ttl_secs = 4321
+            max_validations = 7
             land_requires = ["approval", "parent_report"]
 
             [[agents]]
@@ -1487,7 +1503,7 @@ goto = "review"
             env = { SHARED = "agent", AGENT_ONLY = "yes" }
 
             [env.pipeline-env]
-            [env.stage-env]
+            [env." stage-env "]
 
             [[pipeline.stages]]
             name = "code"
@@ -1499,7 +1515,7 @@ goto = "review"
             concurrency = 3
             timeout_secs = 0
             on_blocked = "escalate"
-            exec_env = "stage-env"
+            exec_env = " stage-env "
             harness = "claude"
             model = "stage-model"
             permissions = ["Bash", "Read"]
@@ -1521,6 +1537,8 @@ goto = "review"
         assert!(!supervisor.validate_on_exit);
         assert!(supervisor.advance);
         assert!(!supervisor.land);
+        assert_eq!(supervisor.approval_ttl_secs, 4321);
+        assert_eq!(supervisor.max_validations, 7);
         assert_eq!(
             supervisor.land_requires,
             vec!["approval", "parent_report"]
@@ -1534,7 +1552,7 @@ goto = "review"
         assert_eq!(legacy.on_blocked, crate::config_pipeline::OnBlocked::Escalate);
         assert_eq!(legacy.concurrency, 3);
         assert_eq!(legacy.timeout_secs, 0, "zero timeout is preserved");
-        assert_eq!(legacy.exec_env.as_deref(), Some("stage-env"));
+        assert_eq!(legacy.exec_env.as_deref(), Some(" stage-env "));
 
         let launch = legacy.launch.as_ref().unwrap();
         assert_eq!(launch.harness, "claude");
@@ -1583,12 +1601,141 @@ goto = "review"
             .unwrap_err();
         assert_eq!(launch_error, &legacy_error);
 
+        let mut invalid_permissions: crate::config::Config = toml::from_str(
+            r#"
+            [[pipeline.stages]]
+            name = "code"
+            agent = "codex"
+            prompt = "Implement."
+            permissions = ["Read"]
+            "#,
+        )
+        .unwrap();
+        install_pipeline_workflow(&mut invalid_permissions);
+        let permission_error = invalid_permissions.workflows["pipeline"].steps[0]
+            .legacy
+            .as_ref()
+            .unwrap()
+            .launch
+            .as_ref()
+            .unwrap_err();
+        let legacy_permission_error = crate::agent_task::effective_agent(
+            &invalid_permissions,
+            "codex",
+            Some("code"),
+        )
+        .unwrap()
+        .permission_args()
+        .unwrap_err();
+        assert_eq!(permission_error, &legacy_permission_error);
+
         let mut empty = crate::config::Config::default();
         install_pipeline_workflow(&mut empty);
         let workflow = &empty.workflows["pipeline"];
         assert!(workflow.reserved);
         assert!(workflow.legacy_supervisor.is_none());
         assert!(workflow.steps.iter().all(|step| step.legacy.is_none()));
+    }
+
+    #[test]
+    fn legacy_pipeline_lowering_uses_post_processed_agent_defaults() {
+        let mut config: crate::config::Config = toml::from_str(
+            r#"
+            [[tools]]
+            name = "claude"
+            command = "claude"
+            harness = "claude"
+            model = "tool-model"
+
+            [[pipeline.stages]]
+            name = "code"
+            agent = "claude"
+            prompt = "Implement."
+            "#,
+        )
+        .unwrap();
+
+        config.post_process();
+        let lowered = config.workflows["pipeline"].steps[0]
+            .legacy
+            .as_ref()
+            .unwrap()
+            .launch
+            .as_ref()
+            .unwrap();
+        let legacy = crate::agent_task::effective_agent(&config, "claude", Some("code")).unwrap();
+        assert_eq!(lowered, &legacy);
+        assert_eq!(lowered.model, None);
+    }
+
+    #[test]
+    fn validation_condition_accepts_known_classes_and_rejects_unknown_classes() {
+        let accepted: crate::config::Config = toml::from_str(
+            r#"
+                [workflows.example]
+                [[workflows.example.steps]]
+                name = "finish"
+                kind = "land"
+                when = { tests = "inconclusive" }
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&accepted).is_empty());
+
+        let rejected: crate::config::Config = toml::from_str(
+            r#"
+                [workflows.example]
+                [[workflows.example.steps]]
+                name = "finish"
+                kind = "land"
+                when = { tests = "future-class" }
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&rejected)
+            .iter()
+            .any(|error| error.contains("unknown test class \"future-class\"")));
+    }
+
+    #[test]
+    fn shipped_help_legacy_charts_desugar() {
+        for relative_path in [
+            "../../docs/help/workflows-engine.md",
+            "../../docs/help/configuration.md",
+        ] {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+            let markdown = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+            let mut in_toml = false;
+            let mut block = String::new();
+            let mut chart = None;
+            for line in markdown.lines() {
+                if !in_toml && line.trim() == "```toml" {
+                    in_toml = true;
+                    block.clear();
+                } else if in_toml && line.trim() == "```" {
+                    if block.contains("[[pipeline.stages]]") {
+                        chart = Some(block.clone());
+                        break;
+                    }
+                    in_toml = false;
+                } else if in_toml {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+            }
+            let chart = chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
+            let mut config: crate::config::Config = toml::from_str(&chart).unwrap_or_else(|error| {
+                panic!("invalid legacy chart in {}: {error}", path.display())
+            });
+            install_pipeline_workflow(&mut config);
+            assert!(config.workflows["pipeline"].reserved, "{}", path.display());
+            assert!(
+                !config.workflows["pipeline"].steps.is_empty(),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]
