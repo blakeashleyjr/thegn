@@ -37,6 +37,15 @@ A pin keybind SHALL launch the pin if not running or focus it if running, and on
 - **WHEN** a pin with `on_exit = always` exits
 - **THEN** the supervisor restarts it
 
+#### Scenario: Pin restart cannot spawn
+
+- **WHEN** the supervisor restarts an exited pin and its executable is missing
+- **THEN** the failure is logged, the status line names the pin and the actionable cause, and the pin reads as failed rather than running
+
+On Unix, a missing pin `cwd` is filtered out by the PTY command builder and
+the process starts from the home directory; it does not itself cause spawn
+failure. A missing executable is rejected before the child starts.
+
 ### Requirement: Pins have scope and location
 
 Each pin SHALL declare a scope (global or workspace) and a location (strip or float), and the supervisor MUST dedupe singletons by name on summon.

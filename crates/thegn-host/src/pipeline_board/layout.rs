@@ -286,9 +286,18 @@ pub(crate) fn board(
                 {
                     Edge::Inbound
                 }
-                (Some(_), Some(&pc)) if pc == ci && r.depth > 0 => Edge::Child {
-                    last: last_child.get(&p) == Some(&r.id),
-                },
+                // A hidden (finished) parent has no line to hang from: its
+                // still-visible children stand alone rather than drawing tree
+                // connectors under whatever row now precedes them.
+                (Some(parent), Some(&pc))
+                    if pc == ci
+                        && r.depth > 0
+                        && !(hide_finished && parent.status.is_terminal()) =>
+                {
+                    Edge::Child {
+                        last: last_child.get(&p) == Some(&r.id),
+                    }
+                }
                 _ => Edge::None,
             },
             None => Edge::None,
@@ -742,6 +751,44 @@ mod tests {
             (2, 1),
             "the header still reports the truth about the stage"
         );
+    }
+
+    #[test]
+    fn hidden_finished_parent_leaves_its_running_children_without_connectors() {
+        // THE-3491: with `x` on, a finished in-stage parent is dropped. Its
+        // running children must not keep `Child` connectors, which would hang
+        // them under whatever row now precedes them.
+        let stages = [stage("code", None)];
+        let mut parent = d(1, Some("code"), None, 10);
+        parent.status = AgentDispatchStatus::Done;
+        let rows = fold(
+            &[
+                d(9, Some("code"), None, 5),
+                parent,
+                d(2, Some("code"), Some(1), 20),
+                d(3, Some("code"), Some(1), 30),
+            ],
+            &stages,
+            0,
+        );
+        let shown = board(&rows, &config(&stages), 200, 0, false);
+        let shown_edges: Vec<Edge> = shown.columns[0].rows.iter().map(|r| r.edge).collect();
+        assert!(
+            shown_edges.contains(&Edge::Child { last: true }),
+            "with the parent visible the children keep their tree: {shown_edges:?}"
+        );
+        let hidden = board(&rows, &config(&stages), 200, 0, true);
+        let ids: Vec<i64> = hidden.columns[0].rows.iter().map(|r| r.row.id).collect();
+        assert!(!ids.contains(&1), "the finished parent is hidden");
+        assert!(ids.contains(&2) && ids.contains(&3));
+        for r in &hidden.columns[0].rows {
+            assert_eq!(
+                r.edge,
+                Edge::None,
+                "row {} hangs off a hidden parent",
+                r.row.id
+            );
+        }
     }
 
     #[test]

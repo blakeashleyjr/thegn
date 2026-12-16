@@ -40,7 +40,6 @@ use crate::chrome::FrameModel;
 use crate::compositor::Rect;
 use crate::pane::PaneEvent;
 use crate::panes::Panes;
-use crate::pins::pin_cwd;
 use crate::run::{
     DrawerRuntime, SidebarState, active_cwd, persist_pin_state, prospective_corner_rect,
     update_crash_count,
@@ -588,6 +587,26 @@ fn note_discarded_clipboard_after_fallbacks(
 ) {
     if discarded {
         note_discarded_clipboard(model, dirty, true, true);
+    }
+}
+
+/// Shared pin-exit respawn path. Both the corner-specific and ordinary pin
+/// branches use this so a failed launch always reaches the visible status line.
+fn respawn_pin_after_exit(
+    pin: &thegn_core::config::Pin,
+    panes: &mut Panes,
+    supervisor: &mut crate::pins::PinSupervisor,
+    instance: usize,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+    model: &mut FrameModel,
+) -> Option<u32> {
+    match crate::pins::respawn_pin(pin, panes, supervisor, instance, active_dir, rect) {
+        Ok(id) => Some(id),
+        Err(notice) => {
+            model.status = notice;
+            None
+        }
     }
 }
 
@@ -1297,11 +1316,13 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             ctx.focus.zone = crate::focus::Zone::Center;
         }
         if let Some(name) = name {
+            let instance = ctx.supervisor.instance_index_of_pane(id);
             let respawn = matches!(
                 ctx.supervisor.on_exit(id, exit_code == Some(0)),
                 crate::pins::RestartDecision::Respawn
             );
             if respawn
+                && let Some(instance) = instance
                 && let Some(pin) = ctx
                     .current_config
                     .pins
@@ -1312,16 +1333,15 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 let active_dir = active_cwd(ctx.session);
                 let content =
                     crate::pins::inset1(prospective_corner_rect(&pin, ctx.cols, ctx.rows));
-                let argv = crate::pins::PinSupervisor::argv(&pin);
-                let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                    .into_iter()
-                    .collect();
-                let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) = ctx
-                    .panes
-                    .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
-                {
-                    ctx.supervisor.reattach(&name, fresh);
+                if let Some(fresh) = respawn_pin_after_exit(
+                    &pin,
+                    ctx.panes,
+                    ctx.supervisor,
+                    instance,
+                    active_dir,
+                    content,
+                    ctx.model,
+                ) {
                     *ctx.corner = Some(fresh);
                     *ctx.corner_name = Some(name);
                     // Corner panes parse on the loop (kitty relay feeds
@@ -1339,8 +1359,8 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     // applies the restart policy. A clean exit (code 0) is reported as such so
     // `restart = on-failure` pins stay down on a normal stop; an unknown code
     // (None) is treated as a failure.
-    if let Some(inst) = ctx.supervisor.instance_of_pane(id) {
-        let name = inst.name.clone();
+    if let Some(instance) = ctx.supervisor.instance_index_of_pane(id) {
+        let name = ctx.supervisor.instances()[instance].name.clone();
         match ctx.supervisor.on_exit(id, exit_code == Some(0)) {
             crate::pins::RestartDecision::Respawn => {
                 let active_dir = active_cwd(ctx.session);
@@ -1350,18 +1370,20 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .iter()
                     .find(|p| p.name == name)
                     .cloned();
-                if let Some(pin) = pin {
-                    let argv = crate::pins::PinSupervisor::argv(&pin);
-                    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                        .into_iter()
-                        .collect();
-                    let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) =
-                        ctx.panes
-                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
-                    {
-                        ctx.supervisor.reattach(&name, fresh);
-                    }
+                if let Some(pin) = pin
+                    && respawn_pin_after_exit(
+                        &pin,
+                        ctx.panes,
+                        ctx.supervisor,
+                        instance,
+                        active_dir,
+                        ctx.chrome_center,
+                        ctx.model,
+                    )
+                    .is_none()
+                {
+                    // The shared exit respawn path wrote the failure notice.
+                    *ctx.dirty = true;
                 }
             }
             crate::pins::RestartDecision::Leave => {}
@@ -2139,6 +2161,72 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    fn pin_with_missing_executable(
+        name: &str,
+        location: thegn_core::config::PinLocation,
+        cwd: &std::path::Path,
+    ) -> thegn_core::config::Pin {
+        let missing = cwd.join("deleted-program").to_string_lossy().into_owned();
+        thegn_core::config::Pin {
+            name: name.to_string(),
+            command: missing.clone(),
+            args: vec![missing],
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            location,
+            scope: thegn_core::config::PinScope::Global,
+            workspace: None,
+            start: thegn_core::config::PinStart::Lazy,
+            restart: thegn_core::config::PinRestart::Always,
+            singleton: true,
+            env: Default::default(),
+            label: None,
+            ratio: None,
+            corner: thegn_core::config::PinCorner::BottomRight,
+            corner_width: None,
+            corner_height: None,
+        }
+    }
+
+    #[test]
+    fn pin_exit_respawn_failure_reaches_status_for_corner_and_regular_pins() {
+        for location in [
+            thegn_core::config::PinLocation::Corner,
+            thegn_core::config::PinLocation::Strip,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let pin = pin_with_missing_executable("watcher", location, temp.path());
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let mut panes = Panes::new(tx);
+            let mut supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+            supervisor.attach(&pin, 43);
+            let instance = supervisor.instance_index_of_pane(43).unwrap();
+            assert_eq!(
+                supervisor.on_exit(43, false),
+                crate::pins::RestartDecision::Respawn
+            );
+            let mut model = FrameModel::default();
+            assert_eq!(
+                respawn_pin_after_exit(
+                    &pin,
+                    &mut panes,
+                    &mut supervisor,
+                    instance,
+                    None,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        cols: 20,
+                        rows: 5,
+                    },
+                    &mut model,
+                ),
+                None
+            );
+            assert!(model.status.contains("watcher"), "{}", model.status);
+            assert!(model.status.contains("not found"), "{}", model.status);
+        }
+    }
 
     #[test]
     fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {

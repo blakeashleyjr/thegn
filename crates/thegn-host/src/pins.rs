@@ -186,6 +186,12 @@ impl PinSupervisor {
         self.instances.iter().find(|i| i.pane == Some(pane))
     }
 
+    /// Stable vector position for the instance that owns `pane`; retained when
+    /// `on_exit` clears the pane so a respawn can target this exact instance.
+    pub fn instance_index_of_pane(&self, pane: u32) -> Option<usize> {
+        self.instances.iter().position(|i| i.pane == Some(pane))
+    }
+
     /// Pins visible from `workspace`, scope-filtered (reuses the core helper).
     pub fn resolve<'a>(cfg: &'a Config, workspace: Option<&str>) -> Vec<&'a Pin> {
         cfg.pins_for_workspace(workspace)
@@ -211,6 +217,7 @@ impl PinSupervisor {
                     .instances
                     .iter()
                     .find(|inst| inst.name == p.name && inst.pane.is_some())
+                    .or_else(|| self.instances.iter().rev().find(|inst| inst.name == p.name))
                     .map(|inst| inst.health)
                     .unwrap_or(PinHealth::Stopped);
                 PinChip {
@@ -284,14 +291,24 @@ impl PinSupervisor {
         }
     }
 
-    /// Rebind an instance to a respawned pane (after `on_exit` → `Respawn`).
-    /// Matches the most-recent down instance of `name`.
-    pub fn reattach(&mut self, name: &str, pane: u32) {
+    /// Record that the respawn `on_exit` asked for could not be spawned: the
+    /// identified down instance reads as `Failed`, not running.
+    pub fn respawn_failed(&mut self, instance: usize) {
         if let Some(inst) = self
             .instances
-            .iter_mut()
-            .rev()
-            .find(|i| i.name == name && i.pane.is_none())
+            .get_mut(instance)
+            .filter(|i| i.pane.is_none())
+        {
+            inst.health = PinHealth::Failed;
+        }
+    }
+
+    /// Rebind the identified instance to a respawned pane (after `on_exit` → `Respawn`).
+    pub fn reattach(&mut self, instance: usize, pane: u32) {
+        if let Some(inst) = self
+            .instances
+            .get_mut(instance)
+            .filter(|i| i.pane.is_none())
         {
             inst.pane = Some(pane);
             inst.health = PinHealth::Running;
@@ -459,26 +476,115 @@ pub(crate) fn pin_cwd(
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
+/// Spawn a pin's program into a fresh local pane, without registering it.
+/// Shared by first launch (`spawn_pin`) and the exit-respawn path
+/// (`respawn_pin`), so both build the same argv/env/cwd.
+fn spawn_pin_pane(
+    pin: &thegn_core::config::Pin,
+    panes: &mut crate::panes::Panes,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+) -> anyhow::Result<u32> {
+    let argv = PinSupervisor::argv(pin);
+    let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
+    let cwd = pin_cwd(pin, active_dir);
+    // Pins are ephemeral chrome — never daemon-routed (see spawn_argv_env_local).
+    panes.spawn_argv_env_local(&argv, Some(&cwd), &env, rect)
+}
+
 /// Spawn a pin's program into a pane and register it with the supervisor.
-/// Sized to the strip body for strip pins, else the center. Returns the pane id.
+/// Sized to the strip body for strip pins, else the center. Returns the pane
+/// id, or the spawn error (logged here with the pin's name) so callers can
+/// show the cause instead of a bare "failed".
 pub(crate) fn spawn_pin(
     pin: &thegn_core::config::Pin,
     panes: &mut crate::panes::Panes,
     supervisor: &mut PinSupervisor,
     active_dir: Option<std::path::PathBuf>,
     center: Rect,
-) -> Option<u32> {
-    let argv = PinSupervisor::argv(pin);
-    let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
-    let cwd = pin_cwd(pin, active_dir);
-    // Pins are ephemeral chrome — never daemon-routed (see spawn_argv_env_local).
-    match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, center) {
+) -> anyhow::Result<u32> {
+    match spawn_pin_pane(pin, panes, active_dir, center) {
         Ok(id) => {
             supervisor.attach(pin, id);
-            Some(id)
+            Ok(id)
         }
-        Err(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                pin = %pin.name,
+                cause = %pin_spawn_failure_cause(&e),
+                "pin spawn failed"
+            );
+            Err(e)
+        }
     }
+}
+
+/// Respawn a pin after `on_exit` returned `Respawn`: spawn a fresh pane into
+/// `rect` and rebind the supervisor's down instance to it. On failure the
+/// error is logged, the instance is marked `Failed` (it would otherwise read
+/// as running with no pane), and the returned `Err` is a status notice naming
+/// the pin and the cause.
+pub(crate) fn respawn_pin(
+    pin: &thegn_core::config::Pin,
+    panes: &mut crate::panes::Panes,
+    supervisor: &mut PinSupervisor,
+    instance: usize,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+) -> Result<u32, String> {
+    match spawn_pin_pane(pin, panes, active_dir, rect) {
+        Ok(id) => {
+            supervisor.reattach(instance, id);
+            Ok(id)
+        }
+        Err(e) => {
+            let cause = pin_spawn_failure_cause(&e);
+            tracing::warn!(pin = %pin.name, %cause, "pin respawn failed");
+            supervisor.respawn_failed(instance);
+            Err(format!(
+                "Pin '{}' failed to restart: {cause}",
+                pin.display_label()
+            ))
+        }
+    }
+}
+
+/// Return a useful process-launch category without displaying OS error text,
+/// which may include the complete command line and secrets passed as argv.
+fn pin_spawn_failure_cause(error: &anyhow::Error) -> &'static str {
+    use std::io::ErrorKind;
+    let kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    let cause = match kind {
+        Some(ErrorKind::NotFound) => "program or working directory not found",
+        Some(ErrorKind::PermissionDenied) => "permission denied",
+        Some(ErrorKind::InvalidInput) => "invalid process configuration",
+        Some(ErrorKind::AlreadyExists) => "process resource already exists",
+        Some(ErrorKind::WouldBlock) => "process resources are temporarily unavailable",
+        Some(ErrorKind::OutOfMemory) => "insufficient memory to start process",
+        Some(ErrorKind::TimedOut) => "process start timed out",
+        Some(_) => "operating system could not start the process",
+        None => {
+            // portable-pty 0.9.0 formats Windows CreateProcessW failures into
+            // anyhow text, including argv, instead of retaining the io::Error.
+            // Keep only the stable OS code's category; never return that text.
+            let message = error.to_string();
+            if message.starts_with("CreateProcessW ")
+                && (message.contains("(os error 2)") || message.contains("(os error 3)"))
+            {
+                "program or working directory not found"
+            } else if message.starts_with("CreateProcessW ") && message.contains("(os error 5)") {
+                "permission denied"
+            } else if message.starts_with("CreateProcessW ") && message.contains("(os error 87)") {
+                "invalid process configuration"
+            } else {
+                "operating system could not start the process"
+            }
+        }
+    };
+    cause
 }
 
 #[cfg(test)]
@@ -693,7 +799,7 @@ mod tests {
         onfail.restart = PinRestart::OnFailure;
         sup.attach(&onfail, 2);
         assert_eq!(sup.on_exit(2, true), RestartDecision::Leave); // clean → no
-        sup.reattach("f", 3);
+        sup.reattach(1, 3);
         assert_eq!(sup.on_exit(3, false), RestartDecision::Respawn); // crash → yes
 
         let never = pin("n", PinLocation::Strip);
@@ -707,6 +813,137 @@ mod tests {
                 .health,
             PinHealth::Failed
         );
+    }
+
+    #[test]
+    fn respawn_failed_marks_the_down_instance_failed() {
+        // THE-3491: `on_exit` → Respawn flips health to Running "about to
+        // respawn"; a spawn that then fails must not leave it reading as up.
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let mut p = pin("a", PinLocation::Strip);
+        p.restart = PinRestart::Always;
+        sup.attach(&p, 1);
+        assert_eq!(sup.on_exit(1, false), RestartDecision::Respawn);
+        sup.respawn_failed(0);
+        let inst = &sup.instances()[0];
+        assert_eq!(inst.health, PinHealth::Failed);
+        assert_eq!(inst.pane, None);
+    }
+
+    fn panes() -> crate::panes::Panes {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        crate::panes::Panes::new(tx)
+    }
+
+    fn rect() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 5,
+        }
+    }
+
+    /// A pin whose program no longer exists (uninstalled, or its build output
+    /// was deleted). The PTY layer rejects it before fork, so the spawn itself
+    /// fails. On Unix a missing cwd is filtered out and falls back to home.
+    fn pin_with_missing_program(name: &str) -> (Pin, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("deleted-program");
+        let mut p = pin(name, PinLocation::Strip);
+        p.command = gone.to_string_lossy().into_owned();
+        p.args = vec![gone.to_string_lossy().into_owned()];
+        p.restart = PinRestart::Always;
+        p.cwd = Some(dir.path().to_string_lossy().into_owned());
+        (p, dir)
+    }
+
+    #[test]
+    fn spawn_pin_returns_the_spawn_error() {
+        // THE-3491: the cause must reach the caller, not collapse to `None`.
+        let (p, _dir) = pin_with_missing_program("gone");
+        let mut panes = panes();
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let err = spawn_pin(&p, &mut panes, &mut sup, None, rect())
+            .expect_err("a missing program cannot spawn");
+        assert!(format!("{err:#}").contains("deleted-program"), "{err:#}");
+        assert!(sup.instances().is_empty(), "nothing registered on failure");
+    }
+
+    #[test]
+    fn respawn_failure_marks_pin_failed_and_names_it_in_the_notice() {
+        // THE-3491: a respawn whose spawn fails (here: the program is gone)
+        // used to drop the error: no notice, and the pin read as running.
+        let (p, _dir) = pin_with_missing_program("watcher");
+        let mut panes = panes();
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&p, 41);
+        assert_eq!(sup.on_exit(41, false), RestartDecision::Respawn);
+        let notice = respawn_pin(&p, &mut panes, &mut sup, 0, None, rect())
+            .expect_err("a missing program cannot respawn");
+        assert!(
+            notice.contains("'watcher'"),
+            "notice names the pin: {notice}"
+        );
+        assert!(notice.contains("failed to restart"), "{notice}");
+        assert!(
+            notice.contains("not found"),
+            "notice carries cause: {notice}"
+        );
+        assert_eq!(sup.instances()[0].health, PinHealth::Failed);
+        assert_eq!(sup.instances()[0].pane, None);
+    }
+
+    #[test]
+    fn pin_spawn_failure_diagnostic_keeps_cause_without_command_arguments() {
+        let secret = "sample-positional-secret";
+        // portable-pty 0.9.0's Windows backend puts argv into an anyhow string
+        // and appends the OS error code instead of preserving an io::Error.
+        let error = anyhow::anyhow!(
+            "CreateProcessW `--token={secret}` in cwd `.` failed: missing (os error 2)"
+        );
+        let diagnostic = format!("{}", pin_spawn_failure_cause(&error));
+        assert!(diagnostic.contains("not found"), "{diagnostic}");
+        assert!(!diagnostic.contains(secret), "{diagnostic}");
+    }
+
+    #[test]
+    fn respawn_outcomes_target_the_exiting_same_name_instance() {
+        let mut sup = PinSupervisor::new(true, 0.2);
+        let mut p = pin("worker", PinLocation::Strip);
+        p.singleton = false;
+        p.restart = PinRestart::Always;
+        sup.attach(&p, 10);
+        sup.attach(&p, 20);
+
+        let newer = sup.instance_index_of_pane(20).unwrap();
+        assert_eq!(sup.on_exit(20, false), RestartDecision::Respawn);
+        sup.respawn_failed(newer);
+        assert_eq!(sup.instance_index_of_pane(10), Some(0));
+        assert_eq!(sup.instances()[0].health, PinHealth::Running);
+
+        let older = sup.instance_index_of_pane(10).unwrap();
+        assert_eq!(sup.on_exit(10, false), RestartDecision::Respawn);
+        sup.respawn_failed(older);
+        assert_eq!(sup.instances()[0].health, PinHealth::Failed);
+        assert_eq!(sup.instances()[1].health, PinHealth::Failed);
+    }
+
+    #[test]
+    fn chips_use_latest_down_instance_health_when_no_instance_is_live() {
+        let mut p = pin("worker", PinLocation::Strip);
+        p.singleton = false;
+        p.restart = PinRestart::Always;
+        let cfg = Config {
+            pins: vec![p.clone()],
+            ..Config::default()
+        };
+        let mut sup = PinSupervisor::new(true, 0.2);
+        sup.attach(&p, 10);
+        let instance = sup.instance_index_of_pane(10).unwrap();
+        assert_eq!(sup.on_exit(10, false), RestartDecision::Respawn);
+        sup.respawn_failed(instance);
+        assert_eq!(sup.chips(&cfg, None)[0].glyph, PinHealth::Failed.glyph());
     }
 
     #[test]
