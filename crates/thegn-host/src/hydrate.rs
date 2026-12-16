@@ -3712,16 +3712,6 @@ fn ls_files_spawn_error(error: &str) -> String {
     format!("git ls-files failed: {}", first_line_capped(error))
 }
 
-fn ls_files_exit_error(code: Option<i32>, stderr: &[u8]) -> String {
-    let code = code.map_or_else(|| "by signal".to_string(), |c| c.to_string());
-    let first = first_line_capped(&String::from_utf8_lossy(stderr));
-    if first.is_empty() {
-        format!("git ls-files exited {code}")
-    } else {
-        format!("git ls-files exited {code}: {first}")
-    }
-}
-
 /// Listing state from the fan-out result: `None` = not requested.
 fn files_load_from(result: Option<Result<(), &String>>) -> crate::panel::gitui::DocLoad {
     use crate::panel::gitui::DocLoad;
@@ -3780,6 +3770,29 @@ fn tracked_files_from_ls_files(stdout: &[u8]) -> anyhow::Result<Vec<String>> {
         paths.push(path.to_owned());
     }
     Ok(paths)
+}
+
+/// Run `git ls-files` through the shared process supervisor. It bounds process
+/// lifetime and descendant pipe cleanup as well as captured stdout.
+fn bounded_ls_files_output(loc: &thegn_core::remote::GitLoc) -> anyhow::Result<Vec<u8>> {
+    let mut policy = thegn_core::git_run::GitPolicy::read(
+        thegn_core::remote::GITLOC_READ_DEADLINE,
+    );
+    policy.stdout_cap = MAX_TRACKED_FILE_OUTPUT_BYTES + 1;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match loc.git_run(ls_files_args(loc.is_remote()), &policy, &cancel) {
+        thegn_core::git_run::GitOutcome::Ok(bytes)
+            if bytes.len() <= MAX_TRACKED_FILE_OUTPUT_BYTES =>
+        {
+            Ok(bytes)
+        }
+        thegn_core::git_run::GitOutcome::Ok(_)
+        | thegn_core::git_run::GitOutcome::OutputLimit(_) => {
+            anyhow::bail!("git ls-files output exceeds the path-list byte limit")
+        }
+        thegn_core::git_run::GitOutcome::EmptyOk => Ok(Vec::new()),
+        outcome => Err(anyhow::anyhow!(outcome.to_string())),
+    }
 }
 
 /// Build just the right-side panel for a worktree directory. This is the
@@ -4049,16 +4062,19 @@ fn build_panel_with_loc(
         });
         // off-loop: build_panel only runs on hydration workers
         // (spawn_model_hydration / spawn_panel_prefetch spawn_blocking).
-        #[expect(clippy::disallowed_methods)]
         let h_ls = want_lsfiles.then(|| {
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-                match loc.git_command(ls_files_args(loc.is_remote())).output() {
-                    Err(error) => Err(ls_files_spawn_error(&error.to_string())),
-                    Ok(out) if out.status.success() => {
-                        tracked_files_from_ls_files(&out.stdout).map_err(|error| error.to_string())
+                match bounded_ls_files_output(loc) {
+                    Err(error) => {
+                        let message = error.to_string();
+                        if message == "git ls-files output exceeds the path-list byte limit" {
+                            Err(message)
+                        } else {
+                            Err(ls_files_spawn_error(&message))
+                        }
                     }
-                    Ok(out) => Err(ls_files_exit_error(out.status.code(), &out.stderr)),
+                    Ok(out) => tracked_files_from_ls_files(&out).map_err(|error| error.to_string()),
                 }
             })
         });
@@ -4656,9 +4672,10 @@ fn build_panel_with_loc(
         let cur_len = meta.len();
         // Incremental ERROR count: scan only the newly-appended suffix and fold
         // its error count into the process-global running total (reset on a
-        // shrink = log rotation). Kept correct for `maybe_emit_log_error`, which
+        // shrink or file identity change = log rotation). Kept correct for
+        // `maybe_emit_log_error`, which
         // fires only when the *total* grows.
-        let error_count = update_log_error_total(&log_path, cur_len);
+        let error_count = update_log_error_total(&log_path);
         crate::hydrate_feed::maybe_emit_log_error(
             db,
             &panel.notifications,
@@ -4698,24 +4715,46 @@ fn build_panel_with_loc(
 /// Cached local repository-presence probe. Walking `.git` markers handles
 /// nested terminal directories and linked worktrees without launching Git.
 /// Negative results expire so `git init` in an already-open terminal is seen.
+const LOCAL_REPO_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn prune_local_repo_presence_cache(
+    cache: &mut std::collections::HashMap<std::path::PathBuf, (Instant, bool)>,
+    now: Instant,
+) {
+    cache.retain(|_, (checked, _)| {
+        now.saturating_duration_since(*checked) < LOCAL_REPO_PRESENCE_CACHE_TTL
+    });
+}
+
 fn local_repo_presence(cwd: &std::path::Path) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (Instant, bool)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock()
-        && let Some((checked, found)) = cache.get(cwd)
-        && checked.elapsed() < Duration::from_secs(5)
+    if let Ok(mut cache) = cache.lock() {
+        return local_repo_presence_cached(cwd, Instant::now(), &mut cache, || {
+            local_repo_presence_from(cwd, None)
+        });
+    }
+    local_repo_presence_from(cwd, None)
+}
+
+fn local_repo_presence_cached(
+    cwd: &std::path::Path,
+    now: Instant,
+    cache: &mut std::collections::HashMap<std::path::PathBuf, (Instant, bool)>,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    prune_local_repo_presence_cache(cache, now);
+    if let Some((checked, found)) = cache.get(cwd)
+        && now.saturating_duration_since(*checked) < LOCAL_REPO_PRESENCE_CACHE_TTL
     {
         return *found;
     }
-
-    let found = local_repo_presence_from(cwd, None);
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
-    }
+    let found = probe();
+    cache.insert(cwd.to_path_buf(), (now, found));
     found
 }
 
@@ -4881,15 +4920,20 @@ fn parse_review_task_notification(
 /// file's (up to 5 MB) size.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-/// Process-global incremental log-scan state: `(last_scanned_len, error_total)`.
+/// Process-global incremental log-scan state: `(last_scanned_len, error_total,
+/// file_identity)`. The identity detects replacement even when the new file is
+/// larger or begins with the same record; the scan length comes from that same
+/// open file handle.
 /// `error_total` is the running count of ERROR lines seen across the whole file;
 /// each pass folds in only the ERRORs from the bytes appended since
 /// `last_scanned_len`, so the O(file) full re-parse is gone. Reset when the file
-/// shrinks (rotation). Mirrors the `glyph_cache` global-state pattern so it needs
-/// no threading through `build_panel`'s many call sites.
-fn log_scan_state() -> &'static std::sync::Mutex<(u64, usize)> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<(u64, usize)>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new((0, 0)))
+/// shrinks or its identity changes (rotation). Mirrors the `glyph_cache`
+/// global-state pattern so it needs no threading through `build_panel`'s many
+/// call sites.
+fn log_scan_state() -> &'static std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new((0, 0, None)))
 }
 
 /// What to (re)scan given the previously-scanned length and the current file
@@ -4901,13 +4945,13 @@ enum LogScanPlan {
     Unchanged,
     /// File grew — scan only the bytes in `[offset, cur_len)`.
     Append { offset: u64 },
-    /// File shrank/rotated (or first ever scan) — reset the total and scan all.
+    /// File shrank, changed identity, or is first scan — reset and scan all.
     FromStart,
 }
 
-fn plan_log_scan(prev_len: u64, cur_len: u64) -> LogScanPlan {
-    if cur_len < prev_len {
-        LogScanPlan::FromStart // rotation/truncation
+fn plan_log_scan(prev_len: u64, cur_len: u64, identity_changed: bool) -> LogScanPlan {
+    if identity_changed || cur_len < prev_len {
+        LogScanPlan::FromStart // rotation/truncation/replacement
     } else if cur_len == prev_len {
         LogScanPlan::Unchanged
     } else if prev_len == 0 {
@@ -4928,10 +4972,41 @@ fn count_error_lines(bytes: &[u8]) -> usize {
         .count()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogFileIdentity {
+    #[cfg(unix)]
+    Unix { device: u64, inode: u64 },
+    #[cfg(not(unix))]
+    Fallback {
+        length: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+fn log_file_identity(file: &mut std::fs::File) -> std::io::Result<LogFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(LogFileIdentity::Unix {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = file.metadata()?;
+        Ok(LogFileIdentity::Fallback {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
 fn commit_log_scan(
-    state: &std::sync::Mutex<(u64, usize)>,
-    snapshot: (u64, usize),
-    updated: (u64, usize),
+    state: &std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>,
+    snapshot: (u64, usize, Option<LogFileIdentity>),
+    updated: (u64, usize, Option<LogFileIdentity>),
 ) -> bool {
     let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
     if *current != snapshot {
@@ -4945,24 +5020,32 @@ fn commit_log_scan(
 /// protects snapshot/commit; file I/O and parsing run without it. A competing
 /// scan wins by changing the snapshot, in which case this result is discarded.
 fn update_log_error_total_in(
-    state: &std::sync::Mutex<(u64, usize)>,
+    state: &std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>,
     log_path: &std::path::Path,
-    cur_len: u64,
 ) -> usize {
     use std::io::{Read, Seek, SeekFrom};
     let snapshot = *state.lock().unwrap_or_else(|e| e.into_inner());
-    let (prev_len, total) = snapshot;
-    match plan_log_scan(prev_len, cur_len) {
+    let (prev_len, total, prev_identity) = snapshot;
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let Ok(identity) = log_file_identity(&mut file) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let Ok(cur_len) = file.metadata().map(|metadata| metadata.len()) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let identity_changed = prev_identity != Some(identity);
+    match plan_log_scan(prev_len, cur_len, identity_changed) {
         LogScanPlan::Unchanged => total,
         plan => {
             let (offset, base) = match plan {
                 LogScanPlan::Append { offset } => (offset, total),
                 _ => (0, 0), // FromStart: reset the running total
             };
-            let bytes = std::fs::File::open(log_path).and_then(|mut f| {
-                f.seek(SeekFrom::Start(offset))?;
+            let bytes = file.seek(SeekFrom::Start(offset)).and_then(|_| {
                 let mut buf = Vec::new();
-                f.take(cur_len.saturating_sub(offset))
+                file.take(cur_len.saturating_sub(offset))
                     .read_to_end(&mut buf)?;
                 Ok(buf)
             });
@@ -4976,7 +5059,7 @@ fn update_log_error_total_in(
             let complete = &bytes[..complete_len as usize];
             let new_total = base + count_error_lines(complete);
             let new_len = offset + complete_len;
-            if !commit_log_scan(state, snapshot, (new_len, new_total)) {
+            if !commit_log_scan(state, snapshot, (new_len, new_total, Some(identity))) {
                 return state.lock().unwrap_or_else(|e| e.into_inner()).1;
             }
             new_total
@@ -4987,8 +5070,8 @@ fn update_log_error_total_in(
 /// Fold ERROR lines appended since the last pass into the process-wide total.
 /// Only the small state snapshot/commit is mutex-protected; reading and parsing
 /// the file happens unlocked. Failed reads leave the stored offset untouched.
-fn update_log_error_total(log_path: &std::path::Path, cur_len: u64) -> usize {
-    update_log_error_total_in(log_scan_state(), log_path, cur_len)
+fn update_log_error_total(log_path: &std::path::Path) -> usize {
+    update_log_error_total_in(log_scan_state(), log_path)
 }
 
 /// Read the last `max_bytes` of the log and parse them into lines, snapping to
@@ -6819,34 +6902,30 @@ fn inferred_issue_refs(
 }
 
 fn branch_names_issue(branch: &str, issue_number: &str) -> bool {
-    issue_key_prefix(branch).is_some_and(|prefix| {
-        let branch = branch.to_ascii_lowercase();
-        let issue_number = issue_number.to_ascii_lowercase();
-        issue_number
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-            && issue_number.as_bytes().get(prefix.len()) == Some(&b'-')
-            && branch.find(&issue_number).is_some_and(|start| {
-                let end = start + issue_number.len();
-                branch
-                    .as_bytes()
-                    .get(end)
-                    .is_none_or(|next| matches!(next, b'-' | b'/'))
-            })
-    })
-}
-
-fn issue_key_prefix(value: &str) -> Option<String> {
-    value.split('/').find_map(|segment| {
-        let candidate = segment.trim();
-        let (prefix, suffix) = candidate.split_once('-')?;
-        if prefix.is_empty() || !suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric())
-            .then(|| prefix.to_ascii_uppercase())
+    let Some((prefix, digits)) = issue_number.split_once('-') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || digits.is_empty()
+        || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let branch = branch.to_ascii_lowercase();
+    let issue_number = issue_number.to_ascii_lowercase();
+    branch.match_indices(&issue_number).any(|(start, _)| {
+        let end = start + issue_number.len();
+        let left_bounded = start == 0
+            || branch
+                .as_bytes()
+                .get(start - 1)
+                .is_some_and(|previous| matches!(previous, b'-' | b'/'));
+        let right_bounded = branch
+            .as_bytes()
+            .get(end)
+            .is_none_or(|next| matches!(next, b'-' | b'/'));
+        left_bounded && right_bounded
     })
 }
 
