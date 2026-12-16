@@ -2725,7 +2725,7 @@ mod tests {
         assert!(!message.contains("thegn mcp install"), "{message}");
         assert!(!message.contains("--unsafe-host-install"), "{message}");
         assert!(
-            message.contains("[managed_tools.bugstalker] path"),
+            message.contains("[managed_tools.bugstalker].path"),
             "{message}"
         );
         // Unrelated errors pass through unchanged.

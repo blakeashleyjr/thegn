@@ -695,14 +695,14 @@ diff --git a/x.js b/x.js
     fn entities_for_diff_attributes_shared_boundary_to_entity_starting_there() {
         // Line 2 closes `short` and starts `longer`; edits on that boundary
         // belong to the latter even though its span is wider.
-        let new_source = "\\
+        let new_source = "\
 function short() {
   return 2; } function longer() {
   return 3;
   return 4;
 }
 ";
-        let diff = "\\
+        let diff = "\
 diff --git a/x.js b/x.js
 --- a/x.js
 +++ b/x.js

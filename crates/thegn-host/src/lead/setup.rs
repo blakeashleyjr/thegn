@@ -1082,9 +1082,17 @@ mod tests {
             .flatten()
             .find(|arg| arg.starts_with("reset;"))
             .expect("reset row");
+        // Reset asks for confirmation; the confirmed row carries the plan.
         let reset = apply(&mut host, &reset);
+        assert_eq!(host.resets, 0);
+        let confirm = first_arg(&reset.menu.expect("confirm"));
+        assert!(confirm.starts_with("resetdo;"));
+        let reset = apply(&mut host, &confirm);
         assert_eq!(host.resets, 1);
-        assert_eq!(reset.status.as_deref(), Some("Lead config reset"));
+        assert_eq!(
+            reset.status.as_deref(),
+            Some("Lead disabled: [lead] removed from the config")
+        );
     }
 
     #[test]

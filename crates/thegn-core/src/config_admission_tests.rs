@@ -1309,18 +1309,16 @@ fn rejection_detail_preserves_quoted_separator_keys_and_location() {
     let env = TestEnv::default();
     let detail = rejection_detail(&LayerInputs {
         defaults: Config::default(),
-        base: SourceInput::bytes(
-            "base",
-            false,
-            b"[env.\"x: y\"]\nhots = \"secret-value\"\n",
-        ),
+        base: SourceInput::bytes("base", false, b"[env.\"x: y\"]\nhots = \"secret-value\"\n"),
         profile: None,
         env: &env,
         overrides: &[],
         paths: &path_context(),
     })
     .expect("invalid environment key detail");
-    assert!(detail.contains("env.\"x: y\".hots"), "{detail}");
+    // The key is printed with `char::escape_default`, so its quotes stay
+    // escaped in the admission detail.
+    assert!(detail.contains(r#"env.\"x: y\".hots"#), "{detail}");
     assert!(detail.contains("(line 2, column 8)"), "{detail}");
     assert!(!detail.contains("secret-value"), "{detail}");
 }

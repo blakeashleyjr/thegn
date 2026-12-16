@@ -126,16 +126,17 @@ fn builder_cli_requires_an_available_agent_and_sanitizes_only_text_output() {
     let text = fixture.run(&["builder", "status", "builder"], "idle", false);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(
-        text.contains('\u{fffd}'),
-        "terminal escape should be rendered inert"
-    );
+    // The remote stderr tail drops ANSI CSI sequences before it reaches any
+    // output (transport_error::stderr_tail), so neither form carries them.
+    assert!(text.contains("agent unavailable"), "{text:?}");
     assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains("[31m"), "{text:?}");
 
     let json_output = fixture.run(&["builder", "status", "builder", "--json"], "idle", false);
     let report = json(&json_output);
     let reason = report["builders"][0]["reason"].as_str().unwrap();
-    assert!(reason.contains('\u{1b}'));
+    assert!(!reason.contains('\u{1b}'));
+    assert!(!reason.contains("[31m"), "{reason:?}");
     assert!(reason.contains("agent unavailable"));
 }
 
@@ -150,5 +151,6 @@ fn failed_builder_probe_returns_refusal_with_original_remote_reason() {
             .unwrap()
             .contains("REMOTE_FAILURE")
     );
-    assert!(report["reason"].as_str().unwrap().contains('\u{1b}'));
+    assert!(!report["reason"].as_str().unwrap().contains('\u{1b}'));
+    assert!(!report["reason"].as_str().unwrap().contains("[31m"));
 }

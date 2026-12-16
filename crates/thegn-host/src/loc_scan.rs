@@ -72,9 +72,7 @@ pub(crate) fn scan(path: &Path) -> ScanOutcome {
         .then(|| {
             std::fs::read_to_string(path.join(".gitmodules"))
                 .ok()
-                .and_then(|text| {
-                    thegn_core::submodule::parse_gitmodules_loc_boundaries(&text).ok()
-                })
+                .and_then(|text| thegn_core::submodule::parse_gitmodules_loc_boundaries(&text).ok())
         })
         .flatten()
         .unwrap_or_default();
@@ -104,9 +102,7 @@ pub(crate) fn scan_excluding(path: &Path, submodule_paths: &[String]) -> ScanOut
         treat_doc_strings_as_comments: Some(true),
         ..Default::default()
     };
-    run_in_loc_pool(|| {
-        languages.get_statistics(&roots, &[], &config)
-    });
+    run_in_loc_pool(|| languages.get_statistics(&roots, &[], &config));
     outcome_from_languages(&languages)
 }
 
@@ -130,7 +126,10 @@ fn scan_roots_excluding(root: &Path, boundaries: &[std::path::PathBuf]) -> Vec<s
             if boundaries.iter().any(|boundary| boundary == &child) {
                 continue;
             }
-            if boundaries.iter().any(|boundary| boundary.starts_with(&child)) {
+            if boundaries
+                .iter()
+                .any(|boundary| boundary.starts_with(&child))
+            {
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     visit(root, &child, boundaries, roots);
                 } else {
@@ -267,12 +266,20 @@ mod tests {
     /// (nor a `vendor/lib` boundary an unrelated `x/vendor/lib`).
     #[test]
     fn scan_excludes_only_gitmodules_boundaries_with_native_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        // Not a hidden `.tmp*` name: the mirrored suffix below must stay
+        // visible to the walker, which skips hidden directories.
+        let dir = tempfile::Builder::new()
+            .prefix("loc-scan")
+            .tempdir()
+            .unwrap();
         for (file, body) in [
             ("lib/sub.rs", "fn sub() {}\n"),
             ("src/lib/own.rs", "fn own() {}\nfn own2() {}\n"),
             ("vendor/lib/v.rs", "fn v() {}\n"),
-            ("x/vendor/lib/keep.rs", "fn keep() {}\nfn keep2() {}\nfn keep3() {}\n"),
+            (
+                "x/vendor/lib/keep.rs",
+                "fn keep() {}\nfn keep2() {}\nfn keep3() {}\n",
+            ),
             // A glob metacharacter in a boundary is a literal path component.
             ("ext[1]/e.rs", "fn excluded() {}\n"),
             (
@@ -322,10 +329,18 @@ mod tests {
             4,
             "only source outside exact .gitmodules boundaries is counted"
         );
+        // own.rs 2 + x/vendor/lib/keep.rs 3 + ext1/keep.rs 5 + the mirrored
+        // lib/keep.rs 4; a glob reading of `ext[1]` would swap ext1 (5) for ext[1] (1).
         #[cfg(unix)]
-        assert_eq!(report.total_code, 18, "distinct line totals catch bracket glob errors");
+        assert_eq!(
+            report.total_code, 14,
+            "distinct line totals catch bracket glob errors"
+        );
         #[cfg(windows)]
-        assert_eq!(report.total_code, 14, "distinct line totals catch bracket glob errors");
+        assert_eq!(
+            report.total_code, 14,
+            "distinct line totals catch bracket glob errors"
+        );
     }
 
     #[cfg(unix)]

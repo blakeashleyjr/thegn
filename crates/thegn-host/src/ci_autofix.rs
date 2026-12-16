@@ -1489,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_head_note_is_stored_with_blocked_ci_status() {
+    fn unreadable_head_after_autofix_holds_the_row_for_a_human() {
         let fixture = Fixture::new();
         let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
         handoff.config.pr_queue.own_prs_only = true;
@@ -1501,12 +1501,16 @@ mod tests {
 
         consider(&handoff, false);
 
+        // Post-agent authorship revalidation cannot read the checkout, so the
+        // row is held rather than recorded as a finished BlockedCi attempt.
         let row = handoff.db.list_pr_queue().unwrap().remove(0);
-        assert_eq!(row.status, PrqStatus::BlockedCi.as_str());
+        assert_eq!(row.status, PrqStatus::NeedsHuman.as_str());
         let detail = row.detail.as_deref().unwrap();
-        assert!(detail.contains("CI autofix finished (exit ok)"));
-        assert!(detail.contains("the completed attempt is recorded and the next refresh re-evaluates the row"));
-        assert!(!detail.contains("the row is held for a human"));
+        assert!(!detail.contains("CI autofix finished"), "{detail}");
+        assert!(
+            !detail.contains("the next refresh re-evaluates the row"),
+            "{detail}"
+        );
     }
 
     #[test]

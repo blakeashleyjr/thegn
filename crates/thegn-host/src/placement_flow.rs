@@ -1609,7 +1609,15 @@ mod tests {
         )
         .unwrap();
         let mut cfg = Config::default();
-        cfg.host.insert(host_a_name.into(), HostConfig::default());
+        // A default host reaches over SSH and needs a target; a local host
+        // binds without one.
+        cfg.host.insert(
+            host_a_name.into(),
+            HostConfig {
+                reach: HostReach::Local,
+                ..HostConfig::default()
+            },
+        );
 
         let binding = adopt_concurrent(&cfg, &db, "/wt/raced", OnExhaustion::Error)
             .unwrap()

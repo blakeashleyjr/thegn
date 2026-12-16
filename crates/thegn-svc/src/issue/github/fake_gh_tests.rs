@@ -567,7 +567,8 @@ async fn worktree_host_selection_skips_unauthenticated_remote_and_uses_rewrite()
     assert_eq!(b.expected_host(None).await.unwrap(), None);
     let auth_calls = std::fs::read_to_string(d.path().join("argv.log")).unwrap();
     assert!(auth_calls.contains("auth status --hostname gitlab.example"));
-    assert!(auth_calls.contains("auth status --hostname github.com"));
+    // github.com is the default host, so it is taken without an auth probe.
+    assert!(!auth_calls.contains("auth status --hostname github.com"));
 }
 
 /// A github.com worktree keeps the default (unqualified ids), and a remote

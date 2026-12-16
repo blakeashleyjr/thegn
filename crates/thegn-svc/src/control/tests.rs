@@ -4565,7 +4565,15 @@ fn audit_capture_survives_a_callsite_first_hit_on_another_thread() {
         }));
         started_rx.recv().unwrap();
     });
+    // The other thread hit the callsite first, with no capture of its own; the
+    // capture is thread-local, so only this thread's record lands in it.
     emitter.unwrap().join().unwrap();
+    super::http::audit_lead_refusal(
+        "pairing",
+        "test",
+        thegn_core::control::Verb::OpenSession,
+        "worktree",
+    );
     let recs = captured.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(

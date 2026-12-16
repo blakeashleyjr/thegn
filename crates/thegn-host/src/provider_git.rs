@@ -288,9 +288,7 @@ fn git_ignore_case_with(
         Ok(value) if value == "true" => Ok(true),
         Ok(value) if value == "false" => Ok(false),
         Ok(value) => anyhow::bail!("unexpected core.ignorecase value {value:?}"),
-        Err(thegn_core::git_run::GitOutcome::Exit {
-            code: Some(1), ..
-        }) => Ok(false),
+        Err(thegn_core::git_run::GitOutcome::Exit { code: Some(1), .. }) => Ok(false),
         Err(error) => Err(anyhow::anyhow!("could not read core.ignorecase: {error}")),
     }
 }
@@ -1829,7 +1827,9 @@ fn download_and_apply(
 ) -> anyhow::Result<(PullOutcome, Option<u64>)> {
     let out_path = syncstate::staged_artifact_path(dir, "pull.bundle");
     let script = syncstate::pull_back_script(workdir, local_tip, &out_path);
-    let (code, out) = transport.sh(&script).context("bundle the sandbox commits")?;
+    let (code, out) = transport
+        .sh(&script)
+        .context("bundle the sandbox commits")?;
     let markers = syncstate::parse_pull_markers(&out).map_err(|reason| {
         anyhow::anyhow!(
             "{reason} (exit {code}): {}",
@@ -1861,12 +1861,11 @@ fn download_and_apply(
 mod tests {
     use super::{
         MAX_PULL_BUNDLE_BYTES, MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome,
-        PullReport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,
-        PullTransport, check_pull_policy, check_pull_target, classify_pull, download_and_apply, git_ignore_case_with,
-        fetch_pull_bundle,
-        is_protected_branch, land_binding, no_exec_channel_message, pull_back_ssh, pull_ref_for,
-        push_decision, read_seed_artifact, seed_cap_message, seed_from_bundle_with,
-        should_pull_on_exit, try_begin_pull,
+        PullReport, PullTransport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,
+        check_pull_policy, check_pull_target, classify_pull, download_and_apply, fetch_pull_bundle,
+        git_ignore_case_with, is_protected_branch, land_binding, no_exec_channel_message,
+        pull_back_ssh, pull_ref_for, push_decision, read_seed_artifact, seed_cap_message,
+        seed_from_bundle_with, should_pull_on_exit, try_begin_pull,
     };
     use crate::testenv::IsolatedState;
     use std::path::Path;
@@ -1997,13 +1996,15 @@ mod tests {
         use thegn_core::git_run::GitOutcome;
 
         assert!(!git_ignore_case_with(|| Ok("false".into())).unwrap());
-        assert!(!git_ignore_case_with(|| {
-            Err(GitOutcome::Exit {
-                code: Some(1),
-                stderr_tail: String::new(),
+        assert!(
+            !git_ignore_case_with(|| {
+                Err(GitOutcome::Exit {
+                    code: Some(1),
+                    stderr_tail: String::new(),
+                })
             })
-        })
-        .unwrap());
+            .unwrap()
+        );
         let result = git_ignore_case_with(|| Err(GitOutcome::Timeout));
         assert!(result.is_err());
     }
@@ -2166,7 +2167,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q", "-b", "lane"]);
         git(root.path(), &["config", "user.name", "Pull Test"]);
-        git(root.path(), &["config", "user.email", "pull@example.invalid"]);
+        git(
+            root.path(),
+            &["config", "user.email", "pull@example.invalid"],
+        );
         std::fs::write(root.path().join("local.txt"), "local\n").unwrap();
         git(root.path(), &["add", "local.txt"]);
         git(root.path(), &["commit", "-q", "-m", "local"]);
@@ -2712,7 +2716,8 @@ mod tests {
             remote.to_str().unwrap(),
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains("ssh"), "{error:#}");
+        // The fake `ssh` exits 23 while creating the private staging dir.
+        assert!(format!("{error:#}").contains("exit 23"), "{error:#}");
 
         let audit = state.state_home().join("thegn/provider/git-audit.jsonl");
         let text = std::fs::read_to_string(audit).expect("staging failure is audited");
@@ -2942,12 +2947,12 @@ mod tests {
             } else {
                 symlink(&outside, &seed_root).unwrap();
             }
-            let path = state
-                .root()
-                .join("thegn-worktrees/app/feat-0123abcd");
-            let transport = crate::ssh_seed::SshSeed::new(
-                thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
-            );
+            let path = state.root().join("thegn-worktrees/app/feat-0123abcd");
+            let transport = crate::ssh_seed::SshSeed::new(thegn_core::remote::SshTarget::plain(
+                "127.0.0.1".into(),
+                22,
+                false,
+            ));
 
             assert_eq!(
                 transport.remove_worktree(path.to_str().unwrap()).unwrap(),
@@ -2974,9 +2979,11 @@ mod tests {
         ]);
         let remote = home.join("thegn-worktrees/app/feat-0123abcd");
         std::fs::create_dir_all(&remote).unwrap();
-        let transport = crate::ssh_seed::SshSeed::new(
-            thegn_core::remote::SshTarget::plain("127.0.0.1".into(), 22, false),
-        );
+        let transport = crate::ssh_seed::SshSeed::new(thegn_core::remote::SshTarget::plain(
+            "127.0.0.1".into(),
+            22,
+            false,
+        ));
 
         assert_eq!(
             transport.remove_worktree(remote.to_str().unwrap()).unwrap(),

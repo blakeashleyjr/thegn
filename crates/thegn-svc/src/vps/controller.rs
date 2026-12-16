@@ -612,6 +612,7 @@ mod tests {
             let id = "0123456789abcdef0123456789abcdef";
             let legacy = legacy_root.join(CONTROLLER_ID_FILE);
             let temporary = legacy_root.join(publish_temporary_name(id));
+            std::fs::create_dir_all(&legacy_root).unwrap();
             std::fs::write(&temporary, format!("{id}\n")).unwrap();
             std::fs::hard_link(&temporary, &legacy).unwrap();
             let new = crate::state_promote::state_root().join(CONTROLLER_ID_FILE);

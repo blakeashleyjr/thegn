@@ -2956,9 +2956,7 @@ mod tests {
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let mut panes = Panes::new(tx);
         panes.insert_test_pane(7);
-        panes
-            .launch_started_at
-            .insert(7, std::time::Instant::now());
+        panes.launch_started_at.insert(7, std::time::Instant::now());
 
         panes.table.remove(&7);
         panes.forget_pane_metadata(7);
@@ -3438,9 +3436,15 @@ mod tests {
         assert!(panes.table.contains_key(&second));
         assert_eq!(tab.focused_pane, first, "focus stays on the live leaf");
 
-        assert!(tab.remove_pane_and_refocus(first), "close focused first leaf");
+        assert!(
+            tab.remove_pane_and_refocus(first),
+            "close focused first leaf"
+        );
         assert_eq!(tab.focused_pane, third, "focus returns to prior live leaf");
-        assert_ne!(tab.focused_pane, first, "return target is not first tree leaf");
+        assert_ne!(
+            tab.focused_pane, first,
+            "return target is not first tree leaf"
+        );
     }
 
     #[test]
@@ -4026,7 +4030,11 @@ mod tests {
     fn tool_drawer_argv_runs_configured_command_inside_shell() {
         let argv = tool_drawer_argv("${EDITOR:-vi} .");
         assert_eq!(argv[1], "-lc");
-        assert_eq!(argv[2], "exec ${EDITOR:-vi} .");
+        // A parameter expansion as the command word is not provably a simple
+        // external command, so it keeps the shell rather than `exec`.
+        assert_eq!(argv[2], "${EDITOR:-vi} .");
+        let argv = tool_drawer_argv("lazygit");
+        assert_eq!(argv[2], "exec lazygit");
     }
 
     #[test]

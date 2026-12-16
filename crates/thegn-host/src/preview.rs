@@ -425,9 +425,7 @@ impl PreviewSupervisor {
     }
 
     fn rearm(candidate: &mut Candidate) {
-        candidate.generation = NEXT_PROBE_GENERATION
-            .fetch_add(1, Ordering::Relaxed)
-            .max(1);
+        candidate.generation = NEXT_PROBE_GENERATION.fetch_add(1, Ordering::Relaxed).max(1);
         candidate.probe_inflight = false;
         candidate.probe_spent = false;
         candidate.probe_ok = false;
@@ -1075,7 +1073,8 @@ mod tests {
             b"api pane http://localhost:3000/\n",
             Some(80)
         ));
-        assert!(sup.pane_output(
+        // A second, higher port does not move the selection by itself.
+        assert!(!sup.pane_output(
             72,
             worktree,
             None,

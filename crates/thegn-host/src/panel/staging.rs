@@ -814,7 +814,8 @@ mod tests {
             text(&rows[2])
         );
         assert!(
-            text(&rows[3]).ends_with("+    cc -o a a.c"),
+            // The `+ ` gutter glyph, then the line's own four spaces.
+            text(&rows[3]).ends_with("+     cc -o a a.c"),
             "{:?}",
             text(&rows[3])
         );

@@ -1089,10 +1089,14 @@ fn branch_upstream(loc: &GitLoc, branch: &str) -> Result<(String, String), Strin
         return Ok(("origin".to_owned(), branch.to_owned()));
     }
     let [remote] = remotes.as_slice() else {
-        return Err(format!("{remote_key} must contain exactly one configured value"));
+        return Err(format!(
+            "{remote_key} must contain exactly one configured value"
+        ));
     };
     let [merge] = merges.as_slice() else {
-        return Err(format!("{merge_key} must contain exactly one configured value"));
+        return Err(format!(
+            "{merge_key} must contain exactly one configured value"
+        ));
     };
     if remote.as_str() == "." {
         return Err(format!(
@@ -1609,7 +1613,12 @@ mod tests {
         );
         let competing_tip = git_out(&origin, &["rev-parse", "HEAD"]);
         git_out(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
-        git_out(&dir, &["update-ref", "refs/remotes/origin/feat", &competing_tip]);
+        // The competing tip must exist locally before a ref can name it.
+        git_out(&dir, &["fetch", "-q", "origin", "feat"]);
+        git_out(
+            &dir,
+            &["update-ref", "refs/remotes/origin/feat", &competing_tip],
+        );
         git_out(&dir, &["config", "branch.feat.remote", "."]);
         git_out(
             &dir,
@@ -1634,7 +1643,10 @@ mod tests {
             GitOpResult::Err(_)
         ));
         assert_eq!(git_out(&dir, &["rev-parse", "feat"]), before);
-        assert_ne!(competing_tip, before, "origin/feat is a competing fast-forward");
+        assert_ne!(
+            competing_tip, before,
+            "origin/feat is a competing fast-forward"
+        );
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             tracing::debug!(target: "thegn::gitmut::tests", %error, "failed to remove fast-forward test repo");
         }
@@ -1647,11 +1659,21 @@ mod tests {
         git_out(&dir, &["config", "branch.feat.remote", "upstream"]);
         git_out(
             &dir,
-            &["config", "--add", "branch.feat.merge", "refs/heads/feature-x"],
+            &[
+                "config",
+                "--add",
+                "branch.feat.merge",
+                "refs/heads/feature-x",
+            ],
         );
         git_out(
             &dir,
-            &["config", "--add", "branch.feat.merge", "refs/heads/feature-y"],
+            &[
+                "config",
+                "--add",
+                "branch.feat.merge",
+                "refs/heads/feature-y",
+            ],
         );
 
         let result = branch_upstream(&GitLoc::Local(dir.clone()), "feat");

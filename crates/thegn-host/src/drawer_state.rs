@@ -2497,10 +2497,14 @@ mod tests {
 
     #[test]
     fn toggling_remembers_the_occupant_reconciled_into_the_active_worktree() {
-        let cfg = thegn_core::config::Config {
+        let mut cfg = thegn_core::config::Config {
             tools: vec![drawer_tool("db", DrawerScope::Global)],
             ..Default::default()
         };
+        // Keep both pooled panes (the fixture stashes them with limit 8): the
+        // default limit of 1 evicts the pooled global tool when the worktree
+        // switch stashes the visible files drawer.
+        cfg.drawer.pool_limit = 8;
         let a = Path::new("/tmp/drawer-toggle-transition-a");
         let b = Path::new("/tmp/drawer-toggle-transition-b");
         set_desired_occupant(DrawerScope::Worktree, a, None);

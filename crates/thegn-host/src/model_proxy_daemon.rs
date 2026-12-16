@@ -2193,6 +2193,7 @@ mod tests {
     fn raw_api_keys_are_rejected_without_replacing_config_and_valid_refs_are_private() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
+        thegn_core::fsperm::ensure_private_dir(dir.path()).unwrap();
         let private = thegn_core::fsperm::open_private_dir(dir.path()).unwrap();
         let cfg = ModelProxyConfig {
             enabled: true,
@@ -2254,6 +2255,7 @@ mod tests {
     #[test]
     fn pid_publication_keeps_open_reader_on_complete_previous_record() {
         let dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(dir.path()).unwrap();
         let private = thegn_core::fsperm::open_private_dir(dir.path()).unwrap();
         write_pid_state(&private, 101, Some(1001)).unwrap();
         let mut old_reader = std::fs::File::open(dir.path().join("tgproxy.pid")).unwrap();

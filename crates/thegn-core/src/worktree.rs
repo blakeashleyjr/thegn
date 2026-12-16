@@ -529,7 +529,11 @@ impl BranchSet {
         })?;
 
         let mut taken = std::collections::HashSet::new();
-        taken.extend(refs.lines().map(str::to_string).filter(|line| !line.is_empty()));
+        taken.extend(
+            refs.lines()
+                .map(str::to_string)
+                .filter(|line| !line.is_empty()),
+        );
         taken.extend(worktrees.into_iter().filter_map(|(_, branch)| branch));
         Ok(Self { taken })
     }
@@ -1147,7 +1151,15 @@ pub fn add_checked_with_state(
         // shared refs, so it must not serialize otherwise independent creates.
         // `--` ends option parsing: a base (config, symbolic HEAD) or path
         // starting with `-` must stay an operand, never become a flag.
-        .args(["worktree", "add", "--quiet", "--no-checkout", "-b", branch, "--"])
+        .args([
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-checkout",
+            "-b",
+            branch,
+            "--",
+        ])
         .arg(path)
         .arg(base)
         .output();
@@ -1343,8 +1355,7 @@ fn append_worktree_exclude(common_dir: &Path) {
             Mode::from_bits_truncate(0o666),
         )
         .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
-        let stat = fstat(&fd)
-            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let stat = fstat(&fd).map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
         if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1363,9 +1374,7 @@ fn append_worktree_exclude(common_dir: &Path) {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).append(true).create(true);
         #[cfg(windows)]
-        options.custom_flags(
-            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-        );
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
         let file = options.open(path)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(std::io::Error::new(
@@ -1829,10 +1838,7 @@ fn legacy_rename_intent_path(root: &Path) -> PathBuf {
 
 fn open_rename_intent_dir(root: &Path) -> std::io::Result<crate::fsperm::PrivateDir> {
     let name = rename_intent_dir_name();
-    crate::fsperm::ensure_private_dir_beneath(
-        &util::git_common_dir(root),
-        Path::new(&name),
-    )
+    crate::fsperm::ensure_private_dir_beneath(&util::git_common_dir(root), Path::new(&name))
 }
 
 fn read_legacy_rename_intent(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -1957,7 +1963,12 @@ pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     };
     if directory
         .entry_exists_nofollow(RENAME_INTENT_FILE)
-        .map_err(|error| format!("could not inspect rename intent at {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "could not inspect rename intent at {}: {error}",
+                path.display()
+            )
+        })?
     {
         return Ok(true);
     }
@@ -1992,7 +2003,10 @@ pub(crate) fn reconcile_rename_intent_locked(
                 directory
                     .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
                     .map_err(|error| {
-                        format!("could not migrate rename intent at {}: {error}", path.display())
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
                     })?;
                 bytes
             }
@@ -3196,7 +3210,10 @@ mod tests {
         assert!(util::git_ok(&repo, &["branch", "lanes"]));
         assert!(util::git_ok(&repo, &["tag", "lanes"]));
         let error = branch_name_checked(&repo, Some("lane"), &cfg).unwrap_err();
-        assert!(error.contains("path prefix"), "{error}");
+        assert!(
+            error.contains("cannot be created because branch 'lanes' already exists"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3264,7 +3281,12 @@ mod tests {
         }
         assert!(repo.join(".git").is_file());
         let exclude = separate.join("info/exclude");
-        assert!(!exclude.exists(), "Git's absent exclude file must be created");
+        // Git's init template may ship an exclude file; start without one.
+        let _ = std::fs::remove_file(&exclude);
+        assert!(
+            !exclude.exists(),
+            "Git's absent exclude file must be created"
+        );
         let cfg = Config {
             worktree_mode: WorktreeMode::InRepo,
             ..Default::default()
@@ -3275,7 +3297,10 @@ mod tests {
             contents.lines().any(|line| line == ".worktrees/"),
             "{contents:?}"
         );
-        assert!(util::git_ok(&repo, &["check-ignore", "-q", ".worktrees/lane"]));
+        assert!(util::git_ok(
+            &repo,
+            &["check-ignore", "-q", ".worktrees/lane"]
+        ));
     }
 
     #[test]
@@ -3292,13 +3317,8 @@ mod tests {
             worktree_mode: WorktreeMode::InRepo,
             ..Default::default()
         };
-        let result = add_checked_with_state(
-            &repo,
-            "lane",
-            "main",
-            &repo.join(".worktrees/lane"),
-            &cfg,
-        );
+        let result =
+            add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg);
         WORKTREE_MUTATION_LOCK_WAIT_OVERRIDE.set(None);
         drop(held);
         assert!(result.unwrap_err().lock_unavailable);
@@ -4560,7 +4580,10 @@ mod tests {
             0o700
         );
         let journal = std::fs::read(rename_intent_path(&repo)).unwrap();
-        assert_eq!(serde_json::from_slice::<RenameIntent>(&journal).unwrap(), intent);
+        assert_eq!(
+            serde_json::from_slice::<RenameIntent>(&journal).unwrap(),
+            intent
+        );
         assert_eq!(
             reconcile_rename_intent(&repo).unwrap(),
             Some(RenameRecovery::NotStarted)

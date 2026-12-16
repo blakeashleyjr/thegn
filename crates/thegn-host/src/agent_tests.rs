@@ -3752,6 +3752,13 @@ fn credential_gate_refuses_lossy_registry_path_with_symlink_bound_credentials() 
         .accounts
         .insert("codex".into(), "work-account".into());
     cfg.workspace.get_mut("work").unwrap().repo_path = Some(link.to_string_lossy().into_owned());
+    // THE-3504: the symlinked binding matches only through the identity
+    // captured at config admission, so capture it as admission would.
+    thegn_core::workspace_overlay::normalize_repo_paths(
+        &mut cfg.workspace,
+        &thegn_core::config::PathExpansionContext::from_home(dir.path().to_path_buf()),
+    );
+    thegn_core::workspace_overlay::capture_repo_identities(&mut cfg.workspace);
 
     let error = credential_overlay_gate(&cfg, &db, "foo", "codex").unwrap_err();
     assert!(

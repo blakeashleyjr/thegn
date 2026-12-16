@@ -748,14 +748,24 @@ fn cancelled_fixer_returns_row_to_queue_and_releases_its_claim() {
 
     assert_eq!(db.list_merge_queue().unwrap()[0].status, "queued");
     assert_eq!(
-        db.observe_merge_claim(&item.worktree).unwrap().unwrap().phase,
+        db.observe_merge_claim(&item.worktree)
+            .unwrap()
+            .unwrap()
+            .phase,
         "unclaimed"
     );
-    assert!(outcome.warnings.iter().any(|warning| warning.contains("cancelled")));
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("cancelled"))
+    );
 }
 
 #[test]
-fn lease_equal_to_now_is_still_held_not_expired() {
+fn lease_equal_to_now_is_expired_like_the_db_fence() {
+    // The DB only treats a claim as held while `lease_until > now`, so the
+    // boundary instant is already recoverable (see the decision table).
     let view = MergeClaimView {
         worktree: "/worktrees/feature".into(),
         generation: 2,
@@ -764,7 +774,8 @@ fn lease_equal_to_now_is_still_held_not_expired() {
         owner_hint: None,
     };
 
-    assert!(!expired_recoverable(&view, 100));
+    assert!(expired_recoverable(&view, 100));
+    assert!(!expired_recoverable(&view, 99));
 }
 
 #[test]

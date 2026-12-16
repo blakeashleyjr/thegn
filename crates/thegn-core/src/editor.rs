@@ -753,7 +753,8 @@ mod tests {
         .unwrap();
         let launch = custom_program_launch("code", "code", &target, EditorOpenIn::Auto);
         assert!(launch.command.contains("\\351"), "{}", launch.command);
-        assert!(launch.command.contains(":7"), "{}", launch.command);
+        // The `:7` line suffix is octal-encoded with the path bytes.
+        assert!(launch.command.contains("\\072\\067"), "{}", launch.command);
         assert!(!launch.command.contains('�'), "{}", launch.command);
         assert_eq!(
             target.path().as_os_str().as_bytes(),

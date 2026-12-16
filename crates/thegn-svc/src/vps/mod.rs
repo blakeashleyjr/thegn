@@ -1913,7 +1913,11 @@ mod tests {
 
     #[test]
     fn environments_help_documents_the_scoped_vendor_key_name() {
-        let help = include_str!("../../../../docs/help/environments.md");
+        // Compare against the prose with its line wrapping collapsed.
+        let help = include_str!("../../../../docs/help/environments.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(help.contains("first 32 hexadecimal characters of a"));
         assert!(help.contains("domain-separated SHA-256 digest"));
         assert!(help.contains("credential reference and API authority (scheme, host, and port)"));
@@ -3188,7 +3192,10 @@ mod tests {
         let result = destroy.await.unwrap();
         if instance_listed {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("retargeting the next destroy"));
+            assert!(
+                error.to_string().contains("retargeting the next destroy"),
+                "{error:#}"
+            );
         } else {
             result.unwrap();
         }

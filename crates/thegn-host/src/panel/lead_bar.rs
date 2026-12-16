@@ -476,7 +476,8 @@ mod tests {
             let rendered = rendered.screen_chars_to_string();
             assert!(rendered.contains("99"), "{rendered:?}");
             assert!(rendered.contains("..."), "{rendered:?}");
-            assert_eq!(&rendered[range.clone()], " ! 99 ");
+            // 99 is the capped count, rendered as `99+`.
+            assert_eq!(&rendered[range.clone()], " ! 99+ ");
 
             let model = crate::chrome::FrameModel {
                 sidebar_status: crate::sidebar::SidebarStatus {
@@ -489,13 +490,7 @@ mod tests {
             let rect = Rect::full(22, 12);
             for x in range.clone() {
                 assert_eq!(
-                    crate::chrome::panel_hit_at(
-                        &model,
-                        &ui,
-                        rect,
-                        x,
-                        rect.y + rect.rows - 1,
-                    ),
+                    crate::chrome::panel_hit_at(&model, &ui, rect, x, rect.y + rect.rows - 1,),
                     Some(PanelHit::LeadApprovals),
                     "chip cell {x}"
                 );
@@ -511,13 +506,7 @@ mod tests {
                 Some(PanelHit::LeadJump)
             );
             assert_eq!(
-                crate::chrome::panel_hit_at(
-                    &model,
-                    &ui,
-                    rect,
-                    range.end,
-                    rect.y + rect.rows - 1,
-                ),
+                crate::chrome::panel_hit_at(&model, &ui, rect, range.end, rect.y + rect.rows - 1,),
                 Some(PanelHit::LeadJump)
             );
         });

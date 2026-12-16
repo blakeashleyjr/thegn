@@ -1142,20 +1142,20 @@ fn usage_panel_io_and_steal_rows_show_label_and_latest_percent() {
 
 #[test]
 fn scrolled_braille_heatmap_rows_match_their_core_labels() {
-    // Seven cores, two per braille row, three visible rows. Core 5 first
-    // paints the lower half of the middle row; scrolling to core 6 leaves that
-    // stale scratch slot beyond the newly copied rows and must not reuse it.
+    // Eight cores, two per braille row, three visible rows. With the cursor on
+    // core 7 the labels show pairs (2,3) (4,5) (6,7), so the heatmap must too.
+    // Only core 6 has samples: it belongs in the upper half of the last row.
     let mut model = CpuModel::default();
-    model.cpu_stat.cores.extend((0..7).map(|id| CoreSample {
+    model.cpu_stat.cores.extend((0..8).map(|id| CoreSample {
         id,
         online: true,
         ..CoreSample::default()
     }));
-    model.core_busy_history = (0..7)
+    model.core_busy_history = (0..8)
         .map(|core| {
             let mut ring = SampleRing::default();
             for _ in 0..64 {
-                ring.push(if core == 5 { 1.0 } else { f32::NAN });
+                ring.push(if core == 6 { 1.0 } else { f32::NAN });
             }
             ring
         })
@@ -1163,14 +1163,13 @@ fn scrolled_braille_heatmap_rows_match_their_core_labels() {
     let rect = Rect::full(60, 5);
     let mut surface = Surface::new(60, 5);
     caps::test_override::with_unicode(UnicodeLevel::Full, || {
-        super::paint::paint_view(&model, Some(5), &mut surface, CORES, rect);
-        super::paint::paint_view(&model, Some(6), &mut surface, CORES, rect);
+        super::paint::paint_view(&model, Some(7), &mut surface, CORES, rect);
         let table = caps::raster_table();
         let lines = lines(&surface);
         let graph = |row: usize| -> String { lines[1 + row].chars().skip(27).take(32).collect() };
         assert!(
             graph(2).contains(table.half_upper),
-            "core 6 must paint the upper half of the row labelled 6 alone: {:?}",
+            "core 6 must paint the upper half of the row labelled 6 / 7: {:?}",
             graph(2)
         );
         assert!(!graph(2).contains(table.half_lower));

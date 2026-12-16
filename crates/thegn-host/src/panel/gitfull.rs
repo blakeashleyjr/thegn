@@ -3020,7 +3020,8 @@ mod tests {
             "-before\n",
             "+after\n",
         );
-        let rows = diff_text_rows(text, 0, 10);
+        // A body tall enough for every line the assertions index.
+        let rows = diff_text_rows(text, 0, 20);
         let tok = |i: usize| match &rows[i].line {
             Line::Segs(v) => v[0].fg,
             other => panic!("unexpected line {other:?}"),
@@ -3029,10 +3030,11 @@ mod tests {
         assert_eq!(tok(2), d(), "real file header stays dim");
         assert_eq!(tok(4), hue(Hue::Red), "deleted content line");
         assert_eq!(tok(5), hue(Hue::Green), "added content line");
-        assert_eq!(tok(9), d(), "next file's old header stays dim");
-        assert_eq!(tok(10), d(), "next file's new header stays dim");
-        assert_eq!(tok(12), hue(Hue::Red), "next file deletion is red");
-        assert_eq!(tok(13), hue(Hue::Green), "next file addition is green");
+        assert_eq!(tok(8), d(), "next file's old header stays dim");
+        assert_eq!(tok(9), d(), "next file's new header stays dim");
+        assert_eq!(tok(10), hue(Hue::Blue), "next file's hunk header");
+        assert_eq!(tok(11), hue(Hue::Red), "next file deletion is red");
+        assert_eq!(tok(12), hue(Hue::Green), "next file addition is green");
         // Scrolled past the hunk header, state still holds.
         let rows = diff_text_rows(text, 4, 10);
         match &rows[0].line {

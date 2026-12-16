@@ -754,7 +754,8 @@ mod tests {
     fn table_positions_columns_by_sanitized_text_width() {
         let text = |s: &str| Cell::Text(s.into(), Tok::Slot(S::Text));
         let table = Section::Table(TableSection {
-            header: vec!["path".into(), "state".into()],
+            // A header narrower than the cells, so the cells set the width.
+            header: vec!["p".into(), "state".into()],
             rows: vec![
                 vec![text("a\u{200b}"), text("FIRST")],
                 vec![text("ab"), text("SECOND")],

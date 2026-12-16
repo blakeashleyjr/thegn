@@ -500,6 +500,8 @@ mod tests {
         // A create that bails without a PhaseFailed leaves its row active; a
         // re-resolve must drop it, not mark the abandoned container Done.
         let mut observer = MaterializeObserver::new();
+        // The first resolve keeps seeded rows; only a re-resolve is a fallback.
+        observer.on_event(SandboxPhase::Resolve);
         observer.on_event(SandboxPhase::ContainerCreate { backend: "podman" });
         let steps = observer.on_event(SandboxPhase::Resolve);
         assert!(

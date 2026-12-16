@@ -417,7 +417,7 @@ mod tests {
                 _ => vec![],
             }
         };
-        let out = flatten_ssh_config("Host *\n  AddKeysToAgent yes\n  Include inc\n", &read, 0);
+        let out = flatten_ssh_config("Include inc\nHost *\n  AddKeysToAgent yes\n", &read, 0);
         assert!(out.contains("AddKeysToAgent yes"));
         assert!(out.contains("Host foo") && out.contains("User bar"));
         // No live (non-comment) Include directive should remain.
@@ -561,7 +561,11 @@ mod tests {
         let home = root.join("home");
         let ssh = home.join(".ssh");
         fs::create_dir_all(&ssh).unwrap();
-        fs::write(ssh.join("config"), "Host *\n  Include extra\n").unwrap();
+        fs::write(
+            ssh.join("config"),
+            "Include extra\nHost *\n  AddKeysToAgent yes\n",
+        )
+        .unwrap();
         fs::write(ssh.join("extra"), "Host pantheon\n  User dev\n").unwrap();
         let state = root.join("state");
         let out = prepare_ssh_config_at(&home, &state).unwrap();

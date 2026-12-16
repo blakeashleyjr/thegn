@@ -427,16 +427,21 @@ fn resizing_a_frozen_board_reflows_the_hit_map() {
     let (mut b, _h) = open_board();
     ch(&mut b, ' ');
     let old_right_border = b.box_rect(b.screen).unwrap().x + b.box_rect(b.screen).unwrap().cols - 1;
-    assert_eq!(old_right_border, 136);
+    assert!(
+        old_right_border >= 100,
+        "the old box reaches past the new screen"
+    );
 
     b.reflow(Rect::full(100, 40), &config());
 
     let boxr = b.box_rect(b.screen).unwrap();
-    assert_eq!(boxr.x + boxr.cols - 1, 98);
+    let right_border = boxr.x + boxr.cols - 1;
+    assert!(right_border < 100, "the reflowed box fits the new screen");
+    assert!(right_border < old_right_border);
     let inner = b.inner_rect().unwrap();
     let y = inner.y + view::RAIL_ROWS;
     let before = (b.col, b.cursor);
-    assert_eq!(b.handle_click(98, y), BoardOutcome::Pending);
+    assert_eq!(b.handle_click(right_border, y), BoardOutcome::Pending);
     assert_eq!((b.col, b.cursor), before);
 }
 

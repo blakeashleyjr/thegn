@@ -604,7 +604,8 @@ mod tests {
         // While the first fetch is in flight, no repoll piles on.
         assert!(ov.live_ci_repoll().is_none());
         // A fill that's still running arms the live repoll…
-        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&running, 0, tail.clone(), None, vec![], None, None);
         ov.scroll = 3;
         let (again, origin) = ov.live_ci_repoll().expect("running run repolls");
         assert_eq!(again.id, "7");
@@ -617,7 +618,7 @@ mod tests {
             "pending re-armed"
         );
         // …a live re-fill of the same run preserves the scroll position…
-        ov.set_ci_detail(&running, 0, vec![], None, vec![], None, None);
+        ov.set_ci_detail(&running, 0, tail, None, vec![], None, None);
         assert_eq!(ov.scroll, 3);
         // …and a terminal fill stops the polling.
         let done = CiRun {

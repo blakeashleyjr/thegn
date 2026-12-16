@@ -179,7 +179,7 @@ fn remove_confirm_rearms_when_the_row_changes_between_presses() {
     ov.sel = 0;
 
     // Armed on a STOPPED row; a refresh flips it to running before the second
-    // `x`. This must re-prompt with the RUNNING warning rather than act on a
+    // `x`. This must re-prompt with the force-remove warning rather than act on a
     // container whose state no longer matches the stopped-row prompt.
     ov.container_rows = vec![meta("podman", false)];
     assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
@@ -187,7 +187,9 @@ fn remove_confirm_rearms_when_the_row_changes_between_presses() {
     assert!(matches!(ov.container_key('x'), MonitorOutcome::Pending));
     assert!(ov.pending_action.is_none());
     assert!(
-        ov.notice.as_deref().is_some_and(|n| n.contains("RUNNING")),
+        ov.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("force-remove")),
         "{:?}",
         ov.notice
     );
@@ -220,7 +222,11 @@ fn modified_key_dismisses_remove_prompt_without_confirming() {
         MonitorOutcome::Pending
     ));
     assert!(ov.pending_action.is_none());
-    assert!(ov.notice.as_deref().is_some_and(|notice| notice.contains("press x again")));
+    assert!(
+        ov.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("press x again"))
+    );
 }
 
 #[test]
@@ -242,5 +248,9 @@ fn rejected_remove_key_consumes_arm_before_next_eligible_press() {
         MonitorOutcome::Pending
     ));
     assert!(ov.pending_action.is_none());
-    assert!(ov.notice.as_deref().is_some_and(|notice| notice.contains("press x again")));
+    assert!(
+        ov.notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("press x again"))
+    );
 }

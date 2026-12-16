@@ -1450,7 +1450,18 @@ mod tests {
             dir: Some("creds".into()),
         });
         set_active(&db, Bind::Global, "/wt", None, "codex", "relative").unwrap();
-        assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
+        // A relative XDG_CONFIG_HOME is ignored, so the base stays absolute;
+        // a relative base would still be refused by `adopted_dir`.
+        assert!(util::thegn_config_dir().is_absolute());
+        assert_eq!(
+            adopted_dir("creds", _state.root(), Path::new("relative")),
+            None
+        );
+        let launched = launch_env_checked(&cfg, &db, "/wt", None, "codex").unwrap();
+        assert!(
+            launched.as_ref().is_none_or(|(_, dir)| dir.is_absolute()),
+            "{launched:?}"
+        );
     }
 
     #[test]

@@ -1450,6 +1450,12 @@ mod tests {
             start_ticks: 99,
         };
         let error = cleanup_interrupted_share(&db, &old, || {
+            // Generations are fenced: B can claim the key only after A's row is
+            // forgotten.
+            assert!(
+                db.delete_share_generation("/worktree/demo", 3000, 7)
+                    .expect("forget generation A")
+            );
             db.upsert_share(
                 "/worktree/demo",
                 3000,

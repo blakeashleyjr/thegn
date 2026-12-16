@@ -353,7 +353,8 @@ fn file_backed_migration_backs_up_through_a_non_utf8_path() {
     .unwrap();
     seed.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
         .unwrap();
-    seed.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    seed.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
     drop(seed);
 
     drop(Db::open_at(&path).unwrap());
@@ -370,15 +371,16 @@ fn file_backed_migration_backs_up_through_a_non_utf8_path() {
                 .is_some_and(crate::db_backup::is_backup_name)
         })
         .expect("production migration must publish its pre-migration backup");
-    let copy = Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    let copy =
+        Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(
         copy.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
         SCHEMA_VERSION - 1
     );
     assert_eq!(
-        copy.query_row("SELECT value FROM backup_probe", [], |row| row.get::<_, String>(0))
+        copy.query_row("SELECT value FROM backup_probe", [], |row| row
+            .get::<_, String>(0))
             .unwrap(),
         "before-migration"
     );
@@ -1220,13 +1222,15 @@ fn shares_upsert_list_and_delete() {
 #[test]
 fn share_insert_if_absent_does_not_replace_an_existing_owner() {
     let db = db();
-    assert!(db
-        .insert_share_if_absent("/wt/a", 3000, 7, "bore", None, "starting")
-        .unwrap());
+    assert!(
+        db.insert_share_if_absent("/wt/a", 3000, 7, "bore", None, "starting")
+            .unwrap()
+    );
 
-    assert!(!db
-        .insert_share_if_absent("/wt/a", 3000, 8, "tailscale", None, "starting")
-        .unwrap());
+    assert!(
+        !db.insert_share_if_absent("/wt/a", 3000, 8, "tailscale", None, "starting")
+            .unwrap()
+    );
 
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 1);
@@ -5027,16 +5031,19 @@ fn v82_preserves_legacy_pr_row_when_identity_key_belongs_to_another_checkout() {
     assert_eq!(rows.len(), 2, "both unrelated PR queue rows must survive");
     assert_eq!(rows[0].0, "/src/r#7");
     assert_eq!(rows[0].1, "needs_human");
-    assert!(rows[0]
-        .2
-        .as_deref()
-        .is_some_and(|detail| detail.contains("collides")));
+    assert!(
+        rows[0]
+            .2
+            .as_deref()
+            .is_some_and(|detail| detail.contains("collides"))
+    );
     assert_eq!(
         rows[0].3.as_deref(),
         Some("https://github.com/acme/repo/pull/7")
     );
     assert_eq!(rows[1].0, "/src/r#github:github.com/acme/repo#7");
-    assert_eq!(rows[1].1, "watching");
+    // The occupant has no PR URL either, so v82 holds it for verification.
+    assert_eq!(rows[1].1, "needs_human");
     assert_eq!(rows[1].3, None);
 }
 

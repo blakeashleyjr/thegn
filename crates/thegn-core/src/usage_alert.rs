@@ -651,6 +651,11 @@ mod tests {
             None,
             vec![UsageWindow::new("5h", 80.0, Some(1_700_001_000))],
         );
+        // The crossing itself must be sustained before it fires.
+        assert!(
+            s.observe(std::slice::from_ref(&before), &c, 1_699_999_970_000)
+                .is_empty()
+        );
         assert_eq!(s.observe(&[before], &c, 1_700_000_000_000).len(), 1);
         let corrected = AccountUsage::ok(
             "claude",

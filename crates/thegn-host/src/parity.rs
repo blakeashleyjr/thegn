@@ -297,7 +297,10 @@ fn hash_untracked_path(hasher: &mut Sha256, wt: &Path, path_bytes: &[u8]) -> any
 }
 
 fn reject_nested_repositories(wt: &Path, paths: &[u8]) -> anyhow::Result<()> {
-    for path_bytes in paths.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+    for path_bytes in paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
         let relative = crate::platform::path_from_git_bytes(path_bytes)
             .context("non-UTF-8 untracked path during parity capture")?;
         let full_path = wt.join(relative);
@@ -616,9 +619,9 @@ pub(crate) fn apply_local_parity_mode(
 mod tests {
     use super::{
         CaptureIncoherent, ReplayFailure, ReplayStage, WorktreeFingerprint, autonomous_refusal,
-        capture, capture_coherent, degraded_note, failure_note, fingerprint, manifest_for_artifacts,
-        nonempty, private_capture_dir, random_staging_dir, record_outcome_in,
-        verify_uploaded_artifact,
+        capture, capture_coherent, degraded_note, failure_note, fingerprint,
+        manifest_for_artifacts, nonempty, private_capture_dir, random_staging_dir,
+        record_outcome_in, verify_uploaded_artifact,
     };
     use anyhow::Context as _;
     use thegn_core::db::Db;
@@ -631,7 +634,12 @@ mod tests {
         let note = degraded_note(&db, "/wt/a")
             .expect("read marker")
             .expect("failed parity is marked");
-        assert!(note.contains("boom"), "got {note}");
+        // The stored marker names the failed stage, not the raw error text.
+        assert!(
+            note.contains("parity capture or upload failed"),
+            "got {note}"
+        );
+        assert!(!note.contains("boom"), "got {note}");
         assert!(
             degraded_note(&db, "/wt/b")
                 .expect("read other worktree")
@@ -657,12 +665,19 @@ mod tests {
         let note = degraded_note(&db, "/wt/c")
             .expect("read marker")
             .expect("failed parity is marked");
-        assert!(note.contains("parity capture or upload failed"), "got {note}");
+        assert!(
+            note.contains("parity capture or upload failed"),
+            "got {note}"
+        );
         assert!(note.contains("origin checkout"), "got {note}");
         assert!(!note.contains("sprites.example.invalid"), "got {note}");
         assert!(!note.contains("token=secret"), "got {note}");
         assert!(!note.contains(".env contents"), "got {note}");
-        assert!(note.len() < 200, "bounded note length {}, {note}", note.len());
+        assert!(
+            note.len() < 200,
+            "bounded note length {}, {note}",
+            note.len()
+        );
     }
 
     #[test]
@@ -719,7 +734,9 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            error.to_string().contains("nested repositories are not supported"),
+            error
+                .to_string()
+                .contains("nested repositories are not supported"),
             "got {error}"
         );
     }
