@@ -322,6 +322,18 @@ pub trait PaneEmulator: Send {
     fn bracketed_paste(&self) -> bool {
         false
     }
+    /// Focus-in/focus-out reporting (DECSET 1004).
+    fn focus_reporting(&self) -> bool {
+        false
+    }
+    /// Application keypad mode (DECKPAM/DECKPNM).
+    fn application_keypad(&self) -> bool {
+        false
+    }
+    /// Alternate scroll mode (DECSET 1007).
+    fn alternate_scroll(&self) -> bool {
+        false
+    }
     /// The mouse reporting the app requested: `(mode, SGR encoding?)`. The
     /// host forwards matching mouse events into the pane instead of using
     /// them for its own selection (hold Shift to force host selection).
@@ -1082,6 +1094,18 @@ impl PaneEmulator for AlacrittyEmulator {
 
     fn bracketed_paste(&self) -> bool {
         self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    fn focus_reporting(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+
+    fn application_keypad(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::APP_KEYPAD)
+    }
+
+    fn alternate_scroll(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
     fn mouse_mode(&self) -> (MouseMode, bool) {

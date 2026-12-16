@@ -12,8 +12,8 @@
 //! Encoding order: attribute reset → alt-screen enter *or* scrollback context
 //! (the plain-text history tail, CRLF-normalized exactly like resurrect's
 //! `repaint_scrollback`) → clear+home → per-row SGR-run-coalesced cell paint →
-//! mode restores (app-cursor, bracketed paste, mouse, SGR mouse, title) →
-//! cursor place + visibility.
+//! mode resets and restores (cursor keys, keypad, paste, mouse, focus, kitty
+//! keyboard and modifyOtherKeys modes, title) → cursor place + visibility.
 //! The history tail ends with a plain-text copy of roughly the current screen
 //! (the history ring records all output), which lands in the client's
 //! scrollback just above the repainted grid — the same benign duplication the
@@ -67,6 +67,15 @@ pub struct ScreenSnapshot {
     pub mouse: u16,
     #[serde(default)]
     pub sgr_mouse: bool,
+    #[serde(default)]
+    pub focus_reporting: bool,
+    #[serde(default)]
+    pub application_keypad: bool,
+    #[serde(default)]
+    pub alternate_scroll: bool,
+    /// Effective kitty keyboard protocol flags, excluding the push stack.
+    #[serde(default)]
+    pub kitty_keyboard_flags: u8,
     #[serde(default)]
     pub title: String,
     /// Bounded plain-text scrollback context (empty when `alt_screen` — the
@@ -175,6 +184,13 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
         out.extend_from_slice(b"\x1b[0m");
     }
 
+    // Reset each mode before applying the snapshot so this also works when a
+    // client reuses an emulator whose previous program left modes enabled.
+    out.extend_from_slice(b"\x1b[?1l\x1b[?2004l");
+    out.extend_from_slice(b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
+    out.extend_from_slice(b"\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?1007l");
+    out.extend_from_slice(b"\x1b>");
+    out.extend_from_slice(b"\x1b[<99u");
     if s.app_cursor {
         out.extend_from_slice(b"\x1b[?1h");
     }
@@ -182,6 +198,16 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
         out.extend_from_slice(b"\x1b[?2004h");
     }
     out.extend_from_slice(format!("\x1b[>4;{}m", s.modify_other_keys.min(3)).as_bytes());
+    if s.application_keypad {
+        out.extend_from_slice(b"\x1b=");
+    }
+    if s.focus_reporting {
+        out.extend_from_slice(b"\x1b[?1004h");
+    }
+    if s.alternate_scroll {
+        out.extend_from_slice(b"\x1b[?1007h");
+    }
+    out.extend_from_slice(format!("\x1b[={};1u", s.kitty_keyboard_flags & 0x1f).as_bytes());
     if s.mouse != 0 {
         out.extend_from_slice(format!("\x1b[?{}h", s.mouse).as_bytes());
     }
@@ -220,6 +246,12 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const MODE_DEFAULTS: &str = concat!(
+        "\x1b[?1l\x1b[?2004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l",
+        "\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?1007l",
+        "\x1b>\x1b[<99u\x1b[>4;0m\x1b[=0;1u"
+    );
+
     fn blank_snapshot(rows: u16, cols: u16) -> ScreenSnapshot {
         ScreenSnapshot {
             rows,
@@ -232,6 +264,10 @@ mod tests {
             modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
             title: String::new(),
             history_tail: String::new(),
             cells: vec![SnapCell::default(); rows as usize * cols as usize],
@@ -258,7 +294,7 @@ mod tests {
         s.cells = vec![];
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[1;1H\x1b[?25h\x1b[0m"
+            format!("\x1b[0m\x1b[2J\x1b[H{MODE_DEFAULTS}\x1b[1;1H\x1b[?25h\x1b[0m")
         );
     }
 
@@ -269,8 +305,10 @@ mod tests {
         s.cursor = (u16::MAX, u16::MAX);
         assert_eq!(
             ansi(&s),
-            concat!(
-                "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mA\x1b[0m\x1b[>4;0m",
+            format!(
+                "{}{}{}",
+                "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mA\x1b[0m",
+                MODE_DEFAULTS,
                 "\x1b[65536;65536H\x1b[?25h\x1b[0m"
             )
         );
@@ -281,7 +319,7 @@ mod tests {
         let s = blank_snapshot(3, 4);
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[1;1H\x1b[?25h\x1b[0m"
+            format!("\x1b[0m\x1b[2J\x1b[H{MODE_DEFAULTS}\x1b[1;1H\x1b[?25h\x1b[0m")
         );
     }
 
@@ -290,6 +328,22 @@ mod tests {
         let mut s = blank_snapshot(1, 1);
         s.modify_other_keys = 2;
         assert!(ansi(&s).contains("\x1b[>4;2m"));
+    }
+
+    #[test]
+    fn omitted_input_modes_decode_to_legacy_defaults() {
+        let fixture = concat!(
+            r#"{"rows":1,"cols":1,"cursor":[0,0],"cursor_visible":true,"alt_screen":false,"#,
+            r#""app_cursor":false,"bracketed_paste":false,"history_tail":"","cells":[{"#,
+            r#"text":"","fg":"Default","bg":"Default","bold":false,"italic":false,"#,
+            r#"underline":false,"inverse":false,"wide":false}],"seq":0}"#
+        );
+        let snapshot: ScreenSnapshot = serde_json::from_str(fixture).unwrap();
+        assert!(!snapshot.focus_reporting);
+        assert!(!snapshot.application_keypad);
+        assert!(!snapshot.alternate_scroll);
+        assert_eq!(snapshot.kitty_keyboard_flags, 0);
+        assert_eq!(snapshot.modify_other_keys, 0);
     }
 
     #[test]
@@ -305,7 +359,12 @@ mod tests {
             out,
             // Snapshot mode restoration deliberately emits the level-0
             // sequence even when the pane has no modifyOtherKeys mode enabled.
-            "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m\x1b[>4;0m\x1b[1;3H\x1b[?25h\x1b[0m"
+            format!(
+                "{}{}{}",
+                "\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[0mhi\x1b[0m",
+                MODE_DEFAULTS,
+                "\x1b[1;3H\x1b[?25h\x1b[0m"
+            )
         );
     }
 
@@ -413,7 +472,12 @@ mod tests {
 
         assert_eq!(
             ansi(&s),
-            "\x1b[0m\x1b[2J\x1b[H\x1b[>4;0m\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
+            format!(
+                "{}{}{}",
+                "\x1b[0m\x1b[2J\x1b[H",
+                MODE_DEFAULTS,
+                "\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
+            )
         );
     }
 

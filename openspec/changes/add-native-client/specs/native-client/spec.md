@@ -116,9 +116,20 @@ wall-clock benchmarks kept advisory.
 
 The graphical client SHALL translate keyboard, paste and mouse input into the
 byte sequences the attached program expects, honouring the emulator's current
-modes: application cursor keys, the extended keyboard protocol, bracketed paste
-and SGR mouse reporting. Text composed through an input method SHALL be
+modes: application cursor keys and keypad, the exact modifyOtherKeys level,
+effective kitty keyboard flags, bracketed paste, mouse tracking and encoding,
+focus reporting and alternate scroll. Terminal snapshots SHALL carry these
+modes and replay both enabled and disabled states so a reconnect or resync
+replaces stale input state. Text composed through an input method SHALL be
 delivered as committed text.
+
+#### Scenario: Snapshot restores input modes
+
+- **WHEN** the client applies a first-attach or screen-only terminal snapshot
+- **THEN** it restores the pane's mouse tracking and encoding, focus reporting,
+  application keypad, alternate scroll, effective kitty keyboard flags and
+  exact modifyOtherKeys level, alongside application cursor and bracketed paste
+- **AND** explicit disabled modes clear state left by a prior screen
 
 #### Scenario: Arrow keys in application-cursor mode
 
