@@ -1015,7 +1015,7 @@ mod tests {
         let mut holder = std::process::Command::new("sh")
             .arg("-c")
             .arg(holder_body)
-            .env("HOME", home.path())
+            .envs(crate::testenv::state_env_all(home.path()))
             .spawn()
             .expect("start live lease holder");
         for _ in 0..100 {
@@ -1032,7 +1032,7 @@ mod tests {
         let contender = std::process::Command::new("sh")
             .arg("-c")
             .arg(&lease_body)
-            .env("HOME", home.path())
+            .envs(crate::testenv::state_env_all(home.path()))
             .output()
             .expect("run live-holder lease contender");
         assert!(!contender.status.success());
@@ -1055,7 +1055,7 @@ mod tests {
             let recovered = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(&lease_body)
-                .env("HOME", home.path())
+                .envs(crate::testenv::state_env_all(home.path()))
                 .output()
                 .expect("run dead-holder lease recovery");
             assert!(
@@ -1090,7 +1090,7 @@ mod tests {
         let recovered = std::process::Command::new("sh")
             .arg("-c")
             .arg(&lease_body)
-            .env("HOME", home.path())
+            .envs(crate::testenv::state_env_all(home.path()))
             .output()
             .expect("run interrupted-reclaimer recovery");
         assert!(

@@ -102,3 +102,7 @@ lsp/registry.rs
 # group/world-writable directory via Unix mode bits (non-Unix refuses); move
 # behind a thegn_core::fsperm helper.
 vps/controller.rs
+# host/deliver.rs: TEST-ONLY `#[cfg(unix)]` (THE-3323-S2) — the OCI staging
+# lock must refuse a symlink planted at its path, and only std::os::unix::fs::symlink
+# can build that fixture. Production staging stays platform-free.
+host/deliver.rs
