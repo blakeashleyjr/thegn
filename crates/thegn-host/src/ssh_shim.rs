@@ -208,11 +208,11 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::write(
             store.join("config"),
-            "Host ws-mac-1\n  User build\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/build.pub\n  CertificateFile ~/.ssh/certs/build-cert\n",
+            "Host build-host\n  User build\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/build.pub\n  CertificateFile ~/.ssh/certs/build-cert\n",
         )
         .unwrap();
         symlink(store.join("config"), ssh.join("config")).unwrap();
-        std::fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 host-key\n").unwrap();
+        std::fs::write(ssh.join("known_hosts"), "build-host ssh-ed25519 host-key\n").unwrap();
         std::fs::write(ssh.join("build.pub"), "ssh-ed25519 public-identity\n").unwrap();
         std::fs::create_dir_all(ssh.join("certs")).unwrap();
         std::fs::write(ssh.join("certs/build-cert"), "ssh-ed25519 certificate\n").unwrap();
@@ -236,7 +236,7 @@ mod tests {
         });
         spec.env.push(("SSH_AUTH_SOCK".into(), socket_s.clone()));
         apply(&mut spec);
-        let argv = enter_argv(&spec, "ssh ws-mac-1 true").unwrap();
+        let argv = enter_argv(&spec, "ssh build-host true").unwrap();
         let staged = spec
             .mounts
             .iter()
@@ -261,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(staged_dir.join("known_hosts")).unwrap(),
-            "ws-mac-1 ssh-ed25519 host-key\n"
+            "build-host ssh-ed25519 host-key\n"
         );
         assert_eq!(
             std::fs::read_to_string(staged_dir.join("certs/build-cert")).unwrap(),
@@ -330,7 +330,7 @@ mod tests {
         let staged_dir = PathBuf::from(&standard.mounts[staged_index].host);
         assert!(staged_dir.join("custom").is_file());
         assert!(std::fs::read(staged_dir.join("custom")).unwrap().is_empty());
-        let argv = enter_argv(&standard, "ssh ws-mac-1 true").unwrap();
+        let argv = enter_argv(&standard, "ssh build-host true").unwrap();
         let staged_argv_index = argv
             .windows(3)
             .position(|window| window[0] == "--ro-bind" && window[2] == ssh_s)

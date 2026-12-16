@@ -854,10 +854,10 @@ mod tests {
         fs::create_dir_all(&ssh).unwrap();
         fs::write(
             ssh.join("config"),
-            "Host ws-mac-1\n  User build\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/build.pub\n  CertificateFile ~/.ssh/certs/build-cert\n",
+            "Host build-host\n  User build\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/build.pub\n  CertificateFile ~/.ssh/certs/build-cert\n",
         )
         .unwrap();
-        fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 key\n").unwrap();
+        fs::write(ssh.join("known_hosts"), "build-host ssh-ed25519 key\n").unwrap();
         fs::write(ssh.join("id_ed25519"), "private key").unwrap();
         fs::write(ssh.join("build.pub"), "ssh-ed25519 public-key\n").unwrap();
         fs::create_dir_all(ssh.join("certs")).unwrap();
@@ -928,8 +928,8 @@ mod tests {
         let home = root.join("home");
         let ssh = home.join(".ssh");
         fs::create_dir_all(&ssh).unwrap();
-        fs::write(ssh.join("config"), "Host ws-mac-1\n  User build\n").unwrap();
-        fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 key\n").unwrap();
+        fs::write(ssh.join("config"), "Host build-host\n  User build\n").unwrap();
+        fs::write(ssh.join("known_hosts"), "build-host ssh-ed25519 key\n").unwrap();
 
         let state = root.join("state");
         let legacy = state.join("thegn/sandbox/ssh");
@@ -943,11 +943,11 @@ mod tests {
         assert!(!first.join("outside-link").exists());
         assert_eq!(
             fs::read_to_string(first.join("config")).unwrap(),
-            "Host ws-mac-1\n  User build\n"
+            "Host build-host\n  User build\n"
         );
         assert_eq!(
             fs::read_to_string(first.join("known_hosts")).unwrap(),
-            "ws-mac-1 ssh-ed25519 key\n"
+            "build-host ssh-ed25519 key\n"
         );
 
         fs::remove_file(ssh.join("config")).unwrap();
@@ -955,11 +955,11 @@ mod tests {
         assert!(prepare_ssh_dir_at(&home, &state).is_none());
         assert_eq!(
             fs::read_to_string(first.join("config")).unwrap(),
-            "Host ws-mac-1\n  User build\n"
+            "Host build-host\n  User build\n"
         );
         assert_eq!(
             fs::read_to_string(first.join("known_hosts")).unwrap(),
-            "ws-mac-1 ssh-ed25519 key\n"
+            "build-host ssh-ed25519 key\n"
         );
     }
 
