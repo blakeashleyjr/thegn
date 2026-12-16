@@ -368,10 +368,11 @@ impl SessionActor {
         tombs: Arc<tokio::sync::Mutex<Graveyard<Tombstone>>>,
         db: super::service::SharedDb,
         cfg: Arc<Config>,
+        agent_launch: bool,
         fork_handoff: Option<std::path::PathBuf>,
         daemon_id: String,
     ) -> Self {
-        let has_agent = is_agent_program(&meta.program, &cfg);
+        let has_agent = agent_launch || is_agent_program(&meta.program, &cfg);
         if has_agent && let Ok(mut live) = live.lock() {
             live.agent = true;
             live.agent_state = Some(PaneAgentState::Idle);
@@ -1620,18 +1621,17 @@ fn classify_error_history(
     }
 }
 
-/// Whether a session's launched program can be an agent, by the same rules the
-/// sidebar applies: a recognized `[activity] agent_programs` or configured
-/// `[[agents]]` command.
+/// Whether a raw session's launched program can be an agent, by the same rules
+/// the sidebar applies: a recognized `[activity] agent_programs` or configured
+/// `[[agents]]` command. Resolved named-agent launches are classified at spawn.
 pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
     }
     cfg.activity.is_agent_program(program)
-        || cfg
-            .agents
-            .iter()
-            .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
+        || cfg.agents.iter().any(|a| {
+            crate::pane::agent_program_name(&a.command, &a.name) == program
+        })
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -1935,6 +1935,7 @@ mod tests {
             tombs.clone(),
             db.clone(),
             Arc::new(cfg),
+            false,
             None,
             "test-daemon".into(),
         );
@@ -2013,6 +2014,30 @@ mod tests {
             "text is applied when synchronization ends"
         );
         assert!(after.contains("\x1b[>4;2m"));
+    }
+
+    #[test]
+    fn named_agent_launch_initializes_live_agent_state() {
+        let mut cfg = Config::default();
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            name: "claude-opus".into(),
+            command: "claude --model opus".into(),
+            backends: Vec::new(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let built = build_actor_cfg("cat", None, "claude-opus", cfg);
+        let live = built.harness.live.lock().unwrap();
+        assert!(live.agent);
+        assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
     }
 
     /// `on_resize` clamps a geometry past the shared bound instead of letting
