@@ -111,12 +111,15 @@ System metrics SHALL be sampled on background threads only — the periodic
 `StatsSampler` on the refresh-ticker thread, the per-process `ProcSampler` on
 its own thread, and the deep `MonitorSampler` on the `thegn-monitor` thread
 with Utility QoS. Each worker SHALL deliver its snapshots or frames over a
-channel and pulse the terminal waker. The deep monitor sampler MUST exist only
-while the monitor is open and MUST park without a timed wait while the monitor
-is paused or covered. An open monitor surface MUST NOT add a timer or wake
-source of its own, and no sampling work may run on the event loop or before
-the first frame. The pause indicator SHALL show a static paused marker without an
-elapsed-time counter.
+channel and pulse the terminal waker. The deep monitor sampler SHALL start on
+first visible local demand. While the client scope selects this host, its
+worker SHALL remain owned by the client UI capability layer and park without a
+timed wait while the monitor is closed, paused, or covered. The owner SHALL
+release the handle when scope no longer selects this host and SHALL defer a
+replacement until a retiring worker exits. An open monitor surface MUST NOT
+add a timer or wake source of its own, and no sampling work may run on the event
+loop or before the first frame. The pause indicator SHALL show a static paused
+marker without an elapsed-time counter.
 
 #### Scenario: Idle stays idle with the monitor open
 
@@ -137,7 +140,9 @@ elapsed-time counter.
   the terminal waker is pulsed at most once for that published frame
 - **AND** while the monitor is paused or covered, the sampler parks without a
   timed wait
-- **AND** closing the monitor stops and joins the sampler
+- **AND** closing or covering the monitor parks the worker without joining it
+- **AND** when scope no longer selects this host, the owner requests stop and
+  reaps the worker after it exits before starting a replacement
 
 ### Requirement: A metric a platform cannot supply hides its surface
 
@@ -845,21 +850,24 @@ body row that is not occupied by battery draw or adapter details.
 - **THEN** the footer is omitted and the battery or adapter detail remains
   visible
 
-### Requirement: The deep monitor sampler exists only while the monitor is open
+### Requirement: The deep monitor sampler parks while its surface is hidden
 
-The deep `MonitorSampler` MUST own no thread, file descriptor, or timer while
-the monitor is closed. It SHALL start on open, stop and join with its file
-descriptors closed on close, and park without a timed wait while hidden or
-paused. It MUST publish latest-wins through a pool of three frames and pulse
-the `TerminalWaker` at most once per published frame. `StatsSnapshot` MUST NOT
-be widened for deep monitor data.
+The deep `MonitorSampler` SHALL start on first visible local demand and park
+without a timed wait while hidden or paused. Closing or covering a surface after
+it has started SHALL park the worker; it MUST NOT start another worker when the
+surface reopens. It SHALL release the worker when current scope no longer
+selects the client and defer a replacement until the retired worker exits. It
+MUST publish latest-wins through a pool of three frames
+and pulse the `TerminalWaker` at most once per published frame. `StatsSnapshot`
+MUST NOT be widened for deep monitor data.
 
-#### Scenario: Opening and closing the monitor owns the sampler
+#### Scenario: Visible demand owns one sampler across hide and reopen
 
-- **WHEN** the monitor opens
+- **WHEN** a locally selected monitor first becomes visible
 - **THEN** the deep sampler starts without adding an event-loop timer
-- **AND** when the monitor closes, the sampler stops and joins with its file
-  descriptors closed
+- **AND** when the monitor is closed or covered, the sampler parks without a
+  timed wait
+- **AND** reopening reuses the parked sampler
 
 #### Scenario: The monitor is hidden or paused
 
@@ -879,6 +887,35 @@ be widened for deep monitor data.
 
 - **WHEN** deep monitor readings are collected
 - **THEN** they remain outside `StatsSnapshot`
+
+### Requirement: Client performance sampling is owned by the UI capability layer
+
+The UI process SHALL access the deep performance sampler only through its
+client capability owner, resolving `[client.scope].perf_monitor` with the
+current host relation at the point of use. The in-process UI SHALL report its
+relation as `Same`. A `server` scope on the same host SHALL retain the existing
+co-resident sampler route; a remote-only target SHALL create no client sampler.
+`both` SHALL select one local sampler for same or unknown host relations and
+SHALL select local sampling when hosts differ. The UI SHALL create the sampler
+on first visible local demand, park it while hidden or paused, and release its
+handle when the current scope no longer selects the client.
+
+Client performance handles SHALL remain inaccessible to control handlers,
+daemon modules, and incoming event dispatch.
+
+#### Scenario: Hidden UI starts without a client sampler
+
+- **WHEN** the UI starts and the monitor has no visible demand
+- **THEN** the client capability layer owns no sampler worker
+- **AND** the capability layer starts a worker only on first visible demand
+
+#### Scenario: Scope selects one local or remote performance sampler
+
+- **WHEN** the `server` scope is used on the same host or `both` is used with
+  the same or unknown host relation
+- **THEN** the existing co-resident route owns exactly one sampler
+- **WHEN** a distinct host uses a remote-only scope
+- **THEN** the client capability layer creates no local sampler worker
 
 ### Requirement: Compact disk I/O history stays inside its panel
 

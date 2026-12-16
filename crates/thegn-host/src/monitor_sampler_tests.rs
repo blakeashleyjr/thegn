@@ -1,6 +1,7 @@
 use super::{
     Clock, Demand, Factory, MonitorSampler, Phase, Shared, SpawnInputs, base_ms_for, mode_for,
 };
+use crate::run::TestClientCaps;
 use std::{
     sync::{
         Arc, Mutex,
@@ -15,6 +16,10 @@ use thegn_metrics::collect::{
     frame::MonitorFrame,
     health::{Absent, Health},
     schedule::{Cadence, Mode},
+};
+use thegn_core::{
+    client_scope::HostRelation,
+    config::{Config, Scope},
 };
 
 #[test]
@@ -150,6 +155,7 @@ struct Harness {
     spawns: Arc<AtomicUsize>,
     name: Arc<Mutex<Option<String>>>,
     wakes: Arc<AtomicUsize>,
+    inputs: SpawnInputs,
 }
 
 fn harness(absent: bool, errors: bool) -> Harness {
@@ -236,12 +242,13 @@ fn harness_with_options(
         })
     };
     let worker_clock: Arc<dyn Clock> = clock.clone();
-    let sampler = MonitorSampler::with_inputs(SpawnInputs {
+    let inputs = SpawnInputs {
         factory,
         clock: worker_clock,
         wake,
         spawn,
-    });
+    };
+    let sampler = MonitorSampler::with_inputs(inputs.clone());
     Harness {
         sampler,
         clock,
@@ -251,6 +258,7 @@ fn harness_with_options(
         spawns,
         name,
         wakes,
+        inputs,
     }
 }
 
@@ -261,6 +269,11 @@ fn demand() -> Demand {
         collectors,
         base_ms: 500,
     }
+}
+
+fn caps_for(h: &Harness) -> TestClientCaps {
+    let inputs = h.inputs.clone();
+    TestClientCaps::with_sampler_factory(move || MonitorSampler::with_inputs(inputs.clone()))
 }
 
 /// Wall-clock bound for every wait in this file: a fixed iteration count is
@@ -324,6 +337,83 @@ fn closed_does_not_spawn_and_open_reuses_one_named_worker() {
             .as_deref(),
         Some("thegn-monitor")
     );
+}
+
+#[test]
+fn client_caps_stays_idle_until_visible_and_reuses_worker_after_hide() {
+    let gate = Arc::new(AtomicUsize::new(0));
+    let h = harness_with_gate(false, false, Some(Arc::clone(&gate)), false, false);
+    let mut caps = caps_for(&h);
+    let config = Config::default();
+    caps.sync_perf(&config, HostRelation::Same, Mode::Hidden, demand());
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(h.wakes.load(Ordering::SeqCst), 0);
+
+    caps.sync_perf(&config, HostRelation::Same, Mode::Open, demand());
+    let discovery = poll_for("discovery frame", || {
+        let mut perf = caps.perf(&config, HostRelation::Same)?;
+        perf.take_latest()
+    });
+    caps.perf(&config, HostRelation::Same)
+        .expect("visible local perf handle")
+        .recycle(discovery);
+    wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
+    wait_until(|| h.wakes.load(Ordering::SeqCst) > 0);
+    let wake_count = h.wakes.load(Ordering::SeqCst);
+    caps.sync_perf(&config, HostRelation::Same, Mode::Hidden, demand());
+    gate.store(usize::MAX, Ordering::SeqCst);
+    wait_phase(&h, Phase::Parked);
+    assert_eq!(h.wakes.load(Ordering::SeqCst), wake_count);
+    assert!(h.clock.untimed.load(Ordering::SeqCst) > 0);
+
+    let samples_before_reopen = h.samples.load(Ordering::SeqCst);
+    caps.sync_perf(&config, HostRelation::Same, Mode::Open, demand());
+    wait_until(|| h.samples.load(Ordering::SeqCst) > samples_before_reopen);
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+    assert!(h.clock.timed.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn client_caps_retires_scope_loss_before_restarting_and_routes_by_relation() {
+    let gate = Arc::new(AtomicUsize::new(0));
+    let h = harness_with_gate(false, false, Some(Arc::clone(&gate)), false, false);
+    let mut caps = caps_for(&h);
+    let mut config = Config::default();
+    caps.sync_perf(&config, HostRelation::Same, Mode::Open, demand());
+    wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
+
+    config.client.scope.perf_monitor = Scope::Server;
+    caps.sync_perf(&config, HostRelation::Different, Mode::Open, demand());
+    assert!(caps.perf(&config, HostRelation::Different).is_none());
+    config.client.scope.perf_monitor = Scope::Both;
+    caps.sync_perf(&config, HostRelation::Unknown, Mode::Open, demand());
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+    gate.store(usize::MAX, Ordering::SeqCst);
+    wait_until(|| h.closes.load(Ordering::SeqCst) == 1);
+    wait_until(|| {
+        caps.sync_perf(&config, HostRelation::Unknown, Mode::Open, demand());
+        h.spawns.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+
+    for relation in [HostRelation::Same, HostRelation::Unknown] {
+        let h = harness(false, false);
+        let mut caps = caps_for(&h);
+        let mut config = Config::default();
+        config.client.scope.perf_monitor = Scope::Both;
+        caps.sync_perf(&config, relation, Mode::Open, demand());
+        assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+    }
+
+    let h = harness(false, false);
+    let mut caps = caps_for(&h);
+    caps.sync_perf(
+        &Config::default(),
+        HostRelation::Different,
+        Mode::Open,
+        demand(),
+    );
+    assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
 }
 
 #[test]
