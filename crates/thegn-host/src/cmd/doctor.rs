@@ -4036,6 +4036,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
+        "codex_cloud": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
         "builders": builder_status_json(cfg, &ssh_persistence),
@@ -4869,6 +4870,7 @@ pub fn run(
     worker_readiness_report(cfg);
     super::doctor_remote::report(cfg);
     worker_doctor_report(&worker_doctor(cfg));
+    codex_cloud_exec_report();
 
     outln!("");
     warm_pool_report(cfg);
@@ -4918,6 +4920,12 @@ pub fn run(
         strict_result(report)?;
     }
     Ok(())
+}
+
+fn codex_cloud_exec_report() {
+    let probe = thegn_svc::codex_cloud_probe::probe_codex_cloud_exec();
+    outln!("Codex Cloud exec resume");
+    outln!("  support       {}", probe.summary());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

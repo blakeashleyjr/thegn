@@ -668,6 +668,7 @@ fn doctor_json_schema() {
             "builders",
             "calendar_diagnostics",
             "channel",
+            "codex_cloud",
             "compiler_cache",
             "completions",
             "config",
@@ -757,6 +758,7 @@ fn doctor_json_schema() {
         "batteries",
         "calendar_diagnostics",
         "channel",
+        "codex_cloud",
         "compiler_cache",
         "config",
         "config_health",
@@ -813,6 +815,11 @@ fn doctor_json_schema() {
         "ssh_persistence must be an array"
     );
     assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["codex_cloud"]["supported"].is_boolean());
+    assert!(
+        report["codex_cloud"]["reason"].is_null()
+            || report["codex_cloud"]["reason"].is_string()
+    );
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
     assert!(report["replay"]["max_bytes_per_pane"].is_number());

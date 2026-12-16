@@ -222,3 +222,86 @@ fn parse_version(output: &str) -> Option<ParsedVersion> {
         prerelease,
     })
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{CodexCloudExecProbe, probe_codex_cloud_exec};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn fake_codex(version: &str, help: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("fake codex directory");
+        let executable = dir.path().join("codex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) printf '%s\\n' 'codex-cli {}' ;;\n  'exec resume --help') printf '%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            version,
+            help.replace('\'', "'\\''"),
+        );
+        std::fs::write(&executable, script).expect("write fake codex");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+            .expect("make fake codex executable");
+        dir
+    }
+
+    fn assert_text_json_decision(probe: &CodexCloudExecProbe, supported: bool) {
+        let text = probe.summary();
+        let json = probe.to_json();
+        assert_eq!(probe.supported, supported);
+        assert_eq!(json["supported"], supported);
+        assert_eq!(text.starts_with("available"), supported);
+        assert_eq!(text.starts_with("unavailable"), !supported);
+        assert_eq!(json["reason"].is_null(), supported);
+    }
+
+    fn path_guard(dir: &tempfile::TempDir) -> thegn_core::testenv::EnvGuard {
+        thegn_core::testenv::EnvGuard::set_os(&[("PATH", dir.path().as_os_str())])
+    }
+
+    fn probe_fixture(version: &str, help: &str) -> CodexCloudExecProbe {
+        let dir = fake_codex(version, help);
+        let _env = path_guard(&dir);
+        probe_codex_cloud_exec()
+    }
+
+    #[test]
+    fn codex_cloud_probe_rejects_versions_before_0175() {
+        let probe = probe_fixture("0.174.9", "--cloud\n--json\n");
+        assert_text_json_decision(&probe, false);
+        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("0.175.0")));
+    }
+
+    #[test]
+    fn codex_cloud_probe_accepts_0175_with_cloud_and_json_options() {
+        let probe = probe_fixture("0.175.0", "--cloud\n--json\n");
+        assert_text_json_decision(&probe, true);
+    }
+
+    #[test]
+    fn codex_cloud_probe_rejects_newer_version_missing_required_option() {
+        let probe = probe_fixture("0.176.1", "--json\n");
+        assert_text_json_decision(&probe, false);
+        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("--cloud")));
+    }
+
+    #[test]
+    fn codex_cloud_probe_reports_missing_executable() {
+        let dir = tempfile::tempdir().expect("empty codex directory");
+        let _env = path_guard(&dir);
+        let probe = probe_codex_cloud_exec();
+        assert_text_json_decision(&probe, false);
+        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("not found")));
+    }
+
+    #[test]
+    fn codex_cloud_probe_reports_timeout() {
+        let dir = tempfile::tempdir().expect("fake codex directory");
+        let executable = dir.path().join("codex");
+        std::fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 5\n")
+            .expect("write slow fake codex");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+            .expect("make fake codex executable");
+        let _env = path_guard(&dir);
+        let probe = probe_codex_cloud_exec();
+        assert_text_json_decision(&probe, false);
+        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("timed out")));
+    }
+}
