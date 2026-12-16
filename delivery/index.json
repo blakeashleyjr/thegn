@@ -451,6 +451,18 @@
       "summary": "The merge-queue TUI is delivered; only final integration evidence and archive reconciliation remain."
     },
     {
+      "change": "add-mobile-remote-workflow",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-3129",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Run named mobile steps on a remote Mac through the shared runner; the separate five-version Mac verification remains pending."
+    },
+    {
       "change": "add-multi-repo-projects",
       "lifecycle": "active",
       "disposition": "strategic-unstarted",

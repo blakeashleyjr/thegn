@@ -471,6 +471,8 @@ the output, and exits with the remote gate's status. Afterwards it deletes
   Absolute paths, drive-letter paths, and `.` or `..` path segments are
   refused. `THEGN_REMOTE_CMD` replaces the gate (a sh snippet on unix,
   PowerShell on Windows), and `THEGN_REMOTE_SSH_CONFIG` passes `ssh -F`.
+  `THEGN_REMOTE_FETCH` copies one relative remote path back after a successful
+  unix gate; `THEGN_REMOTE_FETCH_DIR` sets its local destination.
   Each is described at the top of the script.
 - `just test-remote-selftest` checks the runner itself against a local ssh
   shim. It needs no network and compiles nothing.

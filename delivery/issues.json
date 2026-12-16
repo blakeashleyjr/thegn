@@ -1962,6 +1962,13 @@
       ]
     },
     {
+      "issue": "THE-3129",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "add-mobile-remote-workflow"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [

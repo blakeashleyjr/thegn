@@ -42,6 +42,10 @@
 #                            (`ssh -F`); the Windows VM recipes pass their own.
 #   THEGN_REMOTE_SSH         ssh binary (default: ssh). Exists for the hermetic
 #                            self-test, which substitutes a local shim.
+#   THEGN_REMOTE_FETCH        relative path under <remote-dir> to copy back after
+#                            a successful unix gate (for example src/mobile/x).
+#   THEGN_REMOTE_FETCH_DIR    local destination for the fetched basename.
+#                            Default: $repo/target/remote-fetch.
 #   THEGN_REMOTE_CLEAN=1     also delete <remote-dir> (incl. target/) afterwards.
 #
 # No credentials live here: authentication is whatever your ssh config says.
@@ -59,6 +63,9 @@ shift
 # parameters are positional), so accept both spellings.
 host=${host#host=}
 [ -n "$host" ] || usage
+case "$host" in
+-*) echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+esac
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
@@ -79,6 +86,33 @@ rssh() { "$ssh_bin" "${ssh_opts[@]}" "$host" "$@"; }
 remote_os=${THEGN_REMOTE_OS:-}
 remote_dir=""
 cleanup_cmd=""
+fetch=${THEGN_REMOTE_FETCH:-}
+fetch_dir=${THEGN_REMOTE_FETCH_DIR:-$repo/target/remote-fetch}
+
+check_remote_path() {
+  local var=$1 value=$2 part
+  case "$value" in
+  '' | *[!A-Za-z0-9._/:-]*)
+    echo "test-remote: $var may only contain [A-Za-z0-9._/:-], got '$value'" >&2
+    exit 2
+    ;;
+  esac
+  case "$value" in
+  /* | [A-Za-z]:*)
+    echo "test-remote: $var must be relative to the remote login directory, got '$value'" >&2
+    exit 2
+    ;;
+  esac
+  IFS=/ read -r -a path_parts <<<"$value"
+  for part in "${path_parts[@]}"; do
+    case "$part" in
+    . | ..)
+      echo "test-remote: $var must not contain '.' or '..' path segments, got '$value'" >&2
+      exit 2
+      ;;
+    esac
+  done
+}
 
 # shellcheck disable=SC2329 # invoked by the EXIT trap below
 finish() {
@@ -118,33 +152,20 @@ unix | windows) ;;
 esac
 
 name=$(basename "$repo" | tr -c 'A-Za-z0-9._\n-' '_')
+if [ -n "$fetch" ]; then
+  check_remote_path THEGN_REMOTE_FETCH "$fetch"
+fi
 if [ "$remote_os" = windows ]; then
+  if [ -n "$fetch" ]; then
+    echo "test-remote: THEGN_REMOTE_FETCH is unix only" >&2
+    exit 2
+  fi
   remote_dir=${THEGN_REMOTE_DIR:-tgr/$name}
 else
   remote_dir=${THEGN_REMOTE_DIR:-.cache/thegn-remote/$name}
 fi
 remote_dir=${remote_dir#\~/}
-case "$remote_dir" in
-'' | *[!A-Za-z0-9._/:-]*)
-  echo "test-remote: THEGN_REMOTE_DIR may only contain [A-Za-z0-9._/:-], got '$remote_dir'" >&2
-  exit 2
-  ;;
-esac
-case "$remote_dir" in
-/* | [A-Za-z]:*)
-  echo "test-remote: THEGN_REMOTE_DIR must be relative to the remote login directory, got '$remote_dir'" >&2
-  exit 2
-  ;;
-esac
-IFS=/ read -r -a remote_dir_parts <<<"$remote_dir"
-for part in "${remote_dir_parts[@]}"; do
-  case "$part" in
-  . | ..)
-    echo "test-remote: THEGN_REMOTE_DIR must not contain '.' or '..' path segments, got '$remote_dir'" >&2
-    exit 2
-    ;;
-  esac
-done
+check_remote_path THEGN_REMOTE_DIR "$remote_dir"
 
 # --- 1. pack ----------------------------------------------------------------
 # `ls-files --cached` still lists a tracked file deleted in the working tree;
@@ -163,12 +184,13 @@ echo "test-remote: $count files ($(du -k "$tmp/src.tgz" | cut -f1) KiB) of $head
 
 # --- 2-4. ship, run, clean ----------------------------------------------------
 gate_args=("$@")
+gate_arg_count=$#
 snapshot_msg="thegn test-remote snapshot of $head_sha$dirty"
 
 if [ "$remote_os" = unix ]; then
   if [ -n "${THEGN_REMOTE_CMD:-}" ]; then
     gate=$THEGN_REMOTE_CMD
-  elif [ ${#gate_args[@]} -eq 0 ]; then
+  elif [ "$gate_arg_count" -eq 0 ]; then
     gate='nix develop --command just test'
   else
     # printf %q output is bash syntax; the run script below is executed by
@@ -202,10 +224,14 @@ $gate
 EOF
   rssh "cat > '$remote_dir/run.sh'" <"$tmp/run.sh"
   printf 'test-remote: gate:\n%s\n' "$gate" >&2
-  tflag=()
-  if [ -t 0 ] && [ -t 1 ]; then tflag=(-t); fi
+  want_tty=0
+  if [ -t 0 ] && [ -t 1 ]; then want_tty=1; fi
   set +e
-  "$ssh_bin" "${ssh_opts[@]}" "${tflag[@]}" "$host" "bash '$remote_dir/run.sh'"
+  if [ "$want_tty" -eq 1 ]; then
+    "$ssh_bin" "${ssh_opts[@]}" -t "$host" "bash '$remote_dir/run.sh'"
+  else
+    "$ssh_bin" "${ssh_opts[@]}" "$host" "bash '$remote_dir/run.sh'"
+  fi
   rc=$?
   set -e
 else
@@ -221,7 +247,7 @@ else
   }
   if [ -n "${THEGN_REMOTE_CMD:-}" ]; then
     gate=$THEGN_REMOTE_CMD
-  elif [ ${#gate_args[@]} -eq 0 ]; then
+  elif [ "$gate_arg_count" -eq 0 ]; then
     gate='cargo test --workspace --locked'
   else
     gate="cargo test -p ${gate_args[0]} --locked"
@@ -256,6 +282,25 @@ EOF
   rssh "$(ps_cmd "$run")" </dev/null
   rc=$?
   set -e
+fi
+
+if [ "$rc" -eq 0 ] && [ -n "$fetch" ]; then
+  base=${fetch##*/}
+  fetch_parent=${fetch%/*}
+  [ "$fetch_parent" != "$fetch" ] || fetch_parent=.
+  dest="$fetch_dir/$base"
+  part=""
+  if mkdir -p "$fetch_dir" && [ ! -d "$dest" ]; then
+    part=$(mktemp "$fetch_dir/.${base}.part.XXXXXX") || part=""
+  fi
+  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" && \
+    [ ! -d "$dest" ] && mv -f "$part" "$dest"; then
+    echo "test-remote: fetched $fetch -> $fetch_dir/$base" >&2
+  else
+    [ -z "$part" ] || rm -f "$part"
+    echo "test-remote: failed to fetch $fetch from $host:$remote_dir" >&2
+    rc=1
+  fi
 fi
 
 echo "test-remote: $host exited $rc" >&2

@@ -166,6 +166,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `windows-vm-status`        |              | VM status.                                                                                                                  | light        | OK      |
 | `windows-vm-destroy`       |              | Delete the VM and its state dir.                                                                                            | light        | OK      |
 | `test-remote`              | `host *args` | Ship this worktree to an ssh host and run the gate there (`scripts/test-remote.sh`). The in-repo way to run tests on a Mac. | remote (Mac) | OK      |
+| `mobile-remote`            | `host step *args` | Ship this worktree and run a mobile step in `nix develop .#mobile` (`scripts/mobile-remote.sh`). | remote (Mac) | OK      |
 | `test-remote-selftest`     |              | Hermetic check of the remote runner with an ssh shim.                                                                       | light        | OK      |
 | `macos-ondevice`           | `outdir`     | Opt-in macOS OCI runtime capture on the Apple-silicon Mac.                                                                  | Mac only     | OK      |
 | `macos-ondevice-selftest`  |              | Hermetic checks for the on-device evidence runner.                                                                          | light        | OK      |

@@ -189,7 +189,21 @@ versions they run. `nix develop .#mobile` is a narrow Android build shell with
 Android Rust targets, `cargo-ndk`, JDK 21, and the pinned Android SDK/NDK via
 androidenv. On supported systems it sets `ANDROID_HOME` and `ANDROID_NDK_ROOT`;
 see [mobile/README.md](mobile/README.md). It does not replace `default`. Keep
-`default` authoritative for development and CI. There used to be a devenv shell,
+`default` authoritative for development and CI.
+
+### Mobile builds
+
+Run `just mobile-remote host=<ssh-host> step=<name>` to ship the worktree and
+run a step in `nix develop .#mobile` (for example,
+`just mobile-remote host=example-host step=doctor`). Set `THEGN_MOBILE_HOST` to
+provide the host by default, and `THEGN_MOBILE_FETCH` to copy a named remote
+file back into `target/mobile/`. The fetch path is relative to the remote
+runner's work directory (for example, `target/mobile/app.apk`); the step itself
+runs from `src/`. Available steps are `doctor` and
+`rust-check <manifest>`. Coding agents never run this command; it is the Mac
+build and verify step for issues marked `needs_mac_build`.
+
+There used to be a devenv shell,
 and it cost:
 
 - its own nixpkgs lock, which drifted ~6 weeks from `flake.lock` — so the
