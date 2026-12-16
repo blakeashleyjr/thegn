@@ -1356,9 +1356,19 @@ pub(crate) fn destroy_spare(
     expected: &thegn_core::db::PoolSpare,
 ) -> anyhow::Result<()> {
     let name = expected.sandbox_name.as_str();
-    let _lease = crate::pool_lease::spare_lease(name).map_err(|error| {
+    let lease = crate::pool_lease::spare_lease(name).map_err(|error| {
         anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
     })?;
+    destroy_spare_with_lease(cfg, env_name, expected, &lease)
+}
+
+pub(crate) fn destroy_spare_with_lease(
+    cfg: &thegn_core::config::Config,
+    env_name: &str,
+    expected: &thegn_core::db::PoolSpare,
+    _lease: &crate::pool_lease::Lease,
+) -> anyhow::Result<()> {
+    let name = expected.sandbox_name.as_str();
     anyhow::ensure!(
         expected.env_name == env_name,
         "refusing to destroy spare {name}: environment changed"

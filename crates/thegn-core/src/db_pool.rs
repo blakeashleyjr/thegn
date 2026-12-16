@@ -267,12 +267,12 @@ impl PoolStore for Db {
     ) -> Result<()> {
         let changed = self.conn().execute(
             "UPDATE pool_spares SET state='ready', checkpoint_id=?2, lock_hash=?3, updated_at=?4
-             WHERE sandbox_name=?1 AND attempt_id IS NULL",
+             WHERE sandbox_name=?1 AND attempt_id IS NULL AND state='provisioning'",
             params![name, checkpoint_id, lock_hash, util::now()],
         )?;
         if changed != 1 {
             return Err(anyhow::anyhow!(
-                "warm pool: spare {name} has no ledger row to mark ready"
+                "warm pool: spare {name} was not a provisioning row to mark ready"
             ));
         }
         Ok(())
@@ -674,6 +674,24 @@ mod tests {
         db.delete_pool_spare("repo-pool-1").unwrap();
         assert!(db.pool_spare_by_name("repo-pool-1").unwrap().is_none());
         db.delete_pool_spare("absent-spare").unwrap();
+    }
+
+    #[test]
+    fn set_pool_spare_ready_only_transitions_a_provisioning_row() {
+        let db = Db::open_memory().unwrap();
+        db.insert_pool_spare("ready-fence", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("ready-fence", Some("cp-1"), "lock-a")
+            .unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites").unwrap();
+
+        assert!(db
+            .set_pool_spare_ready("ready-fence", Some("cp-2"), "lock-b")
+            .is_err());
+        let row = db.pool_spare_by_name("ready-fence").unwrap().unwrap();
+        assert_eq!(row.state, "claiming");
+        assert_eq!(row.checkpoint_id.as_deref(), Some("cp-1"));
+        assert_eq!(row.lock_hash.as_deref(), Some("lock-a"));
     }
 
     #[test]

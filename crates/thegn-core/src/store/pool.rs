@@ -75,8 +75,9 @@ pub trait PoolStore {
         expected_version: i64,
     ) -> Result<()>;
 
-    /// Mark a spare `ready` with its checkpoint id + the `flake.lock` hash it was
-    /// built against (for staleness checks). Refuses when no ledger row exists.
+    /// Mark a `provisioning` spare `ready` with its checkpoint id + the
+    /// `flake.lock` hash it was built against (for staleness checks). Refuses
+    /// rows in any other state or when no ledger row exists.
     fn set_pool_spare_ready(
         &self,
         name: &str,
