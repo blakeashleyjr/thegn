@@ -29,20 +29,13 @@ pub(crate) fn editor_launch(
 /// Run an editor shell line as a detached, reaped process (windowed editors
 /// and the explicit "open externally" keys).
 pub(crate) fn spawn_editor_detached(command: &str, cwd: Option<&std::path::Path>) {
-    crate::actions::spawn_detached_reaped(editor_command(command, cwd));
-}
-
-pub(crate) fn editor_command(command: &str, cwd: Option<&std::path::Path>) -> std::process::Command {
     let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]);
     if let Some(d) = cwd {
         c.current_dir(d);
     }
-    c.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    c
+    crate::actions::spawn_detached_reaped(c);
 }
 
 /// Open `path` in the editor the way its placement wants: terminal editors

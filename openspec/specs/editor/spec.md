@@ -98,15 +98,3 @@ external-versus-pane placement.
 - **WHEN** the targeted worktree has an editor override
 - **THEN** the shared provider opens that worktree with the override rather than
   a UI-specific default
-
-### Requirement: Detached editor launches disconnect stdio
-
-Detached editor launches SHALL disconnect stdin, stdout, and stderr from the
-host terminal.
-
-#### Scenario: Detached editor cannot read or paint over the TUI
-
-- **WHEN** an editor is launched externally while the host terminal has input
-  available
-- **THEN** the editor receives EOF on stdin and its stdout and stderr do not
-  reach the host terminal
