@@ -49,10 +49,14 @@ impl CodexCloudExecProbe {
 
 /// Probe the `codex` executable on PATH using only local version and help commands.
 pub fn probe_codex_cloud_exec() -> CodexCloudExecProbe {
-    let Some(binary) = resolve_codex_on_path() else {
+    probe_codex_cloud_exec_with_path(std::env::var_os("PATH").as_deref())
+}
+
+fn probe_codex_cloud_exec_with_path(path: Option<&std::ffi::OsStr>) -> CodexCloudExecProbe {
+    let Some(binary) = resolve_codex_on_path(path) else {
         return unavailable(None, "codex executable not found on PATH");
     };
-    probe_codex_cloud_exec_at(&binary)
+    probe_codex_cloud_exec_at(&binary, path)
 }
 
 fn unavailable(version: Option<String>, reason: impl Into<String>) -> CodexCloudExecProbe {
@@ -63,16 +67,17 @@ fn unavailable(version: Option<String>, reason: impl Into<String>) -> CodexCloud
     }
 }
 
-fn resolve_codex_on_path() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
+fn resolve_codex_on_path(path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let path = path?;
+    for directory in std::env::split_paths(path) {
         // Do not let an empty or relative PATH component select a worktree-local executable.
         if !directory.is_absolute() {
             continue;
         }
         let candidate = directory.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
-        if candidate.is_file()
-            && let Ok(absolute) = candidate.canonicalize()
+        if std::fs::metadata(&candidate).is_ok_and(|metadata| {
+            metadata.is_file() && crate::plugin::platform::is_executable_file(&metadata)
+        }) && let Ok(absolute) = candidate.canonicalize()
         {
             return Some(absolute);
         }
@@ -80,8 +85,11 @@ fn resolve_codex_on_path() -> Option<std::path::PathBuf> {
     None
 }
 
-fn probe_codex_cloud_exec_at(binary: &std::path::Path) -> CodexCloudExecProbe {
-    let version_output = match run_bounded(binary, &["--version"]) {
+fn probe_codex_cloud_exec_at(
+    binary: &std::path::Path,
+    path: Option<&std::ffi::OsStr>,
+) -> CodexCloudExecProbe {
+    let version_output = match run_bounded(binary, &["--version"], path) {
         Ok(output) => output,
         Err(error) => return unavailable(None, error),
     };
@@ -100,7 +108,7 @@ fn probe_codex_cloud_exec_at(binary: &std::path::Path) -> CodexCloudExecProbe {
     }
 
     let version = parsed_version.text;
-    let help_output = match run_bounded(binary, &["exec", "resume", "--help"]) {
+    let help_output = match run_bounded(binary, &["exec", "resume", "--help"], path) {
         Ok(output) => output,
         Err(error) => return unavailable(Some(version), error),
     };
@@ -129,16 +137,44 @@ fn probe_codex_cloud_exec_at(binary: &std::path::Path) -> CodexCloudExecProbe {
 fn declares_option(help: &str, option: &str) -> bool {
     help.lines().any(|line| {
         let declaration = line.trim_start();
-        declaration.strip_prefix(option).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.chars().next().is_some_and(char::is_whitespace)
-                || rest.starts_with(',')
-                || rest.starts_with('=')
-        })
+        if !declaration.starts_with('-') {
+            return false;
+        }
+        let syntax = declaration
+            .split_once("  ")
+            .map_or(declaration, |(head, _)| head);
+        let mut tokens = syntax.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        let first = first.trim_end_matches(',');
+        if first == option {
+            return tokens.next().is_none_or(|argument| {
+                argument.starts_with('<')
+                    || argument.starts_with('=')
+                    || argument.chars().next().is_some_and(char::is_uppercase)
+            });
+        }
+        if first
+            .strip_prefix(option)
+            .is_some_and(|suffix| suffix.starts_with('='))
+        {
+            return true;
+        }
+        if first.starts_with('-') && first.len() == 2 {
+            return tokens
+                .next()
+                .is_some_and(|token| token.trim_end_matches(',') == option);
+        }
+        false
     })
 }
 
-fn run_bounded(binary: &std::path::Path, args: &[&str]) -> Result<std::process::Output, String> {
+fn run_bounded(
+    binary: &std::path::Path,
+    args: &[&str],
+    path: Option<&std::ffi::OsStr>,
+) -> Result<std::process::Output, String> {
     use thegn_proc::{End, GroupState, Leader, Limits, Stream};
 
     let command = format!("codex {}", args.join(" "));
@@ -148,6 +184,9 @@ fn run_bounded(binary: &std::path::Path, args: &[&str]) -> Result<std::process::
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(path) = path {
+        process.env("PATH", path);
+    }
     let limits = Limits {
         stdout: Stream::Head { cap: CAPTURE_LIMIT },
         quiesce_after_leader: Some(Duration::ZERO),
@@ -223,85 +262,6 @@ fn parse_version(output: &str) -> Option<ParsedVersion> {
     })
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::{CodexCloudExecProbe, probe_codex_cloud_exec};
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fn fake_codex(version: &str, help: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("fake codex directory");
-        let executable = dir.path().join("codex");
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n  --version) printf '%s\\n' 'codex-cli {}' ;;\n  'exec resume --help') printf '%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
-            version,
-            help.replace('\'', "'\\''"),
-        );
-        std::fs::write(&executable, script).expect("write fake codex");
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-            .expect("make fake codex executable");
-        dir
-    }
-
-    fn assert_text_json_decision(probe: &CodexCloudExecProbe, supported: bool) {
-        let text = probe.summary();
-        let json = probe.to_json();
-        assert_eq!(probe.supported, supported);
-        assert_eq!(json["supported"], supported);
-        assert_eq!(text.starts_with("available"), supported);
-        assert_eq!(text.starts_with("unavailable"), !supported);
-        assert_eq!(json["reason"].is_null(), supported);
-    }
-
-    fn path_guard(dir: &tempfile::TempDir) -> thegn_core::testenv::EnvGuard {
-        thegn_core::testenv::EnvGuard::set_os(&[("PATH", dir.path().as_os_str())])
-    }
-
-    fn probe_fixture(version: &str, help: &str) -> CodexCloudExecProbe {
-        let dir = fake_codex(version, help);
-        let _env = path_guard(&dir);
-        probe_codex_cloud_exec()
-    }
-
-    #[test]
-    fn codex_cloud_probe_rejects_versions_before_0175() {
-        let probe = probe_fixture("0.174.9", "--cloud\n--json\n");
-        assert_text_json_decision(&probe, false);
-        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("0.175.0")));
-    }
-
-    #[test]
-    fn codex_cloud_probe_accepts_0175_with_cloud_and_json_options() {
-        let probe = probe_fixture("0.175.0", "--cloud\n--json\n");
-        assert_text_json_decision(&probe, true);
-    }
-
-    #[test]
-    fn codex_cloud_probe_rejects_newer_version_missing_required_option() {
-        let probe = probe_fixture("0.176.1", "--json\n");
-        assert_text_json_decision(&probe, false);
-        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("--cloud")));
-    }
-
-    #[test]
-    fn codex_cloud_probe_reports_missing_executable() {
-        let dir = tempfile::tempdir().expect("empty codex directory");
-        let _env = path_guard(&dir);
-        let probe = probe_codex_cloud_exec();
-        assert_text_json_decision(&probe, false);
-        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("not found")));
-    }
-
-    #[test]
-    fn codex_cloud_probe_reports_timeout() {
-        let dir = tempfile::tempdir().expect("fake codex directory");
-        let executable = dir.path().join("codex");
-        std::fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 5\n")
-            .expect("write slow fake codex");
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-            .expect("make fake codex executable");
-        let _env = path_guard(&dir);
-        let probe = probe_codex_cloud_exec();
-        assert_text_json_decision(&probe, false);
-        assert!(probe.reason.as_deref().is_some_and(|r| r.contains("timed out")));
-    }
-}
+#[cfg(test)]
+#[path = "../../../test/support/codex_cloud_probe.rs"]
+mod tests;

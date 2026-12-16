@@ -4036,7 +4036,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
-        "codex_cloud": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
+        "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
         "builders": builder_status_json(cfg, &ssh_persistence),

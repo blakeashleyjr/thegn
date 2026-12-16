@@ -668,7 +668,7 @@ fn doctor_json_schema() {
             "builders",
             "calendar_diagnostics",
             "channel",
-            "codex_cloud",
+            "codex_cloud_exec",
             "compiler_cache",
             "completions",
             "config",
@@ -758,7 +758,7 @@ fn doctor_json_schema() {
         "batteries",
         "calendar_diagnostics",
         "channel",
-        "codex_cloud",
+        "codex_cloud_exec",
         "compiler_cache",
         "config",
         "config_health",
@@ -815,10 +815,14 @@ fn doctor_json_schema() {
         "ssh_persistence must be an array"
     );
     assert!(report["update"].is_null() || report["update"].is_object());
-    assert!(report["codex_cloud"]["supported"].is_boolean());
+    assert!(report["codex_cloud_exec"]["supported"].is_boolean());
     assert!(
-        report["codex_cloud"]["reason"].is_null()
-            || report["codex_cloud"]["reason"].is_string()
+        report["codex_cloud_exec"]["reason"].is_null()
+            || report["codex_cloud_exec"]["reason"].is_string()
+    );
+    assert!(
+        report["codex_cloud_exec"]["version"].is_null()
+            || report["codex_cloud_exec"]["version"].is_string()
     );
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
@@ -846,6 +850,75 @@ fn doctor_json_schema() {
                     && row["env_keys"].is_array()
                     && row["permissions"].is_array()))
     }));
+    fixture.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_text_and_json_share_codex_cloud_exec_decision() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor-cloud.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    for (case, help, expected_supported) in [
+        ("supported", "--cloud\n--json\n", true),
+        ("missing-cloud", "--json\n", false),
+        ("missing-json", "--cloud\n", false),
+    ] {
+        let path = fixture.path(case);
+        fs::create_dir(&path).unwrap();
+        let codex = path.join("codex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) printf '%s\\n' 'codex-cli 0.176.1' ;;\n  'exec resume --help') printf '%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            help
+        );
+        fs::write(&codex, script).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut text_command =
+            fixture.command(&fixture.binary(), &["doctor"], Some(&config), false);
+        text_command.env("PATH", &path);
+        let text = fixture.run_command(text_command);
+        success(&text);
+        let cloud_section = text
+            .stdout
+            .split("Codex Cloud exec resume\n")
+            .nth(1)
+            .and_then(|section| section.lines().next())
+            .expect("doctor text Codex Cloud section");
+        let text_status = cloud_section
+            .strip_prefix("  support       ")
+            .expect("doctor text Codex Cloud support row");
+        assert_eq!(
+            text_status.starts_with("available"),
+            expected_supported,
+            "text support decision for {case}"
+        );
+
+        let mut json_command = fixture.command(
+            &fixture.binary(),
+            &["doctor", "--json"],
+            Some(&config),
+            false,
+        );
+        json_command.env("PATH", &path);
+        let json = fixture.run_command(json_command);
+        success(&json);
+        let report: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        let probe = &report["codex_cloud_exec"];
+        assert_eq!(probe["supported"], expected_supported);
+        if expected_supported {
+            assert!(text_status.starts_with("available (Codex 0.176.1)"));
+            assert!(probe["reason"].is_null());
+        } else {
+            let text_reason = text_status
+                .strip_prefix("unavailable — ")
+                .expect("unavailable text reason");
+            assert_eq!(probe["reason"].as_str(), Some(text_reason));
+        }
+    }
     fixture.close();
 }
 
