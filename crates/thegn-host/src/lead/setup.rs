@@ -1044,7 +1044,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             let parsed: thegn_core::config::Config = toml::from_str(&text).unwrap();
             assert_eq!(
-                parsed.lead.as_ref().and_then(|lead| lead.agent.as_deref()),
+                parsed.lead.as_ref().map(|lead| lead.agent.as_str()),
                 Some(name)
             );
         }

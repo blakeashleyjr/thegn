@@ -16426,7 +16426,6 @@ async fn event_loop<T: Terminal>(
                     );
                     current_config = new_cfg;
                     if !current_config.model_proxy.enabled && clear_model_proxy_spend(&mut model) {
-                        dirty = true;
                         crate::detail::apply_usage(
                             &mut bar_detail,
                             &model.usage,

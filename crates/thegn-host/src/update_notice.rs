@@ -314,7 +314,7 @@ fn latest_version<S: ReleaseSource>(
                     stable_check: if result.not_modified {
                         cached
                             .as_ref()
-                            .and_then(|c| check_outcome(c, false))
+                            .map(|c| check_outcome(c, false))
                             .or(Some(result.stable_check))
                     } else {
                         Some(result.stable_check)
@@ -322,7 +322,7 @@ fn latest_version<S: ReleaseSource>(
                     prerelease_check: if result.not_modified {
                         cached
                             .as_ref()
-                            .and_then(|c| check_outcome(c, true))
+                            .map(|c| check_outcome(c, true))
                             .or(Some(result.prerelease_check))
                     } else {
                         Some(result.prerelease_check)
