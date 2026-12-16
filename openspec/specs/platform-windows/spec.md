@@ -130,6 +130,13 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **THEN** the host logs a warning for that event and continues listening for
   every event that registered successfully
 
+#### Scenario: The shared console registration call fails
+
+- **WHEN** Windows refuses the shared console-control handler registration
+  used by the compositor's Ctrl+C, close, and shutdown receivers
+- **THEN** the compositor logs a warning for each event and continues with no
+  receiver registered
+
 ### Requirement: Long-lived process owners fail closed and verify job quiescence
 
 `thegn-proc::spawn_tree` on Windows SHALL return owned pipes and an owner only

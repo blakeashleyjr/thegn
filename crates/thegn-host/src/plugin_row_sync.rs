@@ -221,6 +221,35 @@ mod tests {
     }
 
     #[test]
+    fn only_git_observed_branches_resolve_branch_values_and_detached_paths_still_resolve() {
+        let detached = row(Some("/wt/detached"), "feat/a");
+        let unavailable = row(Some("/wt/unavailable"), "feat/a");
+        let mut rows = vec![detached, unavailable];
+        let snap = snapshot(&[
+            ("ci", "status", "HEAD", "detached-branch"),
+            ("ci", "status", "feat/a", "stale-fallback"),
+            ("ci", "status", "/wt/detached", "path-value"),
+        ]);
+        let slots = slots(&[("ci", "status", RowFieldSlot::Badge)]);
+        // `branches` is the display map and can contain a detached marker or
+        // registry fallback. Neither is copied into this Git-only input.
+        let display_branches = BTreeMap::from([
+            ("/wt/detached".to_string(), "HEAD".to_string()),
+            ("/wt/unavailable".to_string(), "feat/a".to_string()),
+        ]);
+        let observed_branches = BTreeMap::new();
+        assert_eq!(display_branches["/wt/detached"], "HEAD");
+        assert_eq!(display_branches["/wt/unavailable"], "feat/a");
+
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &observed_branches);
+
+        assert_eq!(texts(&rows[0].plugin_fields), ["path-value"]);
+        assert!(rows[1].plugin_fields.is_empty());
+        assert_eq!(texts(&projected["/wt/detached"]), ["path-value"]);
+        assert!(!projected.contains_key("/wt/unavailable"));
+    }
+
+    #[test]
     fn row_store_keys_are_path_then_nonempty_branch() {
         assert_eq!(
             row_store_keys("/wt/a", Some("feat/a")),

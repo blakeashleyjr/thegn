@@ -533,6 +533,9 @@ pub struct SidebarStatus {
     /// worktree), so the displayed branch must come from here or it goes stale
     /// forever. Absent for a detached HEAD or a worktree never scanned.
     pub branches: std::collections::BTreeMap<String, String>,
+    /// Git-observed branch identity keyed by worktree path, excluding detached
+    /// markers and creation-time display fallbacks.
+    pub observed_branches: std::collections::BTreeMap<String, String>,
     /// Read-only devcontainer variant/provider status, keyed by worktree path.
     pub devcontainer_status: std::collections::BTreeMap<String, String>,
     pub agent: std::collections::BTreeMap<String, String>,

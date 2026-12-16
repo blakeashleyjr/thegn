@@ -739,7 +739,11 @@ fn changed_scans<'a>(old: &FrameModel, new: &'a FrameModel) -> Vec<ScannedWorktr
     changed_scan_paths(&old.sidebar_status.git, &new.sidebar_status.git)
         .into_iter()
         .map(|path| {
-            let branch = new.sidebar_status.branches.get(path).map(String::as_str);
+            let branch = new
+                .sidebar_status
+                .observed_branches
+                .get(path)
+                .map(String::as_str);
             (path, branch)
         })
         .collect()
@@ -4231,13 +4235,24 @@ mod tests {
             .insert("/wt/same".into(), crate::sidebar::GitGlyphs::default());
         new.sidebar_status.git.insert("/wt/branch".into(), dirty);
         new.sidebar_status.git.insert("/wt/detached".into(), dirty);
+        new.sidebar_status.git.insert("/wt/unavailable".into(), dirty);
+        new.sidebar_status
+            .observed_branches
+            .insert("/wt/branch".into(), "feat/x".into());
         new.sidebar_status
             .branches
-            .insert("/wt/branch".into(), "feat/x".into());
+            .insert("/wt/detached".into(), "HEAD".into());
+        new.sidebar_status
+            .branches
+            .insert("/wt/unavailable".into(), "feat/old".into());
         let pairs = changed_scans(&old, &new);
         assert_eq!(
             pairs,
-            [("/wt/branch", Some("feat/x")), ("/wt/detached", None)]
+            [
+                ("/wt/branch", Some("feat/x")),
+                ("/wt/detached", None),
+                ("/wt/unavailable", None),
+            ]
         );
 
         let mut state = state_with(vec![row_spec("p", "review")]);
@@ -4247,7 +4262,7 @@ mod tests {
         let mut queue = KeyedQueue::new(8);
         emit_into(&state, &mut queue, &pairs);
 
-        assert_eq!(queue.frames.len(), 2);
+        assert_eq!(queue.frames.len(), 3);
         assert_eq!(
             queue.frames[0].0,
             format!("{WORKTREE_SCANNED_EVENT}\0/wt/branch")
