@@ -3748,6 +3748,95 @@ async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_code_over_unix_is_401_and_ordinary_code_still_redeems() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let phone_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut phone_row = phone_code.row.clone();
+    phone_row.device_kind = Some("phone".into());
+    phone_row.device_policy =
+        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    {
+        let db = r.db.lock().unwrap();
+        db.put_pairing(&phone_row).unwrap();
+        db.put_pairing(&ordinary_code.row).unwrap();
+    }
+
+    // Use the same listener-authenticated connect metadata that axum's
+    // into_make_service_with_connect_info receives in the daemon.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("control.sock");
+    let unix_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut listener = crate::ipc::IpcListener::Unix(unix_listener);
+    let client_stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (accepted_stream, connect_info) = listener.accept_stream_with_info().await.unwrap();
+    drop(client_stream);
+    drop(accepted_stream);
+    assert!(matches!(
+        &connect_info.peer,
+        crate::ipc::PeerIdentity::UnixEuid(_)
+    ));
+
+    let pair_request = |code: &str, label: &str| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"code":"{code}","label":"{label}"}}"#
+            )))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(connect_info.clone()));
+        request
+    };
+
+    let phone_response = router(r.state.clone())
+        .oneshot(pair_request(&phone_code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(phone_response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&phone_code.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at,
+        None
+    );
+
+    let ordinary_response = router(r.state.clone())
+        .oneshot(pair_request(&ordinary_code.token, "desktop"))
+        .await
+        .unwrap();
+    assert_eq!(ordinary_response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(ordinary_response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["approved"], true);
+}
+
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
@@ -3793,6 +3882,7 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         .pair(&code.token, "direct test peer")
         .await
         .unwrap();
+    assert_eq!(pairing["approved"], true);
     let pairing_id = pairing["pairing_id"].as_str().unwrap().to_owned();
     let token = pairing["token"].as_str().unwrap().to_owned();
     assert_eq!(pairing["scopes"].as_str(), Some("read"));
@@ -3820,6 +3910,111 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         reconnect.me().await.is_err(),
         "revoked token must fail on a new connection"
     );
+    server.abort();
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
+    use super::client::{ControlAddr, ControlClient};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false); // server approval is disabled; phone codes still park.
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut device_row = code.row.clone();
+    device_row.device_kind = Some("phone".into());
+    device_row.device_policy =
+        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    r.db.lock().unwrap().put_pairing(&device_row).unwrap();
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock()
+        .unwrap()
+        .put_pairing(&ordinary_code.row)
+        .unwrap();
+
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_state = r.state.clone();
+    let tcp_server = tokio::spawn(async move {
+        let _ = axum::serve(tcp_listener, router(tcp_state)).await;
+    });
+    let http_client = crate::reqwest_client();
+    let tcp_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &code.token, "label": "phone" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tcp_response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&device_row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at,
+        None,
+        "TCP refusal must leave the device code redeemable"
+    );
+    let ordinary_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &ordinary_code.token, "label": "desktop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ordinary_response.status(), StatusCode::OK);
+    let ordinary_reply: serde_json::Value = ordinary_response.json().await.unwrap();
+    assert_eq!(ordinary_reply["approved"], true);
+    tcp_server.abort();
+
+    let mut events = r.api.subscribe();
+    let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        token: String::new(),
+    });
+    let reply = client.pair(&code.token, "phone").await.unwrap();
+    assert_eq!(reply["approved"], false);
+    let pairing_id = reply["pairing_id"].as_str().unwrap();
+    let requested = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        requested.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Requested,
+            ..
+        } if id == pairing_id
+    ));
+    let parked = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(pairing_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked.approved_at, None);
+    assert_eq!(parked.device_kind.as_deref(), Some("phone"));
+    assert_eq!(parked.device_policy, device_row.device_policy);
+    assert!(parked.bound_peer.is_some());
     server.abort();
 }
 

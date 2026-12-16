@@ -354,9 +354,11 @@ Phone pairing codes SHALL be redeemed only when the caller has an authenticated
 Iroh endpoint identity. A successful phone redemption SHALL copy the code's
 device kind and policy to its token, bind that token to the redeeming endpoint,
 and leave the token pending approval regardless of `[serve] require_approval`.
-Until the listener supplies that identity to redemption, phone codes fail
-closed without being consumed. Ordinary pairing codes retain their configured
-approval behavior and do not require an Iroh identity.
+TCP and Unix submissions SHALL be refused with HTTP 401 and SHALL leave the
+phone code unredeemed. A successful `/v1/pair` response keeps its existing
+shape, including `approved: false`, and the listener SHALL publish the
+`PairingState::Requested` frame. Ordinary pairing codes retain their configured
+approval behavior on each listener and do not require an Iroh identity.
 
 #### Scenario: Phone code without an authenticated peer remains usable
 

@@ -768,6 +768,7 @@ fn validate_pair_label(label: &str) -> Result<(), &'static str> {
 /// credential. A wrong code neither reveals nor consumes anything.
 pub(super) async fn pair(
     State(state): State<ControlState>,
+    headers: HeaderMap,
     body: axum::Json<PairBody>,
 ) -> Response {
     // Checked before the redeem so a refused label burns nothing.
@@ -779,10 +780,18 @@ pub(super) async fn pair(
     let store = Arc::clone(&state.store);
     let api = Arc::clone(&state.api);
     let require_approval = state.require_approval;
+    let peer = headers.peer;
     let axum::Json(PairBody { code, label }) = body;
     let minted = match tokio::task::spawn_blocking(move || {
         let store = store.lock().expect("control store lock");
-        let minted = auth::redeem(&*store, &code, &label, require_approval, None, now_ms());
+        let minted = auth::redeem(
+            &*store,
+            &code,
+            &label,
+            require_approval,
+            peer.as_ref(),
+            now_ms(),
+        );
         drop(store);
         if let Ok(Some(m)) = &minted {
             api.publish_pairing(
