@@ -2840,6 +2840,20 @@ fn harness_json() -> serde_json::Value {
     serde_json::Value::Array(rows)
 }
 
+fn codex_cloud_exec_report_text(
+    probe: &thegn_svc::codex_cloud_probe::CodexCloudExecProbe,
+) -> String {
+    format!(
+        "Codex Cloud exec resume\n  support       {}",
+        probe.summary()
+    )
+}
+
+fn codex_cloud_exec_report() {
+    let probe = thegn_svc::codex_cloud_probe::probe_codex_cloud_exec();
+    outln!("{}", codex_cloud_exec_report_text(&probe));
+}
+
 /// The config-resolved `thegn mcp serve` scope ceiling (without the
 /// per-invocation `--scopes` flag): global `[mcp.serve]` narrowed by the active
 /// profile overlay, defaulting to `read`. Reported so an operator can see what
@@ -3678,6 +3692,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "network_path": network_path_json(&thegn_metrics::probe_net_path()),
         "source_control": source_control_json(cfg),
         "harnesses": harness_json(),
+        "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "agents": agents_json(cfg),
         "headless_agent_handoff": headless_handoff_json(&crate::agent_run::headless_capability()),
         "skills": super::skills_doctor::inspect(cfg, &super::resolve_worktree(None)),
@@ -4384,6 +4399,9 @@ pub fn run(
 
     outln!("");
     harness_report(cfg);
+
+    outln!("");
+    codex_cloud_exec_report();
 
     outln!("");
     plugins_trust_report(cfg, &config_path);
@@ -8984,6 +9002,25 @@ mod tests {
         let diagnostic = offline_network_summary();
         assert!(diagnostic.contains("MCPs may still need network"));
         assert!(!diagnostic.contains("skip network MCPs"));
+    }
+
+    #[test]
+
+    fn codex_cloud_exec_text_and_json_share_the_support_decision() {
+        let probe = thegn_svc::codex_cloud_probe::CodexCloudExecProbe {
+            supported: false,
+            version: Some("0.176.1".to_string()),
+            reason: Some(
+                "Codex exec resume help is missing required option(s): --json".to_string(),
+            ),
+        };
+        let text = codex_cloud_exec_report_text(&probe);
+        let json = probe.to_json();
+
+        assert!(text.contains("unavailable"));
+        assert!(text.contains(json["reason"].as_str().expect("reason string")));
+        assert_eq!(json["supported"], false);
+        assert_eq!(json["version"], "0.176.1");
     }
 
     #[test]
