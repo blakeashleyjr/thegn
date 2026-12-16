@@ -54,12 +54,10 @@ when that bound is exceeded, `--apply` is refused and the query must be narrowed
 Each match snapshots the line it sat on. When you apply, every file is re-read
 and any match whose line **changed since the scan** is skipped and reported
 (never clobbered) — so a concurrent agent edit can't be lost. Writes are
-atomic (temp-then-rename, permissions preserved). A symlinked path is refused
-before it is read, including a link introduced after the scan; its referent is
-left untouched. On Unix the temporary copy is owner-only until its original
-permissions are restored. A read-only file is reported per-file and the rest of
-the batch still applies. Invalid or overlapping edit spans are reported
-separately from drift. Deselected matches are left byte-identical.
+atomic (temp-then-rename, permissions preserved); a read-only file is reported
+per-file and the rest of the batch still applies. Invalid or overlapping edit
+spans are reported separately from drift. Deselected matches are left
+byte-identical.
 
 ## Structural rewrites
 
