@@ -1336,7 +1336,8 @@ impl Session {
         if !crate::db_task::flush(std::time::Duration::from_millis(300)) {
             tracing::debug!(target: "thegn::workspace_switch", "workspace switch layout barrier timed out");
         }
-        let is_git_repo = thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some();
+        let is_git_repo =
+            thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some();
         let prepared = Self::prepare_workspace_switch(repo_path, db, cfg, is_git_repo)?;
         self.apply_workspace_switch(repo_path, prepared, cfg);
         Ok(())
@@ -1377,11 +1378,7 @@ impl Session {
             ));
             // A path that resolves to a git main-worktree is a "repo"
             // workspace; anything else is a plain "dir" workspace.
-            let kind = if is_git_repo {
-                "repo"
-            } else {
-                "dir"
-            };
+            let kind = if is_git_repo { "repo" } else { "dir" };
             if let Err(error) = db.put_workspace(repo_path, &base, kind) {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "failed to seed workspace row");
             }
@@ -1963,14 +1960,20 @@ mod tests {
         };
         let tab = Tab::from_row(&row);
         assert_eq!(tab.center, CenterTree::Leaf(0));
-        assert_eq!(tab.focused_pane, 0, "focus must name a pane in the fallback tree");
+        assert_eq!(
+            tab.focused_pane, 0,
+            "focus must name a pane in the fallback tree"
+        );
         assert_eq!(tab.title, "1", "empty title falls back to ordinal+1");
 
         row.pane_tree = r#"{"Leaf":5}"#.into();
         row.focused_pane = 7;
         let tab = Tab::from_row(&row);
         assert_eq!(tab.center.pane_ids(), vec![5]);
-        assert_eq!(tab.focused_pane, 5, "stale focus falls back to the first live pane");
+        assert_eq!(
+            tab.focused_pane, 5,
+            "stale focus falls back to the first live pane"
+        );
     }
 
     #[test]
@@ -2774,9 +2777,10 @@ mod tests {
         let db = temp_db();
         let scratch = tempfile::tempdir().unwrap();
         let repo = scratch.path().to_string_lossy().into_owned();
-        let home = thegn_core::repo::home_tab(
-            &thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo)),
-        );
+        let home = thegn_core::repo::home_tab(&thegn_core::repo::repo_slug_with(
+            &db,
+            std::path::Path::new(&repo),
+        ));
         let sid = format!("pruned-foreign-{}", std::process::id());
         let mut foreign = WorktreeGroup::new("lib/feat", GroupKind::Branch, "/wt/lib-feat");
         foreign.tabs[0].pane_sessions.insert(
@@ -2789,10 +2793,7 @@ mod tests {
         );
         let legacy = Session {
             id: repo.clone(),
-            worktrees: vec![
-                WorktreeGroup::new(home, GroupKind::Home, &repo),
-                foreign,
-            ],
+            worktrees: vec![WorktreeGroup::new(home, GroupKind::Home, &repo), foreign],
             active: 0,
         };
         legacy.persist(&db, &repo, 1).unwrap();
@@ -2805,6 +2806,7 @@ mod tests {
             &repo,
             &db,
             &thegn_core::config::Config::default(),
+            thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
         )
         .unwrap();
 
@@ -2827,9 +2829,10 @@ mod tests {
         let db = temp_db();
         let scratch = tempfile::tempdir().unwrap();
         let repo = scratch.path().to_string_lossy().into_owned();
-        let home = thegn_core::repo::home_tab(
-            &thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo)),
-        );
+        let home = thegn_core::repo::home_tab(&thegn_core::repo::repo_slug_with(
+            &db,
+            std::path::Path::new(&repo),
+        ));
         let sid = format!("pruned-discarded-{}", std::process::id());
         let mut foreign = WorktreeGroup::new("lib/feat", GroupKind::Branch, "/wt/lib-feat");
         foreign.tabs[0].pane_sessions.insert(
@@ -2852,6 +2855,7 @@ mod tests {
             &repo,
             &db,
             &thegn_core::config::Config::default(),
+            thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
         )
         .unwrap();
         assert!(prepared.worktrees.iter().all(|g| g.name != "lib/feat"));
@@ -3313,14 +3317,13 @@ mod tests {
         second.persist(&db, &repo, 11).unwrap();
 
         let mut split = first;
-        let prepared =
-            Session::prepare_workspace_switch(
-                &repo,
-                &db,
-                &thegn_core::config::Config::default(),
-                thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
-            )
-            .unwrap();
+        let prepared = Session::prepare_workspace_switch(
+            &repo,
+            &db,
+            &thegn_core::config::Config::default(),
+            thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
+        )
+        .unwrap();
         split.apply_workspace_switch(&repo, prepared, &thegn_core::config::Config::default());
         let expected =
             Session::resurrect_with_cfg(&db, &repo, &thegn_core::config::Config::default())
@@ -3338,14 +3341,13 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
         let slug = thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo));
-        let prepared =
-            Session::prepare_workspace_switch(
-                &repo,
-                &db,
-                &thegn_core::config::Config::default(),
-                thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
-            )
-            .unwrap();
+        let prepared = Session::prepare_workspace_switch(
+            &repo,
+            &db,
+            &thegn_core::config::Config::default(),
+            thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
+        )
+        .unwrap();
         assert_eq!(
             prepared.worktrees[0].name,
             thegn_core::repo::home_tab(&slug)

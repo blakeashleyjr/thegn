@@ -50,6 +50,10 @@ fn host_logging_preserves_admitted_file_sink_settings() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test re-runs its own test binary as a bounded child"
+)]
 fn host_logger_initialization_uses_admitted_settings_and_rotates() {
     const CHILD_DIR: &str = "THEGN_HOST_LOG_TEST_DIR";
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
@@ -59,7 +63,9 @@ fn host_logger_initialization_uses_admitted_settings_and_rotates() {
         return;
     }
 
-    assert!(include_str!("run.rs").contains("install_host_logger(\n            admitted.as_ref(),"));
+    assert!(
+        include_str!("run.rs").contains("install_host_logger(\n            admitted.as_ref(),")
+    );
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("thegn.log");
     let mut oversized = std::fs::File::create(&active).unwrap();

@@ -24,14 +24,21 @@ fn git_spawn_budget_at_two_thousand_worktrees() {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+/// Serializes tests in this crate that read the process-wide spawn window.
+static SPAWN_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test measures a raw Command launch through git_cmd"
+)]
 fn raw_git_cmd_launch_is_counted_once_with_its_source_site() {
     std::thread::Builder::new()
         .name("rawgitprobe".into())
         .spawn(|| {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             let repo = tempfile::tempdir().expect("temporary raw Git repository");
-            let _guard = thegn_core::git_spawn_stats::TEST_LOCK
+            let _guard = SPAWN_STATS_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(thegn_core::git_spawn_stats::take_window());
@@ -49,7 +56,11 @@ fn raw_git_cmd_launch_is_counted_once_with_its_source_site() {
                     site.starts_with("hydrate_tests.rs:") && thread == "rawgitprobe"
                 })
                 .collect();
-            assert_eq!(matching.len(), 1, "expected exactly one raw Git source site");
+            assert_eq!(
+                matching.len(),
+                1,
+                "expected exactly one raw Git source site"
+            );
             assert_eq!(matching[0].2, "?");
             assert_eq!(matching[0].3, 1);
         })
@@ -135,8 +146,8 @@ fn git_spawn_budget_probe() {
 
     drop(thegn_core::git_spawn_stats::take_window());
     let before_session_load = thegn_core::util::core_git_spawn_count();
-    let session = Session::resurrect_with_cfg(&db, &repo_s, &cfg)
-        .expect("load session from registry");
+    let session =
+        Session::resurrect_with_cfg(&db, &repo_s, &cfg).expect("load session from registry");
     let session_load_spawns =
         thegn_core::util::core_git_spawn_count().saturating_sub(before_session_load);
     let session_load_stats = take_probe_stats();
@@ -203,14 +214,8 @@ fn git_spawn_budget_probe() {
 
     drop(thegn_core::git_spawn_stats::take_window());
     let before_adoption = thegn_core::util::core_git_spawn_count();
-    let adopted = Session::prepare_registered_adoption(
-        &repo_s,
-        &session.worktrees,
-        &db,
-        &cfg,
-    );
-    let adoption_spawns =
-        thegn_core::util::core_git_spawn_count().saturating_sub(before_adoption);
+    let adopted = Session::prepare_registered_adoption(&repo_s, &session.worktrees, &db, &cfg);
+    let adoption_spawns = thegn_core::util::core_git_spawn_count().saturating_sub(before_adoption);
     let adoption_stats = take_probe_stats();
     assert_eq!(adopted.len(), 1);
     assert!(
@@ -2211,11 +2216,7 @@ fn read_log_tail_lines_stops_at_the_sampled_length() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    std::fs::write(
-        &path,
-        "2026-06-05T12:00:00  INFO  thegn::x  snapshot\n",
-    )
-    .unwrap();
+    std::fs::write(&path, "2026-06-05T12:00:00  INFO  thegn::x  snapshot\n").unwrap();
     let sampled_len = std::fs::metadata(&path).unwrap().len();
     std::fs::OpenOptions::new()
         .append(true)
@@ -3729,10 +3730,14 @@ fn ambiguous_legacy_tabs_are_quarantined_from_the_registry_list() {
 fn rows_with_empty_repo_root_or_tab_name_are_never_ambiguous() {
     use thegn_core::store::WorkspaceStore;
     let db = thegn_core::db::Db::open_memory().unwrap();
-    db.put_worktree("", "/r/app", "/wt/one", "one", None, None).unwrap();
-    db.put_worktree("", "/r/app", "/wt/two", "two", None, None).unwrap();
-    db.put_worktree("app/x", "", "/wt/three", "three", None, None).unwrap();
-    db.put_worktree("app/x", "", "/wt/four", "four", None, None).unwrap();
+    db.put_worktree("", "/r/app", "/wt/one", "one", None, None)
+        .unwrap();
+    db.put_worktree("", "/r/app", "/wt/two", "two", None, None)
+        .unwrap();
+    db.put_worktree("app/x", "", "/wt/three", "three", None, None)
+        .unwrap();
+    db.put_worktree("app/x", "", "/wt/four", "four", None, None)
+        .unwrap();
     let rows = db.worktrees().unwrap();
     assert_eq!(rows.len(), 4, "fixture rows must all be stored");
     assert!(super::ambiguous_registry_tabs(&rows).is_empty());
@@ -3785,10 +3790,8 @@ fn empty_pipeline_registry_rows_do_not_warn_or_write_quarantine() {
         .with_writer(capture.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        let (listed, _) = super::db_worktree_list_with_snapshot(
-            &db,
-            &thegn_core::config::Config::default(),
-        );
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
         assert!(listed.is_empty(), "empty tab names are not sidebar tabs");
     });
 

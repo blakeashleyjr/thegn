@@ -236,12 +236,11 @@ fn classify_branch_with_contained(
         Ok(Some(tip)) => tip,
         _ => return MergeClass::Unknown,
     };
-    let target_tip = match GitLoc::Local(dir.to_path_buf())
-        .git_text(&["rev-parse", "--verify", "-q", target])
-    {
-        Ok(tip) => tip,
-        Err(_) => return MergeClass::Unknown,
-    };
+    let target_tip =
+        match GitLoc::Local(dir.to_path_buf()).git_text(&["rev-parse", "--verify", "-q", target]) {
+            Ok(tip) => tip,
+            Err(_) => return MergeClass::Unknown,
+        };
     classify_branch_from_tips(
         dir,
         &candidate_tip,
@@ -266,12 +265,10 @@ fn classify_branch_from_tips(
     if ancestor == Some(true) {
         return MergeClass::Ancestor;
     }
-    if contained
-        && {
-            let refs = merged_local_refs(dir, target_tip);
-            contained_by_refs(dir, candidate_tip, &containment_inventory(dir, &refs)).is_some()
-        }
-    {
+    if contained && {
+        let refs = merged_local_refs(dir, target_tip);
+        contained_by_refs(dir, candidate_tip, &containment_inventory(dir, &refs)).is_some()
+    } {
         return MergeClass::Contained;
     }
     match git.git_text(&["merge-base", target_tip, candidate_tip]) {
@@ -420,10 +417,10 @@ fn target_branch_inventory(
         while let (Some(reference), Some(upstream)) = (fields.next(), fields.next()) {
             let reference = reference.trim_start_matches('\n');
             let upstream = upstream.trim_start_matches('\n');
-            if upstream == target_ref {
-                if let Some(branch) = reference.strip_prefix("refs/heads/") {
-                    protected.insert(branch.to_string());
-                }
+            if upstream == target_ref
+                && let Some(branch) = reference.strip_prefix("refs/heads/")
+            {
+                protected.insert(branch.to_string());
             }
         }
     }
@@ -566,8 +563,8 @@ fn facts_for_tips(
 ) -> Result<PruneFacts> {
     let dir = Path::new(path);
     let branch_opt = (!branch.is_empty()).then(|| branch.to_string());
-    let ancestor_of_target = ancestor_from_inventory
-        || (contained_enabled && merge_class == MergeClass::Contained);
+    let ancestor_of_target =
+        ancestor_from_inventory || (contained_enabled && merge_class == MergeClass::Contained);
     let status = if inspect_status {
         GitLoc::Local(dir.to_path_buf())
             .git_text(&[
@@ -585,7 +582,9 @@ fn facts_for_tips(
     let dirty_path = wt_prune::status_dirty_path(&status, ignore_thegn_metadata);
     let tree_clean = dirty_path.is_none();
     let tip_equals_target = match branch_opt.as_deref() {
-        Some(_) => candidate_tip.as_deref().is_some_and(|tip| tip == target_tip),
+        Some(_) => candidate_tip
+            .as_deref()
+            .is_some_and(|tip| tip == target_tip),
         None => false,
     };
     Ok(PruneFacts {
@@ -731,21 +730,21 @@ fn branch_inventory(
 }
 
 fn merged_branch_names(root: &Path, target: &str) -> Result<HashMap<String, String>> {
-    let merged = GitLoc::Local(root.to_path_buf())
-        .git_text(&[
-            "branch",
-            "--format=%(refname)%00%(objectname)%00",
-            "--merged",
-            target,
-        ])?;
+    let merged = GitLoc::Local(root.to_path_buf()).git_text(&[
+        "branch",
+        "--format=%(refname)%00%(objectname)%00",
+        "--merged",
+        target,
+    ])?;
     let mut fields = merged.split('\0');
     let mut refs = HashMap::new();
     while let (Some(reference), Some(tip)) = (fields.next(), fields.next()) {
         let reference = reference.trim_start_matches('\n');
-        if let Some(branch) = reference.strip_prefix("refs/heads/") {
-            if !branch.is_empty() && !tip.is_empty() {
-                refs.insert(branch.to_string(), tip.to_string());
-            }
+        if let Some(branch) = reference.strip_prefix("refs/heads/")
+            && !branch.is_empty()
+            && !tip.is_empty()
+        {
+            refs.insert(branch.to_string(), tip.to_string());
         }
     }
     Ok(refs)
@@ -808,7 +807,8 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             Err(error) => anyhow::bail!("could not resolve prune base {name}: {error}"),
         }
     }
-    let default_branch = thegn_core::worktree::default_branch_checked(&root).map_err(anyhow::Error::msg)?;
+    let default_branch =
+        thegn_core::worktree::default_branch_checked(&root).map_err(anyhow::Error::msg)?;
     let mut protected_branches = vec![target_name.clone()];
     protected_branches.extend(merged_into_names.iter().cloned());
     protected_branches.push(default_branch);
@@ -928,9 +928,9 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 class = MergeClass::Contained;
             }
             let held_by_session = db.has_cleanup_dispatch(&worktree.path)?;
-            let merged_into = tip.as_ref().is_some_and(|tip| {
-                merged_into_branches.get(&worktree.branch) == Some(tip)
-            });
+            let merged_into = tip
+                .as_ref()
+                .is_some_and(|tip| merged_into_branches.get(&worktree.branch) == Some(tip));
             let mut facts = facts_for_tips(
                 &worktree.path,
                 &worktree.branch,
@@ -967,8 +967,8 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             }
             add_live_holds(&db, &worktree.path, &mut facts)?;
             facts.held_by_session = held_by_session;
-            facts.is_target_branch = facts.is_target_branch
-                || target_branches.contains(&worktree.branch);
+            facts.is_target_branch =
+                facts.is_target_branch || target_branches.contains(&worktree.branch);
             let old_dirty = args.wip
                 && args.stale_days.is_some_and(|days| {
                     worktree.created_at > 0
@@ -1734,25 +1734,14 @@ fn apply_plan_with_options(
                 continue;
             }
             let staged = git
-                .git_text(&[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "add",
-                    "-u",
-                ])
+                .git_text(&["-c", "core.hooksPath=/dev/null", "add", "-u"])
                 .and_then(|_| git.git_text(&["ls-files", "--others", "--exclude-standard"]))
                 .and_then(|files| {
                     for file in files
                         .lines()
                         .filter(|file| *file != ".thegn" && !file.starts_with(".thegn/"))
                     {
-                        git.git_text(&[
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "add",
-                            "--",
-                            file,
-                        ])?;
+                        git.git_text(&["-c", "core.hooksPath=/dev/null", "add", "--", file])?;
                     }
                     Ok(String::new())
                 })
@@ -1901,7 +1890,10 @@ mod tests {
         let repo = repo();
         git(repo.path(), &["branch", "merged-copy", "main"]);
         git(repo.path(), &["switch", "-c", "unmerged-copy"]);
-        git(repo.path(), &["commit", "--allow-empty", "-q", "-m", "unmerged"]);
+        git(
+            repo.path(),
+            &["commit", "--allow-empty", "-q", "-m", "unmerged"],
+        );
 
         let (tips, merged) = branch_inventory(repo.path(), "main").unwrap();
 
@@ -1966,9 +1958,11 @@ mod tests {
         };
 
         let db = Db::open_memory().unwrap();
-        assert!(prune_worktrees(&cfg, &db, repo.path(), false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            prune_worktrees(&cfg, &db, repo.path(), false)
+                .unwrap()
+                .is_empty()
+        );
         let repo_path = repo
             .path()
             .canonicalize()
@@ -2571,7 +2565,10 @@ mod tests {
 
         assert!(!called && out.removed == 0);
         assert_eq!(out.skipped.len(), 1);
-        assert_eq!(out.skipped[0].1, "changed since planning: holds the target branch");
+        assert_eq!(
+            out.skipped[0].1,
+            "changed since planning: holds the target branch"
+        );
         assert!(wt.is_dir());
     }
 

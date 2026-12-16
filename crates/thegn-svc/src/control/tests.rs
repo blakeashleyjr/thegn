@@ -1052,6 +1052,113 @@ struct FixtureLinearApi {
 }
 
 impl ControlApi for FixtureLinearApi {
+    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        panic!("unexpected list_sessions")
+    }
+    fn open(&self, _spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        panic!("unexpected open")
+    }
+    fn attach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        panic!("unexpected attach")
+    }
+    fn detach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach")
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
+    }
+    fn send_input<'a>(
+        &'a self,
+        _session: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected send_input")
+    }
+    fn resize<'a>(
+        &'a self,
+        _session: &'a str,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected resize")
+    }
+    fn snapshot<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
+        panic!("unexpected snapshot")
+    }
+    fn kill<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected kill")
+    }
+    fn open_worktree<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected open_worktree")
+    }
+    fn merge_add<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected merge_add")
+    }
+    fn merge_clear<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
+        panic!("unexpected merge_clear")
+    }
+    fn merge_list<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
+        panic!("unexpected merge_list")
+    }
+    fn git_status<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<GitFileStatus>>> {
+        panic!("unexpected git_status")
+    }
+    fn git_stage<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _paths: &'a [String],
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected git_stage")
+    }
+    fn git_commit<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected git_commit")
+    }
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+        panic!("unexpected pr_status")
+    }
+    fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
+        panic!("unexpected notify_push")
+    }
+    fn lease_status(&self) -> BoxFuture<'_, ControlResult<Vec<LeaseRow>>> {
+        panic!("unexpected lease_status")
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
+        panic!("unexpected subscribe")
+    }
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        panic!("unexpected shutdown")
+    }
     fn issues_update<'a>(
         &'a self,
         id: &'a str,
@@ -1061,25 +1168,28 @@ impl ControlApi for FixtureLinearApi {
     ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
         Box::pin(async move {
             use crate::issue::IssueBackend;
-            self.backend.update_issue(id, patch).await.map_err(|error| match error {
-                crate::issue::IssueError::Api(message) => {
-                    super::ControlError::FailedPrecondition(message)
-                }
-                other => super::ControlError::Internal(anyhow::anyhow!(other.to_string())),
-            })
+            self.backend
+                .update_issue(id, patch)
+                .await
+                .map_err(|error| match error {
+                    crate::issue::IssueError::Api(message) => {
+                        super::ControlError::FailedPrecondition(message)
+                    }
+                    other => super::ControlError::Internal(anyhow::anyhow!(other.to_string())),
+                })
         })
     }
 }
 
 #[tokio::test]
 async fn issues_update_http_returns_safe_linear_reasons_for_graphql_envelopes() {
+    use crate::issue::http::TrackerHttpBudget;
     use axum::Router;
     use axum::body::Body;
     use axum::extract::Request as AxumRequest;
     use axum::http::HeaderValue;
     use axum::response::IntoResponse;
     use axum::routing::any;
-    use crate::issue::http::TrackerHttpBudget;
 
     for (status, payload, reason) in [
         (
@@ -1139,7 +1249,10 @@ async fn issues_update_http_returns_safe_linear_reasons_for_graphql_envelopes() 
         assert_eq!(status, StatusCode::PRECONDITION_FAILED);
         let message = body["error"].as_str().expect("control error text");
         assert!(message.contains(reason), "{message}");
-        assert!(!message.contains("private"), "provider detail leaked: {message}");
+        assert!(
+            !message.contains("private"),
+            "provider detail leaked: {message}"
+        );
     }
 }
 

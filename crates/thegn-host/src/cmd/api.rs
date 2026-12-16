@@ -335,10 +335,7 @@ async fn perform_call(
     // command inbox — one dispatch spine, never two.
     let (method, path, body) =
         thegn_svc::control::routes::build_call(cap, params).map_err(|e| anyhow::anyhow!(e))?;
-    client
-        .call_raw(method, &path, body)
-        .await
-        .map_err(Into::into)
+    client.call_raw(method, &path, body).await
 }
 
 async fn call_output(
@@ -465,7 +462,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            });
+            })
         }
 
         let temp = tempfile::tempdir().unwrap();

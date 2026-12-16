@@ -566,9 +566,9 @@ pub(crate) async fn verify_local_daemon_with_identity(
 /// state scopes. Unknown scope endpoints remain valid for pre-upgrade daemons.
 pub(crate) async fn verify_daemon_scope(client: &ControlClient, scopes: &[String]) -> Result<()> {
     match check_daemon_scope(client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => Ok(()),
-        ScopeCheck::Mismatch(actual) => {
-            Err(scope_mismatch_error(&client_socket_label(client), &actual))
+        ScopeCheck::Match { .. } | ScopeCheck::Unknown => Ok(()),
+        ScopeCheck::Mismatch { scope, .. } => {
+            Err(scope_mismatch_error(&client_socket_label(client), &scope))
         }
         ScopeCheck::NotOurs => Err(no_daemon_error()),
         ScopeCheck::TimedOut => Err(anyhow!(
@@ -1512,7 +1512,10 @@ mod tests {
     #[test]
     fn detached_daemon_receives_host_config_path_and_overrides() {
         let config = std::path::Path::new("/tmp/host-config.toml");
-        let overrides = vec!["log.file=true".to_owned(), "log.dir=/tmp/host-logs".to_owned()];
+        let overrides = vec![
+            "log.file=true".to_owned(),
+            "log.dir=/tmp/host-logs".to_owned(),
+        ];
         let mut command = std::process::Command::new("thegn");
         append_config_args(&mut command, Some(config), &overrides);
         let args: Vec<_> = command

@@ -261,7 +261,7 @@ fn snapshot_host(
                 }
                 Err(error) => {
                     probe_failed = true;
-                    transport_failed = is_transport_probe_failure(&error.msg);
+                    transport_failed = is_transport_probe_failure(&error);
                 }
             }
         }

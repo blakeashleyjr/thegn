@@ -2974,7 +2974,7 @@ fn log_stale(path: &std::path::Path) -> Option<bool> {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             continue;
         }
-        let Ok(mut marker) = std::fs::OpenOptions::new()
+        let Ok(marker) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(entry.path())
@@ -2987,9 +2987,8 @@ fn log_stale(path: &std::path::Path) -> Option<bool> {
             Err(std::fs::TryLockError::Error(_)) => false,
         };
         if live && let Ok(modified) = metadata.modified() {
-            started = Some(started.map_or(modified, |old: std::time::SystemTime| {
-                old.min(modified)
-            }));
+            started =
+                Some(started.map_or(modified, |old: std::time::SystemTime| old.min(modified)));
         }
     }
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -3185,7 +3184,12 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
         if crate::hydrate::row_is_remote_effective(
-            db, &config, &row.location, row.env_name.as_deref(), &row.repo_root, &mut ambient_cache,
+            db,
+            &config,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
         ) {
             continue;
         }
@@ -3210,12 +3214,15 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
             stale.push(row);
         } else {
             let root = row.repo_root.clone();
-            let listed = git_lists.entry(root.clone()).or_insert_with(|| {
-                local_git_worktrees(std::path::Path::new(&root)).ok()
-            });
+            let listed = git_lists
+                .entry(root.clone())
+                .or_insert_with(|| local_git_worktrees(std::path::Path::new(&root)).ok());
             if let Some(listed) = listed {
                 let path = cleanup_path_identity(&row.worktree);
-                if !listed.iter().any(|worktree| cleanup_path_identity(worktree) == path) {
+                if !listed
+                    .iter()
+                    .any(|worktree| cleanup_path_identity(worktree) == path)
+                {
                     stale.push(row);
                 }
             }
@@ -3225,11 +3232,9 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
 }
 
 fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
-    let output = thegn_core::util::git_cmd(root)
-        .args(["worktree", "list", "--porcelain"])
-        .output()?;
-    anyhow::ensure!(output.status.success(), "git worktree list failed");
-    Ok(String::from_utf8_lossy(&output.stdout)
+    let listing = thegn_core::util::git_out_strict(root, &["worktree", "list", "--porcelain"])
+        .map_err(|error| anyhow::anyhow!("git worktree list failed: {error}"))?;
+    Ok(listing
         .lines()
         .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
         .collect())
@@ -3257,10 +3262,14 @@ fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
     let mut ancestor = path.as_path();
     while !ancestor.as_os_str().is_empty() {
         if let Ok(canonical) = ancestor.canonicalize() {
-            let suffix = path.strip_prefix(ancestor).unwrap_or(std::path::Path::new(""));
+            let suffix = path
+                .strip_prefix(ancestor)
+                .unwrap_or(std::path::Path::new(""));
             return canonical.join(suffix);
         }
-        let Some(parent) = ancestor.parent() else { break };
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
         ancestor = parent;
     }
     path
@@ -3276,15 +3285,8 @@ mod worktree_cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing-checkout");
         let db = thegn_core::db::Db::open_memory().unwrap();
-        db.put_worktree(
-            "legacy/tab",
-            "",
-            missing.to_str().unwrap(),
-            "",
-            None,
-            None,
-        )
-        .unwrap();
+        db.put_worktree("legacy/tab", "", missing.to_str().unwrap(), "", None, None)
+            .unwrap();
 
         let stale = stale_worktree_rows(&db).unwrap();
 
@@ -3316,10 +3318,7 @@ mod worktree_cleanup_tests {
         let stale = stale_worktree_rows(&db).unwrap();
 
         assert_eq!(stale.len(), 1);
-        assert_eq!(
-            stale[0].worktree,
-            checkout.to_string_lossy().into_owned()
-        );
+        assert_eq!(stale[0].worktree, checkout.to_string_lossy().into_owned());
     }
 
     #[expect(
@@ -3785,9 +3784,7 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
             .map(|b| format!("{:.1} KiB", b as f64 / 1024.0))
             .unwrap_or_else(|| "(absent)".into());
         let stale = match (s.name, s.stale) {
-            ("thegn.log" | "thegn-daemon.log", Some(true)) => {
-                " (stale: predates the live writer)"
-            }
+            ("thegn.log" | "thegn-daemon.log", Some(true)) => " (stale: predates the live writer)",
             ("thegn.log" | "thegn-daemon.log", Some(false)) => "",
             ("thegn.log" | "thegn-daemon.log", None) => " (writer start unavailable)",
             (_, _) => "",
@@ -4512,6 +4509,10 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doctor CLI entry mirrors its flags; one caller"
+)]
 pub fn run(
     cfg: &Config,
     json: bool,
@@ -9385,6 +9386,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let writer = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&marker)
@@ -10464,8 +10466,8 @@ mod tests {
             ("GITHUB_TOKEN", ""),
         ]);
         let cfg = Config::default();
-        assert!(run(&cfg, false, false, false, Config::path(), None, &[]).is_ok());
-        assert!(run(&cfg, true, false, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, false, false, false, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, true, false, false, false, Config::path(), None, &[]).is_ok());
     }
 
     /// THE-70. The three states must read differently — "unknown" in

@@ -254,7 +254,7 @@ impl DirBeneath {
             )?;
             let metadata = file.metadata()?;
             use std::os::unix::fs::MetadataExt;
-            let effective_uid = libc::geteuid();
+            let effective_uid = nix::unistd::geteuid().as_raw();
             if !metadata.is_file() || metadata.uid() != effective_uid {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
