@@ -1,5 +1,9 @@
 # Add a remote sandbox provider
 
+This recipe is for environments that provide a shell or remote machine. For
+agent-only providers that accept tasks and return worker results without a
+shell, follow the [cloud worker provider recipe](worker-provider.md).
+
 The checklist below collects the rules Sprites, Vercel, Fly, and VPS were fixed to obey. Each rule names what enforces it, so “did I forget something?” has a mechanical answer.
 
 ## Wire it up

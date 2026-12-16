@@ -3,7 +3,9 @@
 Agent-only providers accept a task and expose worker operations without
 providing a shell, PTY, SSH transport, or port-forward target. Keep provider I/O
 in `thegn-svc` or another adapter crate; the shared contract in
-`thegn_core::worker` is substrate-free.
+`thegn_core::worker` is substrate-free. The service adapter implements
+`thegn_svc::worker::WorkerProvider`; the core module owns the shared
+`WorkerCaps`, `BillingClass`, request and result types, and lifecycle policy.
 
 ## Implement the contract
 
@@ -48,6 +50,38 @@ in `thegn-svc` or another adapter crate; the shared contract in
    capability row's surface set; do not record an exclusion as a deferred gap.
    `workers.approve` is human-only through the CLI, HTTP, and inbox, so its
    catalog row excludes MCP.
+
+## Conformance and doctor rows
+
+Pass the shared worker conformance suite before treating the adapter as
+integrated. It checks supported verbs, capability refusals, lifecycle and
+recovery behavior, inventory, collection, and archive rules. A provider may
+advertise fewer capabilities than the suite's full fake, but every advertised
+capability must have a working operation and every omitted one must be refused
+before provider I/O.
+
+Implement `doctor()` with the provider-owned credential, reachability, and
+version rows that can be checked safely. Keep the check cheap, bounded, and
+free of create or other mutating calls; return fixed, redacted details. The
+shared doctor report adds ledger, routing, spend, and inventory rows. A check
+that cannot be made should remain not checked rather than guessing.
+
+## Live proof and stable graduation
+
+Before graduation, write a provider-specific live proof that uses an owner's
+authorized account, records only redacted evidence, and exercises the
+capabilities the adapter advertises. For cloud workers, verify real spawn,
+completion, and result handling on two separate days; include cancellation,
+recovery, or other operations only when the provider advertises them. Keep the
+proof reproducible and ensure it never records prompts, transcripts,
+credentials, or provider error prose.
+
+Keep the provider experimental and hidden from stable until its conformance
+coverage, doctor rows, and required live proof are complete and reviewed. Then
+update the capability and billing documentation, the stable-channel gate, and
+the provider comparison in the cloud-worker help page together. Do not describe
+an unverified operation as supported or claim stable availability before the
+gate changes.
 
 ## Tests and review
 
