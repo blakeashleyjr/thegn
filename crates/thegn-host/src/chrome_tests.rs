@@ -6019,6 +6019,63 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
     }
 }
 
+#[test]
+fn statusbar_never_overlaps() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            bottom_right: vec!["loc".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+        status: "status: 你好 — a long message that must be clipped at a cell boundary".into(),
+        keyhints: vec![("Alt-n".into(), "next pane".into())],
+        ..Default::default()
+    };
+
+    for cols in 10..=200 {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let items = crate::chrome::statusbar_items_fitted(&model, cols);
+        let (right, _) = crate::chrome::statusbar_right_layout(&items, None);
+        let right_width = crate::seg::seg_width(&right);
+        let left_budget = crate::chrome::statusbar_left_budget(&model, rect);
+        assert!(
+            right_width <= cols && left_budget + right_width <= cols,
+            "clusters overlap at width {cols}: left budget={left_budget}, right={right_width}"
+        );
+
+        let left_spans = crate::statusbar_left::left_item_spans(&model, rect);
+        let right_spans = crate::chrome::statusbar_item_spans(&model, rect);
+        for (id, span) in left_spans.iter().chain(right_spans.iter()) {
+            assert!(
+                span.x + span.cols <= cols,
+                "{id:?} span {span:?} escapes width {cols}"
+            );
+        }
+        for (_, left) in &left_spans {
+            for (_, right) in &right_spans {
+                assert!(
+                    left.x + left.cols <= right.x || right.x + right.cols <= left.x,
+                    "spans overlap at width {cols}: {left:?} and {right:?}"
+                );
+            }
+        }
+
+        let mut surface = Surface::new(cols, 1);
+        draw_statusbar(&mut surface, rect, &model);
+        let row = surface.screen_chars_to_string();
+        assert!(
+            thegn_core::ui_text::text_cells(row.lines().next().unwrap_or_default()) <= cols,
+            "rendered row exceeds width {cols}: {row:?}"
+        );
+    }
+}
+
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
 /// old fit could never shed) the masthead at laptop widths ate the brand and
 /// the active app chip — ` þ theg…` with no `work`/`observe` pill at all.

@@ -107,7 +107,7 @@ pub fn left_layout(
 
 /// Absolute `(id, Rect)` spans for the left cluster's addressable items, for
 /// mouse hit-testing. The cluster is left-aligned, so offsets are from `rect.x`
-/// — the mirror of [`crate::chrome::statusbar_item_spans`]'s right-alignment.
+/// — the mirror of `crate::chrome::statusbar_item_spans`'s right-alignment.
 pub fn left_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, Rect)> {
     if rect.rows == 0 || rect.cols == 0 {
         return Vec::new();

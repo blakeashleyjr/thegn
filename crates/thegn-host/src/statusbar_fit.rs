@@ -9,10 +9,10 @@
 //! table was also built from the unfitted list, so clicks landed on the wrong
 //! item.
 //!
-//! [`fit`] is the single pass every consumer runs (painter, hit-test, ←/→
+//! `fit` is the single pass every consumer runs (painter, hit-test, ←/→
 //! navigation, Enter): it first clips the free-text `status` widget to a
 //! budget, then sheds whole items lowest-priority-first until the cluster fits,
-//! never touching the items marked [`KEEP`].
+//! never touching the items marked `KEEP`.
 
 use crate::chrome::{BarBadge, BarItemId};
 use crate::seg::{Seg, seg_width};
@@ -22,7 +22,7 @@ use crate::seg::{Seg, seg_width};
 const STATUS_MIN_COLS: usize = 16;
 
 /// Shed order — lower sheds first. Badges the user can least afford to miss
-/// are last; [`KEEP`] never sheds.
+/// are last; `KEEP` never sheds.
 const KEEP: u8 = u8::MAX;
 
 fn priority(id: &BarItemId) -> u8 {
@@ -193,6 +193,27 @@ mod tests {
         let pos = |b| out.iter().position(|i| *i == BarItemId::Badge(b)).unwrap();
         assert!(pos(BarBadge::Attention) < pos(BarBadge::Lock));
         assert!(pos(BarBadge::Lock) < pos(BarBadge::Persist));
+    }
+
+    #[test]
+    fn statusbar_drops_lowest_priority_first() {
+        let items = vec![
+            widget("loc", "12.3k LOC"),
+            widget("tests", "✓12"),
+            badge(BarBadge::Ci, " ✗ CI "),
+            badge(BarBadge::Attention, " ✋ 2 "),
+            badge(BarBadge::Lock, " ⌁ LOCKED "),
+            badge(BarBadge::Persist, " ◆ "),
+        ];
+        let out = fit(items.clone(), cluster_width(&items) - 1);
+
+        assert!(!ids(&out).contains(&BarItemId::Widget("loc".into())));
+        assert!(ids(&out).contains(&BarItemId::Widget("tests".into())));
+        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Ci)));
+        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Attention)));
+        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Lock)));
+        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Persist)));
+        assert!(cluster_width(&out) <= cluster_width(&items) - 1);
     }
 
     #[test]
