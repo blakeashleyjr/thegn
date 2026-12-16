@@ -2336,19 +2336,39 @@ pub(crate) fn deletable_group_targets(
 ) -> (Vec<usize>, usize) {
     let mut kept = Vec::new();
     let mut skipped = 0;
+    let mut seen = std::collections::HashSet::new();
     for gi in targets {
-        if session
-            .worktrees
-            .get(gi)
-            .map(|g| g.kind == crate::session::GroupKind::Home)
-            .unwrap_or(false)
-        {
+        let Some(group) = session.worktrees.get(gi) else {
+            continue;
+        };
+        if !seen.insert(gi) {
+            continue;
+        }
+        if group.kind == crate::session::GroupKind::Home {
             skipped += 1;
         } else {
             kept.push(gi);
         }
     }
     (kept, skipped)
+}
+
+fn clamped_active_group_index(session: &crate::session::Session) -> Option<usize> {
+    if session.worktrees.is_empty() {
+        None
+    } else {
+        Some(session.active.min(session.worktrees.len() - 1))
+    }
+}
+
+fn close_worktree_targets(
+    session: &crate::session::Session,
+    cursor_group: Option<usize>,
+) -> Vec<usize> {
+    cursor_group
+        .or_else(|| clamped_active_group_index(session))
+        .into_iter()
+        .collect()
 }
 
 pub(crate) fn forget_worktree_group(
@@ -32609,7 +32629,7 @@ async fn event_loop<T: Terminal>(
                                         })
                                     })
                                     .flatten();
-                                let req = vec![cursor_group.unwrap_or(session.active)];
+                                let req = close_worktree_targets(&session, cursor_group);
                                 crate::handlers::worktree_delete::request_group_delete(
                                     crate::handlers::worktree_delete::DeleteCtx {
                                         session: &mut session,

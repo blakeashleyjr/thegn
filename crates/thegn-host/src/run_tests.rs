@@ -221,6 +221,54 @@ fn ignored_repo_keybind_warning_is_visible_in_status() {
 }
 
 #[test]
+fn active_group_index_clamps_stale_session_index_to_the_visible_group() {
+    let mut session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
+        ],
+        active: 99,
+    };
+
+    let active = clamped_active_group_index(&session);
+    assert_eq!(active, Some(1));
+    let (targets, skipped) = deletable_group_targets(&session, vec![active.unwrap()]);
+    assert_eq!(targets, vec![1]);
+    assert_eq!(skipped, 0);
+
+    session.worktrees.clear();
+    assert_eq!(clamped_active_group_index(&session), None);
+}
+
+#[test]
+fn close_worktree_action_uses_last_visible_group_when_active_index_is_stale() {
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
+        ],
+        active: 99,
+    };
+
+    let targets = close_worktree_targets(&session, None);
+
+    assert_eq!(targets, vec![1]);
+    assert_eq!(session.worktrees[targets[0]].name, "app/feat");
+}
+
+#[test]
+fn deletable_group_targets_drop_missing_and_duplicate_indices() {
+    let session = two_worktree_session();
+    assert_eq!(
+        deletable_group_targets(&session, vec![1, 99, 1]),
+        (vec![1], 0)
+    );
+    assert_eq!(deletable_group_targets(&session, vec![0, 99]), (vec![], 1));
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

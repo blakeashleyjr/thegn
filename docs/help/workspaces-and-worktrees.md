@@ -225,9 +225,15 @@ aliases; their chords do not change.
 ## Closing and deleting
 
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
-- `Alt-X` removes the worktree and its tab; **the branch is kept**.
-- Deleting from disk is always an explicit second step in the [[sidebar]]
-  delete menu — nothing destructive rides on a single keystroke.
+- `Alt-X` removes the targeted worktree and its tab; **the branch is kept**.
+  When the sidebar has focus and its cursor is on a live tab, that tab is the
+  target; otherwise Alt-X targets the active tab. For a clean worktree, the
+  `confirm_delete` setting controls whether Alt-X asks for confirmation. A
+  dirty worktree always gets a warning confirmation. The Lead terminal cannot
+  be closed when Alt-X targets it.
+- The sidebar `d` delete chooser offers separate close and delete choices.
+  Alt-X uses its own confirmation flow, which follows `confirm_delete` for a
+  clean worktree.
 
 Deleting from disk stops the worktree's programs first. After the
 `pre_destroy` hook passes, thegn stops every pane in the worktree, including
