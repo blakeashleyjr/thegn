@@ -166,6 +166,17 @@ has no substantive content or the Help tab is active.
 - **WHEN** the panel shows a real section and the terminal has spare rows
 - **THEN** key-reference blocks do not occupy those rows
 
+### Requirement: Panel section jump keys match available sections
+
+The panel keys reference SHALL list only section-jump chords that are valid for
+the active tab. It SHALL omit the jump row when the active tab has no sections
+and show `1` when it has exactly one section.
+
+#### Scenario: Active tab has no or one section
+
+- **WHEN** the user opens the panel keys reference on a tab with zero or one section
+- **THEN** no jump row appears for zero sections and the row shows `1` for one section
+
 ### Requirement: Issues aggregate across multiple trackers
 
 The panel SHALL aggregate issues from all active tracker providers (the `IssueRouter` fans out and concatenates), and a failing provider MUST contribute an empty result rather than breaking the others.
@@ -189,6 +200,11 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 
 - **WHEN** the user presses `↵` on an issue row
 - **THEN** the panel shows the issue's cached fields at once, fetches the full issue off-loop, and shows its comments when the fetch lands, or says the fetch failed and keeps the cached fields
+
+#### Scenario: Blocked issues are marked in every list width
+
+- **WHEN** an issue has one or more blockers
+- **THEN** Normal, Half, and Full list rows show `⊘` in red
 
 ### Requirement: Cross-repo "My Work" surface
 
