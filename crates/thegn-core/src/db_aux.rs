@@ -1207,7 +1207,7 @@ impl WorktreeAuxStore for Db {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result =
             (|| -> Result<()> {
-                reap_expired_landed(conn, worktree)?;
+                reap_expired_landed_claim(conn, worktree)?;
                 let registry_matches: bool =
                     if registry.branch.is_none()
                         && registry.repo_path.is_none()
