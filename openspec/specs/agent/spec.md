@@ -203,13 +203,6 @@ compose its sandbox-wrapped argv + env and spawn it as the pane's own process.
 - **THEN** its command is resolved to a sandbox-wrapped argv and spawned as
   that pane's own process
 
-#### Scenario: A named agent launch retains live agent attribution
-
-- **WHEN** a configured `[[agents]]` entry is launched by its name and that
-  name differs from the command's program basename
-- **THEN** the session is still identified as an agent for live state,
-  attention, and error-signature handling
-
 #### Scenario: The shell sentinel launches a plain shell
 
 - **WHEN** a user picks the `shell` entry (or an agent whose command is

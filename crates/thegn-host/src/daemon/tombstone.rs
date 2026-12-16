@@ -121,7 +121,6 @@ pub(crate) mod tests {
             id: id.to_string(),
             worktree: Some("/wt/a".to_string()),
             program: "claude".to_string(),
-            agent_launch: false,
             cwd: Some("/wt/a".to_string()),
             created_at_ms: 0,
             pid: Some(4242),
