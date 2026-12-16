@@ -2012,8 +2012,13 @@ fn sync_plugin_fields(model: &mut FrameModel, plugins: &crate::handlers::plugins
         }
     }
 
-    model.sidebar_status.plugin_fields =
-        crate::plugin_row_sync::project_plugin_fields(&mut model.sidebar_rows, &snapshot, &slots);
+    let projected = crate::plugin_row_sync::project_plugin_fields(
+        &mut model.sidebar_rows,
+        &snapshot,
+        &slots,
+        &model.sidebar_status.observed_branches,
+    );
+    model.sidebar_status.plugin_fields = projected;
 }
 
 // Sidebar row activation lives in `handlers/sidebar_activate.rs` (extracted

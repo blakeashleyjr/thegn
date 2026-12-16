@@ -2010,6 +2010,7 @@ fn collect_sidebar_status(
     >,
 ) -> crate::sidebar::SidebarStatus {
     let mut status = crate::sidebar::SidebarStatus::default();
+    status.observed_branches = git_observed_branches(branch_observations);
     let t0 = std::time::Instant::now();
     // Worktrees mid-hibernation: drives the sidebar ⏾ badge + render cache.
     status.hibernated = crate::hibernator::refresh_hibernated(db);
@@ -2640,7 +2641,16 @@ fn collect_sidebar_status(
         // The live HEAD branch drives the row's displayed branch — the tab name
         // is a creation-time identity and never tracks a `git checkout`.
         if let Some(branch) = &branch {
+            if branch == "HEAD" {
+                status.observed_branches.remove(&path);
+            } else {
+                status
+                    .observed_branches
+                    .insert(path.clone(), branch.clone());
+            }
             status.branches.insert(path.clone(), branch.clone());
+        } else {
+            status.observed_branches.remove(&path);
         }
         // PR badge: open PRs for this worktree's current branch, joined from the
         // repo-wide `pr_branch_cache` (keyed by repo root, so every worktree of
@@ -2724,6 +2734,25 @@ fn collect_sidebar_status(
         "sidebar status collected"
     );
     status
+}
+
+/// Keep the branch identity used by plugin values separate from sidebar
+/// display fallbacks and Git's detached `HEAD` marker.
+fn git_observed_branches(
+    observations: &std::collections::HashMap<
+        String,
+        crate::worktree_snapshot::BranchObservation,
+    >,
+) -> std::collections::BTreeMap<String, String> {
+    observations
+        .iter()
+        .filter_map(|(path, observation)| {
+            observation
+                .branch()
+                .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+                .map(|branch| (path.clone(), branch.to_string()))
+        })
+        .collect()
 }
 
 /// Serialize one clean glyph row into the `(worktree, json)` pair persisted to
