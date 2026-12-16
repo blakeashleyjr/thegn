@@ -140,6 +140,11 @@ fn prepare_ssh_dir_at_with_mounts(home: &Path, state: &Path, mounts: &[Mount]) -
         }
     }
 
+    // A `.pub`, certificate or known_hosts path may be a symlink to a private
+    // key (one a sandbox could plant even when the key itself is hidden from
+    // it). Never publish key material into the snapshot.
+    files.retain(|relative, bytes| relative == Path::new("config") || !looks_like_private_key(bytes));
+
     std::fs::create_dir_all(state).ok()?;
     let tick = SSH_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
@@ -175,6 +180,15 @@ fn prepare_ssh_dir_at_with_mounts(home: &Path, state: &Path, mounts: &[Mount]) -
         crate::fsperm::ensure_private_dir_beneath(state, &snapshot.join(relative)).ok()?;
     }
     Some(dir.path().to_path_buf())
+}
+
+/// Whether `bytes` carry private key material in a format OpenSSH, OpenSSL
+/// or PuTTY writes.
+fn looks_like_private_key(bytes: &[u8]) -> bool {
+    const MARKERS: [&[u8]; 2] = [b"PRIVATE KEY-----", b"PuTTY-User-Key-File-"];
+    MARKERS
+        .iter()
+        .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 
 /// Read `<home>/.ssh/config` and inline its `Include` directives.
@@ -868,6 +882,35 @@ mod tests {
             "ssh-ed25519-cert-v01@openssh.com certificate\n"
         );
         assert!(!staged.join("id_ed25519").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_snapshot_never_copies_a_private_key_behind_a_public_name() {
+        let root = scratch("ssh-snapshot-private-key");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(ssh.join("certs")).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "Host *\n  IdentityFile ~/.ssh/planted.pub\n  CertificateFile ~/.ssh/certs/cert\n",
+        )
+        .unwrap();
+        let armor = ["-----BEGIN OPENSSH ", "PRIVATE", " KEY-----\nsecret\n"].concat();
+        fs::write(ssh.join("id_ed25519"), armor).unwrap();
+        symlink(ssh.join("id_ed25519"), ssh.join("planted.pub")).unwrap();
+        symlink(ssh.join("id_ed25519"), ssh.join("certs/cert")).unwrap();
+        symlink(ssh.join("id_ed25519"), ssh.join("known_hosts")).unwrap();
+        fs::write(ssh.join("real.pub"), "ssh-ed25519 public-key\n").unwrap();
+
+        let staged = prepare_ssh_dir_at(&home, &root.join("state")).unwrap();
+        assert!(!staged.join("planted.pub").exists());
+        assert!(!staged.join("certs/cert").exists());
+        assert!(!staged.join("known_hosts").exists());
+        assert_eq!(
+            fs::read_to_string(staged.join("real.pub")).unwrap(),
+            "ssh-ed25519 public-key\n"
+        );
     }
 
     #[test]
