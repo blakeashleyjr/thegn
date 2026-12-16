@@ -713,12 +713,12 @@ mod tests {
 
     #[test]
     fn half_and_full_views_do_not_render_missing_cpu_as_zero() {
-        let (mut model, ui) = fixture(0);
+        let (mut model, mut ui) = fixture(0);
         model.stats.cpu_pct = None;
         model.stats.mem_gib = Some((4.0, 8.0));
 
         for (width, cols) in [(PanelWidth::Half, 75), (PanelWidth::Full, 150)] {
-            let ui = PanelUi { width, ..ui.clone() };
+            ui.width = width;
             let rendered = text(&content(&SectionCtx {
                 model: &model,
                 ui: &ui,

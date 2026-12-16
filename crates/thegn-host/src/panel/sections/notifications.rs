@@ -332,7 +332,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     hints.extend([
         ("x", "read"),
         ("d", "delete"),
-        ("a", "clear"),
+        ("a", "clear all"),
         (
             "g",
             if crate::panel::scope::system_all() {
@@ -464,7 +464,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("/ ", "search"),
         ("x", "read"),
         ("d", "delete"),
-        ("a", "clear"),
+        ("a", "clear all"),
         (
             "g",
             if crate::panel::scope::system_all() {
@@ -573,16 +573,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             )
         })
         .collect();
-    let mut list_rows = list_rows;
-    if items.iter().any(|n| is_approval(n)) {
-        list_rows.insert(
-            0,
-            (
-                vec![seg(d(), "Approvals  "), seg(f(), "y approve · n reject")],
-                None,
-            ),
-        );
-    }
+    let has_approvals = items.iter().any(|n| is_approval(n));
 
     // Right column: detail for cursor item
     let detail_rows: Vec<Vec<Seg>> = if let Some(n) = items.get(cursor) {
@@ -595,6 +586,9 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         vec![vec![seg(f(), "select a notification")]]
     };
 
+    if has_approvals {
+        rows.push(approvals_header());
+    }
     rows.extend(list_detail(
         Section::Notifications,
         &list_rows,
@@ -605,15 +599,16 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     ));
 
     rows.push(rule());
-    let mut hints = vec![
+    let mut hints = Vec::new();
+    if has_approvals {
+        hints.extend([("y", "approve"), ("n", "reject")]);
+    }
+    hints.extend([
         ("↵", "jump"),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
-    ];
-    if items.iter().any(|n| is_approval(n)) {
-        hints.extend([("y", "approve"), ("n", "reject")]);
-    }
+    ]);
     hints.extend([
         ("x", "read"),
         ("d", "delete"),
@@ -1082,5 +1077,80 @@ mod tests {
                     Line::Segs(segs) if segs.iter().any(|seg| seg.text == "Approvals  ")
                 )
         }));
+    }
+
+    #[test]
+    fn full_scrolled_approval_window_keeps_heading_and_original_hits() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = (0..30)
+            .map(|i| approval_row(i, "abcdef1", "approval request"))
+            .collect();
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            notifications_cursor: 20,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+
+        let heading = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.line,
+                    Line::Segs(segs) if segs.iter().any(|seg| seg.text == "Approvals  ")
+                )
+            })
+            .expect("approval heading remains visible");
+        let selected = rows
+            .iter()
+            .position(|row| row.hit == Some(PanelHit::Row(Section::Notifications, 20)))
+            .expect("selected approval keeps its original hit index");
+        assert!(heading < selected, "heading must precede selected approval");
+        assert!(rows[heading].hit.is_none(), "heading is not actionable");
+        let text = rendered_text(&rows);
+        assert!(text.contains("↑14 above"), "{text}");
+        assert!(text.contains("+3 more"), "{text}");
+    }
+
+    #[test]
+    fn full_narrow_footer_paints_approval_shortcuts_before_clipping() {
+        let mut model = crate::chrome::FrameModel::default();
+        model
+            .panel
+            .notifications
+            .push(approval_row(2, "abcdef1", "approval request"));
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 40,
+            rows: 20,
+        });
+        let footer = rows.last().expect("full view footer");
+        let mut surface = termwiz::surface::Surface::new(40, 1);
+        crate::seg::draw_line(
+            &mut surface,
+            0,
+            0,
+            40,
+            &footer.line,
+            crate::seg::Tok::Slot(crate::chrome::S::Panel),
+        );
+        let painted = surface.screen_cells()[0]
+            .iter()
+            .map(|cell| cell.str())
+            .collect::<String>();
+        assert!(painted.contains("y approve"), "{painted}");
+        assert!(painted.contains("n reject"), "{painted}");
     }
 }
