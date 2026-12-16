@@ -59,6 +59,56 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct LayoutAdmissionGuard {
+    api: Arc<dyn ControlApi>,
+    ctx: AuthCtx,
+    client_id: String,
+    session: String,
+    admission_id: u64,
+    released: bool,
+}
+
+impl LayoutAdmissionGuard {
+    async fn release(&mut self) {
+        if !self.released {
+            if let Err(error) = self
+                .api
+                .release_layout(
+                    &self.ctx,
+                    &self.client_id,
+                    &self.session,
+                    self.admission_id,
+                )
+                .await
+            {
+                tracing::debug!(%error, "gRPC attach layout admission release failed");
+            }
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for LayoutAdmissionGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let api = Arc::clone(&self.api);
+        let ctx = self.ctx.clone();
+        let client_id = self.client_id.clone();
+        let session = self.session.clone();
+        let admission_id = self.admission_id;
+        let _cleanup = tokio::spawn(async move {
+            if let Err(error) = api
+                .release_layout(&ctx, &client_id, &session, admission_id)
+                .await
+            {
+                tracing::debug!(%error, "gRPC attach layout admission cleanup failed");
+            }
+        });
+    }
+}
+
 async fn pairing_is_live(store: Arc<Mutex<dyn ControlStore + Send>>, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
@@ -141,21 +191,31 @@ impl GrpcControl {
                 grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                 return Err(Status::unauthenticated("missing bearer token"));
             };
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| Status::internal("control store is unavailable"))?;
-            let now = now_ms();
-            let Some(ctx) = auth::verify(&*store, &token, now) else {
-                drop(store);
-                grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
-                return Err(Status::unauthenticated("invalid or revoked token"));
-            };
-            let ctx = ctx.on_listener(self.lead_listener);
-            if ctx.lead_confined && self.lead_token_ttl_secs > 0 {
-                auth::slide_lead_expiry(&*store, &ctx, now, self.lead_token_ttl_secs);
+            let store = Arc::clone(&self.store);
+            let lead_listener = self.lead_listener;
+            let lead_token_ttl_secs = self.lead_token_ttl_secs;
+            let verified = tokio::task::spawn_blocking(move || -> Result<Option<AuthCtx>, ()> {
+                let store = store.lock().map_err(|_| ())?;
+                let now = now_ms();
+                Ok(auth::verify(&*store, &token, now).map(|ctx| {
+                    let ctx = ctx.on_listener(lead_listener);
+                    if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                        auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
+                    }
+                    ctx
+                }))
+            })
+            .await;
+            match verified {
+                Ok(Ok(Some(ctx))) => ctx,
+                Ok(Ok(None)) => {
+                    grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
+                    return Err(Status::unauthenticated("invalid or revoked token"));
+                }
+                Ok(Err(())) | Err(_) => {
+                    return Err(Status::internal("control store is unavailable"));
+                }
             }
-            ctx
         };
         if let Err(e) = ctx.require(required_scope(verb)) {
             grpc_audit(
@@ -446,16 +506,25 @@ impl Control for GrpcControl {
         let ctx = self.authed(&req, Verb::Attach)?;
         let store = self.store.clone();
         let r = req.into_inner();
-        self.api
+        let admission_id = self
+            .api
             .admit_layout(&ctx, &r.client_id, &r.session)
             .await
             .map_err(Status::from)?;
+        let mut admission = LayoutAdmissionGuard {
+            api: Arc::clone(&self.api),
+            ctx: ctx.clone(),
+            client_id: r.client_id.clone(),
+            session: r.session.clone(),
+            admission_id,
+            released: false,
+        };
         let kind = if r.observer {
             AttachKind::Observer
         } else {
             AttachKind::Interactive
         };
-        let reply = match self
+        let reply = self
             .api
             .attach(
                 &r.client_id,
@@ -468,19 +537,7 @@ impl Control for GrpcControl {
                 true,
             )
             .await
-        {
-            Ok(reply) => reply,
-            Err(error) => {
-                if let Err(release_error) = self
-                    .api
-                    .release_layout(&ctx, &r.client_id, &r.session)
-                    .await
-                {
-                    tracing::debug!(%release_error, "gRPC attach layout admission release failed");
-                }
-                return Err(Status::from(error));
-            }
-        };
+            .map_err(Status::from)?;
         let snapshot = frame_to_proto(&reply.snapshot);
         let attachment_id = reply.attachment_id;
         let mut frames = reply.frames;
@@ -524,9 +581,7 @@ impl Control for GrpcControl {
             let _ = api
                 .detach_attachment(&r.client_id, &r.session, attachment_id)
                 .await; // best-effort: nothing to report to a closed stream
-            if let Err(error) = api.release_layout(&ctx, &r.client_id, &r.session).await {
-                tracing::debug!(%error, "gRPC attach layout admission release failed");
-            }
+            admission.release().await;
         });
         Ok(Response::new(stream))
     }

@@ -1773,6 +1773,11 @@ ids or paths SHALL not create authority. Layout snapshots and updates SHALL
 carry the session identity, a daemon epoch, and a monotonic sequence. A changed
 registration, missing owner admission, unknown pane in a seed or submitted
 update, or stale epoch/sequence SHALL be rejected without changing the layout.
+HTTP and gRPC attach attempts SHALL acquire layout admission before attaching.
+Each admission SHALL have an attempt identity, and cleanup SHALL release only
+the identity acquired by that attempt so a stale reconnect cannot remove its
+replacement's authority. Cancelling gRPC attach setup after admission SHALL
+release that attempt's authority.
 
 #### Scenario: A stored layout remains editable after one pane exits
 
