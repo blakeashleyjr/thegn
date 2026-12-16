@@ -49,3 +49,31 @@ and package predicate SHALL be scoped to that shell's Android SDK composition.
 - **WHEN** `.#mobile` is evaluated on aarch64-linux, where Google does not
   provide the NDK host build
 - **THEN** the shell remains evaluable without exporting Android SDK or NDK paths
+
+### Requirement: Mobile remote steps use the shared remote runner
+
+The mobile workflow SHALL ship the current worktree through
+`scripts/test-remote.sh` and run a named step inside `nix develop .#mobile`.
+The step SHALL check the mobile shell bootstrap, evaluate its exported
+environment, and only then run the requested tool probes or build command.
+Fetched artifacts SHALL be regular files within the remote runner work
+directory and SHALL be published under their basename in the local fetch
+directory.
+
+#### Scenario: Check the remote mobile environment
+
+- **WHEN** a developer runs the `doctor` step on a configured Mac
+- **THEN** bootstrap check and environment evaluation precede the five version
+  probes
+
+#### Scenario: Fetch a mobile artifact
+
+- **WHEN** a successful step names a file beneath the remote runner work
+  directory
+- **THEN** the shared runner copies the regular in-root file to the local
+  mobile artifact directory
+
+#### Scenario: Verify the Mac toolchain
+
+- **WHEN** the separate Mac verifier runs the five-version check
+- **THEN** its result is recorded before this requirement is considered verified

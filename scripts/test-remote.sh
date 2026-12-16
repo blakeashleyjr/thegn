@@ -63,6 +63,9 @@ shift
 # parameters are positional), so accept both spellings.
 host=${host#host=}
 [ -n "$host" ] || usage
+case "$host" in
+-*) echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+esac
 
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
@@ -181,12 +184,13 @@ echo "test-remote: $count files ($(du -k "$tmp/src.tgz" | cut -f1) KiB) of $head
 
 # --- 2-4. ship, run, clean ----------------------------------------------------
 gate_args=("$@")
+gate_arg_count=$#
 snapshot_msg="thegn test-remote snapshot of $head_sha$dirty"
 
 if [ "$remote_os" = unix ]; then
   if [ -n "${THEGN_REMOTE_CMD:-}" ]; then
     gate=$THEGN_REMOTE_CMD
-  elif [ ${#gate_args[@]} -eq 0 ]; then
+  elif [ "$gate_arg_count" -eq 0 ]; then
     gate='nix develop --command just test'
   else
     # printf %q output is bash syntax; the run script below is executed by
@@ -220,10 +224,14 @@ $gate
 EOF
   rssh "cat > '$remote_dir/run.sh'" <"$tmp/run.sh"
   printf 'test-remote: gate:\n%s\n' "$gate" >&2
-  tflag=()
-  if [ -t 0 ] && [ -t 1 ]; then tflag=(-t); fi
+  want_tty=0
+  if [ -t 0 ] && [ -t 1 ]; then want_tty=1; fi
   set +e
-  "$ssh_bin" "${ssh_opts[@]}" "${tflag[@]}" "$host" "bash '$remote_dir/run.sh'"
+  if [ "$want_tty" -eq 1 ]; then
+    "$ssh_bin" "${ssh_opts[@]}" -t "$host" "bash '$remote_dir/run.sh'"
+  else
+    "$ssh_bin" "${ssh_opts[@]}" "$host" "bash '$remote_dir/run.sh'"
+  fi
   rc=$?
   set -e
 else
@@ -239,7 +247,7 @@ else
   }
   if [ -n "${THEGN_REMOTE_CMD:-}" ]; then
     gate=$THEGN_REMOTE_CMD
-  elif [ ${#gate_args[@]} -eq 0 ]; then
+  elif [ "$gate_arg_count" -eq 0 ]; then
     gate='cargo test --workspace --locked'
   else
     gate="cargo test -p ${gate_args[0]} --locked"
@@ -277,13 +285,19 @@ EOF
 fi
 
 if [ "$rc" -eq 0 ] && [ -n "$fetch" ]; then
-  base=$(basename "$fetch")
-  part="$fetch_dir/.$base.part"
-  if mkdir -p "$fetch_dir" && rssh "cat '$remote_dir/$fetch'" </dev/null >"$part" && \
-    mv "$part" "$fetch_dir/$base"; then
+  base=${fetch##*/}
+  fetch_parent=${fetch%/*}
+  [ "$fetch_parent" != "$fetch" ] || fetch_parent=.
+  dest="$fetch_dir/$base"
+  part=""
+  if mkdir -p "$fetch_dir" && [ ! -d "$dest" ]; then
+    part=$(mktemp "$fetch_dir/.${base}.part.XXXXXX") || part=""
+  fi
+  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" && \
+    [ ! -d "$dest" ] && mv -f "$part" "$dest"; then
     echo "test-remote: fetched $fetch -> $fetch_dir/$base" >&2
   else
-    rm -f "$part"
+    [ -z "$part" ] || rm -f "$part"
     echo "test-remote: failed to fetch $fetch from $host:$remote_dir" >&2
     rc=1
   fi

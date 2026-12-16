@@ -37,6 +37,7 @@ done
 if [ -n "$control_path" ] && [ -n "${CONTROL_PATH_LOG:-}" ]; then
   printf '%s\n' "$control_path" >>"$CONTROL_PATH_LOG"
 fi
+[ -n "${SSH_DEST_LOG:-}" ] && printf '%s\n' "$1" >>"$SSH_DEST_LOG"
 shift # host
 [ -n "$control" ] && exit 0
 cd "$FAKE_HOME" && exec sh -c "$*"
@@ -49,7 +50,8 @@ fail() {
 }
 
 run() {
-  FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_DIR=rt \
+  FAKE_HOME=$fakehome CONTROL_PATH_LOG="$tmp/control-paths" SSH_DEST_LOG="$tmp/ssh-destinations" \
+    THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_DIR=rt \
     "$repo/scripts/test-remote.sh" host=fake
 }
 
@@ -72,8 +74,19 @@ control_path=$(head -n 1 "$tmp/control-paths")
 [ ! -e "$fakehome/rt/src" ] || fail "remote src/ not cleaned up"
 [ ! -e "$fakehome/rt/run.sh" ] || fail "remote run.sh not cleaned up"
 
-# 2. a passing gate is 0.
+# 2. A passing, argument-free gate succeeds without a TTY (the normal
+# self-test invocation) under the system Bash, including macOS Bash 3.2.
 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out2" 2>&1 || fail "a passing gate did not exit 0"
+grep -q '^fake$' "$tmp/ssh-destinations" || fail "SSH host was not passed as a destination"
+
+# Option-shaped host values must be rejected before SSH sees any invocation.
+: >"$tmp/ssh-destinations"
+set +e
+FAKE_HOME=$fakehome SSH_DEST_LOG="$tmp/ssh-destinations" THEGN_REMOTE_SSH="$tmp/ssh" \
+  THEGN_REMOTE_OS=unix "$repo/scripts/test-remote.sh" '-oProxyCommand=touch' >"$tmp/out-host" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ] && [ ! -s "$tmp/ssh-destinations" ] || fail "option-shaped host reached SSH"
 
 # 3. THEGN_REMOTE_CLEAN=1 removes the whole remote dir, target/ included.
 mkdir -p "$fakehome/rt/target"
@@ -102,6 +115,57 @@ done
 THEGN_REMOTE_CMD='echo hi > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
   THEGN_REMOTE_FETCH_DIR="$tmp/fetch" run >"$tmp/out-fetch" 2>&1 || fail "fetch run failed"
 [ "$(cat "$tmp/fetch/fetched.txt")" = hi ] || fail "fetched file contents differ"
+
+# The former predictable part name cannot redirect a transfer through a symlink.
+mkdir -p "$tmp/fetch-part"
+printf 'keep\n' >"$tmp/fetch-part/sentinel"
+ln -s "$tmp/fetch-part/sentinel" "$tmp/fetch-part/.fetched.txt.part"
+THEGN_REMOTE_CMD='echo replacement > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-part" run >"$tmp/out-fetch-part" 2>&1 || \
+  fail "fetch with a colliding part symlink failed"
+[ "$(cat "$tmp/fetch-part/sentinel")" = keep ] || fail "part symlink target was overwritten"
+[ "$(cat "$tmp/fetch-part/fetched.txt")" = replacement ] || \
+  fail "fetch did not publish the requested destination"
+
+THEGN_REMOTE_CMD='echo dash > --artifact' THEGN_REMOTE_FETCH=--artifact \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-dash" run >"$tmp/out-fetch-dash" 2>&1 || \
+  fail "leading-dash filename fetch failed"
+[ "$(cat "$tmp/fetch-dash/--artifact")" = dash ] || \
+  fail "leading-dash filename was not fetched literally"
+
+# A symlink that escapes the remote root and a non-regular file are not fetchable.
+for bad_artifact in symlink directory; do
+  if [ "$bad_artifact" = symlink ]; then
+    gate='mkdir -p src/mobile && ln -s /etc/passwd src/mobile/escape'
+    path=src/mobile/escape
+  else
+    gate='mkdir -p src/mobile/directory'
+    path=src/mobile/directory
+  fi
+  set +e
+  THEGN_REMOTE_CMD="$gate" THEGN_REMOTE_FETCH="$path" \
+    THEGN_REMOTE_FETCH_DIR="$tmp/fetch-$bad_artifact" run >"$tmp/out-$bad_artifact" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] || fail "$bad_artifact artifact fetch returned $rc"
+  if [ "$bad_artifact" = directory ]; then
+    grep -q 'fetch path is not a regular file' "$tmp/out-$bad_artifact" || \
+      fail "non-regular artifact did not fail regular-file validation"
+  fi
+  [ ! -e "$tmp/fetch-$bad_artifact/$(basename -- "$path")" ] || \
+    fail "$bad_artifact artifact was published"
+done
+
+# An existing destination directory must not turn the publish into a nested mv.
+mkdir -p "$tmp/fetch-collision/fetched.txt"
+set +e
+THEGN_REMOTE_CMD='echo hi > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch-collision" run >"$tmp/out-collision" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "destination directory collision returned $rc"
+[ ! -e "$tmp/fetch-collision/fetched.txt/fetched.txt" ] || \
+  fail "destination collision published inside the directory"
 
 # 7. a failed gate preserves its status and does not fetch anything.
 set +e

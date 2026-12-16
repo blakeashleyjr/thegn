@@ -11,15 +11,19 @@ repo=$(git rev-parse --show-toplevel)
 host=""
 step=""
 step_args=()
+step_arg_count=0
 for arg in "$@"; do
   case "$arg" in
   host=*) host=${arg#host=} ;;
   step=*) step=${arg#step=} ;;
-  *) step_args+=("$arg") ;;
+  *) step_args+=("$arg"); step_arg_count=$((step_arg_count + 1)) ;;
   esac
 done
 host=${host:-${THEGN_MOBILE_HOST:-}}
 [ -n "$host" ] && [ -n "$step" ] || usage
+case "$host" in
+-*) echo "mobile-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+esac
 
 case "$step" in
 '' | *[!a-z0-9-]*)
@@ -40,15 +44,16 @@ validate_path() {
   done
 }
 
-for arg in "${step_args[@]}"; do
-  if ! validate_path "$arg"; then
-    echo "mobile-remote: step arguments must be relative paths with characters [A-Za-z0-9._/-], got '$arg'" >&2
-    exit 2
-  fi
-done
-
 args=""
-for arg in "${step_args[@]}"; do args+=" $arg"; done
+if [ "$step_arg_count" -gt 0 ]; then
+  for arg in "${step_args[@]}"; do
+    if ! validate_path "$arg"; then
+      echo "mobile-remote: step arguments must be relative paths with characters [A-Za-z0-9._/-], got '$arg'" >&2
+      exit 2
+    fi
+    args+=" $arg"
+  done
+fi
 export THEGN_REMOTE_CMD="nix develop .#mobile --command bash mobile/tools/step.sh $step$args"
 export THEGN_REMOTE_OS=${THEGN_REMOTE_OS:-unix}
 if [ -n "${THEGN_MOBILE_FETCH:-}" ]; then

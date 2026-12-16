@@ -195,9 +195,11 @@ see [mobile/README.md](mobile/README.md). It does not replace `default`. Keep
 
 Run `just mobile-remote host=<ssh-host> step=<name>` to ship the worktree and
 run a step in `nix develop .#mobile` (for example,
-`just mobile-remote host=ws-mac-1 step=doctor`). Set `THEGN_MOBILE_HOST` to
+`just mobile-remote host=example-host step=doctor`). Set `THEGN_MOBILE_HOST` to
 provide the host by default, and `THEGN_MOBILE_FETCH` to copy a named remote
-file back into `target/mobile/`. Available steps are `doctor` and
+file back into `target/mobile/`. The fetch path is relative to the remote
+runner's work directory (for example, `target/mobile/app.apk`); the step itself
+runs from `src/`. Available steps are `doctor` and
 `rust-check <manifest>`. Coding agents never run this command; it is the Mac
 build and verify step for issues marked `needs_mac_build`.
 

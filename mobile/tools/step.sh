@@ -27,25 +27,6 @@ case " $KNOWN_STEPS " in
   ;;
 esac
 
-preflight() {
-  local failed=0 tool
-  for variable in ANDROID_HOME ANDROID_NDK_ROOT; do
-    value=${!variable:-}
-    if [ -z "$value" ] || [ ! -d "$value" ]; then
-      echo "step.sh: preflight: $variable must name an existing directory" >&2
-      failed=1
-    fi
-  done
-  for tool in rustc cargo cargo-ndk java; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-      echo "step.sh: preflight: missing $tool on PATH" >&2
-      failed=1
-    fi
-  done
-  [ "$failed" -eq 0 ] || exit 1
-  echo "step.sh: preflight ok"
-}
-
 validate_path() {
   local value=$1 part
   case "$value" in
@@ -77,7 +58,8 @@ doctor() {
     "$rustc_version" "$cargo_ndk_version" "$jdk_version" "$sdk_version" "$ndk_version"
 }
 
-preflight
+"$(dirname "$0")/bootstrap.sh" --check
+eval "$("$(dirname "$0")/bootstrap.sh" --print-env)"
 case "$step" in
 doctor)
   [ $# -eq 0 ] || usage
