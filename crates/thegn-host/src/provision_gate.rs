@@ -792,8 +792,9 @@ pub fn claim_spare(
             return None;
         }
     };
-    let (name, checkpoint) = claim_ledger_pick(
-        db.begin_pool_spare_claim(&repo, env_name),
+    let (name, checkpoint, _spare_lease) = claim_ready_spare_with_lease(
+        &db,
+        &repo,
         env_name,
         worktree,
         crate::close_teardown::warn_visible,
@@ -807,27 +808,6 @@ pub fn claim_spare(
         );
         return None;
     }
-    let _spare_lease = {
-        let mut retries = 0;
-        loop {
-            match crate::pool_lease::spare_lease(&name) {
-                Ok(lease) => break lease,
-                Err(crate::pool_lease::LeaseError::Busy) if retries < 3 => {
-                    retries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    quarantine_claim_failure(
-                        &db,
-                        &name,
-                        worktree,
-                        &format!("could not acquire spare lease: {error}"),
-                    );
-                    return None;
-                }
-            }
-        }
-    };
     let egress_loc = thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(worktree));
     let mut egress_selection = selection.clone();
     egress_selection.name = Some(env_name.to_string());
@@ -1497,6 +1477,7 @@ fn spare_ledger_unreadable_warning(
     )
 }
 
+#[cfg(test)]
 fn claim_ledger_pick(
     read: anyhow::Result<Option<(String, Option<String>)>>,
     env_name: &str,
@@ -1510,6 +1491,48 @@ fn claim_ledger_pick(
             None
         }
     }
+}
+
+fn claim_ready_spare_with_lease(
+    db: &thegn_core::db::Db,
+    repo: &str,
+    env_name: &str,
+    worktree: &str,
+    mut warn: impl FnMut(&str),
+) -> Option<(String, Option<String>, crate::pool_lease::Lease)> {
+    let candidates = match db.pool_spares_for(repo, env_name) {
+        Ok(spares) => spares,
+        Err(error) => {
+            warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+            return None;
+        }
+    };
+    for candidate in candidates
+        .into_iter()
+        .rev()
+        .filter(|spare| spare.state == "ready")
+    {
+        let lease = match crate::pool_lease::spare_lease(&candidate.sandbox_name) {
+            Ok(lease) => lease,
+            Err(crate::pool_lease::LeaseError::Busy) => continue,
+            Err(error) => {
+                warn(&format!(
+                    "warm pool: cannot acquire lease for spare {} while opening {worktree}: {error}",
+                    candidate.sandbox_name
+                ));
+                continue;
+            }
+        };
+        match db.begin_pool_spare_claim(repo, env_name, &candidate.sandbox_name) {
+            Ok(Some((name, checkpoint))) => return Some((name, checkpoint, lease)),
+            Ok(None) => drop(lease),
+            Err(error) => {
+                warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+                return None;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1527,6 +1550,45 @@ mod tests {
             Err(crate::pool_lease::LeaseError::Busy)
         ));
         assert!(crate::pool_lease::pool_lease("/other", "\u{0}worktree-claim").is_ok());
+    }
+
+    #[test]
+    fn claim_skips_spare_until_reconcile_releases_lease() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.insert_pool_spare("claim-reconcile-boundary", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("claim-reconcile-boundary", Some("cp-1"), "lock")
+            .unwrap();
+        let reconcile_snapshot = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        let reconcile_lease =
+            crate::pool_lease::spare_lease("claim-reconcile-boundary").unwrap();
+
+        // A claimant arrives after reconcile's final ledger read. It cannot
+        // transition the row while reconcile owns the lease for provider work.
+        assert!(claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {})
+            .is_none());
+        let current = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "ready");
+        assert_eq!(current.checkpoint_id, reconcile_snapshot.checkpoint_id);
+        assert_eq!(current.updated_at, reconcile_snapshot.updated_at);
+
+        drop(reconcile_lease);
+        let claimed = claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {})
+            .expect("claim can begin after reconcile releases its lease");
+        assert_eq!(claimed.0, "claim-reconcile-boundary");
+        assert_eq!(
+            db.pool_spare_by_name("claim-reconcile-boundary")
+                .unwrap()
+                .unwrap()
+                .state,
+            "claiming"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {

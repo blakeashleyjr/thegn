@@ -474,14 +474,31 @@ impl PoolStore for Db {
         &self,
         repo: &str,
         env: &str,
+        name: &str,
     ) -> Result<Option<(String, Option<String>)>> {
         let tx = self.conn().unchecked_transaction()?;
-        let picked = pick_ready_spare(&tx, repo, env)?;
-        if let Some((name, _)) = &picked {
+        let row = tx.query_row(
+            "SELECT sandbox_name, checkpoint_id FROM pool_spares
+             WHERE sandbox_name=?1 AND repo_path=?2 AND env_name=?3
+               AND state='ready' AND attempt_id IS NULL",
+            params![name, repo, env],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        );
+        let picked = match row {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(error) => {
+                return Err(anyhow::Error::from(error).context(format!(
+                    "warm pool: cannot read ready spares for {repo} / {env}"
+                )));
+            }
+        };
+        if picked.is_some() {
             let changed = tx.execute(
-                "UPDATE pool_spares SET state='claiming', updated_at=?2
-                 WHERE sandbox_name=?1 AND state='ready' AND attempt_id IS NULL",
-                params![name, util::now()],
+                "UPDATE pool_spares SET state='claiming', updated_at=?4
+                 WHERE sandbox_name=?1 AND repo_path=?2 AND env_name=?3
+                   AND state='ready' AND attempt_id IS NULL",
+                params![name, repo, env, util::now()],
             )?;
             if changed != 1 {
                 return Err(anyhow::anyhow!(
@@ -683,7 +700,8 @@ mod tests {
             .unwrap();
         db.set_pool_spare_ready("ready-fence", Some("cp-1"), "lock-a")
             .unwrap();
-        db.begin_pool_spare_claim("/repo", "sprites").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "ready-fence")
+            .unwrap();
 
         assert!(db
             .set_pool_spare_ready("ready-fence", Some("cp-2"), "lock-b")
@@ -801,7 +819,7 @@ mod tests {
         db.insert_pool_spare("q1", "/repo", "sprites").unwrap();
         db.set_pool_spare_ready("q1", Some("cp"), "lock").unwrap();
         assert!(
-            db.begin_pool_spare_claim("/repo", "sprites")
+            db.begin_pool_spare_claim("/repo", "sprites", "q1")
                 .unwrap()
                 .is_some()
         );
@@ -828,7 +846,7 @@ mod tests {
         db.insert_pool_spare("claiming", "/r2", "sprites").unwrap();
         db.set_pool_spare_ready("claiming", None, "lock").unwrap();
         assert!(
-            db.begin_pool_spare_claim("/r2", "sprites")
+            db.begin_pool_spare_claim("/r2", "sprites", "claiming")
                 .unwrap()
                 .is_some()
         );
@@ -924,7 +942,7 @@ mod tests {
         db.conn().execute("DROP TABLE pool_spares", []).unwrap();
 
         let begin_error = db
-            .begin_pool_spare_claim("/repo", "sprites")
+            .begin_pool_spare_claim("/repo", "sprites", "missing")
             .expect_err("a failed ready-spare read must remain an error");
         assert!(format!("{begin_error:#}").contains("warm pool: cannot read ready spares"));
 
@@ -1203,7 +1221,7 @@ mod tests {
             .unwrap();
 
         let picked = db
-            .begin_pool_spare_claim("/repo", "sprites")
+            .begin_pool_spare_claim("/repo", "sprites", "claiming")
             .unwrap()
             .unwrap();
         assert_eq!(picked, ("claiming".to_string(), Some("cp".to_string())));
@@ -1229,7 +1247,8 @@ mod tests {
             .unwrap();
         assert!(db.publish_pool_spare_claim("claiming", "/wt/x").is_err());
 
-        db.begin_pool_spare_claim("/repo", "sprites").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "claiming")
+            .unwrap();
         assert!(
             db.publish_pool_spare_claim("claiming", "/wt/missing")
                 .is_err()
@@ -1255,7 +1274,8 @@ mod tests {
             .unwrap();
         db.set_pool_spare_ready("claiming", Some("cp"), "lock")
             .unwrap();
-        db.begin_pool_spare_claim("/repo", "sprites").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "claiming")
+            .unwrap();
 
         assert!(
             db.quarantine_pool_spare("claiming", "ready", "test reason")
@@ -1272,7 +1292,7 @@ mod tests {
             "quarantined"
         );
         assert!(
-            db.begin_pool_spare_claim("/repo", "sprites")
+            db.begin_pool_spare_claim("/repo", "sprites", "claiming")
                 .unwrap()
                 .is_none()
         );

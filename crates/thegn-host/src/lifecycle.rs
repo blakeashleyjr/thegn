@@ -50,7 +50,7 @@ fn stale_provisioning_action(age: Option<u64>, probe: impl FnOnce() -> LeaseProb
 
 enum ClaimingAction {
     Keep,
-    Quarantine,
+    Quarantine(crate::pool_lease::Lease),
 }
 
 fn orphaned_claim_action(age: Option<u64>, probe: impl FnOnce() -> LeaseProbe) -> ClaimingAction {
@@ -58,8 +58,63 @@ fn orphaned_claim_action(age: Option<u64>, probe: impl FnOnce() -> LeaseProbe) -
         return ClaimingAction::Keep;
     }
     match probe() {
-        LeaseProbe::Free(_lease) => ClaimingAction::Quarantine,
+        LeaseProbe::Free(lease) => ClaimingAction::Quarantine(lease),
         LeaseProbe::Busy | LeaseProbe::Error => ClaimingAction::Keep,
+    }
+}
+
+fn same_claiming_spare(snapshot: &PoolSpare, current: &PoolSpare) -> bool {
+    current.state == "claiming"
+        && snapshot.sandbox_name == current.sandbox_name
+        && snapshot.repo_path == current.repo_path
+        && snapshot.env_name == current.env_name
+        && snapshot.state == current.state
+        && snapshot.created_at == current.created_at
+        && snapshot.updated_at == current.updated_at
+        && snapshot.checkpoint_id == current.checkpoint_id
+        && snapshot.lock_hash == current.lock_hash
+        && snapshot.provider_scope == current.provider_scope
+        && snapshot.attempt_id == current.attempt_id
+        && snapshot.resource_generation == current.resource_generation
+        && snapshot.row_version == current.row_version
+}
+
+fn reconcile_claiming_row(
+    db: &thegn_core::db::Db,
+    spare: &PoolSpare,
+    now: i64,
+    probe: impl FnOnce() -> LeaseProbe,
+) {
+    let age = thegn_core::time_policy::age_seconds(now, spare.updated_at);
+    match orphaned_claim_action(age, probe) {
+        ClaimingAction::Keep => {}
+        ClaimingAction::Quarantine(_lease) => {
+            let current = match db.pool_spare_by_name(&spare.sandbox_name) {
+                Ok(Some(current)) => current,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(target: "thegn::lifecycle", spare = %spare.sandbox_name, %error, "failed to re-read interrupted warm-pool claim");
+                    return;
+                }
+            };
+            if !same_claiming_spare(spare, &current)
+                || thegn_core::time_policy::age_seconds(now, current.updated_at).is_some()
+            {
+                return;
+            }
+            if let Err(error) = db.quarantine_pool_spare(
+                &spare.sandbox_name,
+                "claiming",
+                "claim was interrupted (claimer exited)",
+            ) {
+                tracing::warn!(target: "thegn::lifecycle", spare = %spare.sandbox_name, %error, "failed to quarantine interrupted warm-pool claim");
+            } else {
+                thegn_core::msg::warn(&format!(
+                    "warm pool: quarantined {}: its claim was interrupted (claimer exited); reconcile inventory before reuse",
+                    spare.sandbox_name
+                ));
+            }
+        }
     }
 }
 
@@ -723,8 +778,7 @@ where
         }
     }
     for s in spares.iter().filter(|s| s.state == "claiming") {
-        let age = thegn_core::time_policy::age_seconds(now, s.updated_at);
-        match orphaned_claim_action(age, || {
+        reconcile_claiming_row(&db, s, now, || {
             match crate::pool_lease::spare_lease(&s.sandbox_name) {
                 Ok(lease) => LeaseProbe::Free(lease),
                 Err(crate::pool_lease::LeaseError::Busy) => LeaseProbe::Busy,
@@ -736,23 +790,7 @@ where
                     LeaseProbe::Error
                 }
             }
-        }) {
-            ClaimingAction::Keep => {}
-            ClaimingAction::Quarantine => {
-                if let Err(error) = db.quarantine_pool_spare(
-                    &s.sandbox_name,
-                    "claiming",
-                    "claim was interrupted (claimer exited)",
-                ) {
-                    tracing::warn!(target: "thegn::lifecycle", spare = %s.sandbox_name, %error, "failed to quarantine interrupted warm-pool claim");
-                } else {
-                    thegn_core::msg::warn(&format!(
-                        "warm pool: quarantined {}: its claim was interrupted (claimer exited); reconcile inventory before reuse",
-                        s.sandbox_name
-                    ));
-                }
-            }
-        }
+        });
     }
     let ready: Vec<ReadySpare> = spares
         .iter()
@@ -1585,7 +1623,7 @@ mod tests {
                 let lease = crate::pool_lease::spare_lease("orphan-free-claim-test").unwrap();
                 LeaseProbe::Free(lease)
             }),
-            ClaimingAction::Quarantine
+            ClaimingAction::Quarantine(_)
         ));
     }
 
@@ -1593,7 +1631,7 @@ mod tests {
     fn undated_claim_with_free_lease_is_quarantined() {
         assert!(matches!(
             orphaned_claim_action(None, free_spare_probe),
-            ClaimingAction::Quarantine
+            ClaimingAction::Quarantine(_)
         ));
     }
 
@@ -1607,6 +1645,72 @@ mod tests {
             orphaned_claim_action(Some(CLAIM_ORPHAN_GRACE_SECS), || LeaseProbe::Error),
             ClaimingAction::Keep
         ));
+    }
+
+    #[test]
+    fn unusable_claim_timestamp_is_quarantined_under_lease() {
+        let db = Db::open_memory().unwrap();
+        db.insert_pool_spare("undated-claim-quarantine", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("undated-claim-quarantine", None, "lock")
+            .unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "undated-claim-quarantine")
+            .unwrap();
+        db.conn_for_test()
+            .execute(
+                "UPDATE pool_spares SET updated_at=?2 WHERE sandbox_name=?1",
+                rusqlite::params!["undated-claim-quarantine", thegn_core::util::now() + 3600],
+            )
+            .unwrap();
+        let row = db
+            .pool_spare_by_name("undated-claim-quarantine")
+            .unwrap()
+            .unwrap();
+
+        reconcile_claiming_row(&db, &row, thegn_core::util::now(), || {
+            LeaseProbe::Free(
+                crate::pool_lease::spare_lease("undated-claim-quarantine").unwrap(),
+            )
+        });
+        assert_eq!(
+            db.pool_spare_by_name("undated-claim-quarantine")
+                .unwrap()
+                .unwrap()
+                .state,
+            "quarantined"
+        );
+
+        db.insert_pool_spare("live-claim-protected", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("live-claim-protected", None, "lock")
+            .unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "live-claim-protected")
+            .unwrap();
+        db.conn_for_test()
+            .execute(
+                "UPDATE pool_spares SET updated_at=?2 WHERE sandbox_name=?1",
+                rusqlite::params!["live-claim-protected", thegn_core::util::now() + 3600],
+            )
+            .unwrap();
+        let row = db
+            .pool_spare_by_name("live-claim-protected")
+            .unwrap()
+            .unwrap();
+        let _live_lease = crate::pool_lease::spare_lease("live-claim-protected").unwrap();
+        reconcile_claiming_row(&db, &row, thegn_core::util::now(), || {
+            match crate::pool_lease::spare_lease("live-claim-protected") {
+                Ok(lease) => LeaseProbe::Free(lease),
+                Err(crate::pool_lease::LeaseError::Busy) => LeaseProbe::Busy,
+                Err(crate::pool_lease::LeaseError::Io(_)) => LeaseProbe::Error,
+            }
+        });
+        assert_eq!(
+            db.pool_spare_by_name("live-claim-protected")
+                .unwrap()
+                .unwrap()
+                .state,
+            "claiming"
+        );
     }
 
     #[test]
@@ -1652,7 +1756,8 @@ mod tests {
             .unwrap();
         assert!(same_ready_spare(&snapshot, &snapshot));
 
-        db.begin_pool_spare_claim("/repo", "sprites").unwrap();
+        db.begin_pool_spare_claim("/repo", "sprites", "reconcile-claim-race")
+            .unwrap();
         let current = db
             .pool_spare_by_name("reconcile-claim-race")
             .unwrap()
@@ -2231,7 +2336,11 @@ mod live_recycle {
         // false so the caller destroys (no wedged row, no leaked sprite).
         let db = thegn_core::db::Db::open().unwrap();
         let lock = crate::provision_gate::flake_lock_hash(&repo);
-        db.set_pool_spare_ready(&name, Some("cp-bogus-does-not-exist"), &lock)
+        db.conn_for_test()
+            .execute(
+                "UPDATE pool_spares SET checkpoint_id=?2 WHERE sandbox_name=?1",
+                rusqlite::params![&name, "cp-bogus-does-not-exist"],
+            )
             .unwrap();
         let row = spare_row(&name);
         assert!(

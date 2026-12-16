@@ -1892,9 +1892,10 @@ row SHALL be quarantined when its spare lease is free.
 
 #### Scenario: A concurrent claim wins over stale reconciliation
 
-- **WHEN** a worktree changes a ready spare to `claiming` before reconciliation
-  re-reads its stale snapshot
-- **THEN** reconciliation skips the spare without restoring or destroying it
+- **WHEN** a worktree tries to claim the candidate after reconciliation's last
+  ledger read while reconciliation holds that spare's lease
+- **THEN** the claim leaves the row `ready` while the lease is held, so
+  reconciliation completes or skips its provider action before any later claim
 
 #### Scenario: An undated claim is not retried forever
 

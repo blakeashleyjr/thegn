@@ -4,7 +4,7 @@ close_teardown.rs:background_close_with  Teardown cleanup does not launch a proc
 cmd/env.rs:resolve_with_selection  Env display and image-bake use the selected env name only.
 lifecycle.rs:explicit_park  Park and teardown bookkeeping does not launch a process.
 lifecycle.rs:pool_env  Selects the warm-pool env name; it does not launch a worktree.
-lifecycle.rs:recycle_spare  Recycles a worktree-less spare using its configured env name.
+lifecycle.rs:recycle_spare_with_lease  Recycles a worktree-less spare using its configured env name.
 loading/track.rs:loading_context  Splash text reports the selected env while preparation resolves the pin later.
 merge_cleanup.rs:settle  Merge cleanup only tears down the old launch context.
 provider_factory.rs:resolve_provider_env  Resolves provider ownership and sandbox naming, not a worktree launch.
