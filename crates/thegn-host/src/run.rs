@@ -12766,9 +12766,13 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                 }
-                run_pending_db::PendingDbResult::Dropped { seq } => {
-                    if pending_db_fence.accepts_layout(seq) {
-                        model.status = run_pending_db::dropped_layout_status().into();
+                run_pending_db::PendingDbResult::Dropped { seq, status } => {
+                    if run_pending_db::apply_dropped_layout_status(
+                        &pending_db_fence,
+                        seq,
+                        status,
+                        &mut model.status,
+                    ) {
                         dirty = true;
                     }
                 }

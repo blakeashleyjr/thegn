@@ -63,6 +63,7 @@ pub(crate) enum PendingDbResult {
     },
     Dropped {
         seq: u64,
+        status: String,
     },
     WriteFailed {
         status: String,
@@ -115,6 +116,19 @@ impl RequestFence {
     pub(crate) fn accepts_layout(&self, seq: u64) -> bool {
         self.latest_layout == seq
     }
+}
+
+pub(crate) fn apply_dropped_layout_status(
+    fence: &RequestFence,
+    seq: u64,
+    status: String,
+    ui_status: &mut String,
+) -> bool {
+    if !fence.accepts_layout(seq) {
+        return false;
+    }
+    *ui_status = status;
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +220,10 @@ pub(crate) fn account_add_drain_status(pane_exists: bool, write_ok: bool) -> Acc
 
 pub(crate) fn dropped_layout_status() -> &'static str {
     "Apply layout: database busy, try again"
+}
+
+pub(crate) fn dropped_preset_status(preset: &str) -> String {
+    format!("Preset {preset}: database busy, try again")
 }
 
 pub(crate) fn template_spec(
@@ -435,12 +453,13 @@ fn run_host_add(
 async fn send_dropped_result(
     done_rx: tokio::sync::oneshot::Receiver<()>,
     seq: u64,
+    status: String,
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
 ) -> bool {
     if done_rx.await.is_ok() {
         return false;
     }
-    if let Err(error) = tx.send(PendingDbResult::Dropped { seq }) {
+    if let Err(error) = tx.send(PendingDbResult::Dropped { seq, status }) {
         tracing::debug!(target: "thegn::db", %error, "pending DB result receiver is gone");
         return false;
     }
@@ -475,7 +494,13 @@ pub(crate) fn queue_apply_layout(
         }
     });
     tokio::spawn(async move {
-        if send_dropped_result(done_rx, seq, &fallback_tx).await
+        if send_dropped_result(
+            done_rx,
+            seq,
+            dropped_layout_status().to_owned(),
+            &fallback_tx,
+        )
+        .await
             && let Err(error) = fallback_wake.wake()
         {
             tracing::debug!(target: "thegn::db", %error, "pending DB result wake failed");
@@ -491,12 +516,27 @@ pub(crate) fn queue_preset_layout(
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
+    queue_preset_layout_with_enqueue(seq, group, worktree, preset, tx, waker, |job| {
+        crate::db_task::persist(job);
+    });
+}
+
+fn queue_preset_layout_with_enqueue(
+    seq: u64,
+    group: String,
+    worktree: String,
+    preset: thegn_core::config::Preset,
+    tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+    enqueue: impl FnOnce(Box<dyn FnOnce(&thegn_core::db::Db) + Send + 'static>),
+) {
     let job_tx = tx.clone();
     let job_wake = waker.clone();
     let fallback_tx = tx.clone();
     let fallback_wake = waker.clone();
+    let dropped_status = dropped_preset_status(&preset.name);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    crate::db_task::persist(move |db| {
+    enqueue(Box::new(move |db| {
         send_result(
             &job_tx,
             &job_wake,
@@ -505,9 +545,9 @@ pub(crate) fn queue_preset_layout(
         if done_tx.send(()).is_err() {
             tracing::debug!(target: "thegn::db", "preset completion receiver is gone");
         }
-    });
+    }));
     tokio::spawn(async move {
-        if send_dropped_result(done_rx, seq, &fallback_tx).await
+        if send_dropped_result(done_rx, seq, dropped_status, &fallback_tx).await
             && let Err(error) = fallback_wake.wake()
         {
             tracing::debug!(target: "thegn::db", %error, "pending DB result wake failed");
@@ -597,9 +637,34 @@ pub(crate) fn queue_account_add(
     tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
 ) {
+    crate::db_task::persist_critical(account_add_job(pane, provider, tx, waker));
+}
+
+/// The account-add writer job. Like `host_add_job`, a job that is dropped
+/// before it runs (closed writer, panic in `add_account`) still reports a
+/// terminal failure, so the "Adding … account…" status never sticks.
+fn account_add_job(
+    pane: u32,
+    provider: String,
+    tx: &tokio::sync::mpsc::UnboundedSender<PendingDbResult>,
+    waker: &termwiz::terminal::TerminalWaker,
+) -> impl FnOnce(&thegn_core::db::Db) + Send + 'static {
     let tx = tx.clone();
     let wake = waker.clone();
-    crate::db_task::persist_critical(move |db| {
+    let failure_tx = tx.clone();
+    let failure_waker = waker.clone();
+    let failure_provider = provider.clone();
+    let mut result_on_drop = ResultOnDrop::new(move || {
+        send_result(
+            &failure_tx,
+            &failure_waker,
+            PendingDbResult::AccountAddFailed {
+                provider: failure_provider,
+                error: "not saved (database writer unavailable)".into(),
+            },
+        );
+    });
+    move |db| {
         let result = add_account(db, &provider);
         let message = match result {
             Ok((name, dir)) => PendingDbResult::AccountAdded {
@@ -617,7 +682,8 @@ pub(crate) fn queue_account_add(
             }
         };
         send_result(&tx, &wake, message);
-    });
+        result_on_drop.disarm();
+    }
 }
 
 const MAX_NEW_ACCOUNT_PROBES: usize = 64;
@@ -852,10 +918,102 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(async { send_dropped_result(done_rx, 7, &result_tx).await });
+            .block_on(async {
+                send_dropped_result(done_rx, 7, dropped_layout_status().to_owned(), &result_tx)
+                    .await
+            });
         assert!(matches!(
             result_rx.try_recv(),
-            Ok(PendingDbResult::Dropped { seq: 7 })
+            Ok(PendingDbResult::Dropped { seq: 7, status }) if status == dropped_layout_status()
+        ));
+    }
+
+    #[test]
+    fn dropped_preset_queue_fallback_reaches_ui_with_preset_status() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut fence = RequestFence::default();
+        let seq = fence.begin_layout();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                queue_preset_layout_with_enqueue(
+                    seq,
+                    "group".into(),
+                    "/repo/main".into(),
+                    thegn_core::config::Preset {
+                        name: "review".into(),
+                        ..Default::default()
+                    },
+                    &result_tx,
+                    &waker,
+                    drop,
+                );
+                let result = result_rx.recv().await.expect("preset fallback result");
+                let PendingDbResult::Dropped { seq, status } = result else {
+                    panic!("expected a dropped preset result");
+                };
+                let mut ui_status = String::new();
+                assert!(apply_dropped_layout_status(
+                    &fence,
+                    seq,
+                    status,
+                    &mut ui_status,
+                ));
+                assert_eq!(ui_status, "Preset review: database busy, try again");
+                assert!(!ui_status.contains("Apply layout"));
+            });
+    }
+
+    #[test]
+    fn dropped_account_add_job_reports_failure_once_and_running_job_reports_once() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+
+        drop(account_add_job(7, "claude".into(), &tx, &waker));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, error })
+                if provider == "claude" && error == "not saved (database writer unavailable)"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        account_add_job(7, "not-a-provider".into(), &tx, &waker)(&db);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, error })
+                if provider == "not-a-provider" && error.contains("unknown account provider")
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn closed_writer_drops_account_add_job_and_guard_reports_failure() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        assert!(!crate::db_task::persist_critical_to_closed_writer_for_test(
+            account_add_job(3, "claude".into(), &tx, &waker)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PendingDbResult::AccountAddFailed { provider, .. }) if provider == "claude"
         ));
     }
 
