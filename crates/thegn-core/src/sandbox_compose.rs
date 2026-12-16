@@ -1782,26 +1782,28 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let context = match std::env::var("DOCKER_CONTEXT") {
-        Ok(context) => Some(context),
-        Err(_) => None,
-    };
     let host = match std::env::var("DOCKER_HOST") {
         Ok(host) if !host.trim().is_empty() => Some(host),
         Ok(_) | Err(_) => None,
     };
-    resolve_docker_target_with(target, spec, host, context, |argv| {
-        use crate::sandbox::proc::{Capture, run_bounded};
-        run_bounded(
-            argv,
-            COMPOSE_CONFIG_TIMEOUT,
-            Capture {
-                stdout: Some(4096),
-                stderr: Some(4096),
-            },
-        )
-        .into_stdout()
-    })
+    resolve_docker_target_with(
+        target,
+        spec,
+        host,
+        std::env::var("DOCKER_CONTEXT").ok(),
+        |argv| {
+            use crate::sandbox::proc::{Capture, run_bounded};
+            run_bounded(
+                argv,
+                COMPOSE_CONFIG_TIMEOUT,
+                Capture {
+                    stdout: Some(4096),
+                    stderr: Some(4096),
+                },
+            )
+            .into_stdout()
+        },
+    )
 }
 
 fn resolve_docker_target_with(

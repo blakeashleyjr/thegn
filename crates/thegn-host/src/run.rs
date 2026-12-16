@@ -643,6 +643,14 @@ fn host_log_config(
     log
 }
 
+fn install_host_logger(
+    admitted: &thegn_core::config_admission::AdmittedConfig,
+    log_requested: bool,
+) {
+    let log = host_log_config(&admitted.config().log, log_requested);
+    thegn_core::log_trace::install(thegn_core::log_trace::Role::Host, &log);
+}
+
 /// Install after consent, or refresh a guard already installed by the owner.
 /// Runs on a blocking worker because git metadata and hook files use blocking I/O.
 fn install_merge_guard_if_consented(cwd: &std::path::Path) {
@@ -707,11 +715,10 @@ pub async fn main(
     // Use the admitted layered log settings. `THEGN_LOG` remains an explicit
     // request for file output because `Role::Host` has no stderr layer.
     {
-        let log = host_log_config(
-            &admitted.config().log,
+        install_host_logger(
+            admitted.as_ref(),
             std::env::var_os("THEGN_LOG").is_some(),
         );
-        thegn_core::log_trace::install(thegn_core::log_trace::Role::Host, &log);
     }
 
     // Perf self-profiler master switch: on when `THEGN_PERF=1` or
@@ -925,10 +932,9 @@ pub async fn main(
     crate::automation_runtime::install(&cfg);
     // Register the installation identity (version/channel/build/OS) and the
     // crash-report policy now that the channel + `[diagnostics]` config are
-    // known — a crash after this point stamps the resolved channel. Reconcile
-    // the log level from `[log]` after config load, but only when the
-    // environment overlay did not set one (the environment always wins) — a
-    // no-op when no sink was installed (`THEGN_LOG` unset).
+    // known — a crash after this point stamps the resolved channel. The host
+    // file sink was initialized above from admitted `[log]` settings. Reconcile
+    // its level here only when the environment overlay did not set one.
     crate::diag::register_identity(crate::channel_state::current().as_str());
     thegn_core::diagnostics::configure_crash(
         cfg.diagnostics.crash_reports,

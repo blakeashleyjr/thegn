@@ -42,6 +42,11 @@ pub fn overrides() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The explicit `--config` path this process was started with, if any.
+pub fn path() -> Option<PathBuf> {
+    SOURCE.get().and_then(|src| src.path.clone())
+}
+
 /// `boot` with only its launch registry (agent/tool/pipeline registries, the
 /// `[env.*]` tables, `sandbox.default_env`/`sandbox.main_env`) refreshed from a
 /// freshly **admitted** generation; see

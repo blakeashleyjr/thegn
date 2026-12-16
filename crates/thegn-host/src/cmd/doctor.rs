@@ -2879,6 +2879,7 @@ pub(crate) struct SinkInfo {
     pub path: std::path::PathBuf,
     pub size: Option<u64>,
     pub cap_mb: u64,
+    pub stale: Option<bool>,
 }
 
 /// The four log sinks doctor + the bundle know about, with their live sizes.
@@ -2907,10 +2908,55 @@ pub(crate) fn log_sinks(cfg: &Config) -> Vec<SinkInfo> {
     .map(|(name, path, cap_mb)| SinkInfo {
         name,
         size: size(&path),
+        stale: log_stale(&path),
         path,
         cap_mb,
     })
     .collect()
+}
+
+fn log_stale(path: &std::path::Path) -> Option<bool> {
+    let filename = path.file_name()?.to_string_lossy();
+    let prefix = format!("{filename}.writer-start.");
+    let mut started = None;
+    for entry in std::fs::read_dir(path.parent()?).ok()? {
+        let Ok(entry) = entry else { continue };
+        let entry_name = entry.file_name();
+        let Some(_pid) = entry_name
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .and_then(|suffix| suffix.split('.').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(mut marker) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+        else {
+            continue;
+        };
+        let live = match marker.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Ok(()) => false,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        };
+        if live && let Ok(modified) = metadata.modified() {
+            started = Some(started.map_or(modified, |old: std::time::SystemTime| {
+                old.min(modified)
+            }));
+        }
+    }
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let started = started?;
+    Some(modified < started)
 }
 
 /// Daemon liveness for the identification block: reachable (a live heartbeat),
@@ -3403,8 +3449,16 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
             .size
             .map(|b| format!("{:.1} KiB", b as f64 / 1024.0))
             .unwrap_or_else(|| "(absent)".into());
+        let stale = match (s.name, s.stale) {
+            ("thegn.log" | "thegn-daemon.log", Some(true)) => {
+                " (stale: predates the live writer)"
+            }
+            ("thegn.log" | "thegn-daemon.log", Some(false)) => "",
+            ("thegn.log" | "thegn-daemon.log", None) => " (writer start unavailable)",
+            (_, _) => "",
+        };
         outln!(
-            "  {:<14} {size} (cap {} MiB)  {}",
+            "  {:<14} {size} (cap {} MiB){stale}  {}",
             s.name,
             s.cap_mb,
             s.path.display()
@@ -3451,6 +3505,8 @@ fn identification_json_with_daemon(
                 "path": s.path.display().to_string(),
                 "size_bytes": s.size,
                 "cap_mb": s.cap_mb,
+                "stale": s.stale,
+                "writer_start_available": s.stale.is_some(),
             })
         })
         .collect();
@@ -8966,6 +9022,36 @@ mod pins;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_stale_compares_log_mtime_with_live_writer_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        let marker = dir.path().join(format!(
+            "thegn.log.writer-start.{}.test",
+            std::process::id()
+        ));
+
+        std::fs::write(&path, b"old log").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let writer = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&marker)
+            .unwrap();
+        writer.try_lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(log_stale(&path), Some(true));
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, b"current log").unwrap();
+        assert_eq!(log_stale(&path), Some(false));
+
+        drop(writer);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(log_stale(&path), None);
+    }
 
     #[test]
     fn offline_diagnostic_does_not_claim_network_mcps_are_skipped() {

@@ -93,6 +93,10 @@ level from a text line only when the line is Brand-shaped (a leading
 timestamp); any other text line SHALL read as Info. The size-capped file sink
 SHALL NOT rotate while its active file is empty, so a single event larger than
 the cap never displaces a rotated generation.
+The file sink SHALL open only regular files without following a leaf symlink.
+Writers targeting the same active path SHALL coordinate rotation and reopen
+the active path before appending. A rotation failure SHALL preserve a usable
+writer and accurate size accounting while reporting an actionable diagnostic.
 
 #### Scenario: Embedded newline cannot replace a worktree-scoped error row
 
@@ -108,6 +112,16 @@ the cap never displaces a rotated generation.
 
 - **WHEN** the active log file is empty and a single event exceeds the rotation cap
 - **THEN** the event SHALL be appended without rotating, leaving the existing `.1` generation intact
+
+#### Scenario: Two writers share one active log
+
+- **WHEN** two processes write to the same configured log path while one rotates it
+- **THEN** both SHALL append to the active generation after coordinating through the shared path lock
+
+#### Scenario: Configured log path is not a regular file
+
+- **WHEN** the active log path is a symlink or FIFO
+- **THEN** the file sink SHALL reject it without following the link or blocking while opening the FIFO
 
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
@@ -209,6 +223,11 @@ The interactive host SHALL initialize its file sink from the admitted layered
 `[log]` configuration, including the configured directory and rotation limits.
 An explicit `THEGN_LOG` filter SHALL continue to force file output because the
 interactive host does not write tracing logs to stderr.
+
+Doctor SHALL report a file sink as stale when its modification time predates
+the recorded start of its live writer. If the writer start time is unavailable,
+doctor SHALL report that state without claiming the sink is stale. The text and
+JSON identification reports SHALL expose the stale state.
 
 #### Scenario: File logging is enabled in configuration
 

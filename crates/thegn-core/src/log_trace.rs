@@ -19,10 +19,10 @@ use crate::diagnostics;
 use crate::theme;
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
@@ -33,6 +33,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 static READY: AtomicBool = AtomicBool::new(false);
+static NEXT_FILE_SINK_MARKER: AtomicU64 = AtomicU64::new(1);
 
 /// Whether [`install`] has installed the subscriber. `msg` consults this so its
 /// functions fall back to direct stderr before logging is up.
@@ -855,6 +856,10 @@ struct FileSink(Arc<Mutex<Rotating>>);
 
 struct Rotating {
     path: PathBuf,
+    name: String,
+    dir: crate::fsperm::PrivateDir,
+    _writer_marker: Option<File>,
+    writer_marker_name: Option<String>,
     cap_bytes: u64,
     max_files: usize,
     file: File,
@@ -911,12 +916,58 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BridgeFileSink {
 impl FileSink {
     fn open(cfg: &LogConfig, name: &str) -> io::Result<FileSink> {
         let dir = cfg.dir_path();
-        std::fs::create_dir_all(&dir)?;
+        crate::fsperm::ensure_private_dir(&dir)?;
+        let dir_handle = crate::fsperm::open_private_dir(&dir)?;
         let path = dir.join(name);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = dir_handle.open_or_create_regular_nofollow_append(name)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let marker_id = NEXT_FILE_SINK_MARKER.fetch_add(1, Ordering::Relaxed);
+        let marker_name = format!(
+            "{name}.writer-start.{}.{}",
+            std::process::id(),
+            marker_id
+        );
+        let writer_marker = match dir_handle.open_or_create_regular_nofollow_append(&marker_name) {
+            Ok(mut marker) => {
+                match marker.try_lock() {
+                    Ok(()) => {
+                        if let Err(error) = marker
+                            .set_len(0)
+                            .and_then(|()| writeln!(marker, "{}", std::process::id()))
+                        {
+                            eprintln!(
+                                "thegn could not record the writer start for {}: {error}",
+                                path.display()
+                            );
+                            None
+                        } else {
+                            Some(marker)
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "thegn could not lock the writer-start marker for {}: {error}",
+                            path.display()
+                        );
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "thegn could not record the writer start for {}: {error}",
+                    path.display()
+                );
+                None
+            }
+        };
+        let writer_marker_name = writer_marker.as_ref().map(|_| marker_name);
         Ok(FileSink(Arc::new(Mutex::new(Rotating {
             path,
+            name: name.to_owned(),
+            dir: dir_handle,
+            _writer_marker: writer_marker,
+            writer_marker_name,
             cap_bytes: cfg.rotation_size_mb.max(1) * 1024 * 1024,
             max_files: cfg.max_files.max(1),
             file,
@@ -925,8 +976,26 @@ impl FileSink {
     }
 }
 
+impl Drop for Rotating {
+    fn drop(&mut self) {
+        drop(self._writer_marker.take());
+        if let Some(name) = self.writer_marker_name.take()
+            && let Err(error) = self.dir.remove_file(&name)
+        {
+            eprintln!("thegn could not remove its writer-start marker {name}: {error}");
+        }
+    }
+}
+
 impl Rotating {
     fn rotate(&mut self) -> io::Result<()> {
+        self.rotate_with(|dir, name| dir.open_or_create_regular_nofollow_append(name))
+    }
+
+    fn rotate_with(
+        &mut self,
+        reopen: impl FnOnce(&crate::fsperm::PrivateDir, &str) -> io::Result<File>,
+    ) -> io::Result<()> {
         // Shift .log.(n-1) → .log.n, dropping the oldest, then .log → .log.1.
         for n in (1..self.max_files).rev() {
             let from = self.numbered(n);
@@ -935,13 +1004,32 @@ impl Rotating {
                 let _ = std::fs::rename(&from, &to); // best-effort: rotation is advisory: a failed rotate just keeps appending
             }
         }
-        let _ = std::fs::rename(&self.path, self.numbered(1)); // best-effort: rotation is advisory: a failed rotate just keeps appending
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.size = 0;
+        if let Err(error) = std::fs::rename(&self.path, self.numbered(1)) {
+            eprintln!(
+                "thegn log rotation could not rename {}: {error}; continuing to append to the active log",
+                self.path.display()
+            );
+            return Ok(());
+        }
+        match reopen(&self.dir, &self.name) {
+            Ok(file) => {
+                self.file = file;
+                self.size = 0;
+            }
+            Err(error) => {
+                eprintln!(
+                    "thegn log rotation moved {} but could not open a replacement: {error}; continuing to append to the rotated log until the active path is available",
+                    self.path.display()
+                );
+            }
+        }
         Ok(())
+    }
+
+    fn append(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.size += written as u64;
+        Ok(written)
     }
 
     fn numbered(&self, n: usize) -> PathBuf {
@@ -954,15 +1042,39 @@ impl Rotating {
 impl Write for FileSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut g = self.0.lock().map_err(|_| io::Error::other("log lock"))?;
+        let lock_name = format!("{}.lock", g.name);
+        let lock_file = g.dir.open_or_create_regular_nofollow(&lock_name)?;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        // Another process may have rotated since this sink last wrote. Reopen
+        // the current active path under the shared lock before measuring or
+        // appending, so no writer remains attached to a rotated inode.
+        match g.dir.open_or_create_regular_nofollow_append(&g.name) {
+            Ok(file) => {
+                g.size = file.metadata().map(|m| m.len()).unwrap_or(g.size);
+                g.file = file;
+            }
+            Err(error) => {
+                eprintln!(
+                    "thegn log sink {} is not a usable regular file: {error}; retaining the existing writer",
+                    g.path.display()
+                );
+            }
+        }
         // Never rotate an empty active file: a single oversized write would
         // otherwise shift real history down a slot (or, with `max_files = 1`,
         // overwrite `.1`) with an empty generation.
         if g.size > 0 && g.size + buf.len() as u64 > g.cap_bytes {
             g.rotate()?;
         }
-        let n = g.file.write(buf)?;
-        g.size += n as u64;
-        Ok(n)
+        g.append(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.0
@@ -1119,6 +1231,128 @@ mod tests {
         // Never keep more than max_files rotations.
         assert!(!dir.join("t.log.4").exists());
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn file_sink_serializes_two_writers_across_rotation() {
+        let dir = tmp("rot-two-writers");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 3,
+            ..LogConfig::default()
+        };
+        let mut first = FileSink::open(&cfg, "shared.log").unwrap();
+        let mut second = FileSink::open(&cfg, "shared.log").unwrap();
+        first.0.lock().unwrap().cap_bytes = 32;
+        second.0.lock().unwrap().cap_bytes = 32;
+
+        first
+            .write_all(b"first writer payload that exceeds cap\n")
+            .unwrap();
+        second.write_all(b"second\n").unwrap();
+        first.write_all(b"first again\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shared.log.1")).unwrap(),
+            "first writer payload that exceeds cap\n"
+        );
+        let active = std::fs::read_to_string(dir.join("shared.log")).unwrap();
+        assert!(active.contains("second\n"));
+        assert!(active.contains("first again\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sink_keeps_size_and_writer_when_active_rename_fails() {
+        let dir = tmp("rot-rename-failure");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 8;
+        sink.write_all(b"oversized\n").unwrap();
+        std::fs::create_dir(dir.join("active.log.1")).unwrap();
+        sink.write_all(b"still writable\n").unwrap();
+        assert_eq!(sink.0.lock().unwrap().size, 25);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("active.log")).unwrap(),
+            "oversized\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sink_keeps_rotated_writer_when_replacement_open_fails() {
+        let dir = tmp("rot-reopen-failure");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.write_all(b"retained history\n").unwrap();
+        {
+            let mut rotating = sink.0.lock().unwrap();
+            let size = rotating.size;
+            rotating
+                .rotate_with(|_, _| Err(io::Error::other("injected reopen failure")))
+                .unwrap();
+            assert_eq!(rotating.size, size);
+            rotating.append(b"still writable\n").unwrap();
+            assert_eq!(rotating.size, size + 15);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("active.log.1")).unwrap(),
+            "retained history\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_rejects_fifo_without_opening_it() {
+        let dir = tmp("nonregular");
+        let fifo = dir.join("fifo.log");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let victim = dir.join("victim.log");
+        std::fs::write(&victim, b"untouched\n").unwrap();
+        let link = dir.join("linked.log");
+        crate::fsperm::create_symlink(&victim, &link, false).unwrap();
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            ..LogConfig::default()
+        };
+        assert!(FileSink::open(&cfg, "fifo.log").is_err());
+        assert!(FileSink::open(&cfg, "linked.log").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched\n");
+
+        let mut sink = FileSink::open(&cfg, "rotate.log").unwrap();
+        sink.write_all(b"rotated history\n").unwrap();
+        {
+            let mut rotating = sink.0.lock().unwrap();
+            rotating
+                .rotate_with(|dir, name| {
+                    crate::fsperm::create_symlink(&victim, &dir.path().join(name), false)?;
+                    dir.open_or_create_regular_nofollow_append(name)
+                })
+                .unwrap();
+            rotating.append(b"still writable\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rotate.log.1")).unwrap(),
+            "rotated history\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
