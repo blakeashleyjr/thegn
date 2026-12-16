@@ -1620,6 +1620,37 @@ const GITHUB_ACCOUNT_TTL: Duration = Duration::from_secs(600);
 /// not retried by every cache reader.
 const GITHUB_ACCOUNT_MISS_TTL: Duration = Duration::from_secs(60);
 
+/// A fingerprint of what decides `gh`'s login: its config dir, the
+/// `hosts.yml` that `gh auth login`/`switch` rewrite, and the token variables
+/// that override it. A change re-runs the account lookup at once, so cache
+/// rows from one account are never shown under another.
+fn gh_credential_fingerprint() -> String {
+    let dir = std::env::var_os("GH_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| thegn_core::util::xdg_config_home().join("gh"));
+    let mut hash = Sha256::new();
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(std::fs::read(dir.join("hosts.yml")).unwrap_or_default());
+    for var in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        hash.update([0]);
+        if let Some(value) = std::env::var_os(var) {
+            hash.update(value.as_encoded_bytes());
+        }
+    }
+    hash.finalize()[..8]
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
 type AccountCache = std::collections::HashMap<String, (Instant, Option<String>)>;
 
 static GITHUB_ACCOUNTS: std::sync::LazyLock<std::sync::Mutex<AccountCache>> =
@@ -1686,9 +1717,10 @@ impl CiProvider for GithubCi {
             return probe();
         }
         let host = self.remote(loc).ok()?.host.to_ascii_lowercase();
+        let key = format!("{host}#{}", gh_credential_fingerprint());
         let backed_off = || crate::forge::native::poll_backoff_error().is_some();
         let cancelled = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
-        cached_github_account(&host, Instant::now(), backed_off, cancelled, probe)
+        cached_github_account(&key, Instant::now(), backed_off, cancelled, probe)
     }
 
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
@@ -3007,7 +3039,15 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let gh_config = temp.path().join("gh-config");
+        std::fs::create_dir(&gh_config).unwrap();
+        let gh_config_s = gh_config.display().to_string();
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("GH_CONFIG_DIR", Some(&gh_config_s)),
+            ("GH_TOKEN", None),
+            ("GITHUB_TOKEN", None),
+        ]);
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(
@@ -3026,9 +3066,12 @@ mod tests {
         );
         let loc = GitLoc::Local(repo);
         let cfg = CiConfig::default();
+        // `gh auth switch` rewrites hosts.yml; the memoised account follows it.
         std::fs::write(&account_file, "101\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: a\n").unwrap();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         std::fs::write(&account_file, "202\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: b\n").unwrap();
         let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
 
         assert_eq!(
