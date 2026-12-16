@@ -2499,13 +2499,6 @@
       "changes": [
         "add-crash-reporting-and-traceability"
       ]
-    },
-    {
-      "issue": "THE-3660",
-      "project": "Runtime Security & Host Architecture",
-      "changes": [
-        "restrict-untrusted-repo-keybindings"
-      ]
     }
   ]
 }

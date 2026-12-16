@@ -52,27 +52,12 @@ pub fn run_with_context(
     repo_root: Option<&std::path::Path>,
     slug: Option<&str>,
 ) -> Result<()> {
-    let (layers, ignored) = effective_layers(cfg, repo_root, slug);
-    if !ignored.is_empty() {
-        thegn_core::msg::warn(&format!(
-            "{}: ignoring unsafe repo keybind(s): {}",
-            repo_root.map_or_else(|| "repo".to_string(), |root| root.display().to_string()),
-            ignored.join(", ")
-        ));
-    }
+    let layers = cfg.effective_keybinds(repo_root, slug);
     match action {
         Action::List { zone, json } => list(cfg, &layers, zone.as_deref(), *json),
         Action::Validate => validate(cfg, &layers),
         Action::Hints { zone } => hints(cfg, &layers, zone),
     }
-}
-
-fn effective_layers(
-    cfg: &Config,
-    repo_root: Option<&std::path::Path>,
-    slug: Option<&str>,
-) -> (Vec<thegn_core::config::KeybindConfig>, Vec<String>) {
-    crate::keymap::resolve_keybind_layers(cfg, repo_root, slug)
 }
 
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
@@ -95,10 +80,7 @@ fn collect(cfg: &Config) -> Vec<Row> {
     collect_with_layers(cfg, &layers)
 }
 
-fn collect_with_layers(
-    cfg: &Config,
-    layers: &[thegn_core::config::KeybindConfig],
-) -> Vec<Row> {
+fn collect_with_layers(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Vec<Row> {
     crate::keymap_merge::collect_with_layers(cfg, layers)
         .into_iter()
         .map(|b| Row {
@@ -253,23 +235,17 @@ fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Resul
     anyhow::bail!("keybind validation failed");
 }
 
-fn hints(
-    cfg: &Config,
-    layers: &[thegn_core::config::KeybindConfig],
-    zone: &str,
-) -> Result<()> {
+fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str) -> Result<()> {
     let pairs = match zone {
         // `None` = unknown: this subcommand lists what is bound, it does not
         // own a raw tty to probe the terminal with, and unknown never hides a
         // row (THE-70).
         // A static listing, with no live sidebar to read a mode from.
-        "sidebar" => {
-            crate::sidebar_keytable::footer_hints_with_layers(
-                layers,
-                None,
-                crate::sidebar::SortMode::default(),
-            )
-        }
+        "sidebar" => crate::sidebar_keytable::footer_hints_with_layers(
+            layers,
+            None,
+            crate::sidebar::SortMode::default(),
+        ),
         "splash" => crate::logotype::splash_hints(cfg)
             .into_iter()
             .map(|h| (h.chord, h.label.to_string()))
@@ -388,10 +364,8 @@ mod tests {
 
     #[test]
     fn workspace_override_is_listed_and_workspace_conflict_fails_validation() {
-        let cfg: Config = toml::from_str(
-            "[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Space\"\n",
-        )
-        .unwrap();
+        let cfg: Config =
+            toml::from_str("[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Space\"\n").unwrap();
         let layers = cfg.effective_keybinds(None, Some("myrepo"));
         let rows = collect_with_layers(&cfg, &layers);
         let row = rows
@@ -403,41 +377,19 @@ mod tests {
             validate(&cfg, &layers).is_err(),
             "workspace-only collision with palette must fail validation"
         );
-        assert!(run_with_context(
-            &cfg,
-            &Action::List {
-                zone: None,
-                json: true,
-            },
-            None,
-            Some("myrepo"),
-        )
-        .is_ok());
+        assert!(
+            run_with_context(
+                &cfg,
+                &Action::List {
+                    zone: None,
+                    json: true,
+                },
+                None,
+                Some("myrepo"),
+            )
+            .is_ok()
+        );
         assert!(run_with_context(&cfg, &Action::Validate, None, Some("myrepo")).is_err());
-    }
-
-    #[test]
-    fn repo_rejected_chord_does_not_replace_the_cli_binding() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join(".thegn.toml"),
-            "[keybinds]\nfocus-down = \"Enter\"\n",
-        )
-        .unwrap();
-        let mut cfg = Config::default();
-        cfg.keybinds
-            .insert("focus-down".into(), "Ctrl Alt j".into());
-
-        let (layers, ignored) = effective_layers(&cfg, Some(root.path()), None);
-        let rows = collect_with_layers(&cfg, &layers);
-        let row = rows
-            .iter()
-            .find(|row| row.id == "focus-down")
-            .expect("focus-down is listed");
-
-        assert_eq!(ignored, vec!["focus-down".to_string()]);
-        assert_eq!(row.chord, "Ctrl-Alt-j");
-        assert_ne!(row.chord, "Enter");
     }
 
     #[test]

@@ -3429,18 +3429,6 @@
       "summary": "Restore descriptor-relative pinned directory listings for managed-home rollback on Darwin; strict native and ARM proof remains pending."
     },
     {
-      "change": "restrict-untrusted-repo-keybindings",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-3660",
-          "project": "Runtime Security & Host Architecture"
-        }
-      ],
-      "summary": "THE-3660 restricts untrusted repo keybinds, surfaces rejected bindings, and keeps host dispatch and CLI inspection on the same filtered layers."
-    },
-    {
       "change": "resumable-vps-image-bake",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

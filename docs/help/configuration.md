@@ -20,12 +20,6 @@ lower-priority readable candidates. Repo overlays are limited to 4 MiB; an
 oversized candidate is reported unreadable and skipped during tolerant config
 loading. Queue-agent admission refuses to proceed when that rejection hides a
 higher-priority overlay, because it may contain sandbox policy.
-Repo keybinds are restricted because the overlay is untrusted: they cannot
-bind state-changing or remote actions such as worktree creation or deletion,
-tab and pane closing, push, pull, fetch, queue operations, quit, detach, key
-lock, pane sync, rollback, or port sharing. Other repo bindings must start with
-a modifier or use `Space` as a multi-key leader. Rejected bindings are shown in
-the host status line and omitted from key inspection commands.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
@@ -146,9 +140,8 @@ values do not yet share this lock.
 
 - `[theme]` — `accent` recolors every surface; presets cycle with
   `Ctrl-Alt-t`; color/glyph fidelity degrade automatically per terminal.
-- `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — trusted
-  config can rebind any action; the [[keybindings]] page shows the _effective_
-  result. Repo overlays have the restrictions described above.
+- `[keybinds]` (+ `[keybinds.vim_normal]`, `[keybinds.emacs]`) — rebind
+  anything; the [[keybindings]] page always shows the _effective_ result.
 - **Keymap modes**: Normal (default), VimNormal (with a `Space` leader
   layer, plus a vim-insert passthrough mode), and Emacs. Switch live with
   `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =

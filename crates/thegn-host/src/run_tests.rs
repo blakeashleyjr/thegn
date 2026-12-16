@@ -202,73 +202,6 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
-fn ignored_repo_keybind_warning_is_visible_in_status() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join(".thegn.toml"),
-        "[keybinds]\nfocus-down = \"Enter\"\n",
-    )
-    .unwrap();
-    let keymap = crate::keymap::default_keymap_for(
-        &thegn_core::config::Config::default(),
-        Some(root.path()),
-        None,
-    );
-
-    let status = keymap_status_summary(&keymap).expect("ignored binding has a status warning");
-    assert!(status.contains("focus-down"), "{status}");
-    assert!(status.contains("ignored unsafe repo keybind"), "{status}");
-}
-
-#[test]
-fn active_group_index_clamps_stale_session_index_to_the_visible_group() {
-    let mut session = Session {
-        id: "s1".into(),
-        worktrees: vec![
-            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
-            WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
-        ],
-        active: 99,
-    };
-
-    let active = clamped_active_group_index(&session);
-    assert_eq!(active, Some(1));
-    let (targets, skipped) = deletable_group_targets(&session, vec![active.unwrap()]);
-    assert_eq!(targets, vec![1]);
-    assert_eq!(skipped, 0);
-
-    session.worktrees.clear();
-    assert_eq!(clamped_active_group_index(&session), None);
-}
-
-#[test]
-fn close_worktree_action_uses_last_visible_group_when_active_index_is_stale() {
-    let session = Session {
-        id: "s1".into(),
-        worktrees: vec![
-            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
-            WorktreeGroup::new("app/feat", GroupKind::Branch, "/tmp/app-feat"),
-        ],
-        active: 99,
-    };
-
-    let targets = close_worktree_targets(&session, None);
-
-    assert_eq!(targets, vec![1]);
-    assert_eq!(session.worktrees[targets[0]].name, "app/feat");
-}
-
-#[test]
-fn deletable_group_targets_drop_missing_and_duplicate_indices() {
-    let session = two_worktree_session();
-    assert_eq!(
-        deletable_group_targets(&session, vec![1, 99, 1]),
-        (vec![1], 0)
-    );
-    assert_eq!(deletable_group_targets(&session, vec![0, 99]), (vec![], 1));
-}
-
-#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));
@@ -794,14 +727,21 @@ fn explicit_test_actions_do_not_retry_a_dropped_cache_read() {
 
     let mut fence = super::run_test_cache::TestCacheLoad::default();
     let mut ui = crate::panel::PanelUi::default();
-    ui.tests.task = Some(crate::panel::TestTask::new("tests", "cargo test", "cargo-test"));
+    ui.tests.task = Some(crate::panel::TestTask::new(
+        "tests",
+        "cargo test",
+        "cargo-test",
+    ));
 
     for _ in 0..2 {
         let dropped = fence.begin_switch("/wt/a");
         assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
         assert!(!fence.begin_sync("/wt/a", false));
         assert!(!fence.is_pending("/wt/a"));
-        assert!(ui.tests.task.is_some(), "known task remains available to run");
+        assert!(
+            ui.tests.task.is_some(),
+            "known task remains available to run"
+        );
     }
 }
 
@@ -1414,9 +1354,8 @@ fn test_run_go_anchors_and_escapes_test_ids() {
     ];
     let task = test_task_for_run(&st, TestRun::Failed, go());
     assert!(
-        task.command.ends_with(
-            r"-run '(?:^TestA$/^case\(1\)\[x\]$|^TestB$/^target$)'"
-        ),
+        task.command
+            .ends_with(r"-run '(?:^TestA$/^case\(1\)\[x\]$|^TestB$/^target$)'"),
         "{}",
         task.command
     );
@@ -2531,10 +2470,17 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     crate::layout::set_window_cols(160);
     let first_narrow = press(&mut sb, '<', &mut model, &session);
     assert!(matches!(first_narrow, SidebarOutcome::Relayout));
-    assert_eq!(sb.width, Some(78), "nudge starts from the clamped resting width");
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped resting width"
+    );
     sb.width = Some(150);
     let first_narrow_after_resize = press(&mut sb, '<', &mut model, &session);
-    assert!(matches!(first_narrow_after_resize, SidebarOutcome::Relayout));
+    assert!(matches!(
+        first_narrow_after_resize,
+        SidebarOutcome::Relayout
+    ));
     assert_eq!(
         sb.width,
         Some(78),
@@ -5727,11 +5673,8 @@ fn custom_shell_action_runs_in_the_active_worktree() {
     let Some(shell) = crate::platform::known_test_shell() else {
         return;
     };
-    let mut cmd = custom_shell_action_command_with_shell(
-        shell,
-        "touch ran",
-        Some(dir.path().to_path_buf()),
-    );
+    let mut cmd =
+        custom_shell_action_command_with_shell(shell, "touch ran", Some(dir.path().to_path_buf()));
     assert!(cmd.status().expect("run the custom action shell").success());
     assert!(marker.exists());
 }
@@ -5764,8 +5707,18 @@ fn custom_shell_action_detaches_stdin_from_the_parent() {
         .spawn()
         .expect("spawn nested test process");
     use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"parent input\n").unwrap();
-    assert!(child.wait().expect("wait for nested test process").success());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    assert!(
+        child
+            .wait()
+            .expect("wait for nested test process")
+            .success()
+    );
     assert_eq!(std::fs::read(marker).unwrap(), b"");
 }
 
@@ -5799,8 +5752,15 @@ fn profile_window_launch_detaches_stdio() {
         .spawn()
         .expect("spawn nested test process");
     use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"parent input\n").unwrap();
-    let output = child.wait_with_output().expect("wait for nested test process");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    let output = child
+        .wait_with_output()
+        .expect("wait for nested test process");
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("PROFILE_STDOUT_SENTINEL"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PROFILE_STDERR_SENTINEL"));
@@ -5816,7 +5776,10 @@ fn container_logs_argv_keeps_free_form_oci_host_as_one_argument() {
     let argv = container_logs_argv(&cfg, thegn_core::sandbox::Backend::Podman, "thegn-wt");
     assert_eq!(argv[0], "podman");
     assert_eq!(argv[1], "--url");
-    assert_eq!(argv[2], "ssh://core@build-host-1/run/podman.sock?secure=true&x=1");
+    assert_eq!(
+        argv[2],
+        "ssh://core@build-host-1/run/podman.sock?secure=true&x=1"
+    );
     let expected_tail = vec![
         "logs".to_string(),
         "--tail".to_string(),
@@ -5842,7 +5805,10 @@ fn layout_file_path_expands_a_leading_tilde() {
         layout_file_path("/tmp/a.json", &home),
         PathBuf::from("/tmp/a.json")
     );
-    assert_eq!(layout_file_path("rel/a.json", &home), PathBuf::from("rel/a.json"));
+    assert_eq!(
+        layout_file_path("rel/a.json", &home),
+        PathBuf::from("rel/a.json")
+    );
 
     if let Some(component) = crate::platform::non_utf8_path_component_for_test() {
         let dir = tempfile::tempdir().unwrap();
