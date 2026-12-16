@@ -869,11 +869,10 @@ pub(crate) struct ComposeTarget {
 
 impl ComposeTarget {
     pub(crate) fn for_spec(spec: &SandboxSpec) -> Result<Self, ComposeError> {
-        let profiles = match std::env::var("COMPOSE_PROFILES") {
-            Ok(profiles) => Some(profiles),
-            Err(std::env::VarError::NotPresent | std::env::VarError::NotUnicode(_)) => None,
-        };
-        Self::for_spec_with_profiles(spec, parse_compose_profiles(profiles.as_deref()))
+        Self::for_spec_with_profiles(
+            spec,
+            parse_compose_profiles(std::env::var("COMPOSE_PROFILES").ok().as_deref()),
+        )
     }
 
     pub(crate) fn for_spec_with_profiles(
@@ -1786,10 +1785,6 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let context = match std::env::var("DOCKER_CONTEXT") {
-        Ok(context) => Some(context),
-        Err(std::env::VarError::NotPresent | std::env::VarError::NotUnicode(_)) => None,
-    };
     let host = match std::env::var("DOCKER_HOST") {
         Ok(host) if !host.trim().is_empty() => Some(host),
         Ok(_) | Err(_) => None,
@@ -1798,7 +1793,7 @@ fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyh
         target,
         spec,
         host,
-        context,
+        std::env::var("DOCKER_CONTEXT").ok(),
         |argv| {
             use crate::sandbox::proc::{Capture, run_bounded};
             run_bounded(
