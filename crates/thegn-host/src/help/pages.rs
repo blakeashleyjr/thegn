@@ -60,6 +60,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/builders.md"),
     include_str!("../../../../docs/help/sprites.md"),
     include_str!("../../../../docs/help/remote-offload.md"),
+    include_str!("../../../../docs/help/cloud-workers.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
