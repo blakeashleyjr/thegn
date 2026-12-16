@@ -1670,11 +1670,8 @@ fn summon_pin(
     let active_dir = active_cwd(session);
     let pin = (*pin).clone();
     match crate::pins::spawn_pin(&pin, panes, supervisor, active_dir, center) {
-        Ok(_) => Some(format!("Launched pin '{}'", pin.display_label())),
-        Err(e) => Some(format!(
-            "Pin '{}' failed to launch: {e:#}",
-            pin.display_label()
-        )),
+        Some(_) => Some(format!("Launched pin '{}'", pin.display_label())),
+        None => Some(format!("Pin '{}' failed to launch", pin.display_label())),
     }
 }
 
@@ -10319,8 +10316,7 @@ async fn event_loop<T: Terminal>(
                 }
                 continue;
             }
-            // best-effort: spawn_pin logs the failure with the pin's name.
-            let _ = crate::pins::spawn_pin(
+            crate::pins::spawn_pin(
                 pin,
                 &mut panes,
                 &mut supervisor,
@@ -15881,8 +15877,7 @@ async fn event_loop<T: Terminal>(
                                     }
                                     continue;
                                 }
-                                // best-effort: spawn_pin logs the failure with the pin's name.
-                                let _ = crate::pins::spawn_pin(
+                                crate::pins::spawn_pin(
                                     &pin,
                                     &mut panes,
                                     &mut supervisor,
