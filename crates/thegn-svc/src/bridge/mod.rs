@@ -42,6 +42,8 @@ const MAX_QUEUED_BRIDGE_WORK: usize = 32;
 const MAX_QUEUED_WAIT: Duration = Duration::from_secs(20);
 /// Per-stream capture ceiling. Readers continue draining after this limit.
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// Upper bound accepted by the opt-in cancellable read protocol.
+const MAX_CANCELLABLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Worst-case JSON escaping expands captured control bytes sixfold, and stdout
 /// also has a base64 copy. Five full results can exceed the 64 MiB frame cap;
 /// shed display stdout only when the complete serialized response needs it.
@@ -75,6 +77,7 @@ struct AdmissionJob {
     queued_at: Instant,
     work: BridgeWork,
     on_expire: Box<dyn FnOnce() + Send + 'static>,
+    on_cancel: Box<dyn FnOnce() + Send + 'static>,
 }
 
 #[derive(Default)]
@@ -106,6 +109,28 @@ enum AdmissionError {
 }
 
 impl AdmissionLimiter {
+    fn cancel_queued(&self, cancel: &Arc<AtomicBool>) -> bool {
+        let job = {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(index) = queue
+                .jobs
+                .iter()
+                .position(|job| Arc::ptr_eq(&job.cancel, cancel))
+            else {
+                return false;
+            };
+            queue.jobs.remove(index)
+        };
+        if let Some(job) = job {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.on_cancel)).is_err() {
+                tracing::error!(target: "thegn::bridge", "queued bridge cancellation callback panicked");
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     #[cfg(test)]
     fn submit(
         self: &Arc<Self>,
@@ -121,12 +146,23 @@ impl AdmissionLimiter {
         work: impl FnOnce() + Send + 'static,
         on_expire: impl FnOnce() + Send + 'static,
     ) -> std::result::Result<(), AdmissionError> {
+        self.submit_expiring_with_cancel(cancel, work, on_expire, || {})
+    }
+
+    fn submit_expiring_with_cancel(
+        self: &Arc<Self>,
+        cancel: Arc<AtomicBool>,
+        work: impl FnOnce() + Send + 'static,
+        on_expire: impl FnOnce() + Send + 'static,
+        on_cancel: impl FnOnce() + Send + 'static,
+    ) -> std::result::Result<(), AdmissionError> {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let job = AdmissionJob {
             cancel,
             queued_at: Instant::now(),
             work: Box::new(work),
             on_expire: Box::new(on_expire),
+            on_cancel: Box::new(on_cancel),
         };
         if queue.active >= MAX_BRIDGE_WORK {
             if queue.jobs.len() >= MAX_QUEUED_BRIDGE_WORK {
@@ -154,10 +190,10 @@ impl AdmissionLimiter {
     fn run_worker(limiter: Arc<Self>, first: AdmissionJob) {
         let mut next = Some((first, false));
         loop {
-            if let Some((job, was_queued)) = next.take()
-                && !job.cancel.load(Ordering::Acquire)
-            {
-                let callback = if was_queued && job.queued_at.elapsed() > limiter.queue_wait {
+            if let Some((job, was_queued)) = next.take() {
+                let callback: BridgeWork = if job.cancel.load(Ordering::Acquire) {
+                    job.on_cancel
+                } else if was_queued && job.queued_at.elapsed() > limiter.queue_wait {
                     job.on_expire
                 } else {
                     job.work
@@ -313,6 +349,49 @@ struct ReadParams {
     path: String,
     offset: u64,
     length: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CancellableExecParams {
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CancelExecParams {
+    request_id: u64,
+}
+
+/// Terminal state of an opt-in bridge read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "result", rename_all = "snake_case")]
+pub enum CancellableExecOutcome {
+    Completed(ExecResult),
+    TimedOut,
+    Truncated,
+    Canceled,
+    Unavailable,
+}
+
+#[derive(Debug, Default)]
+struct BridgeCancelState {
+    request_id: AtomicU64,
+    canceled: AtomicBool,
+}
+
+/// Request-scoped cancellation signal for [`BridgeClient::exec_read_cancellable`].
+#[derive(Debug, Clone, Default)]
+pub struct BridgeCancelHandle(Arc<BridgeCancelState>);
+
+impl BridgeCancelHandle {
+    /// Request cancellation of the associated bridge read.
+    pub fn cancel(&self) {
+        self.0.canceled.store(true, Ordering::Release);
+    }
 }
 /// One bounded byte range read from the filesystem owned by this bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +932,99 @@ impl BridgeClient {
         env: &[(String, String)],
     ) -> Result<ExecResult> {
         self.exec_within(argv, cwd, env, self.read_timeout)
+    }
+
+    /// Run an opt-in read whose cancellation and process cleanup are
+    /// acknowledged by the remote bridge. Older agents report `Unavailable`.
+    pub fn exec_read_cancellable(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        cancel: &BridgeCancelHandle,
+    ) -> Result<CancellableExecOutcome> {
+        let timeout = self.read_timeout.min(MAX_CANCELLABLE_READ_TIMEOUT);
+        let params = serde_json::to_value(CancellableExecParams {
+            argv: argv.iter().map(|value| (*value).to_owned()).collect(),
+            cwd: cwd.map(str::to_owned),
+            env: env.to_vec(),
+            timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
+        })?;
+        let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        cancel
+            .0
+            .request_id
+            .compare_exchange(0, request_id, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| anyhow!("bridge cancellation handle is already bound to a request"))?;
+        let (tx, rx) = channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                bail!("bridge connection closed");
+            }
+            pending.insert(request_id, tx);
+        }
+        let request = serde_json::to_string(&Request {
+            id: request_id,
+            method: "exec.read.cancellable".to_owned(),
+            params,
+        })?;
+        let write_result = {
+            let mut writer = self.writer.lock().unwrap();
+            writer
+                .write_all(&framing::encode(&request))
+                .and_then(|_| writer.flush())
+        };
+        if let Err(error) = write_result {
+            self.pending.lock().unwrap().remove(&request_id);
+            bail!("bridge write failed: {error}");
+        }
+
+        let deadline =
+            Instant::now() + MAX_QUEUED_WAIT + timeout + KILL_FORCE_WAIT + Duration::from_secs(2);
+        let mut cancel_sent = false;
+        loop {
+            if cancel.0.canceled.load(Ordering::Acquire) && !cancel_sent {
+                if let Err(error) = self.send_exec_cancel(request_id) {
+                    self.pending.lock().unwrap().remove(&request_id);
+                    return Err(error);
+                }
+                cancel_sent = true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.pending.lock().unwrap().remove(&request_id);
+                bail!("bridge: cleanup acknowledgement timed out");
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(Ok(value)) => {
+                    return serde_json::from_value::<CancellableExecOutcome>(value)
+                        .context("decode cancellable bridge read result");
+                }
+                Ok(Err(error)) if error.contains("unknown method") => {
+                    return Ok(CancellableExecOutcome::Unavailable);
+                }
+                Ok(Err(error)) => bail!("bridge: {error}"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("bridge connection closed before cleanup acknowledgement")
+                }
+            }
+        }
+    }
+
+    fn send_exec_cancel(&self, request_id: u64) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = serde_json::to_string(&Request {
+            id,
+            method: "exec.cancel".to_owned(),
+            params: serde_json::to_value(CancelExecParams { request_id })?,
+        })?;
+        let mut writer = self.writer.lock().unwrap();
+        writer
+            .write_all(&framing::encode(&request))
+            .and_then(|_| writer.flush())
+            .context("send bridge cancellation")
     }
 
     fn exec_within(
@@ -1680,6 +1852,14 @@ pub enum ProcKillOutcome {
 type ProcRegistry = Arc<Mutex<HashMap<u64, ProcState>>>;
 
 pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
+    serve_with_admission(reader, writer, bridge_admission());
+}
+
+fn serve_with_admission(
+    reader: impl Read,
+    writer: impl Write + Send + 'static,
+    admission: Arc<AdmissionLimiter>,
+) {
     let writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
     // Live fs.watch watchers by watch_id, kept alive until fs.unwatch or the
     // connection ends.
@@ -1688,6 +1868,8 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
     let procs: ProcRegistry = Arc::new(Mutex::new(HashMap::new()));
     let git_owners = Arc::new(Mutex::new(git_owner::Owners::default()));
     let cancel = Arc::new(AtomicBool::new(false));
+    let cancellable: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut reader = FramedReader::new(reader);
     loop {
         let body = match reader.read_message() {
@@ -1708,7 +1890,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                     let req_id = req.id;
                     let expiry_writer = w.clone();
                     let method = req.method.clone();
-                    let result = bridge_admission().submit_expiring(
+                    let result = admission.submit_expiring(
                         cancel.clone(),
                         move || {
                             let response = (|| -> Result<serde_json::Value> {
@@ -1787,6 +1969,85 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                         );
                     }
                 }
+                "exec.cancel" => {
+                    if let Ok(params) = serde_json::from_value::<CancelExecParams>(req.params) {
+                        let request_cancel = cancellable
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(&params.request_id)
+                            .cloned();
+                        if let Some(request_cancel) = request_cancel {
+                            request_cancel.store(true, Ordering::Release);
+                            admission.cancel_queued(&request_cancel);
+                        }
+                    }
+                }
+                "exec.read.cancellable" => {
+                    let req_id = req.id;
+                    let request_cancel = Arc::new(AtomicBool::new(false));
+                    cancellable
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(req_id, request_cancel.clone());
+                    let (w, registry) = (writer.clone(), cancellable.clone());
+                    let expiry_writer = w.clone();
+                    let cancel_writer = w.clone();
+                    let expiry_registry = registry.clone();
+                    let cancel_registry = registry.clone();
+                    let work_cancel = request_cancel.clone();
+                    let result = admission.submit_expiring_with_cancel(
+                        request_cancel,
+                        move || {
+                            let response = cancellable_exec_response(&req, &work_cancel);
+                            registry
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&req_id);
+                            write_frame(&w, &response);
+                        },
+                        move || {
+                            expiry_registry
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&req_id);
+                            write_frame(
+                                &expiry_writer,
+                                &resp_err(
+                                    req_id,
+                                    "bridge busy: queued past admission deadline".into(),
+                                ),
+                            );
+                        },
+                        move || {
+                            cancel_registry
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&req_id);
+                            write_frame(
+                                &cancel_writer,
+                                &resp_ok(req_id, CancellableExecOutcome::Canceled),
+                            );
+                        },
+                    );
+                    match result {
+                        Ok(()) => {}
+                        Err(error) => {
+                            cancellable
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&req_id);
+                            let message = match error {
+                                AdmissionError::Busy => {
+                                    "bridge busy: execution capacity exhausted".into()
+                                }
+                                AdmissionError::Spawn(error) => {
+                                    format!("spawn exec worker: {error}")
+                                }
+                            };
+                            write_frame(&writer, &resp_err(req_id, message));
+                        }
+                    }
+                }
                 "exec" | "exec.batch" | "proc.list" | "fs.read" => {
                     let (w, worker_cancel) = (writer.clone(), cancel.clone());
                     let req_id = req.id;
@@ -1794,7 +2055,7 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                     // it can wait in the shared admission queue.
                     let batch_end = (req.method == "exec.batch").then(|| batch_deadline(&req));
                     let expiry_writer = w.clone();
-                    let result = bridge_admission().submit_expiring(
+                    let result = admission.submit_expiring(
                         worker_cancel.clone(),
                         move || {
                             let resp = match req.method.as_str() {
@@ -1850,6 +2111,13 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
         }
     }
     cancel.store(true, Ordering::Release);
+    for request_cancel in cancellable
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+    {
+        request_cancel.store(true, Ordering::Release);
+    }
     git_owners
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2212,6 +2480,49 @@ fn exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
             Err(e) => resp_err(req.id, e.to_string()),
         },
         Err(e) => resp_err(req.id, format!("bad exec params: {e}")),
+    }
+}
+
+fn cancellable_exec_response(req: &Request, cancel: &Arc<AtomicBool>) -> Response {
+    let params: CancellableExecParams = match serde_json::from_value(req.params.clone()) {
+        Ok(params) => params,
+        Err(error) => return resp_err(req.id, format!("bad cancellable exec params: {error}")),
+    };
+    if params.timeout_ms == 0 {
+        return resp_err(
+            req.id,
+            "bad cancellable exec params: timeout must be positive".into(),
+        );
+    }
+    let timeout = Duration::from_millis(params.timeout_ms);
+    if timeout > MAX_CANCELLABLE_READ_TIMEOUT {
+        return resp_err(
+            req.id,
+            "bad cancellable exec params: timeout exceeds the bridge limit".into(),
+        );
+    }
+    if !crate::plugin::proc::bounded_group_termination_supported() {
+        return resp_ok(req.id, CancellableExecOutcome::Unavailable);
+    }
+    let params = ExecParams {
+        argv: params.argv,
+        cwd: params.cwd,
+        env: params.env,
+    };
+    match do_exec_cancellable(&params, cancel, timeout) {
+        Ok((result, cause)) => {
+            let outcome = match cause {
+                ExecStopCause::Canceled => CancellableExecOutcome::Canceled,
+                ExecStopCause::TimedOut => CancellableExecOutcome::TimedOut,
+                ExecStopCause::OutputExhausted => CancellableExecOutcome::Truncated,
+                ExecStopCause::Completed if result.stdout_truncated || result.stderr_truncated => {
+                    CancellableExecOutcome::Truncated
+                }
+                ExecStopCause::Completed => CancellableExecOutcome::Completed(result),
+            };
+            resp_ok(req.id, outcome)
+        }
+        Err(error) => resp_err(req.id, format!("cancellable bridge exec failed: {error:#}")),
     }
 }
 
@@ -2650,6 +2961,255 @@ fn do_exec_until(
     Ok(result)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecStopCause {
+    Completed,
+    Canceled,
+    TimedOut,
+    OutputExhausted,
+}
+
+fn do_exec_cancellable(
+    params: &ExecParams,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<(ExecResult, ExecStopCause)> {
+    check_command_shape(&params.argv, &params.env)?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok((empty_exec_result(), ExecStopCause::Canceled));
+    }
+    let Some((cmd, args)) = params.argv.split_first() else {
+        bail!("empty argv");
+    };
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if let Some(cwd) = &params.cwd {
+        command.current_dir(cwd);
+    }
+    scrub_git_env(&mut command);
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    for (key, value) in &params.env {
+        command.env(key, value);
+    }
+    let (mut result, cause) = output_bounded_cancellable(command, timeout, cancel)?;
+    result.stderr = thegn_core::ci_log::redact(&result.stderr);
+    if result.stderr.len() > MAX_CAPTURE_BYTES {
+        let mut end = MAX_CAPTURE_BYTES;
+        while !result.stderr.is_char_boundary(end) {
+            end -= 1;
+        }
+        result.stderr.truncate(end);
+        result.stderr_truncated = true;
+    }
+    Ok((result, cause))
+}
+
+fn empty_exec_result() -> ExecResult {
+    ExecResult {
+        stdout: String::new(),
+        stdout_b64: Some(String::new()),
+        stderr: String::new(),
+        exit: -1,
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+fn output_bounded_cancellable(
+    mut command: Command,
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(ExecResult, ExecStopCause)> {
+    crate::plugin::proc::set_process_group(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("spawn")?;
+    let pid = child.id();
+    let stdout = child.stdout.take().context("child stdout")?;
+    let stderr = child.stderr.take().context("child stderr")?;
+    let (done_tx, done_rx) = channel();
+    let stdout_capture = Arc::new(Mutex::new(CapturedOutput::default()));
+    let stderr_capture = Arc::new(Mutex::new(CapturedOutput::default()));
+    let output_exhausted = Arc::new(AtomicBool::new(false));
+    let stdout_state = stdout_capture.clone();
+    let stdout_exhausted = output_exhausted.clone();
+    let stdout_done = done_tx.clone();
+    let stdout_thread = match thegn_core::thread_name::try_spawn_named(
+        "thegn-br-stdout",
+        move || {
+            drain_capture_cancellable(stdout, stdout_state, stdout_exhausted);
+            if let Err(error) = stdout_done.send(()) {
+                tracing::debug!(%error, "stdout capture completion receiver closed");
+            }
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            crate::plugin::proc::kill_group(pid);
+            if let Err(wait_error) = child.wait() {
+                tracing::warn!(%wait_error, "could not reap bridge child after stdout relay spawn failure");
+            }
+            wait_bridge_process_group(pid)
+                .context("cleanup process group after stdout relay spawn failure")?;
+            return Err(error).context("spawn stdout capture reader");
+        }
+    };
+    let stderr_state = stderr_capture.clone();
+    let stderr_exhausted = output_exhausted.clone();
+    let stderr_done = done_tx;
+    let stderr_thread = match thegn_core::thread_name::try_spawn_named(
+        "thegn-br-stderr",
+        move || {
+            drain_capture_cancellable(stderr, stderr_state, stderr_exhausted);
+            if let Err(error) = stderr_done.send(()) {
+                tracing::debug!(%error, "stderr capture completion receiver closed");
+            }
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            crate::plugin::proc::kill_group(pid);
+            if let Err(wait_error) = child.wait() {
+                tracing::warn!(%wait_error, "could not reap bridge child after stderr relay spawn failure");
+            }
+            if stdout_thread.join().is_err() {
+                tracing::debug!("stdout capture reader panicked after stderr reader failure");
+            }
+            wait_bridge_process_group(pid)
+                .context("cleanup process group after stderr relay spawn failure")?;
+            return Err(error).context("spawn stderr capture reader");
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let (status, cause) = loop {
+        // Observe an already-exited leader before cancellation/deadline. This
+        // preserves its real exit code when a cancel races with process exit.
+        match crate::plugin::proc::leader_exited_nowait(pid) {
+            Ok(true) => {
+                let cause = if output_exhausted.load(Ordering::Acquire) {
+                    ExecStopCause::OutputExhausted
+                } else {
+                    ExecStopCause::Completed
+                };
+                crate::plugin::proc::kill_group(pid);
+                let status = child.wait().context("reap completed bridge child")?;
+                wait_bridge_process_group(pid)?;
+                break (Some(status), cause);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                crate::plugin::proc::kill_group(pid);
+                if let Err(wait_error) = child.wait() {
+                    tracing::warn!(%wait_error, "could not reap bridge child after waitid failure");
+                }
+                wait_bridge_process_group(pid)
+                    .context("cleanup process group after waitid failure")?;
+                return Err(error).context("observe bridge child without reaping");
+            }
+        }
+
+        let cause = if cancel.load(Ordering::Acquire) {
+            Some(ExecStopCause::Canceled)
+        } else if output_exhausted.load(Ordering::Acquire) {
+            Some(ExecStopCause::OutputExhausted)
+        } else if Instant::now() >= deadline {
+            Some(ExecStopCause::TimedOut)
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            // Recheck exit just before signaling; it may have exited after the
+            // first observation, and its status must still be retained.
+            if crate::plugin::proc::leader_exited_nowait(pid)
+                .context("recheck bridge child before termination")?
+            {
+                crate::plugin::proc::kill_group(pid);
+                let status = child.wait().context("reap completed bridge child")?;
+                wait_bridge_process_group(pid)?;
+                break (Some(status), ExecStopCause::Completed);
+            }
+            crate::plugin::proc::kill_group(pid);
+            let status = child
+                .wait()
+                .context("reap bridge child after stop request")?;
+            wait_bridge_process_group(pid)?;
+            break (Some(status), cause);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let relay_deadline = Instant::now() + KILL_FORCE_WAIT;
+    let mut readers_remaining = 2;
+    while readers_remaining > 0 {
+        let remaining = relay_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("bridge output relays did not settle after process-group cleanup");
+        }
+        match done_rx.recv_timeout(remaining) {
+            Ok(()) => readers_remaining -= 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                bail!("bridge output relays did not settle after process-group cleanup")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("bridge output relay completion channel closed unexpectedly")
+            }
+        }
+    }
+    if stdout_thread.join().is_err() || stderr_thread.join().is_err() {
+        bail!("bridge output relay panicked");
+    }
+    let stdout = stdout_capture
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let stderr = stderr_capture
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    Ok((
+        ExecResult {
+            stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+            stdout_b64: Some(B64.encode(&stdout.bytes)),
+            stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+            exit: status.and_then(|status| status.code()).unwrap_or(-1),
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+        },
+        cause,
+    ))
+}
+
+#[cfg(unix)]
+fn wait_bridge_process_group(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + KILL_FORCE_WAIT;
+    loop {
+        // SAFETY: signal zero probes the process-group id still pinned by the
+        // unreaped leader until child.wait above.
+        let result = unsafe { libc::kill(-(pid as i32), 0) };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error).context("check bridge process-group cleanup");
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("bridge process group remained after termination");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_bridge_process_group(_pid: u32) -> Result<()> {
+    bail!("bridge process-group cleanup is unavailable on this platform")
+}
+
 /// Reject oversized command shapes before passing them to the operating system.
 /// The diagnostic is intentionally generic and never includes argv or env data.
 fn check_command_shape(argv: &[String], env: &[(String, String)]) -> Result<()> {
@@ -2814,6 +3374,22 @@ struct CapturedOutput {
 }
 
 fn drain_capture(mut reader: impl Read, captured: Arc<Mutex<CapturedOutput>>) {
+    drain_capture_inner(&mut reader, captured, None);
+}
+
+fn drain_capture_cancellable(
+    mut reader: impl Read,
+    captured: Arc<Mutex<CapturedOutput>>,
+    output_exhausted: Arc<AtomicBool>,
+) {
+    drain_capture_inner(&mut reader, captured, Some(output_exhausted));
+}
+
+fn drain_capture_inner(
+    reader: &mut impl Read,
+    captured: Arc<Mutex<CapturedOutput>>,
+    output_exhausted: Option<Arc<AtomicBool>>,
+) {
     let mut chunk = [0_u8; 8192];
     loop {
         let count = match reader.read(&mut chunk) {
@@ -2832,6 +3408,11 @@ fn drain_capture(mut reader: impl Read, captured: Arc<Mutex<CapturedOutput>>) {
             output.bytes.extend_from_slice(&chunk[..kept]);
         }
         output.truncated |= kept < count;
+        if output.truncated
+            && let Some(output_exhausted) = &output_exhausted
+        {
+            output_exhausted.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -3151,10 +3732,248 @@ mod tests {
         BridgeClient::new(sock.try_clone().unwrap(), sock).unwrap()
     }
 
+    fn connect_with_admission(admission: Arc<AdmissionLimiter>) -> (BridgeClient, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve_with_admission(socket.try_clone().unwrap(), socket, admission);
+            }
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        (
+            BridgeClient::new(socket.try_clone().unwrap(), socket.try_clone().unwrap()).unwrap(),
+            socket,
+        )
+    }
+
     #[cfg(unix)]
     fn pid_alive(pid: i32) -> bool {
         // SAFETY: signal 0 only probes existence.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_bridge_read_cleans_up_its_tree_and_allows_other_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("descendant.pid");
+        let pid_path = pid_file.to_string_lossy().into_owned();
+        let client = Arc::new(connect());
+        let cancel = BridgeCancelHandle::default();
+        let worker_client = client.clone();
+        let worker_cancel = cancel.clone();
+        let read = std::thread::spawn(move || {
+            worker_client.exec_read_cancellable(
+                &[
+                    "sh",
+                    "-c",
+                    &format!("sleep 30 & echo $! > '{pid_path}'; wait"),
+                ],
+                None,
+                &[],
+                &worker_cancel,
+            )
+        });
+        let start = Instant::now();
+        while !pid_file.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pid_file.exists(), "descendant fixture started");
+        let unrelated = client
+            .exec(&["sh", "-c", "printf unrelated"], None, &[])
+            .unwrap();
+        assert_eq!(unrelated.stdout, "unrelated");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        cancel.cancel();
+        assert_eq!(
+            read.join().unwrap().unwrap(),
+            CancellableExecOutcome::Canceled
+        );
+        let reaped = Instant::now();
+        while pid_alive(pid) && reaped.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !pid_alive(pid),
+            "descendant must be gone after acknowledgement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_bridge_read_reports_timeout_and_truncation() {
+        let mut client = connect();
+        client.read_timeout = Duration::from_millis(100);
+        assert_eq!(
+            client
+                .exec_read_cancellable(
+                    &["sh", "-c", "sleep 2"],
+                    None,
+                    &[],
+                    &BridgeCancelHandle::default(),
+                )
+                .unwrap(),
+            CancellableExecOutcome::TimedOut
+        );
+        client.read_timeout = Duration::from_secs(5);
+        assert_eq!(
+            client
+                .exec_read_cancellable(
+                    &["sh", "-c", "head -c 1048577 /dev/zero"],
+                    None,
+                    &[],
+                    &BridgeCancelHandle::default(),
+                )
+                .unwrap(),
+            CancellableExecOutcome::Truncated
+        );
+    }
+
+    #[test]
+    fn cancellable_bridge_read_is_unavailable_on_an_old_agent_and_exec_still_works() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut framed = FramedReader::new(socket.try_clone().unwrap());
+            let request = framed.read_message().unwrap().unwrap();
+            let request: Request = serde_json::from_str(&request).unwrap();
+            let unknown = serde_json::to_string(&resp_err(
+                request.id,
+                "unknown method: exec.read.cancellable".into(),
+            ))
+            .unwrap();
+            socket.write_all(&framing::encode(&unknown)).unwrap();
+            let request = framed.read_message().unwrap().unwrap();
+            let request: Request = serde_json::from_str(&request).unwrap();
+            assert_eq!(request.method, "exec");
+            let response = serde_json::to_string(&resp_ok(
+                request.id,
+                ExecResult {
+                    stdout: "legacy".into(),
+                    stdout_b64: Some(B64.encode(b"legacy")),
+                    stderr: String::new(),
+                    exit: 0,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                },
+            ))
+            .unwrap();
+            socket.write_all(&framing::encode(&response)).unwrap();
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        let client = BridgeClient::new(socket.try_clone().unwrap(), socket).unwrap();
+        assert_eq!(
+            client
+                .exec_read_cancellable(
+                    &["git", "status"],
+                    None,
+                    &[],
+                    &BridgeCancelHandle::default(),
+                )
+                .unwrap(),
+            CancellableExecOutcome::Unavailable
+        );
+        assert_eq!(
+            client.exec(&["git", "status"], None, &[]).unwrap().stdout,
+            "legacy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_bridge_read_fails_if_transport_drops_during_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("cleanup-descendant.pid");
+        let pid_path = pid_file.to_string_lossy().into_owned();
+        let (client, transport) = connect_with_admission(bridge_admission());
+        let client = Arc::new(client);
+        let worker_client = client.clone();
+        let read = std::thread::spawn(move || {
+            worker_client.exec_read_cancellable(
+                &[
+                    "sh",
+                    "-c",
+                    &format!("sleep 30 & echo $! > '{pid_path}'; wait"),
+                ],
+                None,
+                &[],
+                &BridgeCancelHandle::default(),
+            )
+        });
+        let start = Instant::now();
+        while !pid_file.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pid_file.exists(), "cleanup fixture started");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        transport.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(read.join().unwrap().is_err());
+        let reaped = Instant::now();
+        while pid_alive(pid) && reaped.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !pid_alive(pid),
+            "server cleans up the process tree after link loss"
+        );
+    }
+
+    #[test]
+    fn bridge_admission_acknowledges_cancellation_while_request_is_queued_over_wire() {
+        let admission = Arc::new(AdmissionLimiter::default());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (started_tx, started_rx) = channel();
+        for _ in 0..MAX_BRIDGE_WORK {
+            let gate = gate.clone();
+            let started = started_tx.clone();
+            admission
+                .submit(Arc::new(AtomicBool::new(false)), move || {
+                    started.send(()).unwrap();
+                    let (lock, cv) = &*gate;
+                    let open = lock.lock().unwrap();
+                    drop(cv.wait_while(open, |open| !*open).unwrap());
+                })
+                .unwrap();
+        }
+        for _ in 0..MAX_BRIDGE_WORK {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let (client, _transport) = connect_with_admission(admission.clone());
+        let cancel = BridgeCancelHandle::default();
+        let worker_cancel = cancel.clone();
+        let read = std::thread::spawn(move || {
+            client.exec_read_cancellable(
+                &["sh", "-c", "printf should-not-run"],
+                None,
+                &[],
+                &worker_cancel,
+            )
+        });
+        let queued_at = Instant::now();
+        while admission.queue.lock().unwrap().jobs.is_empty()
+            && queued_at.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(admission.queue.lock().unwrap().jobs.len(), 1);
+        cancel.cancel();
+        assert_eq!(
+            read.join().unwrap().unwrap(),
+            CancellableExecOutcome::Canceled
+        );
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
 
     /// Read events until the first stdout line parses as a pid.
