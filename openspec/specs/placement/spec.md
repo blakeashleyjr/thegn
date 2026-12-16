@@ -811,6 +811,12 @@ job is admitted to the builder queue and before launching its recipe, thegn
 SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
 below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
 The job receipt SHALL report the recipe's observed exit status.
+Before sending the launch request, the SSH runner SHALL persist the attempt ID,
+runner and builder binding, recipe, pinned source digest, and remote job ID.
+When launch, poll, or stop acknowledgement is lost, the receipt SHALL carry
+that attempt ID and the attempt SHALL remain pending with its remote status
+files retained. The runner SHALL finalize a known exit, cancellation, timeout,
+or refusal durably before retryable cleanup.
 
 #### Scenario: Builder is below or cannot report an enabled floor
 
@@ -827,3 +833,22 @@ The job receipt SHALL report the recipe's observed exit status.
 
 - **WHEN** the recipe exits with a nonzero status on the builder
 - **THEN** the SSH job receipt includes that observed status
+
+#### Scenario: Launch acknowledgement is lost
+
+- **WHEN** the builder starts the recipe but the launch reply is lost
+- **THEN** the receipt identifies the persisted attempt, which stays pending
+  with its original remote job ID and status files available for recovery
+
+#### Scenario: Stop acknowledgement is lost
+
+- **WHEN** cancellation or the deadline stops a recipe but the stop reply is
+  lost
+- **THEN** the runner reports a terminal outcome only after polling or another
+  acknowledgement proves the process has exited; otherwise the attempt stays
+  pending and its remote status files remain available
+
+#### Scenario: Known exit is recorded before cleanup
+
+- **WHEN** the runner observes the recipe's exit status
+- **THEN** it persists that status before cleanup, and retrying cleanup is safe

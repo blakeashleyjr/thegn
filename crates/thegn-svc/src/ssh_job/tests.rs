@@ -102,6 +102,43 @@ impl Rig {
     fn base(&self) -> PathBuf {
         self.home.join(".thegn/jobs")
     }
+
+    fn drop_launch_reply(&self) {
+        self.drop_reply("STARTED", "drop-launch", false);
+    }
+
+    fn drop_poll_replies(&self) {
+        self.drop_reply("STATE", "drop-poll", true);
+    }
+
+    fn drop_stop_reply(&self) {
+        self.drop_reply("kill -TERM", "drop-stop", false);
+    }
+
+    fn drop_reply(&self, trigger: &str, marker: &str, persistent: bool) {
+        let real = self.ssh.with_file_name("ssh-real");
+        std::fs::rename(&self.ssh, &real).unwrap();
+        let marker_path = self.home.join(marker);
+        std::fs::write(&marker_path, "drop").unwrap();
+        let remove = if persistent {
+            ""
+        } else {
+            "rm -f '{marker_path}'; "
+        };
+        write_exec(
+            &self.ssh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'{trigger}'*) matched=1 ;; esac\n\
+                 output=$('{real}' \"$@\")\ncode=$?\n\
+                 if [ \"$matched\" = 1 ] && [ -e '{marker_path}' ]; then {remove}exit 255; fi\n\
+                 printf '%s\\n' \"$output\"\nexit \"$code\"\n",
+                trigger = trigger,
+                real = real.display(),
+                marker_path = marker_path.display(),
+                remove = remove.replace("{marker_path}", &marker_path.display().to_string()),
+            ),
+        );
+    }
 }
 
 fn fast() -> Timing {
@@ -247,6 +284,8 @@ fn a_poll_reply_parses_with_its_log_tail() {
     assert!(Polled::parse(b"garbage").is_none());
     let missing = Polled::parse(b"STATE missing\n").unwrap();
     assert_eq!(missing.state, RunState::Missing);
+    let cancelled = Polled::parse(b"STATE cancelled\n").unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
 }
 
 #[test]
@@ -284,7 +323,8 @@ fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
         return; // the fake builder is a POSIX sh script
     }
     let rig = Rig::new(QUICK_CARGO);
-    let runner = rig.runner();
+    let attempts = rig._dir.path().join("attempts");
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
     let result = submit(
         &runner,
         &rig,
@@ -294,6 +334,9 @@ fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
     .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Exited(0));
     assert_eq!(result.runner, "ssh-mac-builder");
+    let attempt_id = result.attempt_id.as_deref().expect("SSH attempt identity");
+    let record = runner.load_attempt(attempt_id).unwrap();
+    assert_eq!(record.outcome.as_deref(), Some("exited:0"));
     assert!(
         result.log_tail.contains("cargo build"),
         "{}",
@@ -429,6 +472,119 @@ fn a_launch_reply_proves_a_start_only_when_it_says_so() {
     assert_eq!(
         launch_outcome(false, true, "STARTED 42\n"),
         LaunchOutcome::Unproven
+    );
+}
+
+#[test]
+fn a_lost_launch_reply_keeps_the_attempt_and_remote_status_files() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    rig.drop_launch_reply();
+    let attempt_dir = rig._dir.path().join("attempts");
+    let runner = rig.runner().with_attempt_dir(attempt_dir.clone());
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let attempt_id = result
+        .attempt_id
+        .expect("ambiguous launch has an attempt id");
+    let fresh_runner = rig.runner().with_attempt_dir(attempt_dir);
+    let record = fresh_runner.load_attempt(&attempt_id).unwrap();
+    assert_eq!(record.remote_id, attempt_id);
+    assert_eq!(record.recipe, Recipe::CargoBuild);
+    assert_eq!(record.source, rig.digest());
+    assert!(
+        record.outcome.is_none(),
+        "uncertain attempt remains pending"
+    );
+    assert_eq!(fresh_runner.project, record.project);
+    let remote = rig.base().join("runs/demo").join(record.remote_id);
+    assert!(remote.join("pid").is_file());
+    assert!(remote.join("log").is_file());
+}
+
+#[test]
+fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    rig.drop_poll_replies();
+    let attempts = rig._dir.path().join("attempts");
+    let mut timing = fast();
+    timing.lost_contact = Duration::from_millis(200);
+    let runner = rig
+        .runner()
+        .with_attempt_dir(attempts.clone())
+        .with_timing(timing);
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result
+        .attempt_id
+        .expect("pending receipt carries attempt id");
+    let record = runner.load_attempt(&id).unwrap();
+    assert_eq!(record.remote_id, id);
+    assert!(record.outcome.is_none());
+    let remote = rig.base().join("runs/demo").join(id);
+    assert!(remote.join("pid").is_file());
+    assert!(remote.join("log").is_file());
+}
+
+#[test]
+fn a_lost_stop_ack_is_reconciled_from_the_remote_cancel_marker() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\necho started\nsleep 60\n");
+    rig.drop_stop_reply();
+    let attempts = rig._dir.path().join("attempts");
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let runs = rig.base().join("runs/demo");
+    let canceller = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            if std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|job| job.path().join("pid").is_file())
+            {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        trigger.cancel();
+    });
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Cancelled);
+    let id = result
+        .attempt_id
+        .expect("cancel receipt carries attempt id");
+    let record = runner.load_attempt(&id).unwrap();
+    assert_eq!(record.outcome.as_deref(), Some("cancelled"));
+    assert!(
+        rig.base()
+            .join("runs/demo")
+            .join(id)
+            .join("cancelled")
+            .is_file()
     );
 }
 

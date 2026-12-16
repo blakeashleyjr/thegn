@@ -17,6 +17,7 @@ fn run_args(args: &[&str]) -> RunArgs {
 
 fn result(completion: SelectedCompletion, log_tail: &str, truncated: bool) -> SelectedJobResult {
     SelectedJobResult {
+        attempt_id: None,
         runner: "sprites-ci".into(),
         recipe: Recipe::CargoTest,
         source: Digest::of(b"tree"),
@@ -107,7 +108,7 @@ fn agent_only_runner_admission_returns_the_transport_refusal() {
         EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
-            api_version: None,
+                api_version: None,
                 provider: "claude-cloud".into(),
                 ..Default::default()
             },
@@ -161,6 +162,19 @@ fn the_receipt_names_completion_duration_cost_and_log() {
     assert!(text.contains("cost: ~$0.001234 (estimate)"), "{text}");
     assert!(text.ends_with("log:\nlast line"), "{text}");
     assert!(text.contains(&format!("source: {}", &Digest::of(b"tree").hash()[..12])));
+}
+
+#[test]
+fn the_receipt_shows_the_runner_attempt_id_for_recovery() {
+    let mut pending = result(
+        SelectedCompletion::Indeterminate,
+        "recovery pending\n",
+        false,
+    );
+    pending.attempt_id = Some("attempt-42".into());
+    let text = render_receipt("ci", "ssh-ci", 60, &pending, None);
+    assert!(text.contains("attempt id: attempt-42"), "{text}");
+    assert!(text.contains("completion: indeterminate"), "{text}");
 }
 
 #[test]
@@ -252,7 +266,7 @@ fn the_route_report_reads_project_then_global_then_local() {
         "sp".into(),
         EnvConfig {
             provider: EnvProviderConfig {
-            api_version: None,
+                api_version: None,
                 provider: "sprites".into(),
                 ..Default::default()
             },

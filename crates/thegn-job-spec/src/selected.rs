@@ -18,6 +18,10 @@ pub const MAX_SELECTED_LOG_BYTES: usize = 16 * 1024;
 /// Outcome returned by a runner after it has executed the requested recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedJobResult {
+    /// Stable identity of a runner-side attempt, when the runner persists one.
+    /// This remains present on an unproven receipt so recovery can inspect the
+    /// original remote execution instead of submitting it again.
+    pub attempt_id: Option<String>,
     pub runner: String,
     pub recipe: Recipe,
     pub source: Digest,
@@ -240,6 +244,7 @@ pub fn submit_selected(
     if cancel.is_cancelled() {
         // Nothing was sent: a cancel before dispatch is a cancelled receipt.
         return Ok(SelectedJobResult {
+            attempt_id: None,
             runner: runner_alias.to_string(),
             recipe,
             source: expected.clone(),
@@ -269,7 +274,7 @@ pub fn submit_selected(
     if result.recipe != recipe {
         return Err(SelectedFailure::Unproven(RunnerRefusal::WrongRecipe));
     }
-    if result.completion == SelectedCompletion::Indeterminate {
+    if result.completion == SelectedCompletion::Indeterminate && result.attempt_id.is_none() {
         return Err(SelectedFailure::Unproven(RunnerRefusal::Indeterminate));
     }
     Ok(bound_log_tail(result))

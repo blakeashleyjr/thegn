@@ -7,7 +7,7 @@
 //!
 //! - `repos/<project>.git`: the bare repo the pinned commit is pushed to;
 //! - `queue/<job>`: one file per queued or running heavy job (FIFO by name);
-//! - `runs/<project>/<job>/`: `pid`, `log`, `exit`;
+//! - `runs/<project>/<job>/`: `pid`, `log`, and `exit` or `cancelled` evidence;
 //! - `work/<project>-<runner>/`: the checkout, reused job after job with its
 //!   own index (`work/<project>-<runner>.index`) so unchanged files keep their
 //!   timestamps, guarded by the `work/<project>-<runner>.lock` directory;
@@ -177,6 +177,7 @@ pub fn poll() -> String {
 [ -d "$run" ] || {{ echo "STATE missing"; exit 0; }}
 state=starting
 if [ -s "$run/exit" ]; then state=exited
+elif [ -e "$run/cancelled" ]; then state=cancelled
 elif [ -s "$run/pid" ]; then
     read -r pid <"$run/pid"
     if kill -0 "$pid" 2>/dev/null; then state=running
@@ -207,7 +208,8 @@ exit 0
 /// Stop the job's process group: TERM, ten seconds of grace, then KILL. It
 /// signals the recorded group only when that pid still leads its own group, so
 /// a reused pid is never hit. Exit 0: the group is gone; 3: it survived KILL;
-/// 4: no usable pid. Arguments: project, job id.
+/// 4: there is no usable pid or the pid is not the recorded group leader.
+/// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
         r#"{PRELUDE}run="$base/runs/$1/$2"
@@ -228,9 +230,11 @@ if [ "$pg" = "$pid" ]; then
         sleep 1
     fi
 fi
+if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
+if [ "$pg" != "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 4; fi
 rm -f "$base/queue/$2" "$run/running"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
-if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
+: >"$run/cancelled"
 for l in "$base"/work/*.lock; do
     [ -d "$l" ] || continue
     h=

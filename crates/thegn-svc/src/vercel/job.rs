@@ -2185,6 +2185,7 @@ impl SelectedRunner for VercelSelectedRunner {
             return Err(RunnerRefusal::WrongRunner);
         }
         let cancelled = |this: &Self| SelectedJobResult {
+            attempt_id: None,
             runner: this.alias.clone(),
             recipe,
             source: source.clone(),
@@ -2216,6 +2217,7 @@ impl SelectedRunner for VercelSelectedRunner {
             Err(refusal) => return Err(refusal),
         };
         Ok(SelectedJobResult {
+            attempt_id: None,
             runner: self.alias.clone(),
             recipe,
             source: source.clone(),
