@@ -2039,6 +2039,7 @@ async fn run(
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: cfg.serve.require_approval,
@@ -2054,6 +2055,7 @@ async fn run(
         let local_grpc = thegn_svc::control::grpc::GrpcControl {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
@@ -2099,6 +2101,7 @@ async fn run(
             let tcp_state = thegn_svc::control::http::ControlState {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 // With `[lead]` configured every code redeemed here parks for
@@ -2121,6 +2124,7 @@ async fn run(
             let grpc = thegn_svc::control::grpc::GrpcControl {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
@@ -2228,6 +2232,7 @@ async fn run(
         let lead_state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: false,
             daemon_euid: None,
             require_approval: false,
