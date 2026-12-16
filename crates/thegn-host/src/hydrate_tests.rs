@@ -3,6 +3,139 @@ use crate::hydrate_tuning::DEFAULT_MODEL_REFRESH_MS;
 use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
+/// Real Git fixture at the size that exposed per-registry-row subprocesses.
+/// Creating 2,000 linked worktrees is intentionally reserved for Mac perf runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn git_spawn_budget_at_two_thousand_worktrees() {
+    std::thread::Builder::new()
+        .name("git-budget".into())
+        .spawn(git_spawn_budget_probe)
+        .expect("spawn git budget probe")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this Mac-only perf gate creates its real Git fixture"
+)]
+fn git_spawn_budget_probe() {
+    use thegn_core::store::WorkspaceStore;
+
+    fn init_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("create fixture repository");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(path)
+                .args(args)
+                .status()
+                .expect("run fixture git command");
+            assert!(status.success(), "fixture git {args:?} failed");
+        }
+    }
+
+    fn take_probe_spawns() -> u64 {
+        thegn_core::git_spawn_stats::take_window()
+            .into_iter()
+            .filter(|(_, thread, _, _)| thread == "git-budget")
+            .map(|(_, _, _, count)| count)
+            .sum()
+    }
+
+    let temp = tempfile::tempdir().expect("temporary fixture directory");
+    let repo = temp.path().join("busy-repo");
+    let dormant = temp.path().join("dormant-repo");
+    init_repo(&repo);
+    init_repo(&dormant);
+
+    let db = thegn_core::db::Db::open_memory().expect("temporary database");
+    let cfg = thegn_core::config::Config::default();
+    let repo_s = repo.to_string_lossy().into_owned();
+    let dormant_s = dormant.to_string_lossy().into_owned();
+    db.put_workspace(&repo_s, "busy-repo", "repo")
+        .expect("register busy workspace");
+    db.put_workspace(&dormant_s, "dormant-repo", "repo")
+        .expect("register dormant workspace");
+    let repo_slug = thegn_core::repo::repo_slug_with(&db, &repo);
+    for index in 0..2_000 {
+        let branch = format!("feature-{index}");
+        let worktree = temp.path().join(&branch);
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .status()
+            .expect("create linked fixture worktree");
+        assert!(status.success(), "could not create {branch}");
+        db.put_worktree(
+            &format!("{repo_slug}/{branch}"),
+            &repo_s,
+            &worktree.to_string_lossy(),
+            &branch,
+            None,
+            None,
+        )
+        .expect("register fixture worktree");
+    }
+    assert_eq!(db.worktrees().expect("read fixture registry").len(), 2_000);
+
+    drop(thegn_core::git_spawn_stats::take_window());
+    let session = Session::resurrect_with_cfg(&db, &repo_s, &cfg)
+        .expect("load session from registry");
+    let session_load_spawns = take_probe_spawns();
+    assert_eq!(session.worktrees.len(), 2_000);
+    assert!(
+        session_load_spawns <= 8,
+        "session load used {session_load_spawns} git spawns for two repos; budget is four per repo"
+    );
+
+    // Warm the sidebar's observations once, then count the next refresh.
+    let _ = db_worktree_list_with_snapshot(&db, &cfg);
+    drop(thegn_core::git_spawn_stats::take_window());
+    let (sidebar_rows, _) = db_worktree_list_with_snapshot(&db, &cfg);
+    let sidebar_refresh_spawns = take_probe_spawns();
+    assert_eq!(sidebar_rows.len(), 2_000);
+    assert!(
+        sidebar_refresh_spawns <= 10,
+        "second sidebar refresh used {sidebar_refresh_spawns} git spawns for 2,000 rows"
+    );
+
+    let dormant_slug = thegn_core::repo::repo_slug_with(&db, &dormant);
+    let worktree = temp.path().join("dormant-feature");
+    let status = thegn_core::util::git_cmd(&dormant)
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&worktree)
+        .arg("HEAD")
+        .status()
+        .expect("create adopted worktree");
+    assert!(status.success(), "could not create dormant worktree");
+    db.put_worktree(
+        &format!("{dormant_slug}/feature"),
+        &dormant_s,
+        &worktree.to_string_lossy(),
+        "feature",
+        None,
+        None,
+    )
+    .expect("register adopted worktree");
+
+    drop(thegn_core::git_spawn_stats::take_window());
+    let adopted = Session::prepare_registered_adoption(&dormant_s, &[], &db, &cfg);
+    let adoption_spawns = take_probe_spawns();
+    assert_eq!(adopted.len(), 1);
+    assert!(
+        adoption_spawns <= 4,
+        "adopting one group used {adoption_spawns} git spawns"
+    );
+}
+
 #[test]
 fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
     assert_eq!(

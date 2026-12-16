@@ -239,8 +239,6 @@ fn bounded_stderr_tail(bytes: &[u8], cap: usize) -> String {
 /// This is blocking; call it off the UI loop.
 #[track_caller]
 pub fn git_run(dir: &Path, args: &[&str], policy: &GitPolicy, cancel: &AtomicBool) -> GitOutcome {
-    crate::util::note_core_git_spawn();
-    crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
     // `git_cmd` already pins `core.fsmonitor=false` (THE-225).
     let mut cmd = crate::util::git_cmd(dir);
     cmd.args(args);
@@ -264,8 +262,6 @@ pub fn git_run_fenced(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> GitOutcome {
-    crate::util::note_core_git_spawn();
-    crate::git_spawn_stats::record_at(args, std::panic::Location::caller());
     let mut cmd = fenced_git_cmd(dir);
     cmd.args(args);
     run_command(&mut cmd, policy, cancel)
@@ -280,13 +276,6 @@ pub fn git_run_fenced_os<S: AsRef<std::ffi::OsStr>>(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> GitOutcome {
-    crate::util::note_core_git_spawn();
-    let lossy: Vec<String> = args
-        .iter()
-        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
-        .collect();
-    let lossy: Vec<&str> = lossy.iter().map(String::as_str).collect();
-    crate::git_spawn_stats::record_at(&lossy, std::panic::Location::caller());
     let mut cmd = fenced_git_cmd(dir);
     cmd.args(args);
     run_command(&mut cmd, policy, cancel)

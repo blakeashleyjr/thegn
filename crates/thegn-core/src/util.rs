@@ -385,8 +385,6 @@ pub(crate) fn git_stdout_bounded(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
-    crate::git_spawn_stats::record(args);
     bounded_stdout(command, max_bytes)
 }
 
@@ -1188,7 +1186,14 @@ fn resolve_git_program(path: &std::ffi::OsStr) -> std::ffi::OsString {
 /// hook, git exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE — often as paths
 /// RELATIVE to the outer repo — which would mis-target these explicit `-C`
 /// invocations (`git worktree add` dies with "index file open failed").
+#[track_caller]
 pub fn git_cmd(dir: &Path) -> Command {
+    // This is the shared entry point for host-side commands that use the
+    // standard `Command` API directly (`output`, `status`, or `spawn`). Count
+    // here so those paths share the same budget as the bounded Git runners.
+    // The command arguments are added by callers after construction, so this
+    // site-level record intentionally leaves the subcommand unknown.
+    note_core_git_spawn_at_site();
     let mut c = Command::new(git_program());
     c.arg("-C").arg(dir);
     // THE-225: host-side Git never runs a repository-configured fsmonitor
@@ -2105,7 +2110,11 @@ pub fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 
 static GIT_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Number of git subprocess invocations made through core's Git helpers.
+/// Number of Git launches requested through core's shared command entry point.
+///
+/// `git_cmd` returns `std::process::Command`, so this includes commands built
+/// through that entry point before the standard library is asked to launch
+/// them. Direct bounded runners are counted at their own launch seam.
 pub fn core_git_spawn_count() -> u64 {
     GIT_SPAWNS.load(Ordering::Relaxed)
 }
