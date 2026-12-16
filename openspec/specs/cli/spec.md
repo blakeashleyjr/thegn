@@ -348,8 +348,9 @@ without deleting the successfully-created worktree.
 ### Requirement: Local API calls verify and identify the daemon instance
 
 `thegn api call` SHALL reject a local daemon whose reported release channel
-differs from the CLI's resolved channel. When the daemon reports its local
-scope identity, each JSON reply SHALL include the daemon's channel and opaque
+differs from the CLI's resolved channel. It SHALL preserve the capability's
+raw JSON result by default. With `--json`, when the daemon reports its local
+scope identity, the reply SHALL include the daemon's channel and opaque
 state-scope identity alongside the capability result.
 
 #### Scenario: The CLI reaches a daemon from another channel
@@ -359,8 +360,8 @@ state-scope identity alongside the capability result.
 
 #### Scenario: A local API call reports its instance
 
-- **WHEN** `thegn api call sessions.list` succeeds against a daemon with a
-  scope identity
+- **WHEN** `thegn api call sessions.list --json` succeeds against a daemon
+  with a scope identity
 - **THEN** its JSON object includes `instance.channel`,
   `instance.state_scope` and `result`
 

@@ -541,6 +541,12 @@ fn now_ms() -> i64 {
 /// and verify it answers. `Err` carries the user-facing no-daemon message.
 /// Shared with `thegn attach` (`cmd::attach`), the local interactive client.
 pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
+    connect_with_identity(cfg).await.map(|(client, _)| client)
+}
+
+pub(crate) async fn connect_with_identity(
+    cfg: &Config,
+) -> Result<(ControlClient, Option<serde_json::Value>)> {
     // An env-provided address (the Lead's `thegn mcp serve`, THE-2188) is used
     // as-is: no discovery, and never a fallback to the implicit-admin unix
     // socket — the scoped bearer token is the whole grant.
@@ -551,7 +557,7 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
                 "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
             );
         }
-        return Ok(client);
+        return Ok((client, None));
     }
     let scopes = crate::daemon::scope_aliases();
     let addr = Db::open()
@@ -562,7 +568,8 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
                 .find_map(|scope| thegn_svc::control::client::discover(&db, scope, now_ms()))
         })
         .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
-    crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
+    crate::daemon::client::verify_local_daemon_with_identity(ControlClient::new(addr), &scopes)
+        .await
 }
 
 /// MCP uses the same daemon discovery contract without opening the state DB
