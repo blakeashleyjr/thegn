@@ -50,8 +50,14 @@ fn is_legacy_unix_addr(addr: &ControlAddr, legacy: &std::path::Path) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ScopeCheck {
-    Match,
-    Mismatch(String),
+    Match {
+        scope: String,
+        channel: Option<String>,
+    },
+    Mismatch {
+        scope: String,
+        channel: Option<String>,
+    },
     Unknown,
     NotOurs,
     TimedOut,
@@ -126,10 +132,26 @@ fn classify_scope_reply(reply: Result<Value>, expected: &[String]) -> ScopeCheck
     let Some(scope) = value.get("scope").and_then(Value::as_str) else {
         return ScopeCheck::NotOurs;
     };
+    let channel = match value.get("channel") {
+        None => None,
+        Some(Value::String(channel)) => {
+            let Some(channel) = thegn_core::channel::Channel::parse(channel) else {
+                return ScopeCheck::NotOurs;
+            };
+            Some(channel.as_str().to_owned())
+        }
+        Some(_) => return ScopeCheck::NotOurs,
+    };
     if expected.iter().any(|candidate| candidate == scope) {
-        ScopeCheck::Match
+        ScopeCheck::Match {
+            scope: scope.to_owned(),
+            channel,
+        }
     } else {
-        ScopeCheck::Mismatch(scope.to_owned())
+        ScopeCheck::Mismatch {
+            scope: scope.to_owned(),
+            channel,
+        }
     }
 }
 
@@ -150,18 +172,32 @@ pub(super) async fn check_daemon_scope(client: &ControlClient, expected: &[Strin
     check
 }
 
-/// The release channel a `/daemon/scope` reply reports: its string `channel`
-/// field, else `None` (a daemon that predates the field, or a malformed reply).
+/// Parse the optional validated channel from a `/daemon/scope` reply. A missing
+/// or malformed field returns `None`; the scope classifier rejects malformed
+/// replies before a CLI connection can treat them as legacy.
 fn channel_from_scope_reply(value: &Value) -> Option<String> {
     value
         .get("channel")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .and_then(thegn_core::channel::Channel::parse)
+        .map(|channel| channel.as_str().to_owned())
 }
 
-/// Ask a running daemon which release channel it runs on. `None` covers a
-/// legacy daemon without the field or the route, a timeout and any error; it
-/// never spawns anything (callers pass a client they already found).
+fn verify_daemon_channel(actual: Option<&str>, expected: &str) -> Result<()> {
+    if let Some(actual) = actual.filter(|actual| *actual != expected) {
+        return Err(crate::public_refusal(format!(
+            "this thegn CLI uses the {expected} channel but reached a {actual} channel daemon; use the matching thegn instance or socket, or restart the daemon with THEGN_CHANNEL={expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn scope_instance(scope: &str, channel: Option<&str>) -> Value {
+    serde_json::json!({ "state_scope": scope, "channel": channel })
+}
+
+/// Ask a running daemon which release channel it runs on. This diagnostic
+/// probe deliberately keeps failures indistinguishable from legacy responses.
 pub(crate) async fn daemon_channel(client: &ControlClient) -> Option<String> {
     let reply = tokio::time::timeout(
         SCOPE_PROBE_TIMEOUT,
@@ -384,8 +420,8 @@ pub(crate) async fn probe_stop_target(client: &ControlClient, scopes: &[String])
         };
     }
     match check_daemon_scope(client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => StopProbe::Ours,
-        ScopeCheck::Mismatch(actual) => StopProbe::Foreign(actual),
+        ScopeCheck::Match { .. } | ScopeCheck::Unknown => StopProbe::Ours,
+        ScopeCheck::Mismatch { scope, .. } => StopProbe::Foreign(scope),
         ScopeCheck::NotOurs => StopProbe::NotRunning,
         ScopeCheck::TimedOut => StopProbe::Unverified("scope probe timed out".into()),
     }
@@ -497,17 +533,27 @@ fn no_daemon_error() -> anyhow::Error {
 
 /// Verify that a CLI client reached a daemon for one of this process's state
 /// scopes. Unknown scope endpoints are accepted for pre-upgrade daemons.
-pub(crate) async fn verify_local_daemon(
+pub(crate) async fn verify_local_daemon_with_identity(
     client: ControlClient,
     scopes: &[String],
-) -> Result<ControlClient> {
+) -> Result<(ControlClient, Option<Value>)> {
     if client.health().await.is_err() {
         return Err(no_daemon_error());
     }
     match check_daemon_scope(&client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => Ok(client),
-        ScopeCheck::Mismatch(actual) => {
-            Err(scope_mismatch_error(&client_socket_label(&client), &actual))
+        ScopeCheck::Match { scope, channel } => {
+            let expected = crate::channel_state::current().as_str();
+            verify_daemon_channel(channel.as_deref(), expected)?;
+            let identity = Some(scope_instance(&scope, channel.as_deref()));
+            Ok((client, identity))
+        }
+        ScopeCheck::Unknown => Ok((client, None)),
+        ScopeCheck::Mismatch { scope, channel } => {
+            if let Some(actual) = channel.as_deref() {
+                let expected = crate::channel_state::current().as_str();
+                verify_daemon_channel(Some(actual), expected)?;
+            }
+            Err(scope_mismatch_error(&client_socket_label(&client), &scope))
         }
         ScopeCheck::NotOurs => Err(no_daemon_error()),
         ScopeCheck::TimedOut => Err(anyhow!(
@@ -529,6 +575,15 @@ pub(crate) async fn verify_daemon_scope(client: &ControlClient, scopes: &[String
             "pane daemon scope probe timed out; endpoint remains unverified"
         )),
     }
+}
+
+pub(crate) async fn verify_local_daemon(
+    client: ControlClient,
+    scopes: &[String],
+) -> Result<ControlClient> {
+    verify_local_daemon_with_identity(client, scopes)
+        .await
+        .map(|(client, _)| client)
 }
 
 /// Find a live daemon for this state dir WITHOUT spawning one: probe the
@@ -1964,22 +2019,43 @@ mod tests {
     }
 
     #[test]
+    fn daemon_channel_mismatch_is_refused_and_legacy_channel_is_accepted() {
+        let mismatch = verify_daemon_channel(Some("stable"), "dev").unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("reached a stable channel daemon")
+        );
+        assert!(verify_daemon_channel(Some("dev"), "dev").is_ok());
+        assert!(verify_daemon_channel(None, "dev").is_ok());
+    }
+
+    #[test]
     fn scope_reply_classification_is_fail_closed_and_accepts_legacy_daemons() {
         let expected = vec!["v1-current".to_owned(), "/old/state/thegn".to_owned()];
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": "v1-current" })), &expected),
-            ScopeCheck::Match
+            ScopeCheck::Match {
+                scope: "v1-current".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(
                 Ok(serde_json::json!({ "scope": "/old/state/thegn" })),
                 &expected
             ),
-            ScopeCheck::Match
+            ScopeCheck::Match {
+                scope: "/old/state/thegn".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": "v1-other" })), &expected),
-            ScopeCheck::Mismatch("v1-other".to_owned())
+            ScopeCheck::Mismatch {
+                scope: "v1-other".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(
@@ -2041,6 +2117,13 @@ mod tests {
         );
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": 42 })), &expected),
+            ScopeCheck::NotOurs
+        );
+        assert_eq!(
+            classify_scope_reply(
+                Ok(serde_json::json!({ "scope": "v1-current", "channel": "unknown" })),
+                &expected,
+            ),
             ScopeCheck::NotOurs
         );
     }

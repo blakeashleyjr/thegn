@@ -84,6 +84,9 @@ instance finds the dev `thegn`. NixOS login shells reset `PATH`, so a pane's
 shell may still resolve the stable `thegn`; run `$THEGN_BIN` there.
 `thegn doctor` names that mismatch ("`thegn` on PATH is X, not this binary
 (Y)") and a pane that belongs to the other instance.
+Local `thegn api call` commands also verify the daemon's channel before making
+the request, and include the daemon's channel and state-scope identity in their
+JSON reply.
 
 The live scripts and the first-run net trace no longer override
 `XDG_RUNTIME_DIR` either. Daemon sockets are hashed per state dir, so a fresh

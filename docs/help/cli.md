@@ -173,9 +173,13 @@ Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 
 `thegn api` is the capability catalog as a client: `api list` prints every
 capability (scope, surfaces), `api schema` the control wire contract, and
-`api call <cap> --params '{…}'` calls a nonstreaming HTTP capability over the
-control socket. `--params` takes a JSON object. Streaming routes such as
-`sessions.attach` cannot be called this way; use their streaming client.
+`api call <cap> [--params '{…}'] [--json]` calls a nonstreaming HTTP capability
+over the control socket. `--params` takes a JSON object. Streaming routes such as
+`sessions.attach` cannot be called this way; use their streaming client. By
+default, the command prints the capability value unchanged. Add `--json` to
+wrap it in `result` and identify the daemon in `instance`, with its release
+`channel` and opaque `state_scope` when reported. Local calls refuse a daemon
+whose reported channel differs from this CLI.
 For `issues.comment` and `issues.update`, include `account` and, when needed,
 `repo` in `--params` to select the configured tracker account and repo overlay;
 the client sends both in the route's query string on the POST request.

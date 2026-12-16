@@ -2946,11 +2946,17 @@ mod tests {
 
         assert_eq!(
             client::check_daemon_scope(&client, &["v1-aaa".into()]).await,
-            client::ScopeCheck::Match
+            client::ScopeCheck::Match {
+                scope: "v1-aaa".into(),
+                channel: Some("dev".into()),
+            }
         );
         assert_eq!(
             client::check_daemon_scope(&client, &["v1-bbb".into()]).await,
-            client::ScopeCheck::Mismatch("v1-aaa".into())
+            client::ScopeCheck::Mismatch {
+                scope: "v1-aaa".into(),
+                channel: Some("dev".into()),
+            }
         );
         let raw = client
             .call_raw("GET", SCOPE_PATH, None)

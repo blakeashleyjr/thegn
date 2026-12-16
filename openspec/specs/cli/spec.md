@@ -357,6 +357,26 @@ without deleting the successfully-created worktree.
 - **THEN** the worktree remains created, init does not run, and the CLI reports
   the pending trust action
 
+### Requirement: Local API calls verify and identify the daemon instance
+
+`thegn api call` SHALL reject a local daemon whose reported release channel
+differs from the CLI's resolved channel. It SHALL preserve the capability's
+raw JSON result by default. With `--json`, when the daemon reports its local
+scope identity, the reply SHALL include the daemon's channel and opaque
+state-scope identity alongside the capability result.
+
+#### Scenario: The CLI reaches a daemon from another channel
+
+- **WHEN** a dev CLI resolves a local control socket served by a stable daemon
+- **THEN** the CLI reports the channel mismatch and does not call the capability
+
+#### Scenario: A local API call reports its instance
+
+- **WHEN** `thegn api call sessions.list --json` succeeds against a daemon
+  with a scope identity
+- **THEN** its JSON object includes `instance.channel`,
+  `instance.state_scope` and `result`
+
 ### Requirement: Agent orchestration is drivable from the CLI
 
 thegn SHALL expose the orchestration loop headlessly: `session open` launches a
