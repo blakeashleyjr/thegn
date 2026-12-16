@@ -785,7 +785,10 @@ pub async fn main(
     // overlay, so rotation and redirection use the same configured log path
     // and cap as doctor and the support bundle.
     let log_dir = prepare_stderr_capture(&admitted.config().log);
-    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(&log_dir);
+    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(
+        &log_dir,
+        !admitted.config().log.dir.trim().is_empty(),
+    );
     // Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     // one-line crash notice reaches the user's terminal even though fd 2 now
     // points at the log file.

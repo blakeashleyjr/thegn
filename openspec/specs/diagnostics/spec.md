@@ -179,6 +179,19 @@ the mode of its parent directory.
 - **THEN** the log file SHALL be mode `0600` while the directory retains its
   configured mode and the destination path remains unchanged
 
+#### Scenario: Audit log is write-only in a shared state directory
+
+- **WHEN** `audit.log` is an owned, write-only regular file beneath a writable
+  state directory
+- **THEN** audit SHALL append without changing the directory mode, retain prior
+  records, and restrict the opened file to mode `0600`
+
+#### Scenario: Startup rotation opens logs without read access
+
+- **WHEN** an oversized owned stderr or audit log is write-only or read-only
+- **THEN** startup SHALL rotate the opened regular file without blocking on a
+  special file and retain its bytes in the `.1` generation
+
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
 Before writing tracing events or audit records to logs, the diagnostic pipeline
