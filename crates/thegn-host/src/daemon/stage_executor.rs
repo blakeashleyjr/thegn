@@ -608,7 +608,7 @@ async fn validation_sandbox(
 /// Run `command` inside `spec` (blocking): the guarded sandbox entry (which
 /// masks the daemon control socket dir, the state run dir, the runtime dir and
 /// the Lead control dir exactly as for worker panes), the `thegn.slice` CPU
-/// cap, the drain's credential scrub and a git-env scrub, in the lane's own
+/// cap, the sealed environment scrub and a git-env scrub, in the lane's own
 /// worktree, with the configured timeout. The child's process group is owned
 /// by the platform's bounded runner (`platform::bounded_validation`): waited
 /// on, killed on timeout or cancel, fully reaped. Where no bounded runner
@@ -646,17 +646,19 @@ fn run_in_sandbox(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-        cmd.env_remove(var);
-    }
-    for var in thegn_core::util::GIT_ENV_VARS {
-        cmd.env_remove(var);
-    }
+    scrub_validation_env(&mut cmd, &spec.env);
     let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
     if let Some(reason) = scope_setup_failure(&argv, &run.end, run.truncated, &run.text) {
         return SandboxedRun::Refused(reason);
     }
     sandboxed_end(run.end, timeout_secs, run.text, run.truncated)
+}
+
+fn scrub_validation_env(cmd: &mut std::process::Command, keep: &[(String, String)]) {
+    crate::gate_sandbox::scrub_sealed_env(cmd, keep);
+    for var in thegn_core::util::GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
 }
 
 fn scope_setup_failure(
@@ -1347,6 +1349,52 @@ mod tests {
         assert!(!enabled(&staged(true, vec![])));
         assert!(!enabled(&staged(false, vec![stage("code", None)])));
         assert!(enabled(&staged(true, vec![stage("code", None)])));
+    }
+
+    #[test]
+    fn validation_environment_drops_a_sensitive_parent_token() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "daemon::stage_executor::tests::validation_environment_child_probe",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("THE3649_ENV_PROBE", "run")
+                .env("FOO_API_TOKEN", "sentinel")
+                .env("PATH", "/bin:/usr/bin")
+                .output()
+                .expect("start isolated validation probe");
+        assert!(
+            output.status.success(),
+            "isolated validation probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn validation_environment_child_probe() {
+        if std::env::var_os("THE3649_ENV_PROBE").is_none() {
+            return;
+        }
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'FOO_API_TOKEN=%s\\nPATH=%s\\n' \"${FOO_API_TOKEN-unset}\" \"$PATH\"",
+        ]);
+        scrub_validation_env(&mut command, &[]);
+        let run =
+            crate::platform::bounded_validation::run(&mut command, 10, &AtomicBool::new(false));
+        assert!(
+            matches!(
+                run.end,
+                crate::platform::bounded_validation::ValidationEnd::Exited(Some(0))
+            ),
+            "validation launch failed: {}",
+            run.text
+        );
+        assert_eq!(run.text, "FOO_API_TOKEN=unset\nPATH=/bin:/usr/bin\n");
     }
 
     #[test]
