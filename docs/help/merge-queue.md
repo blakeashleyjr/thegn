@@ -96,6 +96,8 @@ and `thegn config validate` warns when queue agent settings are configured.
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to
   fold non-interactively).
+  If the state database cannot be opened or the queue cannot be read, the
+  integration is held during preparation and reports the database error.
 
 For a one-off stacked fold, `thegn integrate --order a,b,c` nominates exactly
 those candidate branches in that order, even when `require_enqueue` is on.

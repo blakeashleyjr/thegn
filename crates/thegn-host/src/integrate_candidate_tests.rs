@@ -635,6 +635,28 @@ fn ui_fold_refuses_an_ambiguous_trusted_overlay_without_landing() {
 }
 
 #[test]
+fn merge_queue_read_failure_is_reported_as_a_preparation_hold() {
+    let f = Fixture::new();
+    f.db
+        .conn_for_test()
+        .execute_batch("DROP TABLE merge_queue")
+        .unwrap();
+
+    let helper_error = crate::integrate::enqueued_worktrees(&f.db, "main")
+        .expect_err("a missing queue table must be a read error");
+    assert!(format!("{helper_error:#}").contains("no such table"));
+
+    let fold_error = fold_active_repo(&f.config, &f.repo)
+        .expect_err("the fold must be held when queue membership cannot be read");
+    let message = format!("{fold_error:#}");
+    assert!(
+        message.contains("merge queue read failed during preparation"),
+        "{message}"
+    );
+    assert!(message.contains("integration held"), "{message}");
+}
+
+#[test]
 fn manual_land_refuses_an_ambiguous_trusted_overlay() {
     let mut f = Fixture::new();
     f.config.workspace.insert(

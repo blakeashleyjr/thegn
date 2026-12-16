@@ -1495,17 +1495,38 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
         line.push_str(&sanitized);
     }
     line.push('\n');
-    if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
-        diagnostics.push_str(&line);
-    } else {
-        let keep = MAX_DIAGNOSTICS - TRUNCATED.len();
+    append_bounded_diagnostic(diagnostics, &line, MAX_DIAGNOSTICS, TRUNCATED);
+}
+
+fn append_bounded_diagnostic(
+    diagnostics: &mut String,
+    line: &str,
+    max_bytes: usize,
+    truncation_marker: &str,
+) {
+    if diagnostics.ends_with(truncation_marker) {
+        return;
+    }
+    if diagnostics.len() + line.len() <= max_bytes {
+        diagnostics.push_str(line);
+        return;
+    }
+
+    let keep = max_bytes.saturating_sub(truncation_marker.len());
+    if diagnostics.len() > keep {
         let mut boundary = keep;
         while !diagnostics.is_char_boundary(boundary) {
             boundary -= 1;
         }
         diagnostics.truncate(boundary);
-        diagnostics.push_str(TRUNCATED);
     }
+    let remaining = keep.saturating_sub(diagnostics.len()).min(line.len());
+    let mut boundary = remaining;
+    while !line.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    diagnostics.push_str(&line[..boundary]);
+    diagnostics.push_str(truncation_marker);
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1634,7 +1655,9 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
-    let db = Db::open().context("target location database unavailable")?;
+    let db = Db::open().context(
+        "merge queue database unavailable during preparation; integration held",
+    )?;
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
         anyhow::bail!("{message}");
@@ -1647,7 +1670,8 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = enqueued_worktrees(&db, &target);
+        let enqueued = enqueued_worktrees(&db, &target)
+            .context("merge queue read failed during preparation; integration held")?;
         hold_unenqueued(&mut cands, &enqueued);
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
@@ -1683,13 +1707,12 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
 /// `gate_failed` one is a branch that already had its turn and stopped — those
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
-pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> HashSet<String> {
-    db.list_merge_queue()
-        .unwrap_or_default()
+pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> Result<HashSet<String>> {
+    Ok(db.list_merge_queue()?
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)
-        .collect()
+        .collect())
 }
 
 /// Collect a repo's foldable worktree branches: every linked worktree (not the
@@ -2080,7 +2103,12 @@ impl DiagnosisBudget {
 
     fn record_exhaustion(&mut self, diagnostics: &mut String) {
         if !self.exhausted_recorded {
-            diagnostics.push_str("[diagnosis] failure not localized within budget\n");
+            append_bounded_diagnostic(
+                diagnostics,
+                "[diagnosis] failure not localized within budget\n",
+                32 * 1024,
+                "\n[additional gate diagnostics omitted]\n",
+            );
             self.exhausted_recorded = true;
         }
     }
@@ -6310,6 +6338,38 @@ mod tests {
 
         assert!(diagnostics.len() <= 32 * 1024);
         assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn union_provenance_keeps_a_shortened_line_near_the_diagnostic_cap() {
+        let mut diagnostics = "u".repeat(30 * 1024);
+        let mut plan = empty_plan("tip");
+        plan.landed.push(thegn_core::fold::Landed {
+            branch: Branch {
+                name: format!("branch-{}", "b".repeat(3900)),
+                tip: "source-tip".into(),
+            },
+            commit: "landed-commit".into(),
+        });
+
+        record_gate_sources(&mut diagnostics, "base", &plan);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[union provenance] target base base; sources"));
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn diagnosis_exhaustion_is_bounded_near_the_diagnostic_cap() {
+        let mut diagnostics = "x".repeat(32 * 1024 - 60);
+        let mut budget = DiagnosisBudget::new(0, Duration::from_secs(3600));
+
+        budget.record_exhaustion(&mut diagnostics);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[diagnosis]"));
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+        assert!(budget.exhausted_recorded);
     }
 
     #[test]
