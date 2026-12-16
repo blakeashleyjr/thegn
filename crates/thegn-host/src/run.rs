@@ -631,6 +631,18 @@ fn since_process_ms() -> u64 {
         .map_or(0, |t| t.elapsed().as_millis() as u64)
 }
 
+fn host_log_config(
+    config: &thegn_core::config::LogConfig,
+    log_requested: bool,
+) -> thegn_core::config::LogConfig {
+    let mut log = config.clone();
+    // An explicit tracing filter also requests a file sink for the host, whose
+    // stdio is occupied by the terminal UI. Preserve the admitted [log]
+    // settings so file=true and the configured path/cap are honored otherwise.
+    log.file |= log_requested;
+    log
+}
+
 /// Install after consent, or refresh a guard already installed by the owner.
 /// Runs on a blocking worker because git metadata and hook files use blocking I/O.
 fn install_merge_guard_if_consented(cwd: &std::path::Path) {
@@ -689,21 +701,16 @@ pub async fn main(
     // in-memory ring layer is always on (it does zero I/O until a crash report
     // or debug bundle reads it, adds no wake source, and leaves sub-WARN
     // callsites a cached-interest check), so `msg::error` in a session with
-    // `THEGN_LOG` unset is captured rather than dropped. A rotating FILE sink is
-    // still opt-in via `THEGN_LOG` exactly as before — unset means no file is
-    // written.
+    // `THEGN_LOG` unset is captured rather than dropped. A rotating FILE sink
+    // remains opt-in via `[log] file` or `THEGN_LOG`.
     //
-    // Honour the documented `THEGN_LOG_{DIR,ROTATION_SIZE_MB,MAX_FILES,FORMAT}`
-    // knobs. Built from the ENV overlay only, not the config file: logging is
-    // initialised here, before the config load, so the startup waterfall itself
-    // is captured — the `[log] level` is reconciled from config after load
-    // below (the environment always wins). `file` is forced on when `THEGN_LOG`
-    // is set: it IS the request for logs, and `Role::Host` installs no stderr
-    // layer, so honouring `file = false` here would mean asking for logs and
-    // getting none.
+    // Use the admitted layered log settings. `THEGN_LOG` remains an explicit
+    // request for file output because `Role::Host` has no stderr layer.
     {
-        let mut log = thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv);
-        log.file = std::env::var_os("THEGN_LOG").is_some();
+        let log = host_log_config(
+            &admitted.config().log,
+            std::env::var_os("THEGN_LOG").is_some(),
+        );
         thegn_core::log_trace::install(thegn_core::log_trace::Role::Host, &log);
     }
 

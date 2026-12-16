@@ -3,6 +3,28 @@ use crate::hydrate::load_or_seed_session;
 use thegn_svc::git::GitBackend;
 
 #[test]
+fn host_logging_preserves_admitted_file_sink_settings() {
+    let mut configured = thegn_core::config::LogConfig::default();
+    configured.file = true;
+    configured.dir = "/tmp/thegn-host-log-test".into();
+    configured.rotation_size_mb = 17;
+    configured.max_files = 9;
+
+    let resolved = super::host_log_config(&configured, false);
+    assert!(resolved.file);
+    assert_eq!(resolved.dir, configured.dir);
+    assert_eq!(resolved.rotation_size_mb, 17);
+    assert_eq!(resolved.max_files, 9);
+}
+
+#[test]
+fn host_logging_filter_request_enables_file_sink() {
+    let configured = thegn_core::config::LogConfig::default();
+    assert!(!super::host_log_config(&configured, false).file);
+    assert!(super::host_log_config(&configured, true).file);
+}
+
+#[test]
 fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {

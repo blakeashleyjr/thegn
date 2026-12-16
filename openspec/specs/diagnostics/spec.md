@@ -202,3 +202,21 @@ mount root and identify unavailable observations as unavailable.
   `thegn.slice`
 - **THEN** Doctor reports the leaf and parent slice with available CPU limits
   and throttling counters
+
+### Requirement: The interactive host honors its admitted log settings
+
+The interactive host SHALL initialize its file sink from the admitted layered
+`[log]` configuration, including the configured directory and rotation limits.
+An explicit `THEGN_LOG` filter SHALL continue to force file output because the
+interactive host does not write tracing logs to stderr.
+
+#### Scenario: File logging is enabled in configuration
+
+- **WHEN** an admitted config sets `[log] file = true` without `THEGN_LOG`
+- **THEN** the interactive host SHALL write to the configured log file using
+  that config's directory and rotation limits
+
+#### Scenario: A tracing filter requests host logs
+
+- **WHEN** `THEGN_LOG` is set and `[log] file = false`
+- **THEN** the interactive host SHALL enable its file sink
