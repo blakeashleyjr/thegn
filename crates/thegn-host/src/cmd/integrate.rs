@@ -150,9 +150,10 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     let push_mode = resolved.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     {
         let db = Db::open().map_err(|error| {
-            anyhow::anyhow!(
-                "integration held during preparation: target guard database unavailable: {error:#}"
+            crate::public_refusal(
+                "Integration held during preparation because the target guard database could not be opened.",
             )
+            .context(error)
         })?;
         let guard = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)?;
         if let Some(msg) = guard {
@@ -254,16 +255,20 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
     let require_enqueue = mq.require_enqueue && !args.all;
     if require_enqueue && args.order.is_none() {
         let db = Db::open().map_err(|error| {
-            anyhow::anyhow!(
-                "integration held during preparation: merge queue database unavailable: {error:#}"
+            crate::public_refusal(
+                "Integration held during preparation because the merge queue database could not be opened.",
             )
+            .context(error)
         })?;
-        let enqueued = integrate::enqueued_worktrees(&db, &target).map_err(|error| {
-            anyhow::anyhow!(
-                "integration held during preparation: merge queue database read failed: {error:#}"
-            )
-        })?;
-        let held = integrate::hold_unenqueued(&mut cands, &enqueued);
+        let held = integrate::hold_after_queue_read(
+            &mut cands,
+            integrate::enqueued_worktrees(&db, &target).map_err(|error| {
+                crate::public_refusal(
+                    "Integration held during preparation because the merge queue could not be read.",
+                )
+                .context(error)
+            }),
+        )?;
         if !held.is_empty() {
             outln!(
                 "  • not queued, left alone: {} ({} branch(es))",

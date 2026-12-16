@@ -1435,7 +1435,6 @@ fn diagnostic_char(c: char) -> bool {
 
 /// Preserve early union/base evidence even if a long bisect exhausts the budget.
 fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
-    const MAX_DIAGNOSTICS: usize = 32 * 1024;
     const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
     if diagnostics.ends_with(TRUNCATED) {
         return;
@@ -1458,7 +1457,7 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
     if has_host_execution_header {
         log = &log[host_execution_header.len()..];
         if !diagnostics.starts_with(host_execution_header) {
-            diagnostics.insert_str(0, host_execution_header);
+            prepend_bounded_diagnostic(diagnostics, host_execution_header);
         }
     }
     let entry = format!("[{phase}] {headline}\n{}\n", tail(log, 4000));
@@ -1468,11 +1467,7 @@ fn record_gate(diagnostics: &mut String, phase: &str, verdict: &GateVerdict) {
             clean.push(c);
         }
     }
-    if diagnostics.len() + clean.len() + TRUNCATED.len() > MAX_DIAGNOSTICS {
-        diagnostics.push_str(TRUNCATED);
-    } else {
-        diagnostics.push_str(&clean);
-    }
+    append_bounded_diagnostic(diagnostics, &clean);
 }
 
 /// Append diagnostics without exceeding the shared byte budget. When the
@@ -1489,22 +1484,45 @@ fn append_bounded_diagnostic(diagnostics: &mut String, entry: &str) {
         diagnostics.push_str(entry);
         return;
     }
-    let entry_budget = available.saturating_sub(TRUNCATED.len());
+    let entry_budget = if available >= TRUNCATED.len() {
+        available - TRUNCATED.len()
+    } else {
+        available
+    };
     let mut boundary = entry_budget.min(entry.len());
     while !entry.is_char_boundary(boundary) {
         boundary -= 1;
     }
     diagnostics.push_str(&entry[..boundary]);
-    if diagnostics.len() + TRUNCATED.len() <= MAX_DIAGNOSTICS {
+    if available >= TRUNCATED.len() {
         diagnostics.push_str(TRUNCATED);
     }
+}
+
+/// Insert a required header while keeping all diagnostic writes under the
+/// shared byte cap. Existing tail detail gives way to the header when needed.
+fn prepend_bounded_diagnostic(diagnostics: &mut String, header: &str) {
+    const MAX_DIAGNOSTICS: usize = 32 * 1024;
+    if header.len() >= MAX_DIAGNOSTICS {
+        diagnostics.clear();
+        diagnostics.push_str(&header[..MAX_DIAGNOSTICS]);
+        return;
+    }
+    let keep = MAX_DIAGNOSTICS - header.len();
+    if diagnostics.len() > keep {
+        let mut boundary = keep;
+        while !diagnostics.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diagnostics.truncate(boundary);
+    }
+    diagnostics.insert_str(0, header);
 }
 
 /// Bind the union gate diagnostics to the target base and ordered captured
 /// source tips. Keep this one line bounded even for unusually large queues.
 fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
     const MAX_LINE: usize = 4000;
-    const MAX_DIAGNOSTICS: usize = 32 * 1024;
     const TRUNCATED: &str = "\n[additional gate diagnostics omitted]\n";
     if diagnostics.ends_with(TRUNCATED) {
         return;
@@ -1520,35 +1538,7 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
         line.push_str(&sanitized);
     }
     line.push('\n');
-    if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
-        diagnostics.push_str(&line);
-    } else {
-        let available = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
-        let marker_fits = available >= TRUNCATED.len();
-        let line_budget = if marker_fits {
-            available - TRUNCATED.len()
-        } else {
-            available
-        };
-        let suffix = " [source list truncated]\n";
-        let keep_suffix = line_budget >= suffix.len();
-        let prefix_budget = if keep_suffix {
-            line_budget - suffix.len()
-        } else {
-            line_budget
-        };
-        let mut boundary = prefix_budget.min(line.len());
-        while !line.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        diagnostics.push_str(&line[..boundary]);
-        if keep_suffix {
-            diagnostics.push_str(suffix);
-        }
-        if marker_fits {
-            diagnostics.push_str(TRUNCATED);
-        }
-    }
+    append_bounded_diagnostic(diagnostics, &line);
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1694,12 +1684,14 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = enqueued_worktrees(&db, &target).map_err(|error| {
-            anyhow::anyhow!(
-                "integration held during preparation: merge queue database read failed: {error:#}"
-            )
-        })?;
-        hold_unenqueued(&mut cands, &enqueued);
+        hold_after_queue_read(
+            &mut cands,
+            enqueued_worktrees(&db, &target).map_err(|error| {
+                anyhow::anyhow!(
+                    "integration held during preparation: merge queue database read failed: {error:#}"
+                )
+            }),
+        )?;
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
 }
@@ -1726,6 +1718,15 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
         queued
     });
     held
+}
+
+/// Apply queue membership only after a successful read. A failed read leaves
+/// the candidate set intact so callers can hold the entire fold.
+pub(crate) fn hold_after_queue_read(
+    cands: &mut Candidates,
+    enqueued: Result<HashSet<String>>,
+) -> Result<Vec<String>> {
+    Ok(hold_unenqueued(cands, &enqueued?))
 }
 
 /// The worktree paths currently sitting in this repo's queue awaiting a fold.
@@ -3475,6 +3476,24 @@ mod enqueue_guard_tests {
             ["feat/a"]
         );
         assert_eq!(held, ["feat/b"]);
+    }
+
+    #[test]
+    fn queue_read_failure_holds_the_entire_candidate_set() {
+        let mut c = cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
+
+        let error = hold_after_queue_read(
+            &mut c,
+            Err(anyhow::anyhow!("queue table is unavailable")),
+        )
+        .expect_err("a failed queue read must hold admission");
+
+        assert!(format!("{error:#}").contains("queue table is unavailable"));
+        assert_eq!(
+            c.branches.iter().map(|branch| branch.name.as_str()).collect::<Vec<_>>(),
+            ["feat/a", "feat/b"],
+            "a read failure must not be converted into an empty queue"
+        );
     }
 
     /// The regression this whole guard exists for: an empty queue must fold
@@ -6367,9 +6386,29 @@ mod tests {
         let plan = empty_plan("tip");
 
         record_gate_sources(&mut diagnostics, "base", &plan);
+        record_gate(
+            &mut diagnostics,
+            "base",
+            &GateVerdict::Failed { log: "later".into() },
+        );
+
+        assert_eq!(diagnostics.len(), 32 * 1024);
+        assert!(diagnostics.ends_with("[union pro"));
+    }
+
+    #[test]
+    fn host_execution_header_insertion_keeps_diagnostics_within_the_cap() {
+        let mut diagnostics = "x".repeat(32 * 1024);
+        record_gate(
+            &mut diagnostics,
+            "base",
+            &GateVerdict::Failed {
+                log: format!("{}execution log", thegn_core::gate::HOST_EXECUTION_LOG_HEADER),
+            },
+        );
 
         assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.contains("[union pro"));
+        assert!(diagnostics.starts_with(thegn_core::gate::HOST_EXECUTION_LOG_HEADER));
     }
 
     #[test]
@@ -6396,13 +6435,13 @@ mod tests {
 
     #[test]
     fn diagnosis_exhaustion_stays_within_the_diagnostic_cap() {
-        let mut diagnostics = "x".repeat(32 * 1024 - 51);
+        let mut diagnostics = "x".repeat(32 * 1024 - 47);
         let mut budget = DiagnosisBudget::new(0, Duration::ZERO);
 
         budget.record_exhaustion(&mut diagnostics);
 
         assert!(diagnostics.len() <= 32 * 1024);
-        assert!(diagnostics.contains("[diagnosis]"));
+        assert!(diagnostics.ends_with("[diagnos\n[additional gate diagnostics omitted]\n"));
         assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
     }
 
