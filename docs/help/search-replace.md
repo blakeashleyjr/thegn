@@ -45,9 +45,11 @@ the case option. Regex mode uses the regex engine's Unicode case folding and
 word boundaries.
 
 `.git/` is always excluded, symlinks out of the worktree are never followed, and
-results are bounded by `[search] max_results` (a `truncated` marker shows when
-the cap is exceeded). Structural search also has a 5,000 match provider bound;
-when that bound is exceeded, `--apply` is refused and the query must be narrowed.
+paths that cannot be represented as UTF-8 are skipped. Results are bounded by
+`[search] max_results`; a `truncated` marker appears only when an additional
+match exists beyond the cap, so an exact-cap result is not marked truncated.
+Structural search also has a 5,000 match provider bound; when that bound is
+exceeded, `--apply` is refused and the query must be narrowed.
 
 ## Applying safely
 

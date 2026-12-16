@@ -61,6 +61,33 @@ pub struct SearchBatch {
     pub skipped_errors: usize,
 }
 
+/// The `scan_content` limit for one file when `found` matches are already
+/// kept: one past the remaining room, so a match beyond the cap is *seen* (and
+/// the result reported truncated) rather than inferred from hitting the cap
+/// exactly. `0` (no cap) stays unlimited.
+fn scan_limit(max_results: usize, found: usize) -> usize {
+    if max_results == 0 {
+        0
+    } else {
+        max_results.saturating_sub(found).saturating_add(1)
+    }
+}
+
+/// Drop any hits past the cap; `true` when one was dropped (more matches
+/// exist than are kept).
+fn cap_hits(hits: &mut Vec<Match>, max_results: usize, found: usize) -> bool {
+    if max_results == 0 {
+        return false;
+    }
+    let room = max_results.saturating_sub(found);
+    if hits.len() > room {
+        hits.truncate(room);
+        true
+    } else {
+        false
+    }
+}
+
 /// Walk `root` honoring `filter`, invoking `on_file(rel, content)` for each
 /// selected, readable, text file. `on_file` returns `false` to stop the walk;
 /// `cancelled` is polled between files so a superseded search stops early.
@@ -126,7 +153,18 @@ where
         let Ok(relp) = path.strip_prefix(root) else {
             continue;
         };
-        let rel = relp.to_string_lossy().replace('\\', "/");
+        // A match's path is re-joined onto the root to open or edit the file,
+        // so it must name exactly this file: skip a non-UTF-8 name rather than
+        // emit a lossy path, and only fold `\` on Windows, where it is the
+        // separator (on Unix it is an ordinary filename byte).
+        let Some(rel) = relp.to_str() else {
+            continue;
+        };
+        let rel = if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel.to_owned()
+        };
         if !filter.path_selected(&rel) {
             continue;
         }
@@ -183,21 +221,9 @@ pub fn search_collect(
         root,
         filter,
         |rel, content| {
-            let remaining = if max_results == 0 {
-                0
-            } else {
-                max_results.saturating_sub(all.len())
-            };
-            // Keep scanning after exactly filling the cap. Ask for one
-            // sentinel hit so truncation means a match was actually omitted.
-            let scan_limit = if max_results == 0 {
-                0
-            } else {
-                remaining.saturating_add(1)
-            };
-            let mut hits = scan_content(&rel, &content, &matcher, scan_limit);
-            if max_results != 0 && hits.len() > remaining {
-                hits.truncate(remaining);
+            let mut hits =
+                scan_content(&rel, &content, &matcher, scan_limit(max_results, all.len()));
+            if cap_hits(&mut hits, max_results, all.len()) {
                 truncated = true;
             }
             all.extend(hits);
@@ -256,19 +282,9 @@ pub fn spawn_search(
                 if is_stale() {
                     return false;
                 }
-                let remaining = if max_results == 0 {
-                    0
-                } else {
-                    max_results.saturating_sub(total)
-                };
-                let scan_limit = if max_results == 0 {
-                    0
-                } else {
-                    remaining.saturating_add(1)
-                };
-                let mut hits = scan_content(&rel, &content, &matcher, scan_limit);
-                if max_results != 0 && hits.len() > remaining {
-                    hits.truncate(remaining);
+                let mut hits =
+                    scan_content(&rel, &content, &matcher, scan_limit(max_results, total));
+                if cap_hits(&mut hits, max_results, total) {
                     truncated = true;
                 }
                 total += hits.len();
@@ -389,6 +405,116 @@ mod tests {
         let (matches, truncated, _) =
             search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
         assert_eq!(matches.len(), 2);
+        assert!(truncated);
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_exactly_max_matches_is_not_truncated() {
+        // Exactly `max_results` matches exist: every one is shown, so the
+        // result must not claim that more exist.
+        let root = tmpdir();
+        std::fs::write(root.join("a.txt"), "x x\n").unwrap();
+        let (matches, truncated) =
+            search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(!truncated, "no match was dropped");
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_truncates_when_a_later_file_has_more() {
+        let root = tmpdir();
+        std::fs::write(root.join("a.txt"), "x x\n").unwrap();
+        std::fs::write(root.join("b.txt"), "x\n").unwrap();
+        let (matches, truncated) =
+            search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(truncated, "a third match exists");
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    fn streamed(root: &Path, max: usize) -> (usize, bool) {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            spawn_search(
+                root.to_path_buf(),
+                spec("x"),
+                WalkFilter::default(),
+                1,
+                Arc::new(AtomicU64::new(1)),
+                max,
+                tx,
+                waker,
+            );
+            let mut n = 0;
+            while let Some(b) = rx.recv().await {
+                n += b.matches.len();
+                if b.done {
+                    return (n, b.truncated);
+                }
+            }
+            panic!("worker ended without a done batch");
+        })
+    }
+
+    #[test]
+    fn streamed_exactly_max_matches_is_not_truncated() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let root = tmpdir();
+        std::fs::write(root.join("a.txt"), "x x\n").unwrap();
+        assert_eq!(streamed(&root, 2), (2, false));
+        std::fs::write(root.join("b.txt"), "x\n").unwrap();
+        assert_eq!(streamed(&root, 2), (2, true));
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_reports_unix_paths_verbatim_and_skips_non_utf8_names() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let root = tmpdir();
+        // A backslash is an ordinary filename byte on Unix; rewriting it to
+        // `/` would name `a/b.txt`, a different file.
+        std::fs::write(root.join("a\\b.txt"), "foo\n").unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a").join("b.txt"), "bar\n").unwrap();
+        // A non-UTF-8 name cannot round-trip through the `String` path; a
+        // lossy `\u{FFFD}` path would name a file that does not exist.
+        std::fs::write(
+            root.join(crate::platform::path_from_git_bytes(b"bad\xff.txt").unwrap()),
+            "foo\n",
+        )
+        .unwrap();
+        let (matches, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
+        let paths: Vec<_> = matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, ["a\\b.txt"]);
+        std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn collect_bounds_line_lookahead_after_quota_is_full() {
+        let root = tmpdir();
+        let many = "x".repeat(MAX_FILE_BYTES as usize);
+        let matcher = Matcher::build(&spec("x")).unwrap();
+        assert_eq!(
+            scan_content("many.txt", &many, &matcher, scan_limit(1, 1)).len(),
+            1,
+            "zero remaining room scans only the one-match truncation lookahead"
+        );
+        std::fs::write(root.join("many.txt"), many).unwrap();
+        std::fs::write(root.join("one.txt"), "x\n").unwrap();
+
+        let (matches, truncated) =
+            search_collect(&root, &spec("x"), &WalkFilter::default(), 1).unwrap();
+        assert_eq!(matches.len(), 1);
         assert!(truncated);
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }

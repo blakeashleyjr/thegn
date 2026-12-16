@@ -955,17 +955,17 @@ impl PaneEmulator for AlacrittyEmulator {
         let target = text.trim_end_matches(' ');
         let first = -(history as i32);
         let last = screen as i32;
-        // `search_text` includes the live cursor row, so a logical line ending
-        // there also needs the newest ordinal used by `SearchMatch::from_tail`.
-        // Rows below the cursor are ignored because their blank tail is omitted
-        // from the rendered search source.
-        let cursor_line = grid.cursor.point.line.0;
+        // Ordinals follow `scrollback_text(_, true)`, the text search sources
+        // are built from (`SearchMatch::from_tail` 0 is its newest line):
+        // trailing blank logical lines (the rows below the cursor) are dropped
+        // and get no ordinal; every logical line above them, including a
+        // non-blank unterminated prompt on the cursor row, is counted.
         let mut current: Option<String> = None;
         let mut current_top = 0i32;
-        let mut current_bottom = 0i32;
         let mut current_rows = 0u16;
         let mut best: Option<(usize, i32, u16, usize)> = None;
         let mut next_ordinal = 0usize;
+        let mut skipping_trailing_blanks = true;
 
         let mut consider = |logical: String, top: i32, rows: u16, ordinal: Option<usize>| {
             if logical.trim_end_matches(' ') != target {
@@ -981,12 +981,14 @@ impl PaneEmulator for AlacrittyEmulator {
                 best = Some((offset, top, rows, distance));
             }
         };
-        let mut ordinal_for = |bottom: i32| -> Option<usize> {
-            (bottom <= cursor_line).then(|| {
-                let ordinal = next_ordinal;
-                next_ordinal = next_ordinal.saturating_add(1);
-                ordinal
-            })
+        let mut ordinal_for = |logical: &str| -> Option<usize> {
+            if skipping_trailing_blanks && logical.trim().is_empty() {
+                return None;
+            }
+            skipping_trailing_blanks = false;
+            let ordinal = next_ordinal;
+            next_ordinal = next_ordinal.saturating_add(1);
+            Some(ordinal)
         };
 
         for line_no in (first..last).rev() {
@@ -1011,24 +1013,22 @@ impl PaneEmulator for AlacrittyEmulator {
                     current_rows = current_rows.saturating_add(1);
                 }
                 Some(logical) => {
-                    let ordinal = ordinal_for(current_bottom);
+                    let ordinal = ordinal_for(&logical);
                     consider(logical, current_top, current_rows, ordinal);
                     current = Some(segment);
                     current_top = line_no;
-                    current_bottom = line_no;
                     current_rows = 1;
                 }
                 None => {
                     current = Some(segment);
                     current_top = line_no;
-                    current_bottom = line_no;
                     current_rows = 1;
                 }
             }
         }
 
         if let Some(logical) = current {
-            let ordinal = ordinal_for(current_bottom);
+            let ordinal = ordinal_for(&logical);
             consider(logical, current_top, current_rows, ordinal);
         }
 
@@ -1539,17 +1539,13 @@ mod tests {
     }
 
     /// `SearchMatch::from_tail` of every line equal to `text`, oldest first,
-    /// from a history ring fed the same bytes (pins the cross-structure contract).
-    fn ring_from_tails(bytes: &[u8], text: &str) -> Vec<usize> {
-        use thegn_core::history::{AnsiStripper, HistoryBuffer, feed_bytes_to_history};
-
-        let mut buf = HistoryBuffer::new(1_000);
-        let mut partial = Vec::new();
-        let mut stripper = AnsiStripper::default();
-        feed_bytes_to_history(bytes, &mut buf, &mut partial, &mut stripper);
-        let n = buf.len();
+    /// over the rendered text terminal search sources are built from
+    /// (`scrollback_text(_, true)`; pins the cross-structure contract).
+    fn rendered_from_tails(e: &AlacrittyEmulator, text: &str) -> Vec<usize> {
+        let lines = e.scrollback_text(10_000, true).expect("grid history");
+        let n = lines.len();
         (0..n)
-            .filter(|&i| buf.get(i) == Some(text))
+            .filter(|&i| lines[i] == text)
             .map(|i| n - 1 - i)
             .collect()
     }
@@ -1568,14 +1564,12 @@ mod tests {
         let mut e = AlacrittyEmulator::new(5, 10, 100);
         e.advance(&bytes);
 
-        let tails = ring_from_tails(&bytes, "needle");
+        let tails = rendered_from_tails(&e, "needle");
         assert_eq!(
             tails,
-            vec![8, 6],
-            "fixture: older copy 8 lines back, newer 6"
+            vec![9, 7],
+            "fixture: older copy 9 lines back, newer 7 (the prompt row counts)"
         );
-        // THE-3536: search ordinals also count the live cursor row (the "$ "
-        // prompt), which the history ring omits, so each hint is one higher.
         let newer = e.locate_line_span("needle", 7).expect("newer copy");
         let older = e.locate_line_span("needle", 9).expect("older copy");
         assert_ne!(newer.1, older.1, "fixture has two distinct matches");
@@ -1598,18 +1592,18 @@ mod tests {
         let mut e = AlacrittyEmulator::new(5, 40, 100);
         e.advance(&bytes);
 
-        let tails = ring_from_tails(&bytes, "needle");
+        let tails = rendered_from_tails(&e, "needle");
         assert_eq!(
             tails,
-            vec![31, 0],
-            "fixture: scrollback copy 31 back, screen copy 0"
+            vec![32, 1],
+            "fixture: scrollback copy 32 back, screen copy 1 (below it the prompt)"
         );
-        let screen_copy = e.locate_line_span("needle", 0).expect("screen copy");
-        let old_copy = e.locate_line_span("needle", 17).expect("scrollback copy");
+        let screen_copy = e.locate_line_span("needle", 1).expect("screen copy");
+        let old_copy = e.locate_line_span("needle", 18).expect("scrollback copy");
         assert_eq!(screen_copy.1, 0, "the on-screen copy is the newest");
         assert!(
             old_copy.1 < 0,
-            "hint 17 is nearer the scrollback copy (|31-17| < 17)"
+            "hint 18 is nearer the scrollback copy (|32-18| < |1-18|)"
         );
     }
 

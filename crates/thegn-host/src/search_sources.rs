@@ -11,17 +11,18 @@ const SEARCH_JUMP_MISSING: &str = "search: that line is no longer in this pane's
 
 /// Sanitize one user- or pane-provided label component without doing any I/O.
 fn clean_part(value: &str) -> String {
-    let mut chars = value.chars().filter(|c| !c.is_control());
-    let mut out = String::new();
-    for _ in 0..SEARCH_LABEL_MAX_CHARS.saturating_sub(1) {
-        let Some(c) = chars.next() else {
-            return out;
-        };
-        out.push(c);
+    let chars: Vec<_> = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SEARCH_LABEL_MAX_CHARS + 1)
+        .collect();
+    if chars.len() <= SEARCH_LABEL_MAX_CHARS {
+        return chars.into_iter().collect();
     }
-    if chars.next().is_some() {
-        out.push_str(crate::caps::active_glyphs().ellipsis);
-    }
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let prefix_len = SEARCH_LABEL_MAX_CHARS.saturating_sub(ellipsis.chars().count());
+    let mut out: String = chars.into_iter().take(prefix_len).collect();
+    out.push_str(ellipsis);
     out
 }
 
@@ -456,6 +457,43 @@ mod tests {
     }
 
     #[test]
+    fn jump_hint_from_rendered_sources_selects_the_ranked_duplicate() {
+        // Two adjacent copies of a line with an unterminated prompt on the
+        // cursor row. The rendered source holds the prompt too, so each
+        // match's `from_tail` must resolve to *its* copy, not the neighbour.
+        let (session, mut panes) = fixture();
+        let mut bytes = Vec::new();
+        for i in 0..40 {
+            bytes.extend_from_slice(format!("filler {i}\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"needle\r\nneedle\r\n$ ");
+        panes.table.get_mut(&1).expect("fixture pane").feed(&bytes);
+
+        let sources = build_search_sources(SearchScope::Pane(1), &session, &panes, 1);
+        let history = &sources[0].2;
+        let n = history.len();
+        let tails: Vec<usize> = (0..n)
+            .filter(|&i| history.get(i) == Some("needle"))
+            .map(|i| n - 1 - i)
+            .collect();
+        assert_eq!(tails.len(), 2, "fixture: two copies");
+        let (older_tail, newer_tail) = (tails[0], tails[1]);
+
+        let emulator = panes.table.get(&1).expect("fixture pane").emulator();
+        let older = emulator
+            .locate_line_span("needle", older_tail)
+            .expect("older copy");
+        let newer = emulator
+            .locate_line_span("needle", newer_tail)
+            .expect("newer copy");
+        assert_eq!(
+            newer.1,
+            older.1 + 1,
+            "the newer copy is the row below the older one"
+        );
+    }
+
+    #[test]
     fn source_label_by_scope_table() {
         assert_eq!(source_label(None, "", "bash"), "bash");
         assert_eq!(source_label(None, "dev", "bash"), "dev · bash");
@@ -475,6 +513,23 @@ mod tests {
         );
         assert!(!name.chars().any(char::is_control));
         assert!(name.ends_with(crate::caps::active_glyphs().ellipsis));
+    }
+
+    #[test]
+    fn pane_display_name_keeps_a_title_that_fits_in_32_chars() {
+        for level in [
+            thegn_core::termcaps::UnicodeLevel::Full,
+            thegn_core::termcaps::UnicodeLevel::Ascii,
+        ] {
+            crate::caps::test_override::with_unicode(level, || {
+                let exact = "y".repeat(SEARCH_LABEL_MAX_CHARS);
+                assert_eq!(pane_display_name(Some(exact.clone()), "bash"), exact);
+                let over = "y".repeat(SEARCH_LABEL_MAX_CHARS + 1);
+                let name = pane_display_name(Some(over), "bash");
+                assert!(name.chars().count() <= SEARCH_LABEL_MAX_CHARS);
+                assert!(name.ends_with(crate::caps::active_glyphs().ellipsis));
+            });
+        }
     }
 
     #[test]
