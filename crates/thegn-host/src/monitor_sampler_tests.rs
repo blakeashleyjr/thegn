@@ -9,10 +9,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use thegn_core::{
-    client_scope::HostRelation,
-    config::{Config, Scope},
-};
 use thegn_metrics::collect::{
     self, Collector, CollectorId, CollectorSet, TickCtx,
     env::Env,
