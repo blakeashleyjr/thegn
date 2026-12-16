@@ -726,19 +726,20 @@ fn staging_region(
                         file_line.push(sp(1));
                         file_line.push(seg(hue(Hue::Red), format!("−{}", c.deleted)));
                     }
-                    let mut rows = vec![
+                    let header = vec![
                         PanelRow::plain(Line::segs(file_line)),
                         PanelRow::blank(),
                         PanelRow::plain(Line::segs(vec![seg(g2(), "selected file diff")])),
                     ];
-                    if ui.hunks_unavailable.contains(&c.path) {
-                        rows.push(PanelRow::plain(Line::segs(vec![seg(
+                    let body = if ui.hunks_unavailable.contains(&c.path) {
+                        vec![PanelRow::plain(Line::segs(vec![seg(
                             g2(),
                             "diff unavailable (git failed)",
-                        )])));
+                        )]))]
                     } else if let Some(hunks) = ui.hunks.get(&c.path) {
+                        let mut body = Vec::new();
                         for hunk in hunks {
-                            rows.push(PanelRow::plain(Line::segs(vec![seg(
+                            body.push(PanelRow::plain(Line::segs(vec![seg(
                                 hue(Hue::Blue),
                                 hunk.header.clone(),
                             )])));
@@ -748,19 +749,33 @@ fn staging_region(
                                     '-' => hue(Hue::Red),
                                     _ => f(),
                                 };
-                                rows.push(PanelRow::plain(Line::segs(vec![seg(
+                                body.push(PanelRow::plain(Line::segs(vec![seg(
                                     token,
                                     format!("{origin}{text}"),
                                 )])));
                             }
                         }
+                        body
                     } else {
-                        rows.push(spinner(ui.docs.tick, "file diff"));
-                    }
-                    rows.push(PanelRow::plain(Line::segs(vec![seg(
+                        vec![spinner(ui.docs.tick, "file diff")]
+                    };
+                    let hint = PanelRow::plain(Line::segs(vec![seg(
                         g2(),
                         "enter to stage lines",
-                    )])));
+                    )]));
+                    let mut rows = Vec::with_capacity(avail);
+                    if avail == 0 {
+                        return rows;
+                    }
+                    if avail <= header.len() + 1 {
+                        rows.extend(header.into_iter().take(avail - 1));
+                        rows.push(hint);
+                        return rows;
+                    }
+                    rows.extend(header);
+                    let body_budget = avail.saturating_sub(rows.len() + 1);
+                    rows.extend(body.into_iter().take(body_budget));
+                    rows.push(hint);
                     rows
                 }
                 // A clean tree has no Files detail; the commit selection stays
@@ -886,11 +901,14 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let path = rest
-                .rsplit_once(" b/")
-                .map(|(_, path)| path)
-                .unwrap_or(rest)
-                .to_string();
+            let path = match rest.rsplit_once(" b/") {
+                Some((_, path)) => path.to_string(),
+                None => rest
+                    .rsplit_once(" \"b/")
+                    .map(|(_, path)| format!("\"{path}"))
+                    .unwrap_or_else(|| rest.to_string()),
+            };
+            let path = unquote_git_path(&path);
             current = Some((path, 0, 0));
         } else if let Some((_, added, deleted)) = current.as_mut() {
             if header {
@@ -922,6 +940,57 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
     }
     rows.truncate(avail);
     rows
+}
+
+/// Decode a Git C-style quoted path when `core.quotePath` requires it.
+fn unquote_git_path(path: &str) -> String {
+    let Some(quoted) = path.strip_prefix('"').and_then(|path| path.strip_suffix('"')) else {
+        return path.to_string();
+    };
+    let bytes = quoted.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&escaped) = bytes.get(i) else {
+            decoded.push(b'\\');
+            break;
+        };
+        match escaped {
+            b'a' => decoded.push(0x07),
+            b'b' => decoded.push(0x08),
+            b't' => decoded.push(b'\t'),
+            b'n' => decoded.push(b'\n'),
+            b'v' => decoded.push(0x0b),
+            b'f' => decoded.push(0x0c),
+            b'r' => decoded.push(b'\r'),
+            b'\\' | b'"' => decoded.push(escaped),
+            b'0'..=b'7' => {
+                let mut value = 0u16;
+                let mut digits = 0;
+                while digits < 3 {
+                    match bytes.get(i).copied() {
+                        Some(byte @ b'0'..=b'7') => {
+                            value = value * 8 + u16::from(byte - b'0');
+                            i += 1;
+                            digits += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                decoded.push(value as u8);
+                continue;
+            }
+            other => decoded.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Half-width commit view: full-width single-line history followed by the
@@ -1145,7 +1214,7 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
     ];
     match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
         Some((_, text)) => {
-            let body = avail.saturating_sub(out.len()).max(1);
+            let body = avail.saturating_sub(out.len());
             out.extend(diff_text_rows(text, ui.scroll, body));
         }
         None => out.push(spinner(ui.docs.tick, "stash diff")),
@@ -2266,6 +2335,38 @@ mod tests {
     }
 
     #[test]
+    fn files_main_region_windows_hunks_and_keeps_the_stage_hint() {
+        let m = model();
+        let mut u = ui(GitView::Files);
+        u.hunks.insert(
+            "src/a.rs".into(),
+            (0..8)
+                .map(|i| thegn_svc::git::Hunk {
+                    header: format!("@@ -{i} +{i} @@"),
+                    func: String::new(),
+                    lines: vec![('+', format!("line {i}"))],
+                    truncated: false,
+                })
+                .collect(),
+        );
+
+        let rows = staging_region(&m.panel, &u, true, 120, 5);
+        let rendered = rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert_eq!(rows.len(), 5, "region stays within its row budget: {rendered}");
+        assert!(rendered.contains("@@ -0 +0 @@"), "first hunk is visible: {rendered}");
+        assert!(
+            rendered.contains("enter to stage lines"),
+            "stage hint stays visible: {rendered}"
+        );
+        assert!(!rendered.contains("@@ -1 +1 @@"), "later hunks are windowed: {rendered}");
+    }
+
+    #[test]
     fn semantic_impact_summary_rides_the_full_frame() {
         use thegn_core::semantic::{EntityChange, EntityKind, EntitySummary, Touch};
         let mut m = model();
@@ -3001,6 +3102,43 @@ mod tests {
         assert_eq!(rendered[0], "FILES · 2", "{rendered:?}");
         assert_eq!(rendered[1], "q.sql|+1 −1", "{rendered:?}");
         assert_eq!(rendered[2], "next.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_decodes_git_quoted_paths() {
+        let text = concat!(
+            "diff --git \"a/x\\t\\303\\251.rs\" \"b/x\\t\\303\\251.rs\"\n",
+            "--- \"a/x\\t\\303\\251.rs\"\n",
+            "+++ \"b/x\\t\\303\\251.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "x\t\u{00e9}.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn stash_patch_respects_a_budget_smaller_than_its_header() {
+        let m = model();
+        let mut u = ui(GitView::Stash);
+        u.git.stash_diff = Some((
+            m.panel.stashes[0].sha.clone(),
+            "+patch line".into(),
+        ));
+
+        let rows = stash_region(&m.panel, &u, 3);
+        let rendered = rows
+            .iter()
+            .map(|row| text_of(&row.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert_eq!(rows.len(), 3, "region must honor its row budget: {rendered}");
+        assert!(!rendered.contains("patch line"), "no patch row fits: {rendered}");
     }
 
     #[test]
