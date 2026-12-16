@@ -53,6 +53,17 @@ pub static ROUTES: &[Route] = &[
         &["sessions.layout", "sessions.layout_update"],
         || get(http::shared_layout).post(http::apply_shared_layout),
     ),
+    route("/v1/sessions/{s}/model", &["session.model"], || {
+        get(http::session_model)
+    }),
+    route("/v1/sessions/{s}/layout/apply", &["session.apply_layout"], || {
+        post(http::apply_layout)
+    }),
+    route(
+        "/v1/sessions/{s}/layout/subscribe",
+        &["session.subscribe_layout"],
+        || get(http::subscribe_layout),
+    ),
     route("/v1/sessions/{s}/input", &["sessions.input"], || {
         post(http::send_input)
     }),
@@ -294,6 +305,17 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),
     ("sessions.layout", "GET", "/v1/sessions/{s}/layout"),
     ("sessions.layout_update", "POST", "/v1/sessions/{s}/layout"),
+    ("session.model", "GET", "/v1/sessions/{s}/model"),
+    (
+        "session.apply_layout",
+        "POST",
+        "/v1/sessions/{s}/layout/apply",
+    ),
+    (
+        "session.subscribe_layout",
+        "WS",
+        "/v1/sessions/{s}/layout/subscribe",
+    ),
     ("sessions.input", "POST", "/v1/sessions/{s}/input"),
     ("sessions.resize", "POST", "/v1/sessions/{s}/resize"),
     ("sessions.wait", "POST", "/v1/sessions/{s}/wait"),

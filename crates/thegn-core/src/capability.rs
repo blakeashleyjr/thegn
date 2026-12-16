@@ -270,6 +270,24 @@ pub const CATALOG: &[HostCapability] = &[
         "Apply an epoch- and sequence-fenced pane layout update",
     ),
     cap(
+        "session.model",
+        Verb::SessionModel,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Read a semantic session model snapshot",
+    ),
+    cap(
+        "session.apply_layout",
+        Verb::ApplyLayout,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Apply ordered semantic layout operations",
+    ),
+    cap(
+        "session.subscribe_layout",
+        Verb::SubscribeLayout,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Subscribe to one session's semantic layout changes",
+    ),
+    cap(
         "sessions.kill",
         Verb::KillSession,
         SurfaceSet::ALL,

@@ -11,7 +11,9 @@
 //! accepted compatibility decision proving the operation has no success path;
 //! THE-103 is that decision for the former browser-driving stub.
 
-use thegn_core::control_wire::FeedFilter;
+use thegn_core::control_wire::{
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutDelta, SessionModel,
+};
 use thegn_core::worker_api::{
     WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
     WorkerSpawnRequest, WorkerTranscriptRequest,
@@ -79,6 +81,10 @@ fn wire_schema() -> serde_json::Value {
         SessionRecord,
         ErrorBody,
         FeedFilter,
+        SessionModel,
+        LayoutDelta,
+        FocusChanged,
+        ApplyLayoutRequest,
         LayoutSnapshot,
         LayoutUpdate,
     );
@@ -109,6 +115,7 @@ fn wire_schema() -> serde_json::Value {
         EventsQuery,
         AttachQuery,
         SessionSearchQuery,
+        ApplyLayoutRequest,
         PluginsStatusReply,
         PluginStatusRow,
     );

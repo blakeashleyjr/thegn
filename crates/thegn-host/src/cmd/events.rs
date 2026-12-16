@@ -106,6 +106,22 @@ pub(crate) fn format_frame(frame: &EventFrame, json: bool) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        EventFrame::SessionModel(model) => format!(
+            "session_model session={} revision={}",
+            clean(&model.session_id),
+            model.revision
+        ),
+        EventFrame::LayoutDelta(delta) => format!(
+            "layout_delta session={} revision={} operations={}",
+            clean(&delta.session_id),
+            delta.revision,
+            delta.operations.len()
+        ),
+        EventFrame::FocusChanged(focus) => format!(
+            "focus_changed session={} pane={}",
+            clean(&focus.session_id),
+            focus.pane.map_or_else(|| "-".into(), |pane| pane.to_string())
+        ),
         EventFrame::PaneSnapshot {
             session,
             seq,

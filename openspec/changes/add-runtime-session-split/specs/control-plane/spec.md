@@ -68,6 +68,13 @@ layout change MUST map to a full chrome repaint on each client, and an idle
 layout stream MUST NOT wake an idle client. `sessions.layout_update` MUST remain
 available for one release after `session.apply` lands.
 
+The HTTP/WS control surface SHALL scope semantic model access per session:
+`session.model` reads a snapshot, `session.apply_layout` applies an ordered
+revision-fenced operation batch, and `session.subscribe_layout` streams the
+initial model followed by matching `LayoutDelta` and `FocusChanged` frames.
+These frames SHALL remain outside the generic observer-kind vocabulary so the
+THE-105 shared-roster bootstrap and filter contract remains unchanged.
+
 #### Scenario: A split in one client appears in another
 
 - **WHEN** an interactive client that owns the current binding calls

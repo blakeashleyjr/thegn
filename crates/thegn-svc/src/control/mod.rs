@@ -20,6 +20,7 @@ pub use thegn_core::control_error::ControlErrorCode;
 use thegn_core::control_wire::{EventFrame, PairingState};
 pub use thegn_core::plugin_status::PluginStatusRow;
 pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
+pub use thegn_core::control_wire::{ApplyLayoutRequest, LayoutDelta, SessionModel};
 use thegn_core::store::LeaseRow;
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -1381,6 +1382,26 @@ pub trait ControlApi: Send + Sync + 'static {
         _update: LayoutUpdate,
     ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
         Box::pin(async { Err(ControlError::Unimplemented("shared layout write")) })
+    }
+
+    /// Read a semantic session model snapshot. Transport-only implementations
+    /// fail closed until they own or can project that model.
+    fn session_model<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<SessionModel>> {
+        Box::pin(async { Err(ControlError::Unimplemented("session model read")) })
+    }
+
+    /// Apply ordered semantic layout operations. Implementations must enforce
+    /// the authenticated binding owner and epoch before accepting a request.
+    fn apply_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _request: ApplyLayoutRequest,
+    ) -> BoxFuture<'a, ControlResult<LayoutDelta>> {
+        Box::pin(async { Err(ControlError::Unimplemented("semantic layout write")) })
     }
 
     fn search_sessions<'a>(

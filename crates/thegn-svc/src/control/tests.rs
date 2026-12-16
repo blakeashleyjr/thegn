@@ -2237,6 +2237,44 @@ async fn shared_layout_routes_enforce_read_and_write_scopes() {
 }
 
 #[tokio::test]
+async fn semantic_session_routes_deny_unrelated_scopes_before_the_api() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    for (method, path) in [
+        ("GET", "/v1/sessions/s1/model"),
+        ("GET", "/v1/sessions/s1/layout/subscribe"),
+    ] {
+        assert_eq!(
+            call(&r, method, path, Some(&git)).await,
+            StatusCode::FORBIDDEN,
+            "{method} {path} must reject a Git-only token"
+        );
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {git}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op1","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "layout mutation must reject a Git-only token"
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "scope denial must precede the API"
+    );
+}
+
+#[tokio::test]
 async fn shared_layout_update_must_match_the_route_session() {
     let r = rig(false);
     let write = token(&r, "write");

@@ -22,7 +22,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use thegn_core::control_wire::{
-    EventDecoder, EventFrame, FeedFilter, Hello, MAX_WIRE_FRAME, PROTO_VERSION,
+    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutDelta, SessionModel,
+    MAX_WIRE_FRAME, PROTO_VERSION,
 };
 use thegn_core::store::ControlStore;
 
@@ -491,6 +492,7 @@ impl StreamEnd {
 enum StreamMode {
     Events { filter: FeedFilter },
     Attach { session: String },
+    Layout { session: String },
 }
 
 struct StreamGuard {
@@ -536,6 +538,18 @@ impl StreamGuard {
                 self.last_seq = Some(*seq);
                 Ok(())
             }
+            (StreamMode::Layout { session }, EventFrame::SessionModel(model)) => {
+                self.check_identity_for(session, &model.session_id)
+            }
+            (StreamMode::Layout { session }, EventFrame::LayoutDelta(delta)) => {
+                self.check_identity_for(session, &delta.session_id)
+            }
+            (StreamMode::Layout { session }, EventFrame::FocusChanged(focus)) => {
+                self.check_identity_for(session, &focus.session_id)
+            }
+            (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
+                "frame outside semantic layout stream vocabulary".into(),
+            )),
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
                 self.check_identity(session)?;
                 let Some(last_seq) = self.last_seq else {
@@ -566,11 +580,17 @@ impl StreamGuard {
     }
 
     fn check_identity(&self, got: &str) -> Result<(), StreamEnd> {
-        if let StreamMode::Attach { session: expected } = &self.mode
-            && got != expected
-        {
+        let expected = match &self.mode {
+            StreamMode::Attach { session } | StreamMode::Layout { session } => session,
+            StreamMode::Events { .. } => return Ok(()),
+        };
+        self.check_identity_for(expected, got)
+    }
+
+    fn check_identity_for(&self, expected: &str, got: &str) -> Result<(), StreamEnd> {
+        if got != expected {
             return Err(StreamEnd::IdentityMismatch {
-                expected: expected.clone(),
+                expected: expected.to_owned(),
                 got: got.to_owned(),
             });
         }
@@ -598,6 +618,16 @@ pub fn frame_json(frame: &EventFrame) -> Value {
     let mut value = match frame {
         EventFrame::Hello(h) => json!({
             "proto": h.proto, "server": h.server, "scopes": h.scopes,
+        }),
+        EventFrame::SessionModel(model) => json!({
+            "session_id": model.session_id, "revision": model.revision, "model": model.model,
+        }),
+        EventFrame::LayoutDelta(delta) => json!({
+            "session_id": delta.session_id, "base_revision": delta.base_revision,
+            "revision": delta.revision, "operations": delta.operations,
+        }),
+        EventFrame::FocusChanged(focus) => json!({
+            "session_id": focus.session_id, "pane": focus.pane,
         }),
         EventFrame::PaneSnapshot {
             session,
@@ -883,6 +913,23 @@ impl ControlClient {
     pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let v = self.request("GET", "/v1/sessions", None).await?;
         parse_session_roster(v)
+    }
+
+    /// Read the semantic session model snapshot for `session`.
+    pub async fn session_model(&self, session: &str) -> Result<SessionModel> {
+        let v = self
+            .request("GET", &session_path(session, "/model")?, None)
+            .await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// Apply an ordered semantic layout operation batch.
+    pub async fn apply_layout(&self, request: &ApplyLayoutRequest) -> Result<LayoutDelta> {
+        let path = session_path(&request.session_id, "/layout/apply")?;
+        let v = self
+            .request("POST", &path, Some(serde_json::to_value(request)?))
+            .await?;
+        Ok(serde_json::from_value(v)?)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -1718,7 +1765,28 @@ impl ControlClient {
     /// or the connect deadline elapses, the request cannot be built, the origin URL is invalid,
     /// or the server refuses the upgrade (for example a bad token or an unknown session).
     pub async fn subscribe_events_opts(&self, filter: &FeedFilter) -> Result<AttachStream> {
-        let path = events_path(filter);
+        self.subscribe_path(
+            events_path(filter),
+            StreamMode::Events {
+                filter: filter.clone(),
+            },
+        )
+        .await
+    }
+
+    /// Subscribe to one session's semantic model, layout deltas and focus
+    /// notifications over its scoped WebSocket route.
+    pub async fn subscribe_layout(&self, session: &str) -> Result<AttachStream> {
+        self.subscribe_path(
+            session_path(session, "/layout/subscribe")?,
+            StreamMode::Layout {
+                session: session.to_owned(),
+            },
+        )
+        .await
+    }
+
+    async fn subscribe_path(&self, path: String, mode: StreamMode) -> Result<AttachStream> {
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
                 "localhost".to_string(),
@@ -1760,9 +1828,6 @@ impl ControlClient {
         let connect = self.limits.connect_timeout;
         let (frame_tx, frame_rx) = tokio_mpsc::channel::<EventFrame>(256);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<AttachControl>(1);
-        let mode = StreamMode::Events {
-            filter: filter.clone(),
-        };
         let liveness = match &self.addr {
             ControlAddr::Unix(_) => None,
             _ => Some(REMOTE_LIVENESS),
@@ -3135,6 +3200,32 @@ mod tests {
         });
         assert!(matches!(
             events.admit(&snapshot),
+            Err(StreamEnd::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn layout_stream_accepts_only_its_session_model_vocabulary() {
+        let mut stream = StreamGuard::new(StreamMode::Layout {
+            session: "s1".into(),
+        });
+        let model = EventFrame::SessionModel(SessionModel {
+            session_id: "s1".into(),
+            revision: 1,
+            model: serde_json::json!({"groups": []}),
+        });
+        assert!(stream.admit(&model).is_ok());
+        assert!(matches!(
+            stream.admit(&EventFrame::FocusChanged(
+                thegn_core::control_wire::FocusChanged {
+                    session_id: "s2".into(),
+                    pane: Some(3),
+                }
+            )),
+            Err(StreamEnd::IdentityMismatch { .. })
+        ));
+        assert!(matches!(
+            stream.admit(&EventFrame::Sessions),
             Err(StreamEnd::Protocol(_))
         ));
     }
