@@ -39,7 +39,7 @@ impl tg_kit::AppTile for TestTile {
 struct Fixture {
     app: AppHost,
     panes: crate::panes::Panes,
-    session: Session,
+    session: crate::session_handle::LocalSession,
     focus: FocusState,
     chrome: crate::layout::ChromeLayout,
     model: FrameModel,
@@ -71,10 +71,10 @@ impl Fixture {
         Self {
             app: AppHost::new(vec![slot]),
             panes,
-            session: Session {
+            session: crate::session_handle::LocalSession::new(Session {
                 worktrees: vec![group],
                 ..Session::default()
-            },
+            }),
             focus: FocusState {
                 zone: Zone::Sidebar,
                 locked: false,

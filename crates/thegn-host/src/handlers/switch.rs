@@ -293,6 +293,7 @@ mod tests {
         group.tabs[1].title = "blue".into();
         group.tabs[2].title = "coral".into();
         group.active_tab = 0;
+        let mut session = crate::session_handle::LocalSession::new(session);
         let (mut model, mut sb) = built(&session, crate::sidebar::SortMode::Manual, &[]);
         let (tx, _rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
         let mut panes = Panes::new(tx);
