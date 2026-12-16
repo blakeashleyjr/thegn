@@ -96,7 +96,9 @@ validate_steps() {
       ;;
     text) [[ -n $arg ]] || fail "$STEPS:$line: text is empty" ;;
     pause)
-      [[ $arg =~ ^[0-9]{1,5}$ ]] && ((10#$arg <= 60000)) || fail "$STEPS:$line: pause must be 0-60000 milliseconds"
+      if ! [[ $arg =~ ^[0-9]{1,5}$ ]] || ((10#$arg > 60000)); then
+        fail "$STEPS:$line: pause must be 0-60000 milliseconds"
+      fi
       ;;
     snap)
       [[ $arg =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ && $arg != . && $arg != .. ]] || fail "$STEPS:$line: snapshot name must be a safe basename"
@@ -283,7 +285,7 @@ find_demo_agent_worktree() {
 assert_demo_agent_commit() {
   local path
   path="$(find_demo_agent_worktree)"
-  private_run "$GIT_BIN" -C "$path" show HEAD:README.md | \
+  private_run "$GIT_BIN" -C "$path" show HEAD:README.md |
     grep -Fq 'See CHANGELOG.md for release notes.' || fail "agent did not commit before review"
 }
 
@@ -294,7 +296,7 @@ queue_demo_agent() {
 }
 
 assert_agent_merged() {
-  private_run "$GIT_BIN" -C "$T/repo" show refs/heads/main:README.md | \
+  private_run "$GIT_BIN" -C "$T/repo" show refs/heads/main:README.md |
     grep -Fq 'See CHANGELOG.md for release notes.' || fail "main does not contain the agent commit"
 }
 

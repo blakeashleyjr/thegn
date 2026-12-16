@@ -1983,7 +1983,10 @@ mod tests {
     }
 
     #[test]
-    fn fast_forward_refuses_a_branch_whose_upstream_ref_has_another_name() {
+    // fint-4's HUNT-host-66 refused this shape because svc could only fetch
+    // the same-named ref; fint-5 (THE-3462) taught fast_forward the configured
+    // upstream branch, so the branch must follow `feature-x`, never `feat`.
+    fn fast_forward_follows_an_upstream_ref_with_another_name() {
         let source = tempfile::tempdir().unwrap();
         let clone = tempfile::tempdir().unwrap();
         init_repo(source.path());
@@ -2017,8 +2020,6 @@ mod tests {
             feat_tip, feature_tip,
             "upstream refs must have different tips"
         );
-        let local_tip = git_out(clone.path(), &["rev-parse", "refs/heads/feat"]);
-
         let result = execute(
             GitOp::FastForward {
                 branch: "feat".into(),
@@ -2027,16 +2028,11 @@ mod tests {
             &GitLoc::Local(clone.path().to_path_buf()),
             false,
         );
-        assert!(
-            matches!(
-                result,
-                GitOpResult::Err(ref message) if message.contains("configured upstream")
-            ),
-            "{result:?}"
-        );
+        assert!(matches!(result, GitOpResult::Ok(_)), "{result:?}");
         assert_eq!(
             git_out(clone.path(), &["rev-parse", "refs/heads/feat"]),
-            local_tip
+            feature_tip,
+            "the configured upstream ref, not the same-named one, is followed"
         );
     }
 

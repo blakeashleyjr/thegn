@@ -881,7 +881,8 @@ mod tests {
         )
         .expect("grant choice is consumed");
 
-        assert!(status.contains("refused"));
+        // main's grant_refusal wording ("cannot override") replaces fint-6's.
+        assert!(status.contains("cannot override"), "{status}");
         assert!(status.contains("never"));
         assert!(pending.is_none());
 

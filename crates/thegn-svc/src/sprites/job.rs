@@ -1632,7 +1632,10 @@ struct HashedOutputs {
     unreadable: BTreeMap<String, String>,
 }
 
-/// True when the provider retained an HTTP 404 for the failed read.
+/// True when the provider retained an HTTP 404 for the failed fs read or
+/// write. Only the typed status counts: a `404` elsewhere in the message (a
+/// checkout root, a sprite name or a URL) must never read as "absent", or the
+/// owner-marker check would fail open and overwrite another project's marker.
 fn is_not_found(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::provider::ProviderHttpStatusError>()
@@ -3495,11 +3498,6 @@ impl SpritesSelectedRunner {
     }
 }
 
-/// True when a Sprites fs call failed with HTTP 404. Only the status the
-/// provider appends to its own message counts: a `404` elsewhere in the chain
-/// (a checkout root, a sprite name or a URL) must never read as "absent",
-/// because the owner-marker check would then fail open and overwrite another
-/// project's marker.
 pub(crate) fn millis_i64(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

@@ -645,12 +645,17 @@ mod tests {
             group.active_tab, 0,
             "tab:true with focus:false preserves the selected tab"
         );
-        assert_eq!(group.tabs[0].focused_pane, typing, "the original pane keeps focus");
+        assert_eq!(
+            group.tabs[0].focused_pane, typing,
+            "the original pane keeps focus"
+        );
         let adopted_tab = &group.tabs[1];
+        // fint-4's place_leaf fills the new tab's placeholder instead of
+        // splitting beside it, so the tab holds only the adopted pane.
         assert_eq!(
             adopted_tab.center.pane_ids().len(),
-            2,
-            "the agent pane split into the new tab"
+            1,
+            "the agent pane replaces the new tab's placeholder"
         );
         assert_eq!(
             panes.table[&adopted_tab.focused_pane]

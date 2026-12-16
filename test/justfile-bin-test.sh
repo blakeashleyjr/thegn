@@ -144,6 +144,7 @@ thegn_binary_freshness "$(stub nosha "unavailable (build 1)")" "$repo" 2>"$TMP/n
 [[ $rc -eq 2 ]] || fail "recognized SHA-less binary: rc=$rc"
 
 old_format="$TMP/old-format"
+# shellcheck disable=SC2016 # $1/$2 belong to the stub, not this shell.
 printf '#!/bin/sh\n[ "$1 $2" = "api coverage" ] && printf "schema_version: 1\\n"\n' >"$old_format"
 chmod +x "$old_format"
 rc=0
@@ -167,7 +168,7 @@ rc=0
 (cd "$relative_target_fixture" && CARGO_TARGET_DIR='cache-link/../out' \
   "$ROOT/test/smoke.sh") >"$TMP/relative-smoke.out" 2>&1 || rc=$?
 [[ $rc -eq 1 ]] || fail "direct smoke did not preserve physical .. resolution: rc=$rc"
-grep -Fq "$relative_target_fixture/real-parent/out/debug/thegn" "$TMP/relative-smoke.out" || \
+grep -Fq "$relative_target_fixture/real-parent/out/debug/thegn" "$TMP/relative-smoke.out" ||
   fail "direct smoke resolved symlink/.. lexically: $(cat "$TMP/relative-smoke.out")"
 
 failed_probe="$TMP/failed-probe"
@@ -212,7 +213,7 @@ for probe in "$old_format" "$failed_probe"; do
   rc=0
   "$ROOT/test/smoke.sh" "$probe" >"$TMP/smoke-probe.out" 2>&1 || rc=$?
   [[ $rc -eq 1 ]] || fail "smoke accepted an unreadable revision probe: $probe (rc=$rc)"
-  grep -Fq "could not read a recognized revision" "$TMP/smoke-probe.out" || \
+  grep -Fq "could not read a recognized revision" "$TMP/smoke-probe.out" ||
     fail "smoke omitted unreadable revision diagnostic: $(cat "$TMP/smoke-probe.out")"
 done
 

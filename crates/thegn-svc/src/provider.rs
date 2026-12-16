@@ -3322,10 +3322,12 @@ impl SpritesProvider {
             .send()
             .await
             .map_err(|error| redacted_transport_error("sprites", "PUT /fs/write", &error))?;
-        if resp.status().is_success() {
+        let status = resp.status();
+        if status.is_success() {
             Ok(())
         } else {
-            Err(anyhow!("sprites write {path} failed ({})", resp.status()))
+            // Typed like `fs_read_capped`: callers classify a 404 by status.
+            Err(ProviderHttpStatusError::new(format!("sprites write {path} failed"), status).into())
         }
     }
 

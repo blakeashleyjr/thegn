@@ -2973,7 +2973,17 @@ mod tests {
             .send(PaneEvent::Output(0, b"working".to_vec()))
             .await
             .expect("actor accepts output");
-        assert_eq!(probe(&h).await.state, PaneAgentState::Working);
+        // The actor's select is unbiased across the pane and message channels,
+        // so a probe sent right behind the output can be served first. Wait
+        // (bounded) for the output to land instead of racing it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe(&h).await.state != PaneAgentState::Working {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "output never moved the pane to Working"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         h.msg_tx
             .send(SessionMsg::Stdin(b"\n".to_vec()))
             .await
