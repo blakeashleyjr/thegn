@@ -10,7 +10,8 @@
 
 use std::fmt::Write as _;
 use thegn_core::control::{
-    ScopeSet, TOKEN_ID_HEX, TOKEN_SECRET_HEX, TokenKind, format_token, parse_token,
+    ROUTE_TO_HOST_TOKEN_LABEL_PREFIX, ScopeSet, TOKEN_ID_HEX, TOKEN_SECRET_HEX, TokenKind,
+    format_token, parse_token,
 };
 use thegn_core::store::{ControlStore, PairingRow};
 
@@ -206,6 +207,12 @@ pub fn verify_checked(
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
         return Ok(None);
     }
+    // Tokens redeemed from pairing codes carry their code row in `parent_id`.
+    // Older rows may still have a reserved label from before redemption
+    // sanitized caller-provided labels, so reject them at the bearer boundary.
+    if row.parent_id.is_some() && is_reserved_identity_label(&row.label) {
+        return None;
+    }
     // Reject reserved labels on rows redeemed from a pairing code, including
     // rows minted before redemption began enforcing this rule. Host-minted
     // Lead and route-to-host tokens have no parent and remain valid.
@@ -223,6 +230,11 @@ pub fn verify_checked(
 pub(super) fn is_host_reserved_label(label: &str) -> bool {
     thegn_core::lead_confine::is_lead_label(label)
         || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
+}
+
+fn is_reserved_identity_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
 /// The Lead token's sliding refresh (b155): when a Lead-confined token is
@@ -330,6 +342,13 @@ pub fn redeem(
     // Atomic single-use consume (rejects expired/revoked/already-redeemed).
     let Some(code_row) = store.redeem_pairing_code(&parts.id, now_ms)? else {
         return Ok(None);
+    };
+    // These labels carry host-minted identities elsewhere. A pairing-code
+    // holder may choose a display label, but must not mint either identity.
+    let label = if is_reserved_identity_label(label) {
+        "paired device"
+    } else {
+        label
     };
     let mut minted = mint(
         TokenKind::Control,
@@ -812,6 +831,33 @@ mod tests {
             assert!(
                 verify(&db, &host_minted.token, 2_000).is_some(),
                 "host-minted token with {label:?} must verify"
+            );
+        }
+    }
+
+    #[test]
+    fn redeem_does_not_grant_reserved_labels_from_pairing_code() {
+        for requested_label in ["lead", "lead:g/0", "route-to-host:forged"] {
+            let db = Db::open_memory().unwrap();
+            let code = mint(
+                TokenKind::PairingCode,
+                ScopeSet::parse("read"),
+                "",
+                None,
+                None,
+                1_000,
+            );
+            db.put_pairing(&code.row).unwrap();
+
+            let minted = redeem(&db, &code.token, requested_label, false, 2_000)
+                .unwrap()
+                .expect("valid pairing code redeems");
+            let ctx = verify(&db, &minted.token, 3_000).expect("minted token verifies");
+
+            assert_eq!(ctx.label, "paired device");
+            assert!(!ctx.lead_confined);
+            assert!(
+                thegn_core::control::RouteToHostTokenBinding::parse_label(&ctx.label).is_none()
             );
         }
     }

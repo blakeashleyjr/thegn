@@ -338,6 +338,16 @@ remain discoverable through the catalog or generated schemas.
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
 - **THEN** it receives a scoped token and attaches to the session over the control API
 
+#### Scenario: A pairing label cannot claim a host-minted identity
+
+- **WHEN** a pairing-code holder requests a label reserved for Lead or route-to-host tokens
+- **THEN** the redeemed token receives the ordinary `paired device` label and gains neither identity
+
+#### Scenario: A legacy derived token cannot claim a host-minted identity
+
+- **WHEN** a stored token derived from a pairing code has a reserved Lead or route-to-host label
+- **THEN** bearer verification refuses the token, including if it was approved before label sanitization
+
 #### Scenario: Revoked pairing is refused
 
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
