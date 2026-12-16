@@ -239,6 +239,28 @@ recording the pinned tenancy so capacity accounting stays truthful.
 - **THEN** the sandbox lands on `gpu-box` without consulting the broker and a
   `pinned` tenancy row records its resource floor there
 
+### Requirement: Explicit local environments bypass host placement
+
+When placement is enabled, the broker SHALL apply only when no named
+environment configuration is resolved. An environment configured with
+`placement = "local"` SHALL stay on the local host and SHALL NOT acquire a
+broker placement or tenancy. A host with a persisted failure at the `Connect`
+step SHALL be ineligible for new broker placements, including when the
+failure is marked retryable. A live tenancy on such a host SHALL be released
+before the broker chooses a replacement.
+
+#### Scenario: Explicit local environment stays local
+
+- **WHEN** an enabled placement engine opens a workspace resolved to an
+  environment configured with `placement = "local"`
+- **THEN** the environment bypasses the broker and runs locally
+
+#### Scenario: Failed host connection is excluded
+
+- **WHEN** a host has a persisted retryable failure at the `Connect` step
+- **THEN** the broker does not choose that host, including for a worktree with
+  a live tenancy there, and may choose another eligible host
+
 ### Requirement: Every host's resources are visible in one place — declared, reserved, and measured
 
 thegn SHALL maintain a per-host resource view covering ALL hosts — managed

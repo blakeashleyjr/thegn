@@ -299,10 +299,14 @@ pub(crate) fn registered_project_records(
             {
                 return None;
             }
-            let bytes = directory
-                .read_regular(file_name, REGISTERED_PROJECT_RECORD_LIMIT)
-                .ok()??;
-            let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let Ok(Some(bytes)) =
+                directory.read_regular(file_name, REGISTERED_PROJECT_RECORD_LIMIT)
+            else {
+                return None;
+            };
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return None;
+            };
             if record.get("worktree")?.as_str()? != worktree.to_string_lossy().as_ref() {
                 return None;
             }
@@ -866,9 +870,13 @@ pub(crate) struct ComposeTarget {
 
 impl ComposeTarget {
     pub(crate) fn for_spec(spec: &SandboxSpec) -> Result<Self, ComposeError> {
+        let profiles = match std::env::var("COMPOSE_PROFILES") {
+            Ok(profiles) => Some(profiles),
+            Err(std::env::VarError::NotPresent | std::env::VarError::NotUnicode(_)) => None,
+        };
         Self::for_spec_with_profiles(
             spec,
-            parse_compose_profiles(std::env::var("COMPOSE_PROFILES").ok().as_deref()),
+            parse_compose_profiles(profiles.as_deref()),
         )
     }
 
@@ -1782,7 +1790,10 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let context = std::env::var("DOCKER_CONTEXT").ok();
+    let context = match std::env::var("DOCKER_CONTEXT") {
+        Ok(context) => Some(context),
+        Err(std::env::VarError::NotPresent | std::env::VarError::NotUnicode(_)) => None,
+    };
     let host = match std::env::var("DOCKER_HOST") {
         Ok(host) if !host.trim().is_empty() => Some(host),
         Ok(_) | Err(_) => None,
