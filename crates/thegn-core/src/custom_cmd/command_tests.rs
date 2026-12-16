@@ -171,6 +171,53 @@ fn cumulative_and_quote_amplification_budgets_fail_during_construction() {
 }
 
 #[test]
+fn remote_command_projection_wraps_custom_command_before_login_shell_parsing() {
+    use base64::Engine as _;
+
+    let value = "\\';printf injected;#";
+    let expanded = compile(
+        &config("printf '%s' {{.SelectedCommit.Subject}}"),
+        &context(value),
+    )
+    .unwrap();
+    let loc = GitLoc::Remote {
+        ssh: SshTarget::plain("example-host".into(), 22, false),
+        path: "/".into(),
+    };
+    let command = expanded.command(&loc);
+    let remote = command
+        .get_args()
+        .last()
+        .expect("remote projection has one wrapped command")
+        .to_string_lossy();
+    let payload = remote
+        .split_once("p=")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map(|(payload, _)| payload)
+        .expect("SSH wrapper has an encoded payload");
+    let script = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("SSH payload is base64"),
+    )
+    .expect("custom command script is utf8");
+    assert!(script.contains("printf '%s'"), "{script}");
+
+    for shell in [crate::util::which_path("sh"), crate::util::which_path("fish")]
+        .into_iter()
+        .flatten()
+    {
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(remote.to_string())
+            .output()
+            .expect("run projected SSH command under shell");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, value.as_bytes());
+    }
+}
+
+#[test]
 fn every_data_family_is_inert_across_modes_and_transport_projections() {
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("must-not-exist");

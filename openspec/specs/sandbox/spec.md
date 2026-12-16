@@ -1484,6 +1484,31 @@ via an implicit anonymous host whose install consent is `never`.
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
 
+### Requirement: SSH remote commands are independent of the login shell
+
+Shell scripts composed by thegn for SSH worktree operations SHALL reach an
+explicit POSIX shell as encoded script data. The remote login shell MUST NOT
+parse the script contents, including commands that carry repository names,
+commit metadata, file names, or other user-controlled values. The encoded
+payload SHALL be emitted once, and the remote host SHALL provide `base64` with
+either `-d` or `-D` support on `PATH`; when neither decoder mode works, the
+wrapper SHALL print a diagnostic and exit 127. Mosh bootstraps that forward a
+command through SSH SHALL use the same fixed wrapper and encoded payload.
+
+#### Scenario: SSH worktree command runs with a non-POSIX login shell
+
+- **WHEN** an SSH worktree command contains values with quotes or backslashes
+- **THEN** the remote login shell parses only a fixed wrapper and the command
+  runs with the original values in a POSIX shell
+
+#### Scenario: SSH wrapper handles large scripts and missing decoders
+
+- **WHEN** an SSH command contains a script that fits the supported command
+  size and the remote host has a compatible base64 decoder
+- **THEN** the payload appears once and the command runs
+- **WHEN** neither `base64 -d` nor `base64 -D` can decode the payload
+- **THEN** the wrapper reports the missing decoder requirement and exits 127
+
 ### Requirement: SSH worktree commits can be pulled back and cleaned up
 
 For an SSH env whose worktree is recorded at a remote path, `thegn env pull`

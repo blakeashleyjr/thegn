@@ -14,6 +14,7 @@
 
 use crate::store::WorkspaceStore;
 use crate::util;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -314,7 +315,7 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
     argv.push(ssh.host.clone());
-    argv.push("printf %s \"$HOME\"".into());
+    argv.push(ssh_remote_command("printf %s \"$HOME\"", false));
     let out = Command::new(&argv[0])
         .args(&argv[1..])
         .output()
@@ -350,6 +351,37 @@ fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
         (None, false) => format!("ssh was terminated: {tail}"),
         (None, true) => "ssh was terminated without stderr".to_string(),
     }
+}
+
+/// Encode a POSIX shell script as data for ssh's remote login shell, then run
+/// it with `/bin/sh`. The login shell sees only this fixed wrapper and a
+/// base64 payload, so shell-specific quoting rules cannot reinterpret script
+/// contents. The remote host must provide `base64` with either `-d` or `-D` on
+/// its login PATH. `login` preserves login-shell startup behavior where callers
+/// rely on it.
+pub fn ssh_remote_command(script: &str, login: bool) -> String {
+    format!("/bin/sh -c '{}'", ssh_remote_command_body(script, login))
+}
+
+/// Return the decoder body as a shell command argument, without single quotes
+/// or backslashes, so mosh's POSIX quoting remains valid under fish as well.
+pub(crate) fn ssh_remote_command_body(script: &str, login: bool) -> String {
+    let payload = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    let shell = if login { "-lc" } else { "-c" };
+    format!(
+        concat!(
+            "p={payload}; ",
+            "if x=$(printf %s \"$p\" | base64 -d 2>/dev/null); then ",
+            "/bin/sh {shell} \"$x\"; ",
+            "elif x=$(printf %s \"$p\" | base64 -D 2>/dev/null); then ",
+            "/bin/sh {shell} \"$x\"; ",
+            "else printf \"%s\" ",
+            "\"thegn: SSH remote command requires base64 (-d or -D) on PATH\" >&2; ",
+            "exit 127; fi"
+        ),
+        payload = payload,
+        shell = shell,
+    )
 }
 
 /// Serialized form stored in `worktrees.location` for an ssh remote.
@@ -587,9 +619,9 @@ impl GitLoc {
     }
 
     /// Build an interactive terminal process projection for this location.
-    /// Remote commands use ssh's interactive authentication mode and a single
-    /// quoted remote shell command. Providers have no interactive prefix in
-    /// their persisted location record and must fail closed.
+    /// Remote commands use ssh's interactive authentication mode and a fixed
+    /// shell-neutral wrapper carrying the command as data. Providers have no
+    /// interactive prefix in their persisted location record and must fail closed.
     pub fn interactive_argv(
         &self,
         program: &[String],
@@ -623,7 +655,7 @@ impl GitLoc {
                 argv.push("-t".into());
                 argv.push(host.to_string());
                 argv.push("--".into());
-                argv.push(util::sh_join(&["/bin/sh".into(), "-lc".into(), remote]));
+                argv.push(ssh_remote_command(&remote, true));
                 Ok((argv, None))
             }
             GitLoc::Provider { .. } => Err(
@@ -865,7 +897,7 @@ impl GitLoc {
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
         argv.push(ssh.host.clone());
-        argv.push(remote_cmd);
+        argv.push(ssh_remote_command(&remote_cmd, false));
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -1684,6 +1716,22 @@ fn tagged_git_path_read_result(
 mod tests {
     use super::*;
 
+    fn decoded_remote_script(command: &str) -> String {
+        use base64::Engine as _;
+
+        let payload = command
+            .split_once("p=")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .map(|(payload, _)| payload)
+            .expect("wrapper contains one payload assignment");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("wrapper payload is base64"),
+        )
+        .expect("script is utf8")
+    }
+
     use crate::sandbox_backend::HostOs;
 
     fn short_run() -> PathBuf {
@@ -2267,10 +2315,8 @@ mod tests {
             "-t".into(),
             "dev@example.test".into(),
             "--".into(),
-            util::sh_join(&[
-                "/bin/sh".into(),
-                "-lc".into(),
-                format!(
+            ssh_remote_command(
+                &format!(
                     "{} cd {} && exec git status --short",
                     util::GIT_ENV_VARS
                         .iter()
@@ -2279,7 +2325,8 @@ mod tests {
                         .join(" "),
                     util::sh_quote("/srv/work tree/it's-here")
                 ),
-            ]),
+                true,
+            ),
         ]);
         assert_eq!(argv, expected);
         assert!(!argv.contains(&"BatchMode=yes".into()));
@@ -2298,6 +2345,44 @@ mod tests {
                 "unsafe SSH destination should be refused: {host:?}"
             );
         }
+    }
+
+    #[test]
+    fn ssh_remote_command_keeps_script_data_out_of_login_shell_parsing() {
+        use base64::Engine as _;
+
+        let value = "\\';printf injected;#";
+        let script = format!("printf '%s' {}", util::sh_quote(value));
+        let command = ssh_remote_command(&script, false);
+        assert!(command.contains("base64 -d"));
+        assert!(command.contains("base64 -D"));
+        assert!(command.contains("requires base64 (-d or -D) on PATH"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        assert_eq!(
+            command.matches(encoded.as_str()).count(),
+            1
+        );
+        assert!(!command.contains(value));
+        assert_eq!(decoded_remote_script(&command), script);
+
+        let Some(fish) = util::which_path("fish") else {
+            return;
+        };
+        let output = Command::new(fish)
+            .arg("-c")
+            .arg(command)
+            .output()
+            .expect("run generated SSH wrapper under fish");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, value.as_bytes());
+    }
+
+    #[test]
+    fn ssh_remote_command_keeps_large_scripts_under_argument_limits() {
+        let script = format!("printf '%s' '{}'", "x".repeat(32 * 1024));
+        let command = ssh_remote_command(&script, false);
+        assert_eq!(decoded_remote_script(&command), script);
+        assert!(command.len() < 64 * 1024);
     }
 
     #[test]
@@ -2630,10 +2715,9 @@ mod tests {
         assert_eq!(argv[0], "ssh");
         assert!(argv.iter().any(|a| a == "-p"));
         assert!(argv.iter().any(|a| a == "user@box"));
-        assert!(
-            argv.last()
-                .unwrap()
-                .contains("git -C /remote/wt status --short")
+        assert_eq!(
+            argv.last().unwrap(),
+            &ssh_remote_command("git -C /remote/wt status --short", false)
         );
     }
 
@@ -2720,12 +2804,8 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(
-            gh_argv
-                .last()
-                .unwrap()
-                .contains("cd /workspace && gh pr list")
-        );
+        assert!(decoded_remote_script(gh_argv.last().unwrap())
+            .contains("cd /workspace && gh pr list"));
     }
 
     #[test]
@@ -2739,9 +2819,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(
-            last.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
-            "{last}"
+        assert_eq!(
+            last,
+            ssh_remote_command("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i", false)
         );
 
         let local = GitLoc::from_db("/wt/x", None);
@@ -2786,7 +2866,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(last.contains("cd /r/wt && gh pr view"));
+        assert!(decoded_remote_script(&last).contains("cd /r/wt && gh pr view"));
     }
 
     #[test]

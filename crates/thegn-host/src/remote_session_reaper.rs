@@ -1,7 +1,7 @@
 //! Best-effort cleanup for interactive processes left on SSH worktree hosts.
 
 use std::process::Command;
-use thegn_core::remote::SshTarget;
+use thegn_core::remote::{SshTarget, ssh_remote_command};
 
 /// Build an idempotent remote command that terminates matching worktree
 /// processes, their dtach/mosh masters, and any associated dtach socket.
@@ -79,9 +79,10 @@ pub(super) fn ssh_command_with_program(
     program: &str,
 ) -> Command {
     let mut command = Command::new(program);
-    command.args(target.ssh_base(true));
+    let ssh_args = target.ssh_base(true);
+    command.args(&ssh_args[1..]);
     command.arg(&target.host);
-    command.arg(reap_script(remote_path));
+    command.arg(ssh_remote_command(&reap_script(remote_path), false));
     command
 }
 
