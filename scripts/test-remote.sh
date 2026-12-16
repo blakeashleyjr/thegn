@@ -42,6 +42,10 @@
 #                            (`ssh -F`); the Windows VM recipes pass their own.
 #   THEGN_REMOTE_SSH         ssh binary (default: ssh). Exists for the hermetic
 #                            self-test, which substitutes a local shim.
+#   THEGN_REMOTE_FETCH        relative path under <remote-dir> to copy back after
+#                            a successful unix gate (for example src/mobile/x).
+#   THEGN_REMOTE_FETCH_DIR    local destination for the fetched basename.
+#                            Default: $repo/target/remote-fetch.
 #   THEGN_REMOTE_CLEAN=1     also delete <remote-dir> (incl. target/) afterwards.
 #
 # No credentials live here: authentication is whatever your ssh config says.
@@ -79,6 +83,33 @@ rssh() { "$ssh_bin" "${ssh_opts[@]}" "$host" "$@"; }
 remote_os=${THEGN_REMOTE_OS:-}
 remote_dir=""
 cleanup_cmd=""
+fetch=${THEGN_REMOTE_FETCH:-}
+fetch_dir=${THEGN_REMOTE_FETCH_DIR:-$repo/target/remote-fetch}
+
+check_remote_path() {
+  local var=$1 value=$2 part
+  case "$value" in
+  '' | *[!A-Za-z0-9._/:-]*)
+    echo "test-remote: $var may only contain [A-Za-z0-9._/:-], got '$value'" >&2
+    exit 2
+    ;;
+  esac
+  case "$value" in
+  /* | [A-Za-z]:*)
+    echo "test-remote: $var must be relative to the remote login directory, got '$value'" >&2
+    exit 2
+    ;;
+  esac
+  IFS=/ read -r -a path_parts <<<"$value"
+  for part in "${path_parts[@]}"; do
+    case "$part" in
+    . | ..)
+      echo "test-remote: $var must not contain '.' or '..' path segments, got '$value'" >&2
+      exit 2
+      ;;
+    esac
+  done
+}
 
 # shellcheck disable=SC2329 # invoked by the EXIT trap below
 finish() {
@@ -118,33 +149,20 @@ unix | windows) ;;
 esac
 
 name=$(basename "$repo" | tr -c 'A-Za-z0-9._\n-' '_')
+if [ -n "$fetch" ]; then
+  check_remote_path THEGN_REMOTE_FETCH "$fetch"
+fi
 if [ "$remote_os" = windows ]; then
+  if [ -n "$fetch" ]; then
+    echo "test-remote: THEGN_REMOTE_FETCH is unix only" >&2
+    exit 2
+  fi
   remote_dir=${THEGN_REMOTE_DIR:-tgr/$name}
 else
   remote_dir=${THEGN_REMOTE_DIR:-.cache/thegn-remote/$name}
 fi
 remote_dir=${remote_dir#\~/}
-case "$remote_dir" in
-'' | *[!A-Za-z0-9._/:-]*)
-  echo "test-remote: THEGN_REMOTE_DIR may only contain [A-Za-z0-9._/:-], got '$remote_dir'" >&2
-  exit 2
-  ;;
-esac
-case "$remote_dir" in
-/* | [A-Za-z]:*)
-  echo "test-remote: THEGN_REMOTE_DIR must be relative to the remote login directory, got '$remote_dir'" >&2
-  exit 2
-  ;;
-esac
-IFS=/ read -r -a remote_dir_parts <<<"$remote_dir"
-for part in "${remote_dir_parts[@]}"; do
-  case "$part" in
-  . | ..)
-    echo "test-remote: THEGN_REMOTE_DIR must not contain '.' or '..' path segments, got '$remote_dir'" >&2
-    exit 2
-    ;;
-  esac
-done
+check_remote_path THEGN_REMOTE_DIR "$remote_dir"
 
 # --- 1. pack ----------------------------------------------------------------
 # `ls-files --cached` still lists a tracked file deleted in the working tree;
@@ -256,6 +274,19 @@ EOF
   rssh "$(ps_cmd "$run")" </dev/null
   rc=$?
   set -e
+fi
+
+if [ "$rc" -eq 0 ] && [ -n "$fetch" ]; then
+  base=$(basename "$fetch")
+  part="$fetch_dir/.$base.part"
+  if mkdir -p "$fetch_dir" && rssh "cat '$remote_dir/$fetch'" </dev/null >"$part" && \
+    mv "$part" "$fetch_dir/$base"; then
+    echo "test-remote: fetched $fetch -> $fetch_dir/$base" >&2
+  else
+    rm -f "$part"
+    echo "test-remote: failed to fetch $fetch from $host:$remote_dir" >&2
+    rc=1
+  fi
 fi
 
 echo "test-remote: $host exited $rc" >&2

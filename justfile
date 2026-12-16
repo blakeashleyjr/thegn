@@ -1117,11 +1117,18 @@ test-remote host *args:
 test-remote-selftest:
     bash test/remote-runner-selftest.sh
 
+# Ship this worktree to a build host (default $THEGN_MOBILE_HOST) and run one
+# mobile/tools/step.sh step inside `nix develop .#mobile`. Humans/verify only.
+[positional-arguments]
+mobile-remote host="" step="" *args:
+    scripts/mobile-remote.sh "$@"
+
 # Static guard for the androidenv mobile shell (THE-3128): NDK r28+, scoped
 # licence/unfree, README versions match flake.nix. No nix, no network.
 test-mobile-tools:
     python3 -B test/mobile/androidenv_shell_test.py
     python3 -B test/mobile/androidenv_shell_test.py --selftest
+    bash test/mobile/step-selftest.sh
 
 # Hermetic evidence-runner checks and the opt-in macOS OCI runtime capture.
 # The latter requires an interactive owner-provided output path and runs only

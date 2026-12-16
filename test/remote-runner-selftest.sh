@@ -89,6 +89,28 @@ for bad_dir in 'a b;rm' / /Users ../outside a/../outside a/./b; do
   set -e
   [ "$rc" -eq 2 ] || fail "unsafe THEGN_REMOTE_DIR '$bad_dir' was not refused (rc=$rc)"
 done
+for bad_fetch in ../x /etc/passwd 'a b'; do
+  set +e
+  FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" THEGN_REMOTE_DIR=rt THEGN_REMOTE_FETCH="$bad_fetch" \
+    THEGN_REMOTE_OS=unix "$repo/scripts/test-remote.sh" fake >"$tmp/out-fetch-bad" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "unsafe THEGN_REMOTE_FETCH '$bad_fetch' was not refused (rc=$rc)"
+done
+
+# 6. a successful gate can fetch a named file before remote src/ is cleaned.
+THEGN_REMOTE_CMD='echo hi > fetched.txt' THEGN_REMOTE_FETCH=src/fetched.txt \
+  THEGN_REMOTE_FETCH_DIR="$tmp/fetch" run >"$tmp/out-fetch" 2>&1 || fail "fetch run failed"
+[ "$(cat "$tmp/fetch/fetched.txt")" = hi ] || fail "fetched file contents differ"
+
+# 7. a failed gate preserves its status and does not fetch anything.
+set +e
+THEGN_REMOTE_CMD='exit 3' THEGN_REMOTE_FETCH=src/fetched.txt \
+  THEGN_REMOTE_FETCH_DIR="$tmp/no-fetch" run >"$tmp/out-no-fetch" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 3 ] || fail "failed gate returned $rc instead of 3"
+[ ! -e "$tmp/no-fetch/fetched.txt" ] || fail "failed gate fetched a file"
 
 # 5. destroy refuses unmarked state and protected roots without deleting them.
 mkdir -p "$fakehome/unmarked-state"

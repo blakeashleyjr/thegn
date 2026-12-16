@@ -14,3 +14,4 @@ The owner accepted Google's Android SDK licence on 2026-12-12.
 
 `aarch64-linux` has no Google NDK host build and is not supported by this shell.
 Check the environment with `echo "$ANDROID_HOME" "$ANDROID_NDK_ROOT"`.
+Run `just mobile-remote host=<ssh-host> step=doctor` to check the remote shell.
