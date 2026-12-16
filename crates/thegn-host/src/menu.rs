@@ -660,6 +660,49 @@ pub fn close_or_delete_menu(targets: usize, names_csv: &str) -> MenuOverlay {
     .with_body(names_csv)
 }
 
+/// Safe chooser for an inactive worktree whose current placement and
+/// pull-back state have not been refreshed. Keep close available, but require
+/// the user to activate the target before offering any destructive choice.
+pub fn close_or_delete_unverified_menu(targets: usize, names_csv: &str) -> MenuOverlay {
+    let title = if targets == 1 {
+        "Worktree details need refresh before delete".to_string()
+    } else {
+        format!("{targets} worktree details need refresh before delete")
+    };
+    MenuOverlay::new_with_default(
+        MenuKindTag::Confirm,
+        title,
+        vec![
+            item(
+                Some('c'),
+                "close — keep branch & files on disk",
+                MenuChoice::ConfirmCloseWorktrees,
+            ),
+            item(Some('n'), "cancel", MenuChoice::Dismiss),
+        ],
+        0,
+    )
+    .with_body(format!(
+        "{names_csv} · switch to this worktree to refresh placement and pull-back status before deleting"
+    ))
+}
+
+pub fn delete_unverified_worktree_menu(targets: usize, names_csv: &str) -> MenuOverlay {
+    let title = if targets == 1 {
+        "Worktree details need refresh before delete".to_string()
+    } else {
+        format!("{targets} worktree details need refresh before delete")
+    };
+    MenuOverlay::new(
+        MenuKindTag::Confirm,
+        title,
+        vec![item(Some('n'), "cancel", MenuChoice::Dismiss)],
+    )
+    .with_body(format!(
+        "{names_csv} · switch to this worktree to refresh placement and pull-back status before deleting"
+    ))
+}
+
 pub fn close_or_delete_remote_menu(
     targets: usize,
     names_csv: &str,
@@ -2280,6 +2323,8 @@ mod tests {
             delete_remote_worktree_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
             close_or_delete_remote_menu(1, "a", "Vercel sandbox sandbox-test", false, true),
             close_or_delete_remote_menu_dirty(1, "a", "SSH example.test:/workspace/a", true, false),
+            close_or_delete_unverified_menu(1, "a"),
+            delete_unverified_worktree_menu(1, "a"),
             delete_worktree_menu_dirty(2, "a, b"),
             delete_workspace_menu("myrepo"),
         ];
@@ -2298,6 +2343,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unverified_dormant_worktree_menu_has_no_destructive_choice() {
+        let menu = close_or_delete_unverified_menu(1, "app/dormant");
+        assert_eq!(menu.items()[0].choice, MenuChoice::ConfirmCloseWorktrees);
+        assert!(menu
+            .items()
+            .iter()
+            .all(|item| !matches!(&item.choice, MenuChoice::ConfirmDeleteWorktrees { .. })));
+        assert_eq!(menu.items()[1].choice, MenuChoice::Dismiss);
+        assert!(menu
+            .body()
+            .unwrap()
+            .contains("refresh placement and pull-back status"));
     }
 
     #[test]

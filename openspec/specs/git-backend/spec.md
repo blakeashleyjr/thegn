@@ -228,6 +228,17 @@ The set of worktrees SHALL be derived from git, and the SQLite DB MUST act only 
 - **WHEN** the DB's cached worktree list differs from git's actual worktrees
 - **THEN** git's view wins and the cache is reconciled to match
 
+#### Scenario: Sidebar reuses dormant worktree observations
+
+- **WHEN** hydration refreshes a workspace with no live agent and no active
+  checkout
+- **THEN** it reuses the last Git observation without launching Git, while
+  fresh observations are admitted for the active workspace and live agents
+- **AND** a dormant missing-checkout membership observation is reconciled when
+  its registry membership changes or its short-lived probe cache expires
+- **AND** inconclusive Git reads remain inconclusive and do not become cached
+  evidence that the worktree is present
+
 ### Requirement: All git invocations run with a scrubbed git environment
 
 Every git invocation SHALL go through the `util::git_cmd`/`GitLoc` builders that `env_remove` the `GIT_ENV_VARS` (e.g. `GIT_DIR`/`GIT_WORK_TREE`) on each call, and raw `Command::new("git")` MUST NOT be used outside that single builder (enforced by `just lint`).

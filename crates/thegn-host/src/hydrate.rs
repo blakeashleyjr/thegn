@@ -75,10 +75,19 @@ fn is_active_or_live_agent(
     active == Some(path) || live_agents.contains(path)
 }
 
-fn stale_row_git_listing_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), bool>> {
+#[derive(Clone, Copy)]
+struct StaleGitMembership {
+    listed: Option<bool>,
+    registry_stamp: u64,
+    checked_at: Instant,
+}
+
+const STALE_GIT_MEMBERSHIP_TTL: Duration = Duration::from_secs(10);
+
+fn stale_row_git_listing_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<(String, String), StaleGitMembership>> {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
+        std::sync::Mutex<std::collections::HashMap<(String, String), StaleGitMembership>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -1604,7 +1613,9 @@ fn db_worktree_list_with_snapshot_scoped(
     // `[project.<slug>] worktree_roots`, tilde-expanded once per repo root.
     let mut roots_cache: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
         std::collections::HashMap::new();
-    let rows = match db.worktrees() {
+    let rows_result = db.worktrees();
+    let rows_ok = rows_result.is_ok();
+    let rows = match rows_result {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(
@@ -1616,6 +1627,34 @@ fn db_worktree_list_with_snapshot_scoped(
             Vec::new()
         }
     };
+    let mut registration_paths: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        registration_paths
+            .entry(&row.repo_root)
+            .or_default()
+            .push(&row.worktree);
+    }
+    let registration_stamps: std::collections::HashMap<String, u64> = registration_paths
+        .into_iter()
+        .map(|(repo, mut paths)| {
+            paths.sort_unstable();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            use std::hash::{Hash, Hasher};
+            paths.hash(&mut hasher);
+            (repo.to_string(), hasher.finish())
+        })
+        .collect();
+    if rows_ok {
+        let registered: std::collections::HashSet<(String, String)> = rows
+            .iter()
+            .map(|row| (row.repo_root.clone(), row.worktree.clone()))
+            .collect();
+        stale_row_git_listing_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|key, _| registered.contains(key));
+    }
     // Sidebar display may use cached observations, but only scoped glyph scans
     // below are allowed to perform fresh branch reads during model hydration.
     let cached_branches: std::collections::HashMap<String, String> = {
@@ -1689,31 +1728,38 @@ fn db_worktree_list_with_snapshot_scoped(
             true
         } else {
             let key = (w.repo_root.clone(), w.worktree.clone());
+            let registry_stamp = registration_stamps.get(&w.repo_root).copied().unwrap_or(0);
             let refresh = refresh_all_stale_rows
                 || is_active_or_live_agent(&w.worktree, active_worktree, live_agents);
-            if refresh {
-                let listed = row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+            let now = Instant::now();
+            let cached = stale_row_git_listing_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&key)
+                .copied();
+            let reuse = !refresh
+                && cached.is_some_and(|entry| {
+                    entry.registry_stamp == registry_stamp
+                        && entry.listed.is_some()
+                        && now.saturating_duration_since(entry.checked_at)
+                            < STALE_GIT_MEMBERSHIP_TTL
+                });
+            if reuse {
+                cached.and_then(|entry| entry.listed).unwrap_or(true)
+            } else {
+                let listed = git_listing_probe(&w.repo_root, &w.worktree, &mut git_cache);
                 stale_row_git_listing_cache()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(key, listed);
-                listed
-            } else {
-                let cached = stale_row_git_listing_cache()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(&key)
-                    .copied();
-                if let Some(listed) = cached {
-                    listed
-                } else {
-                    let listed = row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
-                    stale_row_git_listing_cache()
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .insert(key, listed);
-                    listed
-                }
+                    .insert(
+                        key,
+                        StaleGitMembership {
+                            listed,
+                            registry_stamp,
+                            checked_at: now,
+                        },
+                    );
+                listed.unwrap_or(true)
             }
         };
         let folder_gone = is_folder_gone(is_remote, has_checkout, path_exists, git_listed);
@@ -2283,22 +2329,15 @@ fn collect_sidebar_status(
     // inserts (agent, PR counts) stay on this thread since `Db` isn't `Send`.
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
     let live_agents = crate::agent_output::snapshot_live_agents();
-    let live_panes = crate::agent_output::snapshot_live_pane_worktrees();
-    // Session membership is not sidebar visibility: collapsed workspaces keep
-    // their groups in the session. The active row, recent activity, and live
-    // pane/agent signals below are the admission signals for fresh Git work.
+    // Session membership and idle panes are not evidence of live work. The
+    // active row, recent activity, and live agents admit fresh Git scans.
     let visible_paths: std::collections::HashSet<String> = active_path.iter().cloned().collect();
-    let live_paths: std::collections::HashSet<String> = live_agents
-        .iter()
-        .chain(live_panes.iter())
-        .cloned()
-        .collect();
+    let live_paths: std::collections::HashSet<String> = live_agents.iter().cloned().collect();
     let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = db_worktrees
         .iter()
         .map(|wt| wt.worktree.clone())
         .chain(live_agents.iter().cloned())
-        .chain(live_panes.iter().cloned())
         .filter(|p| {
             crate::hydrate_tuning::include_glyph_candidate(
                 p,
@@ -2310,9 +2349,9 @@ fn collect_sidebar_status(
                 && std::path::Path::new(p).is_dir()
         })
         .collect();
-    // Visible session rows, recent activity, live panes (including parked
-    // workspaces), and real agents are the complete live scan scope. Other
-    // registered rows continue to render from the retained glyph cache.
+    // The active workspace, recent activity, and real agents are the complete
+    // live scan scope. Other registered rows continue to render from the
+    // retained glyph cache.
     let mut glyph_scope: std::collections::HashSet<String> = candidates
         .iter()
         .filter(|path| {
@@ -2320,21 +2359,7 @@ fn collect_sidebar_status(
         })
         .cloned()
         .collect();
-    glyph_scope.extend(
-        session
-            .worktrees
-            .iter()
-            .filter(|group| !group.path.is_empty())
-            .map(|group| group.path.clone()),
-    );
-    glyph_scope.extend(
-        activity_agents
-            .iter()
-            .filter(|(_, is_agent)| **is_agent)
-            .map(|(path, _)| path.clone()),
-    );
     glyph_scope.extend(live_agents);
-    glyph_scope.extend(live_panes);
     let paths = scoped_glyph_paths(&candidates, &glyph_scope);
     let busy_glyph_paths = glyph_scope;
     // All registered worktree paths (every workspace) PLUS every known repo
