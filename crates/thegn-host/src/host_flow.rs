@@ -153,6 +153,13 @@ pub(crate) fn set_ready_init(worktree: &str, init: Option<String>) {
     }
 }
 
+fn clear_ready(worktree: &str) {
+    READY_SPECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(worktree);
+}
+
 /// Inject a Ready host's assets into `spec` when this worktree's env is
 /// host-backed and its host reached Ready. No-op otherwise. Called from the
 /// sandbox-spec build path.
@@ -192,7 +199,7 @@ fn unix_now() -> i64 {
 ///    pin is recorded as `pinned` tenancy so capacity accounting stays
 ///    truthful — but the broker is never consulted.
 /// 2. **Placement engine** — with `[placement] enabled = true`, an unpinned
-///    local-placement (or implicit) env is placed by the broker
+///    implicit env is placed by the broker
 ///    (`crate::placement_flow::place`): `Commit` decides + reserves;
 ///    `Query` only reads the sticky tenancy. Engine off ⇒ byte-identical to
 ///    the old behavior. `Err` = a loud placement halt
@@ -251,6 +258,9 @@ fn resolve_binding(
         }
         crate::placement_flow::note_pin(cfg, worktree, envc, &binding, intent);
         return Ok(Some((environment.name, binding)));
+    }
+    if envc.is_some_and(|env| env.placement == thegn_core::config::PlacementMode::Local) {
+        clear_ready(worktree);
     }
     if let Some(binding) = crate::placement_flow::place(cfg, worktree, envc, intent)? {
         return Ok(Some((environment.name, binding)));
@@ -415,6 +425,7 @@ pub(crate) fn ensure_ready(
     let Some((_env, binding)) =
         resolve_binding(cfg, worktree, crate::placement_flow::PlaceIntent::Commit)?
     else {
+        clear_ready(worktree);
         return Ok(HostOutcome::NotHostBacked);
     };
     let out = ensure_host_ready(&binding, policy, progress, ui, &mut |reach| {
@@ -1899,5 +1910,43 @@ mod tests {
             ),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn reopening_local_worktree_clears_cached_ready_host_assets() {
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().to_string_lossy().into_owned();
+        let db = Db::open().unwrap();
+        db.put_worktree("app/wt", &wt, &wt, "main", None, None)
+            .unwrap();
+        drop(db);
+        READY_SPECS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                wt.clone(),
+                ReadyHostSpec {
+                    image: "example/image:latest".into(),
+                    oci_url: Some("tcp://build-host-1:2376".into()),
+                    volumes: Vec::new(),
+                    init_script: None,
+                },
+            );
+        assert!(has_ready_remote_oci(&wt));
+
+        let outcome = ensure_ready(
+            &Config::default(),
+            &wt,
+            ConsentPolicy::BackgroundSkip,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, HostOutcome::NotHostBacked));
+        assert!(!has_ready_remote_oci(&wt));
     }
 }

@@ -22,6 +22,7 @@ use thegn_core::host::HostId;
 use thegn_core::host_config::{HostBinding, HostConfig, HostReach, InstallConsent};
 use thegn_core::store::{
     ComputeLedgerStore, ComputeMeterRow, HealthMarker, HostCapacityRow, HostStore, PlacementStore,
+    TenancyRow,
 };
 
 /// Engine-host name prefix (also the orphan-reap discriminator).
@@ -795,6 +796,14 @@ pub(crate) fn note_capacity_freed() {
 /// Release a tenancy and notify queued worktrees only when a live row changed.
 pub(crate) fn release_tenancy(db: &Db, sandbox: &str, now: i64) -> Result<bool> {
     let released = db.tenancy_release(sandbox, now)?;
+    if released {
+        note_capacity_freed();
+    }
+    Ok(released)
+}
+
+pub(crate) fn release_tenancy_if_matches(db: &Db, observed: &TenancyRow, now: i64) -> Result<bool> {
+    let released = db.tenancy_release_if_matches(observed, now)?;
     if released {
         note_capacity_freed();
     }

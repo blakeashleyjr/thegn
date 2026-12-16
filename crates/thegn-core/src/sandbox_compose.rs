@@ -874,10 +874,7 @@ impl ComposeTarget {
             Ok(profiles) => Some(profiles),
             Err(std::env::VarError::NotPresent | std::env::VarError::NotUnicode(_)) => None,
         };
-        Self::for_spec_with_profiles(
-            spec,
-            parse_compose_profiles(profiles.as_deref()),
-        )
+        Self::for_spec_with_profiles(spec, parse_compose_profiles(profiles.as_deref()))
     }
 
     pub(crate) fn for_spec_with_profiles(

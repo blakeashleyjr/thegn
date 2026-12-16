@@ -135,6 +135,18 @@ fn inherit_pct(over: u32, fallback: u32) -> u32 {
     if over == 0 { fallback } else { over }
 }
 
+fn is_transport_probe_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("exit 255")
+        || message.contains("ssh refused")
+        || message.contains("ssh transport")
+        || message.contains("ssh timed out")
+        || message.contains("host key verification failed")
+        || message.contains("connection refused")
+        || message.contains("could not resolve hostname")
+        || message.contains("no route to host")
+}
+
 /// Map a host's persisted lifecycle state to the broker's `(ready, failed,
 /// draining)` eligibility triple. Retryable failures may be driven again,
 /// except a failed connect: the broker must not select a host it cannot reach.
@@ -142,9 +154,7 @@ fn state_triple(state: Option<&HostState>) -> (bool, bool, bool) {
     match state {
         Some(HostState::Ready) => (true, false, false),
         Some(HostState::Draining) => (false, false, true),
-        Some(HostState::Failed(f)) => {
-            (false, !f.retryable || f.step == HostStep::Connect, false)
-        }
+        Some(HostState::Failed(f)) => (false, !f.retryable || f.step == HostStep::Connect, false),
         _ => (false, false, false),
     }
 }
@@ -219,6 +229,7 @@ fn snapshot_host(
     // stale (never from the idle loop — this runs in blocking placement/CLI
     // contexts only). A failed probe fails CLOSED for packing below.
     let mut probe_failed = false;
+    let mut transport_failed = false;
     if refresh {
         let stale = row.as_ref().and_then(|r| r.last_headroom).is_none_or(|t| {
             !thegn_core::time_policy::is_fresh(
@@ -248,7 +259,10 @@ fn snapshot_host(
                     );
                     row = db.host_get(&id).ok().flatten();
                 }
-                Err(_) => probe_failed = true,
+                Err(error) => {
+                    probe_failed = true;
+                    transport_failed = is_transport_probe_failure(&error.msg);
+                }
             }
         }
     }
@@ -291,7 +305,7 @@ fn snapshot_host(
             measured: cap.as_ref().and_then(|c| c.measured),
         },
         ready,
-        failed,
+        failed: failed || transport_failed,
         draining,
         trust,
         arch: row.as_ref().and_then(|r| r.arch),
@@ -416,10 +430,11 @@ fn try_reserve(
         activated_at: None,
         released_at: None,
     };
-    matches!(
-        db.tenancy_reserve(&row, ceilings, unix_now()),
-        Ok(ReserveOutcome::Reserved) | Ok(ReserveOutcome::AlreadyPlaced(_))
-    )
+    match db.tenancy_reserve(&row, ceilings, unix_now()) {
+        Ok(ReserveOutcome::Reserved) => true,
+        Ok(ReserveOutcome::AlreadyPlaced(existing)) => &existing == host,
+        _ => false,
+    }
 }
 
 fn with_fresh_host(mut hosts: Vec<HostSnapshot>, fresh: HostSnapshot) -> Vec<HostSnapshot> {
@@ -481,15 +496,26 @@ fn sticky_binding_for_host(
     tenancy: &TenancyRow,
     binding: HostBinding,
     on_exhaustion: OnExhaustion,
+    intent: PlaceIntent,
 ) -> Result<StickyBinding, HostFailure> {
     match db.host_get(&binding.id) {
-        Ok(Some(row))
-            if matches!(&row.state, HostState::Failed(f) if f.step == HostStep::Connect) =>
+        Ok(Some(row)) if matches!(&row.state, HostState::Failed(f) if f.step == HostStep::Connect) =>
         {
-            if let Err(error) =
-                crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now())
-            {
-                tracing::debug!(%error, "release tenancy after host connect failure");
+            if tenancy.state == TenancyState::Active {
+                return Ok(StickyBinding::Found(binding));
+            }
+            if intent == PlaceIntent::Query {
+                return Ok(StickyBinding::Unavailable);
+            }
+            // Release only the observed reservation row. Active workloads stay
+            // accounted until teardown confirms they no longer occupy the host.
+            match crate::autoscale::release_tenancy_if_matches(db, tenancy, unix_now()) {
+                Ok(true) => {}
+                Ok(false) => return Ok(StickyBinding::Unavailable),
+                Err(error) => {
+                    tracing::debug!(%error, "release tenancy after host connect failure");
+                    return Ok(StickyBinding::Unavailable);
+                }
             }
             Ok(StickyBinding::Missing)
         }
@@ -519,9 +545,10 @@ fn sticky_binding(
     db: &Db,
     tenancy: &TenancyRow,
     on_exhaustion: OnExhaustion,
+    intent: PlaceIntent,
 ) -> Result<StickyBinding, HostFailure> {
     if let Some(binding) = binding_for(cfg, &tenancy.host) {
-        return sticky_binding_for_host(db, tenancy, binding, on_exhaustion);
+        return sticky_binding_for_host(db, tenancy, binding, on_exhaustion, intent);
     }
     let Some(name) = tenancy.host.config_name() else {
         if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now()) {
@@ -530,7 +557,9 @@ fn sticky_binding(
         return Ok(StickyBinding::Missing);
     };
     match crate::autoscale::db_host_def(db, name) {
-        Ok(Some((_, binding))) => sticky_binding_for_host(db, tenancy, binding, on_exhaustion),
+        Ok(Some((_, binding))) => {
+            sticky_binding_for_host(db, tenancy, binding, on_exhaustion, intent)
+        }
         Ok(None) => {
             if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now())
             {
@@ -577,7 +606,7 @@ pub(crate) fn place(
     if let Ok(Some(t)) = db.tenancy_for(worktree)
         && t.state != TenancyState::Released
     {
-        match sticky_binding(cfg, &db, &t, resolved.on_exhaustion)? {
+        match sticky_binding(cfg, &db, &t, resolved.on_exhaustion, intent)? {
             StickyBinding::Found(binding) => return Ok(Some(binding)),
             StickyBinding::Missing => {}
             StickyBinding::Unavailable => return Ok(None),
@@ -1293,6 +1322,20 @@ mod tests {
     }
 
     #[test]
+    fn candidate_probe_distinguishes_ssh_transport_from_remote_command_failure() {
+        assert!(is_transport_probe_failure(
+            "headroom: ssh refused — Host key verification failed"
+        ));
+        assert!(is_transport_probe_failure(
+            "headroom: ssh transport dropped (exit 255, no stderr)"
+        ));
+        assert!(!is_transport_probe_failure(
+            "headroom: remote command failed (exit 1) — unsupported flag"
+        ));
+        assert!(!is_transport_probe_failure("headroom: malformed output"));
+    }
+
+    #[test]
     fn explicit_local_env_bypasses_the_placement_engine() {
         let cfg = Config {
             placement: thegn_core::config::PlacementConfig {
@@ -1546,7 +1589,6 @@ mod tests {
             ..HostConfig::default()
         };
         db.put_host_def(name, &host_config, 1).unwrap();
-
         let cfg = Config::default();
         let resolved = resolve_placement(&cfg, None, None);
         let tenancy = TenancyRow {
@@ -1563,12 +1605,81 @@ mod tests {
         };
         db.tenancy_force(&tenancy, 1).unwrap();
 
-        let binding = sticky_binding(&cfg, &db, &tenancy, resolved.on_exhaustion).unwrap();
+        let binding = sticky_binding(
+            &cfg,
+            &db,
+            &tenancy,
+            resolved.on_exhaustion,
+            PlaceIntent::Query,
+        )
+        .unwrap();
 
         assert!(matches!(binding, StickyBinding::Found(found) if found.id == tenancy.host));
         assert_eq!(
             db.tenancy_for("/wt/fresh").unwrap().unwrap().state,
             TenancyState::Reserved
+        );
+    }
+
+    #[test]
+    fn failed_host_query_preserves_active_tenancy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "build-host-1";
+        let host_config = HostConfig {
+            reach: HostReach::Local,
+            ..HostConfig::default()
+        };
+        db.put_host_def(name, &host_config, 1).unwrap();
+        let cfg = Config {
+            host: [(name.to_string(), host_config)].into(),
+            ..Config::default()
+        };
+        let host = HostId::named(name);
+        db.host_checkpoint(
+            &host,
+            name,
+            "local",
+            &HostState::Failed(HostFailure {
+                step: HostStep::Connect,
+                error: "connection refused".into(),
+                retryable: true,
+            }),
+            None,
+            2,
+        )
+        .unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let tenancy = TenancyRow {
+            sandbox: "/wt/active".into(),
+            host,
+            worktree: "/wt/active".into(),
+            zone: String::new(),
+            mode: TenancyMode::Packed,
+            req: resolved.req,
+            state: TenancyState::Reserved,
+            reserved_at: 1,
+            activated_at: None,
+            released_at: None,
+        };
+        db.tenancy_force(&tenancy, 1).unwrap();
+        db.tenancy_activate(&tenancy.sandbox, 2).unwrap();
+        let active_tenancy = db.tenancy_for(&tenancy.sandbox).unwrap().unwrap();
+        let binding = cfg.host_binding(name).unwrap();
+
+        let result = sticky_binding_for_host(
+            &db,
+            &active_tenancy,
+            binding,
+            OnExhaustion::Reject,
+            PlaceIntent::Query,
+        )
+        .unwrap();
+
+        assert!(matches!(result, StickyBinding::Found(found) if found.id == active_tenancy.host));
+        assert_eq!(
+            db.tenancy_for(&tenancy.sandbox).unwrap().unwrap().state,
+            TenancyState::Active
         );
     }
 
