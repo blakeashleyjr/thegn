@@ -1879,6 +1879,17 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
     default_keymap_for(cfg, None, None)
 }
 
+/// The canonical spelling of an IDE keymap preset: `"vscode"` or
+/// `"jetbrains"` for any case or alias `apply_keymap_preset` honours
+/// (`code`, `vs-code`, `intellij`, `idea`), else `"default"` (no overlay).
+pub fn canonical_keymap_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => "default",
+    }
+}
+
 /// Overlay an IDE keymap preset (item 621) onto `map`: a small set of familiar
 /// chords mapped to existing host actions, applied after the built-in defaults
 /// `Esc` (`Ctrl [`), which gets translated to VimNormal in Vim mode; it binds `Alt`
