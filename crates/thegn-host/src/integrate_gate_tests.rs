@@ -5,6 +5,28 @@ use std::time::{Duration, Instant};
 use thegn_core::fold::Branch;
 
 #[test]
+fn post_leader_cancellation_keeps_the_gate_held_and_classified_as_cancelled() {
+    let (verdict, keep) = capture_verdict_inner(
+        crate::gate_capture::CaptureResult::CancelledPoisoned {
+            reason: "descendant remained active".into(),
+            log: String::new(),
+        },
+        false,
+        true,
+        false,
+    );
+    assert!(keep, "unresolved descendants must keep the workspace quarantined");
+    assert!(matches!(
+        verdict,
+        GateVerdict::Error {
+            class: GateErrorClass::Cancelled,
+            phase: GatePhase::Gate,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
     let default = MergeQueueConfig::default();
     assert!(default.gate_reuse_worktree);

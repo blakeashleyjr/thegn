@@ -909,6 +909,9 @@ fn run_driver_command(command: std::process::Command, timeout: Duration) -> Driv
         crate::gate_capture::CaptureResult::Poisoned { reason, log } => {
             DriverRun::Poisoned { reason, log }
         }
+        crate::gate_capture::CaptureResult::CancelledPoisoned { reason, log } => {
+            DriverRun::Poisoned { reason, log }
+        }
     }
 }
 
