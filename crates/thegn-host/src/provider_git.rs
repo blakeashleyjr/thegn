@@ -2802,7 +2802,8 @@ mod tests {
         };
         let t = Uploads(std::cell::RefCell::new(Vec::new()));
         seed(&t);
-        assert_eq!(t.0.borrow().len(), 1);
+        // An empty sandbox gets the tip seed: the pack and its shallow boundary.
+        assert_eq!(t.0.borrow().len(), 2, "{:?}", t.0.borrow());
 
         // Already present: nothing is uploaded.
         t.0.borrow_mut().clear();
