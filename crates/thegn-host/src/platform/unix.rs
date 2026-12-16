@@ -2327,3 +2327,91 @@ mod host_provision_umask_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod paste_image_process_tests {
+    use crate::handlers::paste_image::drive_child;
+    use std::time::{Duration, Instant};
+
+    /// A descendant that inherits the output pipes must not hold the paste
+    /// worker past the deadline. The old driver killed only the direct child,
+    /// then joined its pipe readers, which waited for the grandchild's EOF.
+    #[test]
+    fn drive_child_deadline_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & exec sleep 20"]);
+        let started = Instant::now();
+
+        let outcome = drive_child(cmd, &[], Duration::from_millis(300), 4096)
+            .expect("timed-out child is reaped");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a grandchild holding the pipes must not extend the deadline, elapsed: {elapsed:?}"
+        );
+    }
+
+    /// The same holder after a successful exit: the path is reported promptly
+    /// instead of after the grandchild finishes.
+    #[test]
+    fn drive_child_success_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
+        let started = Instant::now();
+
+        let outcome = drive_child(cmd, b"png", Duration::from_secs(15), 4096)
+            .expect("child completes");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
+    }
+
+    /// A remote that exits 0 without reading the image has not delivered it.
+    #[test]
+    fn drive_child_short_read_with_a_zero_exit_is_not_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; echo /remote/img.png"]);
+
+        let payload = vec![7_u8; 300_000];
+        let outcome = drive_child(cmd, &payload, Duration::from_secs(20), 4096)
+            .expect("child status is returned");
+
+        assert!(!outcome.success, "a truncated image must not be pasted");
+        assert!(!outcome.stderr.trim().is_empty());
+    }
+
+    /// The local transport consumes all input but forwards only a prefix to
+    /// the remote drop script. The receiver must reject its short file.
+    #[test]
+    fn drive_child_rejects_a_remote_file_shorter_than_the_payload() {
+        let dir = tempfile::tempdir().expect("temporary remote drop dir");
+        let payload = b"complete-payload";
+        let name = "img-short-test.png";
+        let script = thegn_core::paste_drop::remote_drop_script(
+            &dir.path().to_string_lossy(),
+            name,
+            24,
+            payload.len(),
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(
+                "tmp=$(mktemp); cat > \"$tmp\"; head -c 3 \"$tmp\" | sh -c \"$1\"; \
+                 result=$?; rm -f \"$tmp\"; exit \"$result\"",
+            )
+            .arg("transport")
+            .arg(script);
+
+        let outcome = drive_child(cmd, payload, Duration::from_secs(20), 4096)
+            .expect("transport process status is returned");
+
+        assert!(!outcome.success, "a truncated remote file must not be pasted");
+        assert!(outcome.stdout.trim().is_empty(), "no path on failure");
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
+    }
+}

@@ -124,6 +124,8 @@ same path traversal used by `mkdir` and `chmod`. Relative `remote_dir` values
 are based at the remote command's working directory, which is the target
 worktree for ssh and provider worktrees. If the remote drop directory cannot be made
 owner-only, the paste SHALL fail before writing image bytes or reporting a path.
+The receiving side MUST verify that the written file contains the full expected
+byte count before returning its path. Sweep failures are best-effort.
 
 #### Scenario: A relative remote_dir pastes an absolute path
 
@@ -144,6 +146,13 @@ owner-only, the paste SHALL fail before writing image bytes or reporting a path.
   0700
 - **THEN** the action reports an error before writing image bytes or returning
   a path to paste
+
+#### Scenario: Remote drop setup or delivery is incomplete
+
+- **WHEN** the remote drop directory cannot be restricted to mode 0700 or the
+  received image is shorter than the transmitted payload
+- **THEN** no image path is returned or pasted, and the operation reports a
+  failure
 
 ### Requirement: Copied text is not persisted by default
 

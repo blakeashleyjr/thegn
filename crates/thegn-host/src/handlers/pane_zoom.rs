@@ -113,12 +113,15 @@ pub(crate) fn compute_chrome(
                 0,
                 false,
             );
+            // `w` is floored at 1, so on a zero-width window `cols - w` would
+            // underflow; saturate like the sidebar arm does.
             let w = cols.saturating_sub(2).max(1);
+            let x = cols.saturating_sub(w);
             if let Some(pn) = l.panel.as_mut() {
-                pn.x = cols - w;
+                pn.x = x;
                 pn.cols = w;
             }
-            l.sep_right = Some((cols - w).saturating_sub(1));
+            l.sep_right = Some(x.saturating_sub(1));
             for r in [&mut l.center_tabs, &mut l.center] {
                 r.x = 0;
                 r.cols = 1;
@@ -308,6 +311,41 @@ mod tests {
             y: 0,
             cols: 100,
             rows: 40,
+        }
+    }
+
+    /// A zero-width window (a pty whose winsize was never set reports 0x0) must
+    /// not panic any zoom arm. The panel arm subtracted the 1-column floor from
+    /// `cols` unchecked and overflowed.
+    #[test]
+    fn zone_zoom_chrome_survives_a_zero_width_window() {
+        let supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+        for zoom in [
+            None,
+            Some(Zone::Center),
+            Some(Zone::Sidebar),
+            Some(Zone::Panel),
+        ] {
+            for cols in [0, 1, 2] {
+                let l = compute_chrome(
+                    cols,
+                    0,
+                    true,
+                    true,
+                    false,
+                    layout::PanelWidth::Normal,
+                    20,
+                    zoom,
+                    &supervisor,
+                    0,
+                    false,
+                    true,
+                    true,
+                );
+                if let Some(pn) = l.panel {
+                    assert!(pn.x + pn.cols <= cols.max(1), "{zoom:?} at {cols} cols");
+                }
+            }
         }
     }
 

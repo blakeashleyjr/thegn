@@ -616,7 +616,13 @@ fn run_effects(
         model.status = super::apply_keymap_preset(&preset, cfg);
         applied.keymap_changed = true;
     }
-    spawn_wizard_writes(writes, refresh_tx.clone(), waker.clone());
+    // A host reachability probe runs only after its matching host write
+    // succeeded. The write batch runs off the loop, so it launches the probe.
+    let (host_probes, probes): (Vec<_>, Vec<_>) = effects
+        .probes
+        .into_iter()
+        .partition(|req| matches!(req, ProbeRequest::Host { .. }));
+    spawn_wizard_writes(writes, host_probes, refresh_tx.clone(), waker.clone());
     // Live theme preview: apply the previewed preset to the runtime palette
     // (colors land on the next repaint; the caller sets `dirty`). Not persisted
     // — the actual `theme.preset` write rides `leave_writes` on step advance,
@@ -624,7 +630,7 @@ fn run_effects(
     if let Some(name) = effects.preview_theme {
         crate::chrome::set_palette(onboarding_palette(cfg, &name, user_themes));
     }
-    for req in effects.probes {
+    for req in probes {
         spawn_probe(req, refresh_tx.clone(), waker.clone());
     }
     if effects.login {
@@ -655,6 +661,7 @@ fn split_wizard_writes(writes: Vec<WriteOp>) -> (Vec<String>, Vec<WriteOp>) {
 
 fn spawn_wizard_writes(
     writes: Vec<WriteOp>,
+    host_probes: Vec<ProbeRequest>,
     refresh_tx: UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) {
@@ -665,9 +672,24 @@ fn spawn_wizard_writes(
         let path = Config::path();
         let n = writes.len();
         let mut errs = Vec::new();
+        let mut saved_host: Option<(String, String)> = None;
         for op in writes {
-            if let Err(error) = apply_wizard_write(&path, op) {
-                errs.push(error.to_string());
+            let host = match &op {
+                WriteOp::Host { name, ssh } => Some((name.clone(), ssh.clone())),
+                _ => None,
+            };
+            match apply_wizard_write(&path, op) {
+                Ok(()) => {
+                    if host.is_some() {
+                        saved_host = host;
+                    }
+                }
+                Err(error) => errs.push(error.to_string()),
+            }
+        }
+        for req in host_probes {
+            if should_spawn_probe(&req, saved_host.as_ref()) {
+                spawn_probe(req, refresh_tx.clone(), waker.clone());
             }
         }
         let (message, priority) = if errs.is_empty() {
@@ -913,11 +935,15 @@ fn probe_sandbox(chain: &[String]) -> Vec<thegn_core::sandbox_support::BackendSu
 /// Reachability of `user@box[:port]` via the control-plane `remote_home` probe
 /// (BatchMode ssh; a password prompt fails fast instead of hanging).
 fn probe_host(name: String, ssh: &str) -> ProbeResult {
-    let (host, port) = match ssh.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_string(), p.parse::<u16>().unwrap_or(22))
+    let (host, port) = match probe_target(ssh) {
+        Ok(target) => target,
+        Err(detail) => {
+            return ProbeResult::Host {
+                name,
+                ok: false,
+                detail,
+            };
         }
-        _ => (ssh.to_string(), 22),
     };
     let target = thegn_core::remote::SshTarget::plain(host, port, false);
     match thegn_core::remote::remote_home(&target) {
@@ -932,6 +958,36 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
             detail: "ssh probe failed (BatchMode; check keys/agent)".into(),
         },
     }
+}
+
+fn should_spawn_probe(req: &ProbeRequest, saved_host: Option<&(String, String)>) -> bool {
+    match req {
+        ProbeRequest::Host { name, ssh } => saved_host
+            .is_some_and(|(saved_name, saved_ssh)| saved_name == name && saved_ssh == ssh),
+        _ => true,
+    }
+}
+
+/// Split `user@box[:port]` the way the host writer (`config_write::upsert_host`)
+/// does: a digit suffix is a port, and one that is out of range or zero is an
+/// error, never a silent fall back to 22. Probing port 22 for `box:99999`
+/// reported the host reachable while the save of that same value failed.
+fn probe_target(ssh: &str) -> Result<(String, u16), String> {
+    let ssh = ssh.trim();
+    let target = match ssh.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(port) if port != 0 && !h.is_empty() => Ok((h.to_string(), port)),
+                _ => Err(format!(
+                    "invalid ssh target {ssh:?} (want user@host[:port])"
+                )),
+            }
+        }
+        _ => Ok((ssh.to_string(), 22)),
+    }?;
+    thegn_core::config_validate::validate_ssh_host_setting("host.onboarding.ssh.host", &target.0)
+        .map_err(|_| format!("invalid ssh target {ssh:?} (want user@host[:port])"))?;
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -1013,6 +1069,41 @@ mod tests {
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
         assert_eq!(*applied.lock().unwrap(), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn probe_target_rejects_a_port_the_writer_rejects() {
+        assert_eq!(probe_target("me@box"), Ok(("me@box".into(), 22)));
+        assert_eq!(probe_target(" me@box:2222 "), Ok(("me@box".into(), 2222)));
+        for bad in ["me@box:99999", "me@box:0", ":22"] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+            // Refused before any ssh runs: the detail names the bad target
+            // rather than a failed (or, worse, successful) probe of port 22.
+            assert!(
+                matches!(
+                    probe_host("h".into(), bad),
+                    ProbeResult::Host { ok: false, ref detail, .. }
+                        if detail.contains("invalid ssh target")
+                ),
+                "{bad} must not be probed on a fallback port"
+            );
+        }
+        for bad in ["-oProxyCommand=touch /tmp/pwned", "me@-box", "me@box:option"] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_host_write_does_not_schedule_probe() {
+        let probe = ProbeRequest::Host {
+            name: "build-host-1".into(),
+            ssh: "me@box".into(),
+        };
+        let saved_host: Option<(String, String)> = None;
+        let should_spawn = should_spawn_probe(&probe, saved_host.as_ref());
+        assert!(!should_spawn, "a failed host write must not launch a probe");
+        let saved = Some(("build-host-1".to_string(), "me@box".to_string()));
+        assert!(should_spawn_probe(&probe, saved.as_ref()));
     }
 
     #[test]
