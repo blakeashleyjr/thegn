@@ -1183,10 +1183,10 @@ impl Db {
         self.dispatches_with_status_ordered(statuses, limit, false, true, false)
     }
 
-    /// List bounded reaper candidates with the report prefix needed for
-    /// classification. Reports accepted by the write path are capped at
-    /// `REPORT_MAX_CHARS`; applying the same cap in SQL also bounds legacy or
-    /// manually-written rows. Notes are never read by the reaper.
+    /// List bounded reaper candidates with the daemon-park note and report
+    /// prefix needed for classification. Reports accepted by the write path
+    /// are capped at `REPORT_MAX_CHARS`; applying the same cap in SQL also
+    /// bounds legacy or manually-written rows.
     pub fn reap_dispatches_with_status(
         &self,
         statuses: &[crate::issue::AgentDispatchStatus],
@@ -1275,7 +1275,7 @@ impl Db {
         let columns = if reap_projection {
             format!(
                 "id, issue_id, worktree_path, agent_name, dispatched_at_ms, status, \
-                 stage, parent_id, session_id, artifact_path, chunk_path, \
+                 stage, parent_id, session_id, artifact_path, note, chunk_path, \
                  substr(report, 1, {}), exit_code, exited_at_ms",
                 crate::pipeline_report::REPORT_MAX_CHARS
             )
@@ -1292,9 +1292,16 @@ impl Db {
             } else {
                 map_dispatch
             };
+        let parked_reap_filter = if reap_projection
+            && statuses.contains(&crate::issue::AgentDispatchStatus::WaitingHuman)
+        {
+            " AND (status <> 'waiting_human' OR note LIKE 'reaped (daemon): %')"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT {columns} FROM agent_dispatches \
-             WHERE status IN ({placeholders}) \
+             WHERE status IN ({placeholders}){parked_reap_filter} \
              ORDER BY {ordering} LIMIT ?{limit_placeholder}"
         );
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
@@ -1548,10 +1555,11 @@ fn map_roster_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::
 
 fn map_reap_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issue::AgentDispatch> {
     let mut dispatch = map_dispatch_base(r)?;
-    dispatch.chunk_path = r.get(10)?;
-    dispatch.report = r.get(11)?;
-    dispatch.exit_code = r.get(12)?;
-    dispatch.exited_at_ms = r.get(13)?;
+    dispatch.note = r.get(10)?;
+    dispatch.chunk_path = r.get(11)?;
+    dispatch.report = r.get(12)?;
+    dispatch.exit_code = r.get(13)?;
+    dispatch.exited_at_ms = r.get(14)?;
     Ok(dispatch)
 }
 
@@ -2251,7 +2259,7 @@ mod tests {
     }
 
     #[test]
-    fn reaper_status_projection_caps_legacy_report_and_omits_note() {
+    fn reaper_status_projection_caps_legacy_report_and_includes_note() {
         use crate::issue::{AgentDispatchStatus as S, NewDispatch};
 
         let db = Db::open_memory().unwrap();
@@ -2284,7 +2292,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
         assert_eq!(rows[0].status, S::Running);
-        assert!(rows[0].note.is_none());
+        assert_eq!(rows[0].note.as_deref(), Some("unneeded note"));
         let report = rows[0].report.as_deref().unwrap();
         assert_eq!(
             report.chars().count(),
@@ -2294,6 +2302,45 @@ mod tests {
             crate::pipeline_report::verdict_of(Some(report)),
             crate::pipeline_report::Verdict::Pass
         );
+    }
+
+    #[test]
+    fn reaper_query_does_not_spend_its_limit_on_ordinary_human_parked_rows() {
+        use crate::issue::{AgentDispatchStatus as S, NewDispatch};
+
+        let db = Db::open_memory().unwrap();
+        let insert_parked = |issue_id, worktree_path, note| {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    issue_id,
+                    worktree_path,
+                    agent_name: "codex",
+                    stage: Some("code"),
+                    parent_id: None,
+                    session_id: Some(worktree_path),
+                    artifact_path: Some("handoff.md"),
+                    chunk_path: None,
+                })
+                .unwrap();
+            db.update_dispatch_status_with_note(id, S::WaitingHuman, note)
+                .unwrap();
+            id
+        };
+        let _ordinary = insert_parked(
+            "linear:THE-3688-a",
+            "/wt/ordinary",
+            "waiting for approval",
+        );
+        let daemon_parked = insert_parked(
+            "linear:THE-3688-b",
+            "/wt/daemon-parked",
+            "reaped (daemon): worker exited; parked for a supervisor",
+        );
+
+        let (rows, truncated) = db.reap_dispatches_with_status(&[S::WaitingHuman], 1).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, daemon_parked);
     }
 
     #[test]

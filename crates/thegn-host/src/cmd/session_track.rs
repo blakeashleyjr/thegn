@@ -157,7 +157,7 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
     {
         return Err(crate::public_refusal(format!(
-            "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session",
+            "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session (if its worker session is gone, run `thegn dispatch reap --apply`)",
             row.id
         )));
     }
@@ -704,6 +704,7 @@ mod tests {
             shown.contains("issue linear:THE-1976 already has an active dispatch row"),
             "{shown}"
         );
+        assert!(shown.contains("thegn dispatch reap --apply"), "{shown}");
         assert!(shown.contains(&format!("row {row_id}")), "{shown}");
     }
 
