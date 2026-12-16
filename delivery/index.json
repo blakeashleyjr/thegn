@@ -3139,6 +3139,18 @@
       "summary": "Reconcile reverse-tunnel ports and limits across worktree switches and cancel stalled host writers; central regression and merge gates remain open."
     },
     {
+      "change": "record-clean-room-hero-demo-media",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-2635",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Hardened capture inputs and scripted the synthetic core loop; recorded media, cue alignment, and supported-host review remain open."
+    },
+    {
       "change": "recover-sprites-across-instances",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

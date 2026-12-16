@@ -1266,6 +1266,13 @@
       ]
     },
     {
+      "issue": "THE-2635",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "record-clean-room-hero-demo-media"
+      ]
+    },
+    {
       "issue": "THE-2667",
       "project": "Agent & Workflow Platform",
       "changes": [
@@ -2375,6 +2382,13 @@
       ]
     },
     {
+      "issue": "THE-3283",
+      "project": "Plugin UI Platform",
+      "changes": [
+        "fix-tg-kit-input-followups"
+      ]
+    },
+    {
       "issue": "THE-3314",
       "project": "Workspace Product & Observability",
       "changes": [
@@ -2477,14 +2491,6 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "add-crash-reporting-and-traceability"
-      ]
-
-    },
-    {
-      "issue": "THE-3283",
-      "project": "Plugin UI Platform",
-      "changes": [
-        "fix-tg-kit-input-followups"
       ]
     }
   ]
