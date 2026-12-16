@@ -1151,11 +1151,10 @@ crash_sink = ""           # RESERVED: external Sentry-protocol forwarding is not
 # run = "just deploy"
 # menu = true
 # hint = "deploy"        # short statusbar hint (defaults to `name`)
-# floating = true        # run a `run` command in a floating pane (false = tiled)
-# close_on_exit = true   # close the pane when the command exits
 
-# Composite actions invoke a built-in operation in-process (a shell `run`
-# cannot — it runs in a pane, outside the compositor). Supported `action`s:
+# Composite actions invoke a built-in operation in-process. A shell `run`
+# launches as a detached command with terminal stdin, stdout and stderr
+# disconnected. Supported `action`s:
 #
 #   new-worktree — create a worktree non-interactively (the Alt+w wizard,
 #     headless). params: `name` (a tail, or omit/"random" for an adjective-noun

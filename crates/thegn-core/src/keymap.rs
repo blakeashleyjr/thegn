@@ -65,7 +65,8 @@ pub enum Invocation {
     },
     /// A raw vanilla-zellij action body, e.g. `MoveFocus "Left";`.
     Native { body: &'static str },
-    /// A user-defined shell command (`config.toml [[actions]]`).
+    /// A user-defined shell command (`config.toml [[actions]]`), rendered as a
+    /// floating command that closes after exit.
     Shell {
         run: String,
         floating: bool,
@@ -886,8 +887,8 @@ pub fn effective_with_keybind_layers(
         let invocation = match (&a.run, &a.action) {
             (Some(run), None) => Invocation::Shell {
                 run: run.clone(),
-                floating: a.floating,
-                close_on_exit: a.close_on_exit,
+                floating: true,
+                close_on_exit: true,
             },
             (None, Some(action)) => Invocation::Builtin {
                 action: action.clone(),
@@ -1563,8 +1564,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
@@ -1599,8 +1598,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: Some("dep".into()),
-            floating: true,
-            close_on_exit: true,
         });
         let kdl = render_keybinds_kdl(&effective(&cfg));
         // Floating shell action -> multi-line `Run "sh" "-c" … { … }`.
@@ -1651,8 +1648,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: false,
-            close_on_exit: false,
         });
         let acts = effective(&cfg);
         assert!(acts.iter().all(|a| a.id != "broke"));
@@ -1672,8 +1667,6 @@ mod tests {
             params,
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let a = acts
@@ -1705,8 +1698,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let a = acts.iter().find(|a| a.id == "deploy").unwrap();
@@ -1725,8 +1716,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         // Neither set -> skipped.
         cfg.actions.push(crate::config::CustomAction {
@@ -1737,8 +1726,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         assert!(acts.iter().all(|a| a.id != "both"));
@@ -2049,23 +2036,31 @@ mod tests {
     }
 
     #[test]
-    fn non_floating_shell_action_renders_single_line() {
-        let mut cfg = Config::default();
-        cfg.actions.push(crate::config::CustomAction {
-            name: "plain".into(),
-            key: "Alt P".into(),
-            run: Some("ls".into()),
-            action: None,
-            params: Default::default(),
-            menu: false,
-            hint: None,
-            floating: false,
-            close_on_exit: false,
-        });
-        let kdl = render_keybinds_kdl(&effective(&cfg));
+    fn custom_action_ignores_removed_pane_flags() {
+        let cfg: Config = toml::from_str(
+            "[[actions]]\n\
+             name = 'legacy'\n\
+             key = 'Alt L'\n\
+             run = 'lazygit'\n\
+             floating = false\n\
+             close_on_exit = false\n",
+        )
+        .expect("legacy custom action parses");
+
+        assert_eq!(cfg.actions.len(), 1);
+        assert_eq!(cfg.actions[0].run.as_deref(), Some("lazygit"));
+        let serialized = toml::to_string(&cfg).expect("config serializes");
         assert!(
-            kdl.contains("        bind \"Alt P\" { Run \"sh\" \"-c\" \"ls\"; }\n"),
-            "{kdl}"
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("floating =")),
+            "{serialized}"
+        );
+        assert!(
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("close_on_exit =")),
+            "{serialized}"
         );
     }
 

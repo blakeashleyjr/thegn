@@ -1943,12 +1943,9 @@ run = "echo hi"
     let a = &cfg.actions[0];
     assert!(a.menu);
     assert_eq!(a.hint.as_deref(), Some("logs"));
-    assert!(a.floating); // default_true
-    assert!(a.close_on_exit); // default_true
-    // bare action keeps menu=false and the default_true flags.
+    // bare action keeps menu=false.
     let b = &cfg.actions[1];
     assert!(!b.menu);
-    assert!(b.floating && b.close_on_exit);
     // run-form leaves the composite fields empty.
     assert_eq!(a.run.as_deref(), Some("journalctl -f"));
     assert!(a.action.is_none() && a.params.is_empty());

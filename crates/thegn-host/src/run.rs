@@ -6924,8 +6924,12 @@ enum TestNarrow {
     None,
     /// `(filter_id, display_label)`
     Id(String, String),
+    /// A single Go test id, matched by escaped exact-name path components.
+    GoTestId(String, String),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
+    /// Multiple Go test ids, matched by escaped exact-name path components.
+    GoTestIds(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
 }
@@ -6953,19 +6957,38 @@ fn test_task_for_run(
         base.matcher.as_str(),
         "pytest" | "vitest" | "jest" | "javascript"
     );
+    let go_test = base.matcher == "go-test";
     let narrow = match kind {
         TestRun::All => TestNarrow::None,
-        TestRun::Selected => id_of(selected),
+        TestRun::Selected => match selected {
+            Some(node) if go_test => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+            _ => id_of(selected),
+        },
         TestRun::Failed => {
             let ids = tests.failing_ids();
             match ids.len() {
+                0 if go_test => match selected {
+                    Some(node) => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+                    None => TestNarrow::None,
+                },
                 0 => id_of(selected),
+                1 if go_test => {
+                    let id = ids[0].clone();
+                    let label = tests
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.label.clone())
+                        .unwrap_or_else(|| id.clone());
+                    TestNarrow::GoTestId(id, label)
+                }
                 1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0])),
                 count if count > 64 => {
                     let mut task = base;
                     task.name = format!("{} ({} failed: whole suite)", task.name, count);
                     return task;
                 }
+                count if go_test => TestNarrow::GoTestIds(ids, format!("{count} failed")),
                 count => TestNarrow::Ids(ids, format!("{count} failed")),
             }
         }
@@ -7001,12 +7024,13 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestId(id, label) => {
+            let pattern = go_test_id_pattern(&id);
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
+            label
+        }
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
-                "go-test" => {
-                    let pattern = ids.join("|");
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
-                }
                 "nix-flake" => {
                     let attrs = ids
                         .iter()
@@ -7039,6 +7063,15 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestIds(ids, label) => {
+            let alternatives = ids
+                .iter()
+                .map(|id| go_test_id_pattern(id))
+                .collect::<Vec<_>>()
+                .join("|");
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&alternatives));
+            label
+        }
         TestNarrow::Path(path, label) => {
             task.command = format!("{} {}", task.command, test_shell_quote(&path));
             label
@@ -7046,6 +7079,16 @@ fn test_task_for_run(
     };
     task.name = format!("{} ({})", task.name, label);
     task
+}
+
+/// Go splits `-run` expressions on ungrouped slashes before matching the
+/// corresponding test-name components, so anchor and escape every component
+/// separately and keep path alternatives at the top level.
+fn go_test_id_pattern(id: &str) -> String {
+    id.split('/')
+        .map(|component| format!("^{}$", regex::escape(component)))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,

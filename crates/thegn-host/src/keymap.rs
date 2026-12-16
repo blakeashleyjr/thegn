@@ -1101,8 +1101,6 @@ pub enum HostCustomAction {
     Shell {
         name: String,
         run: String,
-        floating: bool,
-        close_on_exit: bool,
     },
     /// A built-in composite operation (`[[actions]] action = "…"`).
     Composite {
@@ -2026,8 +2024,6 @@ pub fn default_keymap_for(
             (Some(run), None) => HostCustomAction::Shell {
                 name: action.name.clone(),
                 run: run.clone(),
-                floating: action.floating,
-                close_on_exit: action.close_on_exit,
             },
             (None, Some(act)) => match parse_composite(cfg, &action.name, act, &action.params) {
                 Some(composite) => HostCustomAction::Composite {
@@ -3530,8 +3526,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         cfg
     }
@@ -3629,8 +3623,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let mut map = default_keymap_for(&cfg, None, None);
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
@@ -3677,8 +3669,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         };
         let mut cfg = thegn_core::config::Config::default();
         cfg.actions.push(mk("a", "Alt m f r", "Ready to merge"));
