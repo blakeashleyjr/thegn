@@ -1313,9 +1313,40 @@ pub fn provider_id(entry: &crate::config::NamedCommand) -> String {
     {
         return p.to_string();
     }
-    let prog = entry.command.split_whitespace().next().unwrap_or_default();
+    let prog = command_program_word(&entry.command);
     let base = util::basename(prog);
     base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// The first shell-quoted command word, without evaluating expansions.
+/// Provider inference only needs the executable name, and must handle paths
+/// with spaces such as `'/opt/My Tools/claude' --flag`.
+fn command_program_word(command: &str) -> &str {
+    let bytes = command.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut end = bytes.len();
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, byte) {
+            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => quote = None,
+            (Some(b'"'), b'\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, b'\'') => quote = Some(b'\''),
+            (None, b'"') => quote = Some(b'"'),
+            (None, b'\\') => escaped = true,
+            (None, b) if b.is_ascii_whitespace() => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let word = &command[..end];
+    word.trim_matches(|ch| matches!(ch, '\'' | '"'))
 }
 
 #[cfg(test)]
@@ -1433,6 +1464,15 @@ mod tests {
         e.harness = Some("  ".into());
         e.provider = Some("pi".into());
         assert_eq!(provider_id(&e), "pi");
+    }
+
+    #[test]
+    fn provider_id_infers_from_a_quoted_executable_path() {
+        let e: crate::config::NamedCommand = toml::from_str(
+            "name = \"quoted\"\ncommand = \"'/opt/My Tools/claude' --flag\"",
+        )
+        .unwrap();
+        assert_eq!(provider_id(&e), "claude");
     }
 
     #[test]

@@ -19,8 +19,8 @@
 //!
 //! The login steps do not reimplement `thegn lead login`: they open the very
 //! same verb in a thegn pane, so its isolation guarantees (fresh temp dir, host
-//! network, only the credentials copied back, refusal for a Lead or pipeline
-//! caller) hold unchanged.
+//! network, credentials copied back with missing `.claude.json` seeded,
+//! and refusal for a Lead or pipeline caller) hold unchanged.
 
 use crate::menu::{ChoiceRow, MenuOverlay, choice_menu, confirm_menu};
 
@@ -408,8 +408,9 @@ fn step_menu_for_platform(f: &Facts, plan: &Plan, platform: &str) -> MenuOverlay
         Step::Login => choice_menu(
             "Log the Lead's agent in",
             "Opens a tab running the Lead's own login on the host network, from a fresh \
-             temporary directory; only the credentials file is copied into the Lead's private \
-             home. Type /login there, finish in your browser, exit, then press Alt i again.",
+             temporary directory; credentials are copied into the Lead's private home, and \
+             `.claude.json` is seeded only when absent. Type /login there, finish in your browser, \
+             exit, then press Alt i again.",
             TAG,
             vec![
                 row('y', "open the login tab", arg("login", plan, "")),
