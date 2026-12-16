@@ -35,10 +35,12 @@ thegn targets Linux, macOS and Windows and every terminal from kitty to a bare `
 
 ### Requirement: Release candidates pass the shared integration gate
 
-`just release-gate binary=<candidate>` SHALL run clippy for each feature set
+`just release-gate [candidate]` SHALL run clippy for each feature set
 built by the release workflow, all shell legs of `just test`, `just smoke`,
-and the release first-run smoke against the supplied candidate. The combined
-lane `integration-check` and the Linux pre-tag CI job SHALL use this gate.
+and the release first-run smoke against a candidate built from the checked-out
+commit or supplied by the pre-tag job. The combined lane `integration-check`
+and configured merge-queue gate SHALL use this gate. The Linux and macOS
+pre-tag CI jobs SHALL use this gate with their release candidate.
 
 #### Scenario: Release-only feature code breaks
 
