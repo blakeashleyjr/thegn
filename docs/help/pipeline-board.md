@@ -65,7 +65,9 @@ in, and how long it has been going.
   `entry:` / `stage:` / `model: none` labels. A resolution failure is shown as
   `model error`.
 - Rows fanned out inside a single stage hang off **tree connectors** under the
-  row they came from.
+  row they came from. With finished rows hidden, a visible child whose finished
+  parent is hidden has no connector to avoid attaching it visually to another
+  row.
 - An age drawn in red means the row has been live longer than its stage's
   `timeout_secs`. That is a **cue only**: nothing in thegn fires that timer, and
   nothing here advances, starts or stops a stage. Stage transitions belong to
