@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 16 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
 
 /// Resolve Git's canonical common directory as an exact, bounded path.
 ///
@@ -206,16 +206,30 @@ fn main_worktree_checked(dir: &Path) -> (Option<PathBuf>, bool) {
 /// `git rev-parse --git-common-dir` for inputs the file reader cannot answer.
 fn main_worktree_from_git(dir: &Path) -> (Option<PathBuf>, bool) {
     const ARGS: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    util::note_core_git_spawn();
-    crate::git_spawn_stats::record(&ARGS);
-    let out = util::git_cmd(dir).args(ARGS).output();
-    let Ok(out) = out else {
-        return (None, false);
+    let cancel = AtomicBool::new(false);
+    let outcome = crate::git_run::git_run(
+        dir,
+        &ARGS,
+        &crate::git_run::GitPolicy {
+            deadline: crate::git_run::IDENTITY_DEADLINE,
+            stdout_cap: crate::git_run::IDENTITY_STDOUT_CAP,
+            stderr_tail: 16 * 1024,
+            empty_ok: true,
+        },
+        &cancel,
+    );
+    let bytes = match outcome {
+        crate::git_run::GitOutcome::Ok(bytes) => bytes,
+        crate::git_run::GitOutcome::EmptyOk => Vec::new(),
+        crate::git_run::GitOutcome::Spawn(_)
+        | crate::git_run::GitOutcome::Supervise(_)
+        | crate::git_run::GitOutcome::Timeout
+        | crate::git_run::GitOutcome::Cancelled
+        | crate::git_run::GitOutcome::OutputLimit(_) => return (None, false),
+        crate::git_run::GitOutcome::Exit { .. }
+        | crate::git_run::GitOutcome::EmptyRefused => return (None, true),
     };
-    if !out.status.success() {
-        return (None, true);
-    }
-    let Some(common) = git_path_line(&out.stdout) else {
+    let Some(common) = git_path_line(&bytes) else {
         return (None, true);
     };
     (Some(root_of_common_dir(common)), true)
@@ -1234,6 +1248,26 @@ mod tests {
         let fake = base.join("fake");
         std::fs::create_dir_all(fake.join(".git")).unwrap();
         assert_eq!(main_worktree_from_files(&fake), None);
+    }
+
+    #[test]
+    fn main_worktree_git_fallback_records_one_bounded_spawn_at_its_callsite() {
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::git_spawn_stats::reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        assert!(main_worktree_from_git(dir.path()).0.is_some());
+        let entries = crate::git_spawn_stats::take_window();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.0.starts_with("repo.rs:") && entry.2 == "rev-parse")
+                .map(|entry| entry.3)
+                .sum::<u64>(),
+            1
+        );
     }
 
     #[test]

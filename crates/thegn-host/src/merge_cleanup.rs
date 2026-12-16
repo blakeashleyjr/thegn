@@ -449,8 +449,6 @@ fn git_input_with_pathspec_mode(
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "gc.auto=0",

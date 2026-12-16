@@ -8,12 +8,15 @@ use crate::util;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 64 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
 /// Bound for `git worktree list --porcelain -z`. The listing grows with the
 /// number of registered worktrees (~160 bytes each), and real repositories
 /// carry thousands, so the single-path identity bound would refuse them all.
 /// Still a bounded read: 64 MiB covers hundreds of thousands of worktrees.
-const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = 64 * 1024 * 1024;
+const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = crate::git_run::LIST_STDOUT_CAP;
+/// `.git` and `commondir` files have their own filesystem read limit, separate
+/// from the larger subprocess stdout allowance used for worktree listings.
+const MAX_GIT_METADATA_FILE_SIZE: usize = 64 * 1024;
 const WORKTREE_MUTATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
@@ -65,8 +68,21 @@ fn worktree_git_deadline() -> Duration {
     WORKTREE_MUTATION_LOCK_WAIT
 }
 
+fn worktree_list_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = WORKTREE_GIT_DEADLINE_OVERRIDE.get() {
+        return deadline;
+    }
+    crate::git_run::READ_DEADLINE
+}
+
 fn destructive_policy() -> crate::git_run::GitPolicy {
-    crate::git_run::GitPolicy::read(worktree_git_deadline())
+    crate::git_run::GitPolicy {
+        deadline: worktree_git_deadline(),
+        stdout_cap: MAX_GIT_IDENTITY_OUTPUT,
+        stderr_tail: 16 * 1024,
+        empty_ok: true,
+    }
 }
 
 fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
@@ -458,10 +474,10 @@ fn read_small_file(path: &Path) -> Option<Vec<u8>> {
     let mut contents = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take(MAX_GIT_IDENTITY_OUTPUT as u64 + 1)
+        .take(MAX_GIT_METADATA_FILE_SIZE as u64 + 1)
         .read_to_end(&mut contents)
         .ok()?;
-    (contents.len() <= MAX_GIT_IDENTITY_OUTPUT).then_some(contents)
+    (contents.len() <= MAX_GIT_METADATA_FILE_SIZE).then_some(contents)
 }
 
 /// A Git metadata path exactly as stored, relative or absolute.
@@ -739,7 +755,7 @@ impl BranchSet {
         let worktrees = crate::git_run::git_run(
             root,
             &util::WORKTREE_LIST_Z,
-            &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+            &crate::git_run::GitPolicy::read(worktree_list_deadline()),
             &cancel,
         );
         let worktrees = worktrees
@@ -1021,7 +1037,7 @@ fn default_branch_probe(root: &Path) -> Result<String, String> {
             "--format=%(symref)",
             "refs/remotes/origin/HEAD",
         ],
-        &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+        &crate::git_run::GitPolicy::read(worktree_list_deadline()),
         &cancel,
     );
     let origin_head = match origin_head {
@@ -1501,7 +1517,7 @@ pub fn add_checked_with_state(
             let mut command = worktree_population_command(path, &admin_dir, &target);
             let outcome = crate::git_run::run_command(
                 &mut command,
-                &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+                &destructive_policy(),
                 &cancel,
             );
             match outcome {
@@ -1941,7 +1957,7 @@ fn git_worktree_registration(root: &Path, path: &Path) -> Option<bool> {
     let outcome = crate::git_run::git_run(
         root,
         &util::WORKTREE_LIST_Z,
-        &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+        &crate::git_run::GitPolicy::read(worktree_list_deadline()),
         &cancel,
     );
     let porcelain = outcome.into_text().ok()?;
@@ -2519,6 +2535,20 @@ mod hook_fence_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn git_metadata_file_limit_is_independent_of_stdout_cap_and_trims_trailing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitfile = dir.path().join(".git");
+        let mut contents = b"gitdir: /tmp/admin".to_vec();
+        contents.resize(contents.len() + 20 * 1024, b'\n');
+        std::fs::write(&gitfile, &contents).unwrap();
+        let read = read_small_file(&gitfile).unwrap();
+        assert_eq!(trim_line_end(&read), b"gitdir: /tmp/admin");
+        assert!(contents.len() < MAX_GIT_METADATA_FILE_SIZE);
+        assert!(MAX_GIT_METADATA_FILE_SIZE < MAX_GIT_WORKTREE_LIST_OUTPUT);
+    }
 
     #[test]
     fn population_command_is_noninteractive_nonrecursive_and_fenced() {

@@ -1597,17 +1597,27 @@ pub fn main_checkout(start: &Path) -> Option<PathBuf> {
         start,
         thegn_core::git_memo::fingerprint(start),
         || {
-            // off-loop: callers are merge-queue / CLI paths already off the loop
-            // (this was `util::git_out`, which the lint cannot see through).
-            #[expect(clippy::disallowed_methods)]
-            let out = util::git_cmd(start).args(util::WORKTREE_LIST_Z).output();
-            let Ok(out) = out else {
-                return (None, false); // could not spawn git: transient, never memoised
+            // off-loop: callers are merge-queue / CLI paths already off the loop.
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let outcome = thegn_core::git_run::git_run(
+                start,
+                &util::WORKTREE_LIST_Z,
+                &thegn_core::git_run::GitPolicy::read(thegn_core::git_run::READ_DEADLINE),
+                &cancel,
+            );
+            let porc = match outcome {
+                thegn_core::git_run::GitOutcome::Ok(bytes) => {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                thegn_core::git_run::GitOutcome::EmptyOk => String::new(),
+                thegn_core::git_run::GitOutcome::Spawn(_)
+                | thegn_core::git_run::GitOutcome::Supervise(_)
+                | thegn_core::git_run::GitOutcome::Timeout
+                | thegn_core::git_run::GitOutcome::Cancelled
+                | thegn_core::git_run::GitOutcome::OutputLimit(_) => return (None, false),
+                thegn_core::git_run::GitOutcome::Exit { .. }
+                | thegn_core::git_run::GitOutcome::EmptyRefused => return (None, true),
             };
-            if !out.status.success() {
-                return (None, true);
-            }
-            let porc = String::from_utf8_lossy(&out.stdout);
             let Some(worktrees) = util::parse_worktree_branches(&porc) else {
                 return (None, true);
             };

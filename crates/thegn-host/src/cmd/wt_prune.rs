@@ -195,8 +195,6 @@ fn contained_by_refs(
         let Ok(merge_output) = git.git_text(&[
             "-c",
             "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
             "merge-tree",
             "--write-tree",
             reference,
@@ -1739,8 +1737,6 @@ fn apply_plan_with_options(
                 .git_text(&[
                     "-c",
                     "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
                     "add",
                     "-u",
                 ])
@@ -1753,8 +1749,6 @@ fn apply_plan_with_options(
                         git.git_text(&[
                             "-c",
                             "core.hooksPath=/dev/null",
-                            "-c",
-                            "core.fsmonitor=false",
                             "add",
                             "--",
                             file,
@@ -1766,8 +1760,6 @@ fn apply_plan_with_options(
                     git.git_text(&[
                         "-c",
                         "core.hooksPath=/dev/null",
-                        "-c",
-                        "core.fsmonitor=false",
                         "commit",
                         "-m",
                         "wip: preserved before prune",

@@ -262,8 +262,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "gc.auto=0",
@@ -835,8 +833,6 @@ impl Workspace {
         let resolved = String::from_utf8(probe(
             repo.path(),
             &[
-                "-c",
-                "core.fsmonitor=false",
                 "rev-parse",
                 "--verify",
                 &format!("{oid}^{{commit}}"),
@@ -920,8 +916,6 @@ impl Workspace {
                     gate_git_ok(
                         &wt,
                         &[
-                            "-c",
-                            "core.fsmonitor=false",
                             "checkout",
                             "--detach",
                             "--force",
@@ -935,8 +929,6 @@ impl Workspace {
                     gate_git_ok(
                         &wt,
                         &[
-                            "-c",
-                            "core.fsmonitor=false",
                             "-c",
                             "core.hooksPath=/dev/null",
                             "clean",
@@ -954,8 +946,6 @@ impl Workspace {
                     gate_git_ok(
                         repo.path(),
                         &[
-                            "-c",
-                            "core.fsmonitor=false",
                             "-c",
                             "worktree.useRelativePaths=false",
                             "worktree",
@@ -1015,8 +1005,6 @@ impl Workspace {
                 .env("GIT_INDEX_FILE", &index.path)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .args([
-                    "-c",
-                    "core.fsmonitor=false",
                     "-c",
                     "core.trustctime=true",
                     "-c",
@@ -1258,8 +1246,6 @@ impl NativeWorkspace {
         let output = gate_git(&repo)
             .args([
                 "-c",
-                "core.fsmonitor=false",
-                "-c",
                 "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
@@ -1286,7 +1272,7 @@ impl NativeWorkspace {
     )]
     fn verify(&self) -> Result<()> {
         let output = gate_git(&self.worktree)
-            .args(["-c", "core.fsmonitor=false", "rev-parse", "HEAD"])
+            .args(["rev-parse", "HEAD"])
             .output()
             .context("isolated gate HEAD could not be inspected")?;
         ensure!(
@@ -1396,8 +1382,6 @@ impl NativeWorkspace {
     fn cleanup(&self) -> Result<()> {
         let output = gate_git(&self.repo)
             .args([
-                "-c",
-                "core.fsmonitor=false",
                 "worktree",
                 "remove",
                 "--force",

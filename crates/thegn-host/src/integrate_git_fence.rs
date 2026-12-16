@@ -5,12 +5,7 @@ use std::process::Command;
 
 /// THE-225: host-automatic Git in candidate-derived worktrees never runs
 /// repository hooks or fsmonitor; user-invoked Git remains the user-owned exception.
-pub(super) const HOST_GIT_FENCE: [&str; 4] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-];
+pub(super) const HOST_GIT_FENCE: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 pub(super) fn cmd(dir: &Path) -> Command {
     let mut command = thegn_core::util::git_cmd(dir);
