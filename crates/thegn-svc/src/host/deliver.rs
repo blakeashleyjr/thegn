@@ -97,118 +97,82 @@ fn stage_local_archive_with(
     local_storage: &mut dyn FnMut() -> Option<String>,
     exec: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(PathBuf, Digest, u64), String> {
-    thegn_core::fsperm::ensure_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
-    let private_dir =
-        thegn_core::fsperm::open_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
-    let lock = private_dir
-        .open_or_create_regular_nofollow(&format!("{hex}.tar.lock"))
-        .map_err(|e| format!("archive cache lock: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("archive cache lock: {e}"))?;
     if tar.is_file()
         && let Ok(recorded) = std::fs::read_to_string(&sha_file)
         && let Ok(d) = Digest::parse(recorded.trim())
-        && sha256_file_local(&tar).is_ok_and(|actual| actual == d)
     {
         let size = tar.metadata().map_err(|e| e.to_string())?.len();
         return Ok((tar, d, size));
     }
     let target = format!("{}@{}", image.name, digest);
     let name_tag = image.name_tag();
-    let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).map_err(|e| format!("archive cache temp name: {e}"))?;
-    let random = random
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let suffix = format!("{}-{random}", std::process::id());
-    let tmp = dir.join(format!("{hex}.tar.tmp-{suffix}"));
-    let tmp_sha = dir.join(format!("{hex}.tar.sha256.tmp-{suffix}"));
-    let result = (|| {
-        let local_storage = local_storage();
-        // LOCAL container storage FIRST, by name:tag — a `just image-build`-loaded
-        // image has no RepoDigest, so a `name@digest` pull would miss; staging the
-        // local image directly is the fully-local, registry-free path. `podman save`
-        // is the reliable rootless path; skopeo needs the store spelled out (see
-        // `local_containers_storage_prefix`); docker-daemon covers a docker host.
-        // Then the registry: skopeo streams straight to an archive; podman via store.
-        let mut attempts: Vec<String> = Vec::new();
-        let quote = thegn_core::util::sh_quote;
-        attempts.push(format!(
-            "podman image exists {} && podman save --format oci-archive -o {} {}",
-            quote(&name_tag),
-            quote(&tmp.to_string_lossy()),
-            quote(&name_tag)
-        ));
-        if let Some(cs) = local_storage.as_deref() {
-            attempts.push(format!(
-                "skopeo copy {} {}",
-                quote(&format!("{cs}{name_tag}")),
-                quote(&format!("oci-archive:{}", tmp.display()))
-            ));
-        }
+    let tmp = dir.join(format!("{hex}.tar.tmp"));
+    let _ = std::fs::remove_file(&tmp); // best-effort: stale partial cleanup
+    let local_storage = local_storage();
+    // LOCAL container storage FIRST, by name:tag — a `just image-build`-loaded
+    // image has no RepoDigest, so a `name@digest` pull would miss; staging the
+    // local image directly is the fully-local, registry-free path. `podman save`
+    // is the reliable rootless path; skopeo needs the store spelled out (see
+    // `local_containers_storage_prefix`); docker-daemon covers a docker host.
+    // Then the registry: skopeo streams straight to an archive; podman via store.
+    let mut attempts: Vec<String> = Vec::new();
+    let quote = thegn_core::util::sh_quote;
+    attempts.push(format!(
+        "podman image exists {} && podman save --format oci-archive -o {} {}",
+        quote(&name_tag),
+        quote(&tmp.to_string_lossy()),
+        quote(&name_tag)
+    ));
+    if let Some(cs) = local_storage.as_deref() {
         attempts.push(format!(
             "skopeo copy {} {}",
-            quote(&format!("docker-daemon:{name_tag}")),
+            quote(&format!("{cs}{name_tag}")),
             quote(&format!("oci-archive:{}", tmp.display()))
         ));
-        attempts.push(format!(
-            "skopeo copy {} {}",
-            quote(&format!("docker://{target}")),
-            quote(&format!("oci-archive:{}", tmp.display()))
-        ));
-        attempts.push(format!(
-            "podman image exists {} || podman pull -q {}; \
+    }
+    attempts.push(format!(
+        "skopeo copy {} {}",
+        quote(&format!("docker-daemon:{name_tag}")),
+        quote(&format!("oci-archive:{}", tmp.display()))
+    ));
+    attempts.push(format!(
+        "skopeo copy {} {}",
+        quote(&format!("docker://{target}")),
+        quote(&format!("oci-archive:{}", tmp.display()))
+    ));
+    attempts.push(format!(
+        "podman image exists {} || podman pull -q {}; \
          podman save --format oci-archive -o {} {}",
-            quote(&target),
-            quote(&target),
-            quote(&tmp.to_string_lossy()),
-            quote(&target)
-        ));
-        let mut staged = false;
-        for cmd in attempts {
-            if exec(&cmd) && tmp.is_file() {
-                staged = true;
-                break;
-            }
-            if let Err(error) = std::fs::remove_file(&tmp)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::debug!(path = %tmp.display(), %error, "could not clean failed archive staging attempt");
-            }
-        }
-        if !staged {
-            return Err(format!(
-                "no route to stage {target} — need the image in local container \
-             storage (`just image-build` / `podman pull`) or skopeo/podman with \
-             registry access"
-            ));
-        }
-        let sha = sha256_file_local(&tmp)?;
-        std::fs::write(&tmp_sha, sha.as_str()).map_err(|e| format!("archive cache: {e}"))?;
-        match std::fs::remove_file(&sha_file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("archive cache: {error}")),
-        }
-        std::fs::rename(&tmp, &tar).map_err(|e| format!("archive cache: {e}"))?;
-        std::fs::rename(&tmp_sha, &sha_file).map_err(|e| format!("archive cache: {e}"))?;
-        let size = tar.metadata().map_err(|e| e.to_string())?.len();
-        Ok((tar, sha, size))
-    })();
-    if result.is_err() {
-        for path in [&tmp, &tmp_sha] {
-            if let Err(error) = std::fs::remove_file(path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::debug!(path = %path.display(), %error, "could not clean failed archive staging attempt");
-            }
+        quote(&target),
+        quote(&target),
+        quote(&tmp.to_string_lossy()),
+        quote(&target)
+    ));
+    let mut staged = false;
+    for cmd in attempts {
+        if exec(&cmd) && tmp.is_file() {
+            staged = true;
+            break;
+        } else {
+            let _ = std::fs::remove_file(&tmp); // best-effort: cleanup on the error path; primary error returned above
         }
     }
-    result
+    if !staged {
+        return Err(format!(
+            "no route to stage {target} — need the image in local container \
+             storage (`just image-build` / `podman pull`) or skopeo/podman with \
+             registry access"
+        ));
+    }
+    let sha = sha256_file_local(&tmp)?;
+    std::fs::write(&sha_file, sha.as_str()).map_err(|e| format!("archive cache: {e}"))?;
+    std::fs::rename(&tmp, &tar).map_err(|e| format!("archive cache: {e}"))?;
+    let size = tar.metadata().map_err(|e| e.to_string())?.len();
+    Ok((tar, sha, size))
 }
 
 /// The full SshStream delivery for `runner`'s host. Emits cumulative byte
@@ -662,29 +626,23 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect();
-        let expected_save_prefix = [
+        let expected_save = [
             "save".to_string(),
             "--format".to_string(),
             "oci-archive".to_string(),
             "-o".to_string(),
-        ];
-        let save = args
-            .windows(expected_save_prefix.len())
-            .position(|window| window == expected_save_prefix.as_slice())
-            .expect("podman save arguments were preserved");
-        let tmp = PathBuf::from(&args[save + 4]);
-        assert_eq!(tmp.parent(), Some(cache.as_path()));
-        assert!(
-            tmp.file_name()
-                .unwrap()
+            staged
+                .0
+                .with_extension("tar.tmp")
                 .to_string_lossy()
-                .starts_with(&format!(
-                    "{}.tar.tmp-{}-",
-                    &digest.as_str()["sha256:".len()..],
-                    std::process::id()
-                ))
+                .to_string(),
+            "registry.example/team/image:tag".to_string(),
+        ];
+        assert!(
+            args.windows(expected_save.len())
+                .any(|window| window == expected_save.as_slice()),
+            "podman save arguments were split or changed: {args:?}"
         );
-        assert_eq!(args[save + 5], "registry.example/team/image:tag");
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
     }
 
@@ -727,18 +685,12 @@ mod tests {
             .collect();
         assert_eq!(args[0], "copy");
         assert_eq!(args[1], format!("{source}registry.example/team/image:tag"));
-        let tmp = args[2].strip_prefix("oci-archive:").unwrap();
-        assert!(Path::new(tmp).parent() == Some(cache.as_path()));
-        assert!(
-            Path::new(tmp)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&format!(
-                    "{}.tar.tmp-{}-",
-                    &digest.as_str()["sha256:".len()..],
-                    std::process::id()
-                ))
+        assert_eq!(
+            args[2],
+            format!(
+                "oci-archive:{}",
+                staged.0.with_extension("tar.tmp").display()
+            )
         );
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
     }
@@ -773,179 +725,6 @@ mod tests {
         )))
         .unwrap();
         assert!(Digest::parse(recorded.trim()).is_ok());
-    }
-
-    #[test]
-    fn stage_local_archive_serializes_concurrent_producers_per_digest() {
-        if !cfg!(unix) {
-            return;
-        }
-        use std::sync::Barrier;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::mpsc;
-
-        let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
-        let digest = Digest::parse(
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
-        let functions = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
-            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
-            printf complete-archive > \"$1\"; return 0; fi; return 1; }";
-        let producers = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(3));
-        let (producer_entered_tx, producer_entered_rx) = mpsc::channel();
-        let (release_producer_tx, release_producer_rx) = mpsc::channel();
-        let release_producer_rx = Arc::new(std::sync::Mutex::new(release_producer_rx));
-
-        let (first, second) = std::thread::scope(|scope| {
-            let start = |barrier: Arc<Barrier>, producers: Arc<AtomicUsize>, gated: bool| {
-                let cache = cache.clone();
-                let image = image.clone();
-                let digest = digest.clone();
-                let producer_entered_tx = producer_entered_tx.clone();
-                let release_producer_rx = Arc::clone(&release_producer_rx);
-                scope.spawn(move || {
-                    barrier.wait();
-                    stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
-                        producers.fetch_add(1, Ordering::SeqCst);
-                        if gated {
-                            producer_entered_tx.send(()).unwrap();
-                            release_producer_rx.lock().unwrap().recv().unwrap();
-                        }
-                        run_staging_command(cmd, functions)
-                    })
-                })
-            };
-            let first = start(Arc::clone(&barrier), Arc::clone(&producers), true);
-            let second = start(Arc::clone(&barrier), Arc::clone(&producers), false);
-            barrier.wait();
-            producer_entered_rx.recv().unwrap();
-            let private_dir = thegn_core::fsperm::open_private_dir(&cache).unwrap();
-            let competing_lock = private_dir
-                .open_or_create_regular_nofollow(&format!(
-                    "{}.tar.lock",
-                    &digest.as_str()["sha256:".len()..]
-                ))
-                .unwrap();
-            assert!(matches!(
-                competing_lock.try_lock().unwrap_err(),
-                std::fs::TryLockError::WouldBlock
-            ));
-            drop(competing_lock);
-            release_producer_tx.send(()).unwrap();
-            (first.join().unwrap(), second.join().unwrap())
-        });
-
-        let first = first.unwrap();
-        let second = second.unwrap();
-        assert_eq!(producers.load(Ordering::SeqCst), 1);
-        assert_eq!(first.0, second.0);
-        assert_eq!(std::fs::read(&first.0).unwrap(), b"complete-archive");
-        assert_eq!(first.1, second.1);
-        assert_eq!(first.1, sha256_file_local(&first.0).unwrap());
-        let recorded = std::fs::read_to_string(cache.join(format!(
-            "{}.tar.sha256",
-            &digest.as_str()["sha256:".len()..]
-        )))
-        .unwrap();
-        assert_eq!(Digest::parse(recorded.trim()).unwrap(), first.1);
-    }
-
-    #[test]
-    fn stage_local_archive_lock_is_owner_only() {
-        if !cfg!(unix) {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
-        let digest = Digest::parse(
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
-        let functions = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
-            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
-            printf archive > \"$1\"; return 0; fi; return 1; }";
-        stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
-            run_staging_command(cmd, functions)
-        })
-        .unwrap();
-        let lock = cache.join(format!("{}.tar.lock", &digest.as_str()["sha256:".len()..]));
-        assert_eq!(thegn_core::fsperm::mode_bits(&lock).unwrap(), Some(0o600));
-    }
-
-    #[test]
-    fn stage_local_archive_failed_producer_retries_incomplete_pair_and_reuses_publication() {
-        if !cfg!(unix) {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
-        let digest = Digest::parse(
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
-        let hex = &digest.as_str()["sha256:".len()..];
-        let unrelated_tmp = cache.join("unrelated.tar.tmp-preserve");
-        std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(&unrelated_tmp, b"keep").unwrap();
-        let partial_writer = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
-            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
-            printf partial-archive > \"$1\"; return 0; fi; return 1; }";
-        let failed = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
-            if cmd.contains("podman save") {
-                assert!(run_staging_command(cmd, partial_writer));
-            }
-            false
-        });
-        assert!(failed.is_err());
-        assert!(
-            std::fs::read_dir(&cache)
-                .unwrap()
-                .filter_map(Result::ok)
-                .all(|entry| !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("{hex}.tar.tmp-"))
-                    && !entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(&format!("{hex}.tar.sha256.tmp-")))
-        );
-        assert_eq!(std::fs::read(&unrelated_tmp).unwrap(), b"keep");
-        std::fs::write(cache.join(format!("{hex}.tar")), b"incomplete-archive").unwrap();
-        std::fs::write(
-            cache.join(format!("{hex}.tar.sha256")),
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        .unwrap();
-
-        let functions = "podman() { if [ \"$1\" = image ]; then return 0; fi; \\
-            if [ \"$1\" = save ]; then shift; while [ \"$1\" != -o ]; do shift; done; shift; \\
-            printf retry-archive > \"$1\"; return 0; fi; return 1; }";
-        let published =
-            stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
-                run_staging_command(cmd, functions)
-            })
-            .unwrap();
-        let reused = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| {
-            panic!("published archive pair should be reused")
-        })
-        .unwrap();
-
-        assert_eq!(published.0, reused.0);
-        assert_eq!(std::fs::read(&published.0).unwrap(), b"retry-archive");
-        assert_eq!(published.1, sha256_file_local(&published.0).unwrap());
-        let recorded = std::fs::read_to_string(cache.join(format!(
-            "{}.tar.sha256",
-            &digest.as_str()["sha256:".len()..]
-        )))
-        .unwrap();
-        assert_eq!(Digest::parse(recorded.trim()).unwrap(), published.1);
     }
 
     #[test]
