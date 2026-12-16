@@ -645,6 +645,9 @@ fn parse_vtz_offset(value: &str) -> Option<i32> {
         Some(field) => i32::from(field.parse::<u8>().ok()?),
         None => 0,
     };
+    if bytes[0] == b'-' && hours == 0 && minutes == 0 && seconds == 0 {
+        return None;
+    }
     if hours > 23 || minutes > 59 || seconds > 59 {
         return None;
     }
