@@ -226,12 +226,13 @@ impl Upstream {
     }
 
     /// A cheap liveness probe for the health tick: a `tools/list` round-trip,
-    /// driving the breaker. `now_ms` is the injected clock.
+    /// driving the breaker. `now_ms` is sampled before the request; transport
+    /// failures use a fresh timestamp when the request completes.
     #[expect(
         dead_code,
         reason = "reserved: unwired mcp-proxy capability, wire-or-remove tracked in THE-16 follow-up"
     )]
-    pub fn health_check(&mut self, now_ms: i64) {
+    pub fn health_check(&mut self, _now_ms: i64) {
         self.health_checked_at = Some(Instant::now());
         match self.rpc("tools/list", json!({})) {
             Ok(list) => {
@@ -239,7 +240,7 @@ impl Upstream {
                 self.breaker.on_success();
             }
             Err(RpcFail::Rpc(..)) => self.breaker.on_success(), // answered ⇒ alive
-            Err(RpcFail::Transport(_)) => self.breaker.on_failure(now_ms),
+            Err(RpcFail::Transport(_)) => self.breaker.on_failure(crate::mcp_proxy::now_ms()),
         }
     }
 
@@ -267,7 +268,9 @@ impl Upstream {
                 Err((code, msg, data))
             }
             Err(RpcFail::Transport(e)) => {
-                self.breaker.on_failure(now_ms);
+                // Start the cooldown when the failure returns, not when the
+                // call began: a slow timeout must still open a full cooldown.
+                self.breaker.on_failure(crate::mcp_proxy::now_ms());
                 Err((
                     -32000,
                     format!("upstream `{}` failed: {e}", self.name),
@@ -694,5 +697,94 @@ mod base_env_tests {
         for key in ["THEGN_LEAD_MCP_HOME", "GITHUB_TOKEN", "SSH_AUTH_SOCK"] {
             assert!(!UPSTREAM_BASE_ENV.contains(&key), "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod breaker_timeout_tests {
+    use super::Upstream;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+    use thegn_core::mcp::proxy::breaker::BreakerConfig;
+
+    const SERVER_MODE: &str = "THEGN_MCP_PROXY_TEST_SERVER";
+
+    #[test]
+    #[ignore = "child process fixture for tool_call_timeout_opens_cooldown_at_completion"]
+    fn fake_mcp_server() {
+        if std::env::var_os(SERVER_MODE).is_none() {
+            return;
+        }
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout().lock();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Some(id) = request.get("id").cloned() else {
+                continue;
+            };
+            let response = match request.get("method").and_then(serde_json::Value::as_str) {
+                Some("initialize") => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "protocolVersion": "2024-11-05", "capabilities": {},
+                                "serverInfo": { "name": "fixture", "version": "1" } }
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "result": { "tools": [] }
+                }),
+                // Leave calls unanswered so the parent observes a transport timeout.
+                Some("tools/call") => continue,
+                _ => continue,
+            };
+            if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn tool_call_timeout_opens_cooldown_at_completion() {
+        let executable = std::env::current_exe().expect("test executable path");
+        let child_test = format!("{}::fake_mcp_server", module_path!());
+        let argv = vec![
+            executable.to_string_lossy().into_owned(),
+            "--exact".into(),
+            child_test,
+            "--ignored".into(),
+            "--nocapture".into(),
+        ];
+        let mut upstream = Upstream::spawn(
+            "fixture",
+            &argv,
+            &BTreeMap::from([(SERVER_MODE.to_string(), "1".to_string())]),
+            vec!["*".into()],
+            BreakerConfig {
+                failure_threshold: 1,
+                cooldown_ms: 60,
+            },
+            Duration::from_millis(150),
+        )
+        .expect("fixture handshake succeeds");
+
+        let started_at = crate::mcp_proxy::now_ms();
+        assert!(upstream
+            .call_tool("hang", &serde_json::Value::Null, started_at)
+            .is_err());
+        let retry_started = Instant::now();
+        let retry = upstream.call_tool(
+            "hang",
+            &serde_json::Value::Null,
+            crate::mcp_proxy::now_ms(),
+        );
+        assert!(retry.is_err());
+        assert!(
+            retry_started.elapsed() < Duration::from_millis(100),
+            "retry should fail fast during cooldown, elapsed {:?}",
+            retry_started.elapsed()
+        );
     }
 }

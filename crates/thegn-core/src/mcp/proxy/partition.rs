@@ -14,6 +14,7 @@
 
 use super::reconcile::InstanceSpec;
 use crate::mcp::config::{McpServerConfig, ProxyScope};
+use crate::secretref::{BareAs, SecretRef};
 use std::collections::BTreeMap;
 
 /// The connecting shim's worktree identity, resolved from its cwd by the host.
@@ -165,6 +166,14 @@ pub fn expand_placeholders(template: &str, ctx: &WorktreeContext) -> Result<Stri
     Ok(out)
 }
 
+/// Whether the host would resolve `value` as an `env:`/`file:`/`keyring:` ref.
+fn is_secret_ref(value: &str) -> bool {
+    !matches!(
+        SecretRef::parse(value, BareAs::Literal),
+        SecretRef::Literal(_)
+    )
+}
+
 fn is_known_placeholder(token: &str) -> bool {
     matches!(
         token,
@@ -200,12 +209,31 @@ pub fn expand_spec(
 
     let mut argv = Vec::with_capacity(srv.command.len() + srv.args.len());
     for a in srv.command.iter().chain(srv.args.iter()) {
-        argv.push(expand_placeholders(a, ctx)?);
+        argv.push(expand_placeholders(a, ctx).map_err(|_| {
+            Withheld::new(format!(
+                "command argument of upstream `{name}` has a placeholder expansion error"
+            ))
+        })?);
     }
 
     let mut env = BTreeMap::new();
     for (k, v) in &srv.env {
-        env.insert(k.clone(), expand_placeholders(v, ctx)?);
+        let expanded = expand_placeholders(v, ctx).map_err(|_| {
+            Withheld::new(format!(
+                "env `{k}` of upstream `{name}` has a placeholder expansion error"
+            ))
+        })?;
+        // A placeholder value (a directory or branch name) must never turn a
+        // literal env value into a secret ref the host would then resolve: a
+        // repo cloned into a dir named `keyring:foo` must not hand that secret
+        // to an upstream that templated `{workspace}`.
+        if !is_secret_ref(v) && is_secret_ref(&expanded) {
+            return Err(Withheld::new(format!(
+                "env `{k}` of upstream `{name}` expands to a secret reference \
+                 from this connection's context — upstream withheld"
+            )));
+        }
+        env.insert(k.clone(), expanded);
     }
 
     Ok(InstanceSpec {
@@ -355,6 +383,14 @@ mod tests {
     }
 
     #[test]
+    fn worktree_root_placeholder_expands_to_absolute_root() {
+        assert_eq!(
+            expand_placeholders("{worktree_root}", &ctx()).unwrap(),
+            "/repos/acme/.worktrees/feature-x"
+        );
+    }
+
+    #[test]
     fn missing_context_value_is_withheld_never_empty() {
         let c = WorktreeContext {
             workspace: None,
@@ -443,7 +479,58 @@ mod tests {
         };
         // Global scope resolves, but the {repo_root} arg cannot expand.
         let err = expand_spec("mem", &server(ProxyScope::Global), &c).unwrap_err();
-        assert!(err.reason.contains("{repo_root}"), "{}", err.reason);
+        assert!(
+            err.reason.contains("placeholder expansion error"),
+            "{}",
+            err.reason
+        );
+        assert!(!err.reason.contains("{repo_root}"), "{}", err.reason);
+    }
+
+    #[test]
+    fn expand_spec_withholds_when_context_forges_a_secret_ref() {
+        // A repo checked out into a directory named like a secret ref must not
+        // turn the literal `NAMESPACE = "{workspace}"` into a keyring lookup.
+        for forged in ["keyring:mem-token", "env:AWS_SECRET_ACCESS_KEY", " file:x"] {
+            let c = WorktreeContext {
+                workspace: Some(forged.into()),
+                ..ctx()
+            };
+            let err = expand_spec("mem", &server(ProxyScope::Workspace), &c).unwrap_err();
+            assert!(err.reason.contains("NAMESPACE"), "{}", err.reason);
+            assert!(err.reason.contains("secret reference"), "{}", err.reason);
+        }
+    }
+
+    #[test]
+    fn withheld_env_expansion_errors_do_not_disclose_template_or_token() {
+        for value in [
+            "credential-SYNTHETIC_SECRET{",
+            "credential-{SYNTHETIC_SECRET}",
+        ] {
+            let mut srv = server(ProxyScope::Workspace);
+            srv.env.insert("API_TOKEN".into(), value.into());
+            let err = expand_spec("mem", &srv, &ctx()).unwrap_err();
+            assert!(err.reason.contains("upstream `mem`"), "{}", err.reason);
+            assert!(err.reason.contains("env `API_TOKEN`"), "{}", err.reason);
+            assert!(
+                err.reason.contains("placeholder expansion error"),
+                "{}",
+                err.reason
+            );
+            assert!(!err.reason.contains("SYNTHETIC_SECRET"), "{}", err.reason);
+            assert!(!err.reason.contains("credential"), "{}", err.reason);
+        }
+    }
+
+    #[test]
+    fn expand_spec_keeps_templated_secret_refs() {
+        // A ref the config itself wrote may still template its operand.
+        let mut srv = server(ProxyScope::Workspace);
+        srv.env
+            .insert("TOKEN".into(), "keyring:mem-{workspace}".into());
+        let spec = expand_spec("mem", &srv, &ctx()).unwrap();
+        assert_eq!(spec.env["TOKEN"], "keyring:mem-acme");
     }
 
     #[test]

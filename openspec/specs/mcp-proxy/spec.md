@@ -163,6 +163,11 @@ managed by `thegn mcp secret set|rm|list` under a namespaced service id —
 `list` naming entries, never values. On a platform whose keyring probe fails,
 a `keyring:` reference MUST fail that upstream's spawn with a clear message
 rather than hang or fall back to plaintext.
+An environment value configured as a literal SHALL be withheld if placeholder
+expansion turns it into a recognized `env:`, `file:`, or `keyring:` reference.
+The diagnostic SHALL identify the upstream and environment key without
+disclosing the expanded value or reference operand. Explicitly configured
+secret references may still template their operands.
 
 #### Scenario: Wired agent entry is secret-free
 
@@ -254,13 +259,16 @@ the same verified install prefix as the running thegn.
 `{workspace}`, `{worktree}`, `{repo_root}`, `{worktree_root}`, and `{branch}`
 placeholders expanded in that instance's env/args from the connecting shim's
 worktree context (resolved from its cwd). `{worktree_root}` SHALL be the
-absolute path of the connecting worktree's toplevel. The scope key MUST derive
+absolute path of the connecting worktree's toplevel, independently of the
+shim's current subdirectory. The scope key MUST derive
 from an absolute identity — the repository's git common dir for `workspace`,
 the worktree's absolute toplevel for `worktree` — never from a directory
 basename, so same-named repos or worktrees in different locations never share
 an instance. A connection whose context cannot satisfy an upstream's scope
 MUST have that upstream withheld with an inspectable reason rather than being
-served a shared or misattributed instance.
+served a shared or misattributed instance. Placeholder withholding
+diagnostics SHALL identify the upstream, field and error category without
+including template or placeholder contents.
 When the repository has no commits and symbolic HEAD names an unborn branch,
 `{branch}` SHALL resolve to that symbolic branch name.
 
@@ -285,6 +293,13 @@ When the repository has no commits and symbolic HEAD names an unborn branch,
 - **THEN** workspace/worktree-scoped upstreams are absent from its tool table
   and `mcp_proxy.status` names the reason, while global upstreams serve
   normally
+
+#### Scenario: Filesystem preset stays at the worktree root
+
+- **WHEN** the filesystem preset is used and its shim starts in a nested
+  worktree directory
+- **THEN** the upstream receives the worktree's absolute Git toplevel as its
+  filesystem root
 
 ### Requirement: Proxy state is inspectable via status and doctor
 
