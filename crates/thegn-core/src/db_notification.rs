@@ -1175,7 +1175,20 @@ impl Db {
     /// List bounded dispatch status rows without reading report or note bodies.
     /// The truncation flag is part of the safety contract: consumers that need
     /// the complete active set must refuse or report an incomplete result.
+    /// Rows come oldest first, so reconcile and stage consumers drain in
+    /// dispatch order.
     pub fn list_roster_dispatches_with_status(
+        &self,
+        statuses: &[crate::issue::AgentDispatchStatus],
+        limit: usize,
+    ) -> Result<(Vec<crate::issue::AgentDispatch>, bool)> {
+        self.dispatches_with_status_ordered(statuses, limit, false, true, false)
+    }
+
+    /// `list_roster_dispatches_with_status`, newest first: the bounded roster
+    /// views (Lead status, overview) show the most recent dispatches when the
+    /// active set is truncated.
+    pub fn list_roster_dispatches_newest_first(
         &self,
         statuses: &[crate::issue::AgentDispatchStatus],
         limit: usize,
@@ -2237,6 +2250,13 @@ mod tests {
 
         let (rows, truncated) = db
             .list_roster_dispatches_with_status(&[S::Running], 1)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ids[0], "the shared roster read is oldest first");
+
+        let (rows, truncated) = db
+            .list_roster_dispatches_newest_first(&[S::Running], 1)
             .unwrap();
         assert!(truncated);
         assert_eq!(rows.len(), 1);

@@ -361,10 +361,8 @@ fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
         thegn_core::issue::AgentDispatchStatus::WaitingHuman,
         thegn_core::issue::AgentDispatchStatus::PrOpen,
     ];
-    let (rows, truncated) = db.list_roster_dispatches_with_status(
-        &ACTIVE,
-        thegn_core::db::Db::ROSTER_ACTIVE_LIMIT,
-    )?;
+    let (rows, truncated) =
+        db.list_roster_dispatches_newest_first(&ACTIVE, thegn_core::db::Db::ROSTER_ACTIVE_LIMIT)?;
     if truncated {
         anyhow::bail!(
             "active dispatch roster exceeds the safety limit of {} rows",

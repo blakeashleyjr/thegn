@@ -161,7 +161,7 @@ fn gather(
             thegn_core::issue::AgentDispatchStatus::WaitingHuman,
             thegn_core::issue::AgentDispatchStatus::PrOpen,
         ];
-        let (dispatches, truncated) = db.list_roster_dispatches_with_status(
+        let (dispatches, truncated) = db.list_roster_dispatches_newest_first(
             &ACTIVE,
             thegn_core::db::Db::ROSTER_ACTIVE_LIMIT,
         )?;
