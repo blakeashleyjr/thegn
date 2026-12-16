@@ -523,7 +523,17 @@ pub fn program_name(argv: &[String]) -> String {
         && let Some(cmd) = argv
             .iter()
             .skip(1)
-            .position(|a| a == "-c" || a == "-lc" || a == "-ic")
+            // Shell options end at `--` or at the first positional operand
+            // (for example, a script path). Never interpret later arguments
+            // as shell flags.
+            .take_while(|a| {
+                let arg = a.as_str();
+                arg != "--" && arg != "-" && arg.starts_with('-')
+            })
+            .position(|a| {
+                a.strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
+            })
             .and_then(|i| argv.get(i + 2))
     {
         // Strip a leading `exec ` and take the first bare word.
@@ -558,7 +568,10 @@ pub fn agent_program_name(cmd: &str, choice: &str) -> String {
 /// interactive shell. Used by attention routing (item 524) to keep routine
 /// shell closes from generating notifications.
 pub fn is_interactive_shell(program: &str) -> bool {
-    matches!(program, "sh" | "bash" | "zsh" | "dash" | "fish")
+    matches!(
+        program.strip_prefix('-').unwrap_or(program),
+        "sh" | "bash" | "zsh" | "dash" | "fish"
+    )
 }
 
 /// Whether a *clean* exit of a pane running `program` is routine noise rather
@@ -2375,6 +2388,9 @@ mod tests {
         for s in ["sh", "bash", "zsh", "dash", "fish"] {
             assert!(is_interactive_shell(s), "{s} should be a shell");
         }
+        for s in ["-bash", "-zsh"] {
+            assert!(is_interactive_shell(s), "{s} should be a login shell");
+        }
         for s in ["cargo", "make", "nvim", "lazygit", ""] {
             assert!(!is_interactive_shell(s), "{s} should not be a shell");
         }
@@ -2384,7 +2400,7 @@ mod tests {
     fn is_routine_pane_covers_shells_and_unnamed_panes() {
         // Shells and unnamed (empty-program) panes are routine: a clean exit is
         // noise, not a "<x> finished" notification.
-        for s in ["sh", "bash", "zsh", "dash", "fish", ""] {
+        for s in ["sh", "bash", "zsh", "dash", "fish", "-bash", "-zsh", ""] {
             assert!(is_routine_pane(s), "{s:?} should be routine");
         }
         // Real, named programs are tasks worth surfacing on a clean exit.
@@ -2398,6 +2414,22 @@ mod tests {
         // The tool-drawer pattern: `sh -c "exec yazi"` → "yazi".
         assert_eq!(program_name(&sh("exec yazi")), "yazi");
         assert_eq!(program_name(&sh("lazygit --version")), "lazygit");
+        assert_eq!(
+            program_name(&["sh".into(), "-ec".into(), "exec yazi".into()]),
+            "yazi"
+        );
+        assert_eq!(
+            program_name(&["bash".into(), "-xc".into(), "exec yazi".into()]),
+            "yazi"
+        );
+        assert_eq!(
+            program_name(&["sh".into(), "./script.sh".into(), "-ec".into(), "yazi".into()]),
+            "sh"
+        );
+        assert_eq!(
+            program_name(&["sh".into(), "-s".into(), "--".into(), "-ec".into(), "yazi".into()]),
+            "sh"
+        );
         // A login shell with no inline command is just the shell.
         assert_eq!(program_name(&["/bin/zsh".into(), "-i".into()]), "zsh");
         // Regression: the `${SHELL:-/bin/sh} -l` login-shell placeholder must
