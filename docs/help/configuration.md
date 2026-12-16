@@ -813,8 +813,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
-`[weather]`, `[workers]`, `[workflow]`, `[workflows.<name>]`,
-`[workspace.<slug>]` (the legacy spelling),
+`[weather]`, `[workers]`, `[workspace.<slug>]` (the legacy spelling),
 `[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
 `[project.<slug>]`) — that subtree holds accounts, hooks, sandbox mounts, the

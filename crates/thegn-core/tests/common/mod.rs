@@ -78,21 +78,7 @@ pub fn walk(
     path: &[String],
     out: &mut Required,
 ) {
-    walk_active(defs, schema, path, out, &mut BTreeSet::new());
-}
-
-fn walk_active(
-    defs: &serde_json::Map<String, Value>,
-    schema: &Value,
-    path: &[String],
-    out: &mut Required,
-    active: &mut BTreeSet<usize>,
-) {
     let s = resolve(defs, schema);
-    let identity = std::ptr::from_ref(s) as usize;
-    if !active.insert(identity) {
-        return;
-    }
     if let Some(props) = s.get("properties").and_then(Value::as_object) {
         let mut has_scalar_key = false;
         for (k, v) in props {
@@ -100,7 +86,7 @@ fn walk_active(
             if is_table_like(defs, r) {
                 let mut sub = path.to_vec();
                 sub.push(k.clone());
-                walk_active(defs, r, &sub, out, active);
+                walk(defs, r, &sub, out);
             } else {
                 out.keys.insert((path.join("."), k.clone()));
                 has_scalar_key = true;
@@ -123,7 +109,7 @@ fn walk_active(
         if is_table_like(defs, r) {
             let mut sub = path.to_vec();
             sub.push("*".into());
-            walk_active(defs, r, &sub, out, active);
+            walk(defs, r, &sub, out);
         }
     }
     // Arrays of tables (`Vec<T>` where T is a struct): `[[path]]` keeps the
@@ -133,10 +119,9 @@ fn walk_active(
     {
         let r = resolve(defs, items);
         if r.get("properties").is_some() {
-            walk_active(defs, r, path, out, active);
+            walk(defs, r, path, out);
         }
     }
-    active.remove(&identity);
 }
 
 /// The schema walk of `Config`: every section pattern and `(section, key)`.

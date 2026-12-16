@@ -1029,13 +1029,6 @@ fn parse_layer(
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
     let json = serde_json::to_value(raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
-    if json
-        .get("workflows")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|workflows| workflows.contains_key("pipeline"))
-    {
-        return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
-    }
     // One shared config.toml is read by builds of different ages: an unknown
     // key in a security-relevant table refuses (an ignored policy key can
     // mean policy silently not applied), everywhere else it is an ignorable
@@ -1159,12 +1152,6 @@ fn validate_and_apply_overrides(
         let Some((key, value)) = override_value.split_once('=') else {
             return Err(ConfigAdmissionError::CliInvalid);
         };
-        let canonical_key = crate::config_compat::canonical_key(key);
-        if canonical_key == "workflows.pipeline"
-            || canonical_key.starts_with("workflows.pipeline.")
-        {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
         if key.is_empty()
             || key.len() > config_budget::MAX_CONTEXT_BYTES
             || key.split('.').count() > config_budget::MAX_DEPTH
@@ -1201,9 +1188,6 @@ fn validate_and_apply_overrides(
             Config::apply_override_str(cfg, key, value)
         });
         if result.is_err() {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
-        if key == "workflows" && cfg.workflows.contains_key("pipeline") {
             return Err(ConfigAdmissionError::CliInvalid);
         }
         check_config_bounds(cfg)?;

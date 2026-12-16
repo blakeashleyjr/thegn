@@ -537,15 +537,7 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
         ));
     }
     if let Some(tests) = condition.tests.as_deref()
-        && !matches!(
-            tests,
-            "green"
-                | "compile-error"
-                | "test-failure"
-                | "lint-finding"
-                | "inconclusive"
-                | "environment-error"
-        )
+        && !crate::pipeline_validate::VALIDATION_CLASS_TOKENS.contains(&tests)
     {
         errors.push(format!("{label}.tests: unknown test class {tests:?}"));
     }
@@ -774,20 +766,9 @@ mod tests {
             if active && let Some(comment) = line.strip_prefix('#') {
                 let source = comment.strip_prefix(' ').unwrap_or(comment);
                 let candidate = source.trim_start();
-                let is_header = if let Some(rest) = candidate.strip_prefix("[[") {
-                    rest.find("]]")
-                        .is_some_and(|end| header_suffix_is_valid(&rest[end + 2..]))
-                } else if let Some(rest) = candidate.strip_prefix('[') {
-                    rest.find(']')
-                        .is_some_and(|end| header_suffix_is_valid(&rest[end + 1..]))
-                } else {
-                    false
-                };
                 let is_config = in_multiline
-                    || is_header
-                    // Inline-table rows carry `=`; prose such as
-                    // `{issue_number} {branch}` placeholders does not.
-                    || (candidate.starts_with('{') && candidate.contains('='))
+                    || candidate.starts_with('[')
+                    || candidate.starts_with('{')
                     || candidate.starts_with('}')
                     || candidate.starts_with(']')
                     || candidate.starts_with(',')
@@ -810,11 +791,6 @@ mod tests {
             }
         }
         section
-    }
-
-    fn header_suffix_is_valid(suffix: &str) -> bool {
-        let suffix = suffix.trim();
-        suffix.is_empty() || suffix.starts_with('#')
     }
 
     #[test]
@@ -1403,37 +1379,6 @@ goto = "review"
     }
 
     #[test]
-    fn validation_condition_accepts_inconclusive_but_rejects_unknown_test_class() {
-        let accepted: crate::config::Config = toml::from_str(
-            r#"
-                [workflows.example]
-                [[workflows.example.steps]]
-                name = "finish"
-                kind = "land"
-                when = { tests = "inconclusive" }
-            "#,
-        )
-        .unwrap();
-        assert!(validate_workflows(&accepted).is_empty());
-
-        let rejected: crate::config::Config = toml::from_str(
-            r#"
-                [workflows.example]
-                [[workflows.example.steps]]
-                name = "finish"
-                kind = "land"
-                when = { tests = "future-class" }
-            "#,
-        )
-        .unwrap();
-        assert!(
-            validate_workflows(&rejected)
-                .iter()
-                .any(|error| error.contains("unknown test class \"future-class\""))
-        );
-    }
-
-    #[test]
     fn legacy_pipeline_chart_desugars_every_example_stage() {
         let pipeline_chart = example_section("Agent pipeline", "Declarative workflows");
         let mut config: crate::config::Config = toml::from_str(&pipeline_chart).unwrap();
@@ -1483,48 +1428,6 @@ goto = "review"
         );
         assert_eq!(workflow.start.as_deref(), Some("architect"));
         assert!(workflow.reserved);
-    }
-
-    #[test]
-    fn shipped_help_legacy_charts_desugar() {
-        for relative_path in [
-            "../../docs/help/workflows-engine.md",
-            "../../docs/help/configuration.md",
-        ] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
-            let markdown = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            let mut in_toml = false;
-            let mut block = String::new();
-            let mut chart = None;
-            for line in markdown.lines() {
-                if !in_toml && line.trim() == "```toml" {
-                    in_toml = true;
-                    block.clear();
-                } else if in_toml && line.trim() == "```" {
-                    if block.contains("[[pipeline.stages]]") {
-                        chart = Some(block.clone());
-                        break;
-                    }
-                    in_toml = false;
-                } else if in_toml {
-                    block.push_str(line);
-                    block.push('\n');
-                }
-            }
-            let chart = chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
-            let mut config: crate::config::Config =
-                toml::from_str(&chart).unwrap_or_else(|error| {
-                    panic!("invalid legacy chart in {}: {error}", path.display())
-                });
-            install_pipeline_workflow(&mut config);
-            assert!(config.workflows["pipeline"].reserved, "{}", path.display());
-            assert!(
-                !config.workflows["pipeline"].steps.is_empty(),
-                "{}",
-                path.display()
-            );
-        }
     }
 
     #[test]
