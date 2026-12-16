@@ -1188,7 +1188,9 @@ mod tests {
         let db = Db::open_memory().unwrap();
         super::migrate_v40(db.conn()).expect("re-migrate");
         super::migrate_v68(db.conn()).expect("re-migrate v68");
+        super::migrate_v136(db.conn()).expect("re-migrate v136");
         super::verify_v68_schema(db.conn()).expect("verify v68");
+        super::verify_v136_schema(db.conn()).expect("verify v136");
         db.put_daemon(&daemon("d", "/s", 1)).unwrap();
         assert_eq!(db.daemons().unwrap().len(), 1);
     }

@@ -320,6 +320,7 @@ pub fn redeem(
     code: &str,
     label: &str,
     require_approval: bool,
+    peer: Option<&PeerIdentity>,
     now_ms: i64,
 ) -> anyhow::Result<Option<Minted>> {
     let Some((TokenKind::PairingCode, parts)) = parse_token(code) else {
@@ -342,6 +343,14 @@ pub fn redeem(
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
         return Ok(None);
     }
+    let phone_peer = if row.device_kind.as_deref() == Some("phone") {
+        match peer {
+            Some(PeerIdentity::IrohEndpointId(endpoint)) => Some(endpoint.clone()),
+            _ => return Ok(None),
+        }
+    } else {
+        None
+    };
     // Atomic single-use consume (rejects expired/revoked/already-redeemed).
     let Some(code_row) = store.redeem_pairing_code(&parts.id, now_ms)? else {
         return Ok(None);
@@ -362,6 +371,12 @@ pub fn redeem(
         now_ms,
     );
     if require_approval {
+        minted.row.approved_at = None;
+    }
+    if row.device_kind.as_deref() == Some("phone") {
+        minted.row.device_kind = code_row.device_kind;
+        minted.row.device_policy = code_row.device_policy;
+        minted.row.bound_peer = phone_peer;
         minted.row.approved_at = None;
     }
     store.put_pairing(&minted.row)?;
@@ -695,12 +710,12 @@ mod tests {
             secret,
         );
         assert!(
-            redeem(&store, &forged, "x", false, 2_000)
+            redeem(&store, &forged, "x", false, None, 2_000)
                 .unwrap()
                 .is_none()
         );
 
-        let minted = redeem(&store, &code.token, "phone", false, 2_000)
+        let minted = redeem(&store, &code.token, "phone", false, None, 2_000)
             .unwrap()
             .expect("valid code redeems");
         assert!(verify(&store, &minted.token, 3_000).is_some());
@@ -719,7 +734,7 @@ mod tests {
         );
         db.put_pairing(&code.row).unwrap();
 
-        let minted = redeem(&db, &code.token, "my phone", false, 2_000)
+        let minted = redeem(&db, &code.token, "my phone", false, None, 2_000)
             .unwrap()
             .expect("valid code redeems");
         // The minted token verifies with the code's scope and parentage.
@@ -733,7 +748,7 @@ mod tests {
 
         // Single-use: a second redeem fails; the first token stays valid.
         assert!(
-            redeem(&db, &code.token, "again", false, 2_500)
+            redeem(&db, &code.token, "again", false, None, 2_500)
                 .unwrap()
                 .is_none()
         );
@@ -752,19 +767,19 @@ mod tests {
         let (k, p) = parse_token(&fresh.token).unwrap();
         let forged = format_token(k, &p.id, &"0".repeat(TOKEN_SECRET_HEX));
         assert!(
-            redeem(&db, &forged, "attacker", false, 2_000)
+            redeem(&db, &forged, "attacker", false, None, 2_000)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            redeem(&db, &fresh.token, "owner", false, 2_100)
+            redeem(&db, &fresh.token, "owner", false, None, 2_100)
                 .unwrap()
                 .is_some(),
             "code survives a forged attempt"
         );
         // A control token is not redeemable.
         assert!(
-            redeem(&db, &minted.token, "x", false, 2_200)
+            redeem(&db, &minted.token, "x", false, None, 2_200)
                 .unwrap()
                 .is_none()
         );
@@ -865,6 +880,158 @@ mod tests {
             assert!(
                 thegn_core::control::RouteToHostTokenBinding::parse_label(&ctx.label).is_none()
             );
+        }
+    }
+
+    fn stored_phone_code(db: &Db, worktrees: &[&str]) -> Minted {
+        let mut code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read,git"),
+            "phone code",
+            None,
+            Some(60_000),
+            1_000,
+        );
+        code.row.device_kind = Some("phone".into());
+        code.row.device_policy = Some(
+            thegn_core::device_policy::DevicePolicy::phone_default(worktrees.iter().copied())
+                .to_json()
+                .unwrap(),
+        );
+        db.put_pairing(&code.row).unwrap();
+        code
+    }
+
+    #[test]
+    fn redeem_device_code_copies_policy_and_binds_peer() {
+        let db = Db::open_memory().unwrap();
+        let code = stored_phone_code(&db, &["/work/alpha", "/work/beta"]);
+        let peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
+
+        let minted = redeem(&db, &code.token, "my phone", false, Some(&peer), 2_000)
+            .unwrap()
+            .expect("valid phone code redeems over iroh");
+        let stored = db
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .expect("minted row is persisted");
+        assert_eq!(stored.device_kind.as_deref(), Some("phone"));
+        assert_eq!(stored.device_policy, code.row.device_policy);
+        assert_eq!(stored.bound_peer.as_deref(), Some("authenticated-endpoint"));
+        assert_eq!(stored.approved_at, None);
+    }
+
+    #[test]
+    fn redeem_device_code_always_parks_for_approval() {
+        for require_approval in [false, true] {
+            let db = Db::open_memory().unwrap();
+            let code = stored_phone_code(&db, &["/work/alpha"]);
+            let peer = PeerIdentity::IrohEndpointId("approved-transport-peer".into());
+
+            let minted = redeem(
+                &db,
+                &code.token,
+                "phone",
+                require_approval,
+                Some(&peer),
+                2_000,
+            )
+            .unwrap()
+            .expect("valid phone code redeems");
+            let stored = db
+                .pairing_by_id(&minted.row.pairing_id)
+                .unwrap()
+                .expect("minted row is persisted");
+            assert_eq!(stored.device_kind.as_deref(), Some("phone"));
+            assert_eq!(stored.device_policy, code.row.device_policy);
+            assert_eq!(
+                stored.bound_peer.as_deref(),
+                Some("approved-transport-peer")
+            );
+            assert_eq!(
+                stored.approved_at, None,
+                "require_approval={require_approval}"
+            );
+        }
+    }
+
+    #[test]
+    fn redeem_device_code_without_iroh_peer_is_refused_and_not_consumed() {
+        let db = Db::open_memory().unwrap();
+        let code = stored_phone_code(&db, &["/work/alpha"]);
+        let peers = [
+            None,
+            Some(PeerIdentity::UnixEuid(1000)),
+            Some(PeerIdentity::Unavailable("identity unavailable".into())),
+            Some(PeerIdentity::TrustedInternal),
+        ];
+        for peer in peers {
+            assert!(
+                redeem(&db, &code.token, "phone", false, peer.as_ref(), 2_000)
+                    .unwrap()
+                    .is_none()
+            );
+            let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
+            assert_eq!(stored.redeemed_at, None);
+        }
+
+        let (kind, parts) = parse_token(&code.token).unwrap();
+        let wrong_secret = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
+        let iroh_peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
+        assert!(
+            redeem(&db, &wrong_secret, "phone", false, Some(&iroh_peer), 2_000,)
+                .unwrap()
+                .is_none()
+        );
+        let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
+        assert_eq!(stored.redeemed_at, None);
+
+        let minted = redeem(&db, &code.token, "phone", false, Some(&iroh_peer), 2_100)
+            .unwrap()
+            .expect("refused attempts did not consume the code");
+        assert_eq!(
+            minted.row.bound_peer.as_deref(),
+            Some("authenticated-endpoint")
+        );
+    }
+
+    #[test]
+    fn redeem_ordinary_code_is_unchanged() {
+        for require_approval in [false, true] {
+            for peer in [
+                None,
+                Some(PeerIdentity::IrohEndpointId("ordinary-peer".into())),
+            ] {
+                let db = Db::open_memory().unwrap();
+                let code = mint(
+                    TokenKind::PairingCode,
+                    ScopeSet::parse("read,git"),
+                    "ordinary code",
+                    None,
+                    Some(60_000),
+                    1_000,
+                );
+                db.put_pairing(&code.row).unwrap();
+
+                let minted = redeem(
+                    &db,
+                    &code.token,
+                    "browser",
+                    require_approval,
+                    peer.as_ref(),
+                    2_000,
+                )
+                .unwrap()
+                .expect("ordinary redemption remains peer independent");
+                let stored = db
+                    .pairing_by_id(&minted.row.pairing_id)
+                    .unwrap()
+                    .expect("minted row is persisted");
+                assert_eq!(stored.approved_at.is_some(), !require_approval);
+                assert_eq!(stored.device_kind, None);
+                assert_eq!(stored.device_policy, None);
+                assert_eq!(stored.bound_peer, None);
+            }
         }
     }
 

@@ -768,7 +768,7 @@ pub(super) async fn pair(
     let axum::Json(PairBody { code, label }) = body;
     let minted = match tokio::task::spawn_blocking(move || {
         let store = store.lock().expect("control store lock");
-        let minted = auth::redeem(&*store, &code, &label, require_approval, now_ms());
+        let minted = auth::redeem(&*store, &code, &label, require_approval, None, now_ms());
         drop(store);
         if let Ok(Some(m)) = &minted {
             api.publish_pairing(
