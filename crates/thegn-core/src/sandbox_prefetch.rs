@@ -20,7 +20,7 @@
 //! [`SandboxPhase::PullProgress`] events, so the loading screen can draw a
 //! live byte bar for the one legitimately slow phase.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::progress::{self, SandboxPhase};
 use crate::pull_progress::PullParser;
@@ -127,9 +127,9 @@ fn pull_streaming(argv: &[String], timeout: Duration) -> bool {
 
 fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful: bool) -> bool {
     use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     let Some(program) = argv.first() else {
         return false;
     };
@@ -184,7 +184,10 @@ fn pull_streaming_with_cancellation(argv: &[String], timeout: Duration, rootful:
                 progress::emit(SandboxPhase::PullProgress(snap));
             }
         }
-        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
+        matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        )
     };
     let mut exited_at = None;
     let ok = loop {
@@ -456,9 +459,15 @@ mod tests {
         let started = Instant::now();
         assert!(!pull_streaming(&argv, Duration::from_millis(100)));
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(ready.exists(), "the descendant started before the wrapper exited");
+        assert!(
+            ready.exists(),
+            "the descendant started before the wrapper exited"
+        );
         std::thread::sleep(Duration::from_millis(450));
-        assert!(!marker.exists(), "the pipe-holding descendant survived the deadline");
+        assert!(
+            !marker.exists(),
+            "the pipe-holding descendant survived the deadline"
+        );
     }
 
     #[cfg(target_os = "linux")]

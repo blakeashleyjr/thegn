@@ -343,7 +343,7 @@ mod tests {
     }
 
     fn init_repo(path: &std::path::Path) {
-        super::testutil::git_in(path, &["init", "-q", "-b", "main"]);
+        crate::git::testutil::git_in(path, &["init", "-q", "-b", "main"]);
     }
 
     #[test]
@@ -566,13 +566,13 @@ mod tests {
         init_repo(dir.path());
         let sub = dir.path().join("sub");
         fs::create_dir_all(&sub).unwrap();
-        super::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        crate::git::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
         fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
-        super::testutil::git_in(&sub, &["add", "tracked.txt"]);
-        super::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        crate::git::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        crate::git::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
         fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
-        super::testutil::git_in(&sub, &["add", ".gitattributes"]);
-        super::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+        crate::git::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        crate::git::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
         let marker = dir.path().join("clean-filter-ran");
         let filter = dir.path().join("clean-filter.sh");
         fs::write(
@@ -580,7 +580,7 @@ mod tests {
             format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
         )
         .unwrap();
-        super::testutil::git_in(
+        crate::git::testutil::git_in(
             &sub,
             &[
                 "config",
@@ -594,15 +594,15 @@ mod tests {
             "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
         )
         .unwrap();
-        super::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
-        super::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+        crate::git::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        crate::git::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
 
         let loc = GitLoc::Local(dir.path().to_path_buf());
         let cancel = AtomicBool::new(false);
         let mut commands = Vec::new();
         assert!(matches!(
             panel_submodule_scan_with(&loc, "HEAD", &cancel, |args| {
-                commands.push(args.to_vec());
+                commands.push(args.iter().map(ToString::to_string).collect::<Vec<_>>());
                 command_text(&loc, args, &policy(), &cancel)
             }),
             PanelGitRead::Ready(_)
@@ -610,7 +610,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .all(|args| args.as_slice() != &["submodule", "status"]),
+                .all(|args| args.as_slice() != ["submodule", "status"]),
             "panel scan must not invoke nested submodule status"
         );
         assert!(

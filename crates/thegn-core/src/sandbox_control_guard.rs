@@ -624,7 +624,10 @@ mod tests {
         let published = runtime_control.join("published");
         symlink(&resolved_control, &published).unwrap();
 
-        let controls = control_dirs_from(Some(runtime.into_os_string()), &[published.clone()]);
+        let controls = control_dirs_from(
+            Some(runtime.into_os_string()),
+            std::slice::from_ref(&published),
+        );
         assert!(controls.contains(&runtime_control));
         assert!(controls.contains(&published));
 

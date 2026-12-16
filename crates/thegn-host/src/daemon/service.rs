@@ -97,8 +97,8 @@ fn admit_tombstone_search_hit(
 const SHUTDOWN_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 const SHUTDOWN_REAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 const SHUTDOWN_ABORT_JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
-/// The longest graceful daemon shutdown (control drain + session drain + reap
-/// + abort-join), plus one second of scheduling slack. `thegn daemon stop`
+/// The longest graceful daemon shutdown: control drain, session drain, reap
+/// and abort-join, plus one second of scheduling slack. `thegn daemon stop`
 /// waits at most this long in total across all verified endpoints.
 pub(crate) const SHUTDOWN_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
     super::CONTROL_DRAIN_DEADLINE.as_secs()
@@ -652,7 +652,9 @@ impl DaemonService {
             .layout_admissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if owners.get(&key).is_some_and(|owner| owner == &ctx.pairing_id)
+        if owners
+            .get(&key)
+            .is_some_and(|owner| owner == &ctx.pairing_id)
             && admissions.get(&key) == Some(&admission_id)
         {
             owners.remove(&key);
@@ -2630,12 +2632,11 @@ impl DaemonService {
             // agent, derive the recipe and launch from one effective config:
             // deriving the recipe from self.config can retain a provider that
             // was not the one actually launched.
-            let (recipe, mut resolved, assigned) = match &spec.agent {
+            let (recipe, resolved, assigned) = match &spec.agent {
                 Some(launch) => {
                     let snapshot = (*self.config).clone();
                     let mut launch = launch.clone();
                     let spec2 = spec.clone();
-                    let spec_for_resolve = spec2.clone();
                     let require_roster = confine.is_some();
                     // Git can be remote and slow. Refresh only after this read
                     // so the launch sees the config current at admission time.
@@ -2738,7 +2739,7 @@ impl DaemonService {
             };
             // The `{prompt_file}` (if any) rides to the session, which holds it
             // for its whole life (THE-3302).
-            let (resolved, prompt_file) = match resolved {
+            let (mut resolved, prompt_file) = match resolved {
                 Some(r) => (Some(r.spec), r.prompt_file),
                 None => (None, None),
             };
@@ -5078,10 +5079,7 @@ impl ControlApi for DaemonService {
             .await
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
             drop(_admission_guard);
-            let _preparation_guard = self
-                .launch_preparations
-                .enter(worktree.clone())
-                .await;
+            let _preparation_guard = self.launch_preparations.enter(worktree.clone()).await;
             let launch = super::agent_open::resolve_off_db_lock(move || {
                 super::agent_open::resolve_tool(&cfg, &worktree_for_resolve, &name, branch)
             })
@@ -6572,7 +6570,7 @@ mod tests {
         impl Drop for ReleaseOnDrop {
             fn drop(&mut self) {
                 if let Some(sender) = self.0.take() {
-                    drop(sender.send(()));
+                    let _ = sender.send(()); // best-effort: test release: the preparation hook may already have returned
                 }
             }
         }
@@ -6581,15 +6579,18 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = std::sync::Mutex::new(release_rx);
-        svc.launch_preparations.set_preparation_hook(Arc::new(move || {
-            entered_tx.send(()).expect("signal actual agent preparation");
-            release_rx
-                .lock()
-                .expect("preparation release mutex")
-                .recv()
-                .expect("release actual agent preparation");
-            true
-        }));
+        svc.launch_preparations
+            .set_preparation_hook(Arc::new(move || {
+                entered_tx
+                    .send(())
+                    .expect("signal actual agent preparation");
+                release_rx
+                    .lock()
+                    .expect("preparation release mutex")
+                    .recv()
+                    .expect("release actual agent preparation");
+                true
+            }));
         let release = ReleaseOnDrop(Some(release_tx));
         let svc = Arc::new(svc);
         let opening_service = Arc::clone(&svc);
@@ -6633,12 +6634,14 @@ mod tests {
         .expect("shared DB call finishes while real agent preparation is held")
         .expect("shared DB call succeeds");
         drop(release);
-        assert!(opening
-            .await
-            .expect("sessions.open joins")
-            .expect_err("test hook stops before launching a child")
-            .to_string()
-            .contains("preparation barrier"));
+        assert!(
+            opening
+                .await
+                .expect("sessions.open joins")
+                .expect_err("test hook stops before launching a child")
+                .to_string()
+                .contains("preparation barrier")
+        );
     }
 
     #[tokio::test]
@@ -6651,19 +6654,23 @@ mod tests {
         )
         .await
         .expect("a separate target can prepare concurrently");
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            locks.enter("same-worktree".into()),
-        )
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                locks.enter("same-worktree".into()),
+            )
+            .await
+            .is_err()
+        );
         drop((first, distinct));
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            locks.enter("same-worktree".into()),
-        )
-        .await
-        .is_ok());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                locks.enter("same-worktree".into()),
+            )
+            .await
+            .is_ok()
+        );
     }
 
     #[test]

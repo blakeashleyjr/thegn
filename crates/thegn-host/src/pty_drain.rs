@@ -2180,7 +2180,7 @@ mod tests {
         let (event_tx, _event_rx) = tokio_mpsc::channel(1);
         let (control_tx, _control_rx) = tokio_mpsc::channel(1);
         let mut panes = Panes::new(event_tx);
-        let mut pane = crate::pane::PtyPane::test_stream(control_tx, 24, 80);
+        let pane = crate::pane::PtyPane::test_stream(control_tx, 24, 80);
         pane.set_loop_fed(true);
         panes.table.insert(9, pane);
         let mut backlog = PtyBacklog::default();

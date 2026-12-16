@@ -435,7 +435,7 @@ fn run_with_writer<'a>(
                 let cfg = super::agent_open::resolve_off_db_lock(move || {
                     let fresh = crate::config_source::fresh(&snapshot)
                         .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                    Ok(fresh.unwrap_or(snapshot))
+                    Ok(fresh.unwrap_or_else(|| (*snapshot).clone()))
                 })
                 .await
                 .map_err(|error| ControlError::Conflict(error.to_string()))?;

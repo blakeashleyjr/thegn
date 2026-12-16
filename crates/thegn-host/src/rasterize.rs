@@ -130,8 +130,8 @@ struct StageIdentity {
 
 impl StageIdentity {
     fn read(path: &Path) -> Result<Self, String> {
-        let metadata = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("preview staging failed: {e}"))?;
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|e| format!("preview staging failed: {e}"))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err("preview staging failed: stage is not a directory".to_string());
         }
@@ -472,10 +472,10 @@ fn untrusted_roots_for(previewed: &Path) -> Result<Vec<PathBuf>, RendererLookup>
     if let Some(source) = source_untrusted_root_for(previewed) {
         candidates.push(source);
     }
-    if let Some(target) = untrusted_root_for(previewed) {
-        if !candidates.contains(&target) {
-            candidates.push(target);
-        }
+    if let Some(target) = untrusted_root_for(previewed)
+        && !candidates.contains(&target)
+    {
+        candidates.push(target);
     }
     let mut roots = Vec::new();
     for nearest in candidates {
@@ -909,15 +909,7 @@ fn contained_renderer_command_with_cancel(
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let bwrap = renderer_for("bwrap", previewed)
         .ok()
-        .filter(|bwrap| {
-            bwrap_usable(
-                bwrap,
-                stage,
-                host_home.as_deref(),
-                cancel,
-                preview_probe,
-            )
-        });
+        .filter(|bwrap| bwrap_usable(bwrap, stage, host_home.as_deref(), cancel, preview_probe));
     renderer_command_for_policy(
         program,
         stage,
@@ -1008,11 +1000,15 @@ pub(crate) fn renderer_doctor_report(previewed: &Path) -> RendererDoctorReport {
     let cancel = AtomicBool::new(false);
     let mut preview_probe = PreviewProbeState::default();
     let usable = stage.as_ref().is_some_and(|stage| {
-        bwrap
-            .as_deref()
-            .is_ok_and(|path| {
-                bwrap_usable(path, stage, host_home.as_deref(), &cancel, &mut preview_probe)
-            })
+        bwrap.as_deref().is_ok_and(|path| {
+            bwrap_usable(
+                path,
+                stage,
+                host_home.as_deref(),
+                &cancel,
+                &mut preview_probe,
+            )
+        })
     });
     let lookups = ["pdftoppm", "pdftotext", "mmdc"]
         .into_iter()
@@ -1197,14 +1193,9 @@ pub(crate) fn pdf_page1_with_status_for_preview(
         .map_err(|e| format!("preview staging failed: {e}"))?;
     let program = renderer_for("pdftoppm", path)
         .map_err(|e| format!("pdftoppm: {}", e.describe("pdftoppm")))?;
-    let mut cmd = contained_renderer_command_with_cancel(
-        &program,
-        &stage,
-        path,
-        cancel,
-        preview_probe,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut cmd =
+        contained_renderer_command_with_cancel(&program, &stage, path, cancel, preview_probe)
+            .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftoppm_args(&staged));
     let out = crate::preview_jobs::run_renderer(&mut cmd, cancel)
@@ -1235,8 +1226,7 @@ fn pdftoppm_args(path: &Path) -> Vec<OsString> {
 #[cfg(test)]
 pub fn pdf_text(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let mut preview_probe = PreviewProbeState::default();
-    pdf_text_with_status_for_preview(path, cancel, &mut preview_probe)
-        .map(|rendered| rendered.text)
+    pdf_text_with_status_for_preview(path, cancel, &mut preview_probe).map(|rendered| rendered.text)
 }
 
 pub(crate) fn pdf_text_with_status_for_preview(
@@ -1253,14 +1243,9 @@ pub(crate) fn pdf_text_with_status_for_preview(
         Err(RendererLookup::Missing) => return Err("no text extractor available".to_string()),
         Err(error) => return Err(error.describe("pdftotext")),
     };
-    let mut cmd = contained_renderer_command_with_cancel(
-        &program,
-        &stage,
-        path,
-        cancel,
-        preview_probe,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut cmd =
+        contained_renderer_command_with_cancel(&program, &stage, path, cancel, preview_probe)
+            .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftotext_args(&staged));
     match crate::preview_jobs::run_renderer(&mut cmd, cancel) {
@@ -1296,8 +1281,14 @@ pub(crate) fn mermaid_with_status(
     let tmp = stage.path().join("render.png");
     let program =
         renderer_for("mmdc", path).map_err(|e| format!("mmdc: {}", e.describe("mmdc")))?;
-    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
-        .map_err(|error| error.to_string())?;
+    let mut cmd = contained_renderer_command_with_cancel(
+        &program,
+        &stage,
+        path,
+        cancel,
+        &mut PreviewProbeState::default(),
+    )
+    .map_err(|error| error.to_string())?;
     let uncontained = false;
     cmd.args(mermaid_args(&staged, &tmp));
     match crate::preview_jobs::run_renderer_quiet(&mut cmd, cancel) {
@@ -1935,19 +1926,21 @@ mod tests {
         std::fs::write(&program, b"renderer").unwrap();
         let canonical_program = program.canonicalize().unwrap();
 
-        let binds = renderer_binds_under_home(
-            Some(&home),
-            &canonical_program,
-            Path::is_dir,
-            |dir| dir.canonicalize().ok(),
-        );
+        let binds =
+            renderer_binds_under_home(Some(&home), &canonical_program, Path::is_dir, |dir| {
+                dir.canonicalize().ok()
+            });
 
         assert!(binds.contains(&bin.canonicalize().unwrap()));
         assert!(binds.contains(&share.join("poppler").canonicalize().unwrap()));
         // The `lib` symlink must not widen into binding the whole share
         // tree; only its poppler subtree (asserted above) is bound.
         let canonical_share = share.canonicalize().unwrap();
-        assert!(!binds.iter().any(|bind| bind == &share || bind == &canonical_share));
+        assert!(
+            !binds
+                .iter()
+                .any(|bind| bind == &share || bind == &canonical_share)
+        );
     }
 
     #[test]
@@ -1998,9 +1991,8 @@ mod tests {
             (Some(Path::new("/")), Path::new("/usr/bin/x"), Vec::new()),
         ];
         for (home, program, expected) in cases {
-            let binds = renderer_binds_under_home(home, program, is_dir, |dir| {
-                Some(dir.to_path_buf())
-            });
+            let binds =
+                renderer_binds_under_home(home, program, is_dir, |dir| Some(dir.to_path_buf()));
             assert_eq!(binds, expected, "{program:?}");
             for bind in &binds {
                 assert!(
@@ -2587,9 +2579,7 @@ mod tests {
             let result = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES);
             assert!(matches!(result, Err(error) if error.contains("hardlink")));
         } else {
-            assert!(
-                read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok()
-            );
+            assert!(read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok());
         }
     }
 
@@ -2598,13 +2588,9 @@ mod tests {
         let stage = RenderStage::new().unwrap();
         let output = stage.path().join("render.png");
         let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            2,
-            2,
-            image::Rgb([1, 2, 3]),
-        ))
-        .write_to(&mut bytes, image::ImageFormat::Jpeg)
-        .unwrap();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])))
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
         std::fs::write(&output, bytes.into_inner()).unwrap();
 
         assert!(matches!(
@@ -2619,8 +2605,7 @@ mod tests {
         let stage = RenderStage::new().unwrap();
         std::fs::write(stage.path().join("render.png"), generated_test_png()).unwrap();
 
-        let raster =
-            read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
+        let raster = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
         assert_eq!((raster.w, raster.h), (2, 3));
     }
 

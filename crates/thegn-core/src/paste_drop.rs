@@ -94,12 +94,7 @@ pub fn remote_dir_expr(dir: &str) -> String {
 ///    remote path to paste, without a second round-trip to resolve `$HOME`).
 ///
 /// `name` is thegn-generated (safe charset), but it is shell-quoted regardless.
-pub fn remote_drop_script(
-    dir: &str,
-    name: &str,
-    keep_hours: u64,
-    expected_bytes: usize,
-) -> String {
+pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64, expected_bytes: usize) -> String {
     let dir_expr = remote_dir_expr(dir);
     let name_q = util::sh_quote(name);
     let glob_q = util::sh_quote(sweep_glob());
@@ -217,7 +212,7 @@ mod tests {
         std::fs::create_dir_all(&physical).unwrap();
         std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
         symlink(&physical, worktree.join("link")).unwrap();
-        let script = remote_drop_script("link/../paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("link/../paste", "img-1-ab.png", 24, 3);
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(&script)
@@ -232,7 +227,11 @@ mod tests {
         let printed = String::from_utf8(out.stdout).unwrap();
         let printed = std::path::Path::new(printed.trim_end());
         assert!(printed.is_absolute(), "{printed:?}");
-        let expected = login_dir.path().canonicalize().unwrap().join("paste/img-1-ab.png");
+        let expected = login_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("paste/img-1-ab.png");
         assert_eq!(printed, expected);
         assert_eq!(std::fs::read(printed).unwrap(), b"png");
     }
@@ -249,7 +248,7 @@ mod tests {
         let worktree = login_dir.path().join("repo");
         std::fs::create_dir_all(worktree.join("paste")).unwrap();
         std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
-        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("paste", "img-1-ab.png", 24, 3);
         let command = format!(
             "CDPATH={}; export CDPATH; {script}",
             util::sh_quote(login_dir.path().to_str().unwrap())
@@ -277,7 +276,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let worktree = tempfile::tempdir().unwrap();
-        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("paste", "img-1-ab.png", 24, 3);
         let command = format!("cd() {{ return 1; }}; {script}");
         let out = Command::new("sh")
             .arg("-c")

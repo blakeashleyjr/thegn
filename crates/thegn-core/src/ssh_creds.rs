@@ -72,7 +72,9 @@ pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let flattened = flattened_config(home)?;
     std::fs::create_dir_all(state).ok()?;
     let dir = ensure_private_dir_beneath(state, Path::new("thegn/sandbox")).ok()?;
-    let out = dir.write_owner_only_atomic("ssh_config", flattened.as_bytes()).ok()?;
+    let out = dir
+        .write_owner_only_atomic("ssh_config", flattened.as_bytes())
+        .ok()?;
     Some(out.to_string_lossy().into_owned())
 }
 
@@ -143,7 +145,9 @@ fn prepare_ssh_dir_at_with_mounts(home: &Path, state: &Path, mounts: &[Mount]) -
     // A `.pub`, certificate or known_hosts path may be a symlink to a private
     // key (one a sandbox could plant even when the key itself is hidden from
     // it). Never publish key material into the snapshot.
-    files.retain(|relative, bytes| relative == Path::new("config") || !looks_like_private_key(bytes));
+    files.retain(|relative, bytes| {
+        relative == Path::new("config") || !looks_like_private_key(bytes)
+    });
 
     std::fs::create_dir_all(state).ok()?;
     let tick = SSH_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
@@ -160,9 +164,7 @@ fn prepare_ssh_dir_at_with_mounts(home: &Path, state: &Path, mounts: &[Mount]) -
         return None;
     }
     for (relative, bytes) in files {
-        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
-            return None;
-        };
+        let name = relative.file_name().and_then(|name| name.to_str())?;
         if let Some(parent) = relative
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -196,11 +198,8 @@ fn flattened_config(home: &Path) -> Option<String> {
     let ssh_dir = home.join(".ssh");
     let content = std::fs::read_to_string(ssh_dir.join("config")).ok()?;
     let home_s = home.to_string_lossy().into_owned();
-    let flattened = flatten_ssh_config(
-        &content,
-        &|tok| read_ssh_include(&ssh_dir, &home_s, tok),
-        0,
-    );
+    let flattened =
+        flatten_ssh_config(&content, &|tok| read_ssh_include(&ssh_dir, &home_s, tok), 0);
     if flattened.is_none() {
         tracing::warn!(target: "thegn::sandbox", "could not safely flatten ssh config includes");
     }
@@ -369,7 +368,8 @@ fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String
         // resolved before `..`, without following a symlink at the final
         // component. Retain the spelling ssh follows for later hops and the
         // mount destination.
-        let resolved = std::fs::canonicalize(referenced.parent()?).ok()?
+        let resolved = std::fs::canonicalize(referenced.parent()?)
+            .ok()?
             .join(referenced.file_name()?);
         if is_covered_resolved(&referenced, &resolved, covered) {
             cur = referenced;
@@ -602,12 +602,8 @@ mod tests {
                 _ => vec![],
             }
         };
-        let out = flatten_ssh_config(
-            "Include inc\nHost *\n  AddKeysToAgent yes\n",
-            &read,
-            0,
-        )
-        .unwrap();
+        let out =
+            flatten_ssh_config("Include inc\nHost *\n  AddKeysToAgent yes\n", &read, 0).unwrap();
         assert!(out.contains("AddKeysToAgent yes"));
         assert!(out.contains("Host foo") && out.contains("User bar"));
         // No live (non-comment) Include directive should remain.
@@ -621,7 +617,11 @@ mod tests {
         let multi = flatten_ssh_config("Include multi\n", &read, 0).unwrap();
         assert!(multi.contains("A") && multi.contains("B"));
         // Unknown include leaves only the marker comment (no panic).
-        assert!(flatten_ssh_config("Include missing\n", &read, 0).unwrap().contains("inlined"));
+        assert!(
+            flatten_ssh_config("Include missing\n", &read, 0)
+                .unwrap()
+                .contains("inlined")
+        );
     }
 
     #[test]
@@ -742,10 +742,16 @@ mod tests {
             0,
         )
         .unwrap();
-        let resets: Vec<usize> = out.match_indices("Host *").map(|(index, _)| index).collect();
+        let resets: Vec<usize> = out
+            .match_indices("Host *")
+            .map(|(index, _)| index)
+            .collect();
         let port = out.find("Port 2222").unwrap();
         assert_eq!(resets.len(), 2, "each glob match restores scope: {out:?}");
-        assert!(resets[1] < port, "top-level directive remained scoped: {out:?}");
+        assert!(
+            resets[1] < port,
+            "top-level directive remained scoped: {out:?}"
+        );
     }
 
     #[test]
@@ -769,7 +775,10 @@ mod tests {
         let flattened = flatten_ssh_config(
             "Include multi sibling\n",
             &|token| match token {
-                "multi" => vec!["Include recurse\n".to_string(), "Include leaf\n".to_string()],
+                "multi" => vec![
+                    "Include recurse\n".to_string(),
+                    "Include leaf\n".to_string(),
+                ],
                 "recurse" => vec!["Include recurse\n".to_string()],
                 "sibling" | "leaf" => {
                     sibling_reads.set(sibling_reads.get() + 1);
@@ -976,8 +985,14 @@ mod tests {
             fs::read_to_string(victim).unwrap(),
             "Host *\nProxyCommand unsafe\n"
         );
-        assert_eq!(fs::metadata(&sandbox_state).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::metadata(out).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&sandbox_state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1108,7 +1123,10 @@ mod tests {
         let covered = vec![s(&home)];
         let (dest, host) = out_of_tree_target(&home.join(".ssh/id_ed25519"), &covered).unwrap();
         assert_eq!(dest, s(&out.join("key")));
-        assert_eq!(host, s(&fs::canonicalize(physical.join("outside/key")).unwrap()));
+        assert_eq!(
+            host,
+            s(&fs::canonicalize(physical.join("outside/key")).unwrap())
+        );
     }
 
     #[test]

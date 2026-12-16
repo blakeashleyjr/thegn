@@ -846,6 +846,7 @@ impl DetailOverlay {
     /// j/k/arrows/PageUp/Down and closes on Enter. An actionable list moves a
     /// row cursor with j/k, fires the selected row's `enter` action on Enter,
     /// and its char-keyed actions on the bound key (all as `Act`).
+    #[cfg(test)]
     pub fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> DetailOutcome {
         self.handle_key_with_viewport(key, mods, None)
     }
@@ -857,6 +858,11 @@ impl DetailOverlay {
         mods: Modifiers,
         screen: Rect,
     ) -> DetailOutcome {
+        // Refresh the drill cap from the live screen (a resize since the last
+        // paint must not keep the old bound), then page by the painted height.
+        if self.screen_cap.is_some() {
+            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+        }
         self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
     }
 
@@ -1017,19 +1023,6 @@ impl DetailOverlay {
             },
             _ => DetailOutcome::Pending,
         }
-    }
-
-    /// Handle a key using the current terminal dimensions for in-place drills.
-    pub(crate) fn handle_key_on_screen(
-        &mut self,
-        key: &KeyCode,
-        mods: Modifiers,
-        screen: Rect,
-    ) -> DetailOutcome {
-        if self.screen_cap.is_some() {
-            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
-        }
-        self.handle_key(key, mods)
     }
 
     /// The Enter action for the selected row (if any).

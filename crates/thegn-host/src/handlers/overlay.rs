@@ -301,7 +301,6 @@ pub(crate) fn pre_dispatch(
         panes,
         focus,
         session,
-        drawer,
         mouse_left_down,
         mouse_selecting,
         mouse_sel,
@@ -405,7 +404,6 @@ pub(crate) fn forward_pane_mouse(
     panes: &mut crate::panes::Panes,
     focus: &mut crate::focus::FocusState,
     session: &mut crate::session::Session,
-    drawer: Option<u32>,
     mouse_left_down: &mut bool,
     mouse_selecting: &mut bool,
     mouse_sel: &mut Option<(u32, crate::copymode::Selection)>,
@@ -444,8 +442,12 @@ pub(crate) fn forward_pane_mouse(
         return false;
     }
     use crate::input::{PaneMouse, encode_mouse};
-    let col = mx.saturating_sub(content.x).min(content.cols.saturating_sub(1)) as u16;
-    let row = my.saturating_sub(content.y).min(content.rows.saturating_sub(1)) as u16;
+    let col = mx
+        .saturating_sub(content.x)
+        .min(content.cols.saturating_sub(1)) as u16;
+    let row = my
+        .saturating_sub(content.y)
+        .min(content.rows.saturating_sub(1)) as u16;
     let ev = if m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
         if m.mouse_buttons.contains(MouseButtons::WHEEL_POSITIVE) {
             Some(PaneMouse::WheelUp)

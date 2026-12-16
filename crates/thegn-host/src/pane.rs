@@ -2137,6 +2137,7 @@ async fn relay_exec_owned_with_secret(
     session_cell: Arc<Mutex<Option<String>>>,
     detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
     pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    request_id: Option<crate::perf_timing::PaneRequestId>,
     owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
     secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 ) {
@@ -2152,6 +2153,7 @@ async fn relay_exec_owned_with_secret(
         session_cell,
         detach_on_drop,
         pid_cell,
+        request_id,
         owner_gone,
     )
     .await;
@@ -2944,6 +2946,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         drop(plan);
         wait_secret_file_removed(&dropped_path);

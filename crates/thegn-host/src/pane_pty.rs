@@ -596,6 +596,7 @@ pub(crate) fn open_pty(
         let waker_panic = waker.clone();
         let mut feed = feed;
         let mut secret_env_file = secret_env_file;
+        let secret_slot = &mut secret_env_file;
         let body = std::panic::AssertUnwindSafe(move || {
             // 64KB per read: at full flood this is 8× fewer channel sends +
             // waker pulses than an 8KB buffer at identical throughput (chunk
@@ -649,7 +650,7 @@ pub(crate) fn open_pty(
             let code = process_reader.terminate_and_reap();
             // The backend has finished consuming the launch input. Release it
             // before the potentially blocking event send below.
-            drop(secret_env_file.take());
+            drop(secret_slot.take());
             let _ = tx.blocking_send(PaneEvent::Exit(id, code)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             if let Some(w) = &waker {
                 let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -712,7 +713,7 @@ mod tests {
     #[test]
     fn open_pty_rejects_an_empty_argv() {
         let (tx, _rx) = tokio_mpsc::channel(1);
-        let error = open_pty(1, &[], None, &[], 24, 80, tx, None, None)
+        let error = open_pty(1, &[], None, &[], 24, 80, tx, None, None, None)
             .err()
             .expect("empty argv must be rejected before indexing argv[0]");
         assert!(error.to_string().contains("empty argv"));
@@ -723,7 +724,7 @@ mod tests {
     fn normal_child_exit_reports_with_bounded_completion() {
         let argv = ["sh".to_string(), "-c".to_string(), "exit 23".to_string()];
         let (tx, mut rx) = tokio_mpsc::channel(8);
-        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None).expect("open pty");
+        let handle = open_pty(1, &argv, None, &[], 24, 80, tx, None, None, None).expect("open pty");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         thegn_core::thread_name::spawn_named("thegn-pane-exit", move || {
             loop {

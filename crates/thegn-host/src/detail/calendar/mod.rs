@@ -743,7 +743,7 @@ mod request_tests {
             ov.handle_key(&KeyCode::Char(']'), Modifiers::NONE);
             assert_eq!(ov.rows, cal_height(&ov), "key paging must refit the box");
             heights.insert(ov.rows);
-            ov.handle_wheel(1);
+            ov.handle_wheel(1, screen(60));
             assert_eq!(ov.rows, cal_height(&ov), "wheel paging must refit the box");
             heights.insert(ov.rows);
         }

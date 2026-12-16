@@ -202,6 +202,7 @@ fn resolve(
                         ),
                         cwd: Some(std::path::PathBuf::from(worktree)),
                         env: Vec::new(),
+                        secret_env_file: None,
                         backend: "host".into(),
                         warnings: Vec::new(),
                         degraded: false,

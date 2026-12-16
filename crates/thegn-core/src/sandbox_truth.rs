@@ -75,8 +75,10 @@ fn is_decoration(w: &str) -> bool {
 fn passthrough_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     matches!(
         (wrapper, flag),
-        ("sudo", "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from")
-            | ("nice", "-n" | "--adjustment")
+        (
+            "sudo",
+            "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from"
+        ) | ("nice", "-n" | "--adjustment")
             | ("env", "-u" | "--unset" | "-C" | "--chdir")
     )
 }
@@ -155,7 +157,7 @@ fn shell_words(command: &str) -> Vec<String> {
             (Some('\''), '\'') | (Some('"'), '"') => quote = None,
             (Some('\''), _) => word.push(ch),
             (_, '\\') => escaped = true,
-            (Some('"'), _) => word.push(ch),
+            (Some(_), _) => word.push(ch),
             (None, '\'' | '"') => {
                 quote = Some(ch);
                 started = true;
@@ -227,12 +229,9 @@ fn split_commands(script: &str) -> Vec<&str> {
             (None, '\'' | '"') => quote = Some(ch),
             (None, '#')
                 if index == 0
-                    || script[..index]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|prev| {
-                            prev.is_whitespace() || matches!(prev, ';' | '|' | '&')
-                        }) =>
+                    || script[..index].chars().next_back().is_some_and(|prev| {
+                        prev.is_whitespace() || matches!(prev, ';' | '|' | '&')
+                    }) =>
             {
                 comment = true;
             }
@@ -295,9 +294,10 @@ fn command_words(argv: &[String]) -> Vec<String> {
             continue;
         }
         if is_decoration(el) {
-            if passthrough.as_deref().is_some_and(|wrapper| {
-                passthrough_flag_takes_value(wrapper, el)
-            }) {
+            if passthrough
+                .as_deref()
+                .is_some_and(|wrapper| passthrough_flag_takes_value(wrapper, el))
+            {
                 skip_value = true;
             }
             continue;

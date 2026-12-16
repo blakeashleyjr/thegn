@@ -1820,12 +1820,7 @@ fn apply_plan_with_options(
             let staged = match stage_after_verified_filter_absence(filter_probe, || {
                 git_text_with_literal_pathspecs_disabled(
                     &git,
-                    &[
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "add",
-                        "-u",
-                    ],
+                    &["-c", "core.hooksPath=/dev/null", "add", "-u"],
                 )
                 // One pathspec-driven add instead of re-feeding `ls-files`
                 // lines: those are C-quoted for unusual names and would not
@@ -1979,7 +1974,8 @@ mod tests {
         assert!(!has_gitlink_entry("100644 abcdef0123456789\tREADME.md\0"));
         assert!(!status_tree_is_clean(
             "",
-            "160000 abcdef0123456789 0\tmodules/lib\0"
+            "160000 abcdef0123456789 0\tmodules/lib\0",
+            false
         ));
     }
 
@@ -3115,13 +3111,21 @@ mod tests {
             &branch_of,
             &Config::default(),
             "main",
+            None,
             main.path(),
             &Db::open_memory().unwrap(),
-            false,
-            false,
-            true,
-            &stale_wip,
-            false,
+            ApplyOptions {
+                cherry_enabled: false,
+                contained_enabled: false,
+                // THE-2972 made ignoring untracked .thegn/ metadata opt-in.
+                ignore_thegn_metadata: true,
+                wip_enabled: true,
+                stale_wip: &stale_wip,
+                delete_branch_enabled: false,
+                merged_into_only: false,
+                merged_into_targets: &[],
+                protected_branches: &[],
+            },
             &mut |path, _| {
                 git(main.path(), &["worktree", "remove", "--force", path]);
                 Ok(())
@@ -3202,8 +3206,8 @@ mod tests {
         )
         .unwrap();
         lane_facts.live_cwd_pids.clear();
-        lane_facts.is_target_branch = target_branch_inventory(main.path(), target_ref.as_deref())
-            .contains("tg/same-tip");
+        lane_facts.is_target_branch =
+            target_branch_inventory(main.path(), target_ref.as_deref()).contains("tg/same-tip");
         assert_eq!(
             wt_prune::decide(&lane_facts),
             PruneDecision::Remove {

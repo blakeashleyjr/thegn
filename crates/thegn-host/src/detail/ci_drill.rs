@@ -439,24 +439,25 @@ mod metadata_tests {
 
     #[test]
     fn cutoff_decoration_uses_ascii_glyphs_and_keeps_job_log_text() {
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Ascii,
-            || {
-                let lines = [
-                    "── build ──",
-                    "error: boom",
-                    "── log fetch stopped after 1 of 3 failed jobs (time limit) ──",
-                ];
-                let rendered: Vec<String> = lines
-                    .iter()
-                    .map(|line| glyph_decorated_log_line((*line).to_string()))
-                    .collect();
-                assert_eq!(rendered[0], "-- build --");
-                assert_eq!(rendered[1], "error: boom");
-                assert!(rendered[2].starts_with("-- log fetch stopped"), "{}", rendered[2]);
-                assert!(rendered[2].ends_with("--"), "{}", rendered[2]);
-            },
-        );
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+            let lines = [
+                "── build ──",
+                "error: boom",
+                "── log fetch stopped after 1 of 3 failed jobs (time limit) ──",
+            ];
+            let rendered: Vec<String> = lines
+                .iter()
+                .map(|line| glyph_decorated_log_line((*line).to_string()))
+                .collect();
+            assert_eq!(rendered[0], "-- build --");
+            assert_eq!(rendered[1], "error: boom");
+            assert!(
+                rendered[2].starts_with("-- log fetch stopped"),
+                "{}",
+                rendered[2]
+            );
+            assert!(rendered[2].ends_with("--"), "{}", rendered[2]);
+        });
     }
 }
 
@@ -751,11 +752,11 @@ mod tests {
         // The loop records the screen every frame before the fill lands.
         ov.note_screen(screen);
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
-        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
         let drawn = ov.inner_rect(screen).expect("box fits").rows;
         assert_eq!(ov.rows, drawn, "rows must match what the layer draws");
         for _ in 0..500 {
-            ov.handle_wheel(1);
+            ov.handle_wheel(1, screen);
         }
         assert_eq!(
             ov.scroll,
@@ -781,13 +782,13 @@ mod tests {
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
         // A panel fill can be applied before the event loop records its first
         // screen for painting.
-        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
         ov.note_screen(screen);
 
         let drawn = ov.inner_rect(screen).expect("box fits").rows;
         assert_eq!(ov.rows, drawn, "first recorded screen must size the drill");
         for _ in 0..500 {
-            ov.handle_wheel(1);
+            ov.handle_wheel(1, screen);
         }
         assert_eq!(
             ov.scroll,
@@ -816,9 +817,9 @@ mod tests {
         let mut ov = overlay_for_run(&run);
         ov.note_screen(tall_screen);
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
-        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
         for _ in 0..500 {
-            ov.handle_wheel(1);
+            ov.handle_wheel(1, tall_screen);
         }
         assert_eq!(
             ov.scroll,
@@ -906,6 +907,7 @@ mod tests {
                 log_tail: Vec::new(),
                 log_summary: Some("served logs for 1 of 2 failed jobs (time limit)".into()),
                 log_entries: vec![entry],
+                fresh_log_jobs: Vec::new(),
             }
         ));
 
@@ -1068,7 +1070,7 @@ mod tests {
                 log_tail: Vec::new(),
                 log_summary: None,
                 log_entries: Vec::new(),
-            fresh_log_jobs: Vec::new(),
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let overlay = slot.as_mut().expect("overlay remains after fill");
@@ -1280,6 +1282,7 @@ mod tests {
                     "error: boom".into(),
                     cut.into(),
                 ],
+                log_summary: Some("served logs for 1 of 3 failed jobs (time limit)".into()),
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),

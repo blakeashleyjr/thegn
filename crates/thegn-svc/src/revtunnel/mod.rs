@@ -668,7 +668,7 @@ type Conns = Arc<Mutex<HashMap<u32, Route>>>;
 /// Exhaustion rejects new accepts rather than allowing stale frames to alias a
 /// later connection after a half-close removed the old route.
 fn allocate_route_id(next: &AtomicU64) -> Option<u32> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .ok()
         .and_then(|id| u32::try_from(id).ok())
 }
@@ -2336,7 +2336,10 @@ mod tests {
         })
         .await
         .expect("canceling host pump did not close the exec transport");
-        assert!(closed, "exec control channel closed without a Close message");
+        assert!(
+            closed,
+            "exec control channel closed without a Close message"
+        );
     }
 
     /// Full end-to-end mock: a client connects to the sandbox's loopback port; the
@@ -2928,13 +2931,10 @@ mod tests {
             .expect("inbound stayed open after the idle deadline");
         assert!(in_tx.send(vec![0x5A]).await.is_err());
         let mut local_data = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            client.read_to_end(&mut local_data),
-        )
-        .await
-        .expect("local socket stayed open while Close waited")
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut local_data))
+            .await
+            .expect("local socket stayed open while Close waited")
+            .unwrap();
         assert!(
             !local_data.contains(&0xCD),
             "queued inbound payload should be discarded after the deadline"
@@ -3178,7 +3178,9 @@ mod tests {
         let (accept_tx, accept_rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(run_sandbox_with_admission_and_ids(
             sandbox,
-            DuplexListener { accepted: accept_rx },
+            DuplexListener {
+                accepted: accept_rx,
+            },
             4,
             Arc::new(Semaphore::new(4)),
             TunnelDeadlines::default(),
@@ -3191,8 +3193,13 @@ mod tests {
         let (first, _first_client) = tokio::io::duplex(1024);
         accept_tx.send(first).unwrap();
         let mut decoder = FrameDecoder::new();
-        assert_eq!(next_frame(&mut peer, &mut decoder).await, Frame::Open(u32::MAX));
-        peer.write_all(&encode(&Frame::Close(u32::MAX))).await.unwrap();
+        assert_eq!(
+            next_frame(&mut peer, &mut decoder).await,
+            Frame::Open(u32::MAX)
+        );
+        peer.write_all(&encode(&Frame::Close(u32::MAX)))
+            .await
+            .unwrap();
         tokio::task::yield_now().await;
 
         let (second, mut second_client) = tokio::io::duplex(1024);
@@ -3206,11 +3213,13 @@ mod tests {
             0,
             "accept after ID exhaustion should close the socket"
         );
-        assert!(tokio::time::timeout(Duration::from_millis(20), async {
-            next_frame(&mut peer, &mut decoder).await
-        })
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), async {
+                next_frame(&mut peer, &mut decoder).await
+            })
+            .await
+            .is_err()
+        );
         drop(accept_tx);
         drop(peer);
         task.await.unwrap().unwrap();

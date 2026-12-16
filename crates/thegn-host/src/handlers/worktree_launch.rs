@@ -372,8 +372,7 @@ fn resume_command_override(
     if !entry.resume {
         return None;
     }
-    let effective_harness =
-        crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?;
+    let effective_harness = crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?;
     // The walker sorts newest-first and bounds itself (MAX_SESSIONS reads);
     // it never errors — an unreadable store contributes nothing. `known` only
     // sets each record's unlinked flag; a DB miss is an empty set.
@@ -381,9 +380,9 @@ fn resume_command_override(
         .worktrees()
         .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
         .unwrap_or_default();
-    // Filter by the harness that will actually render the resume command.
-    // A recorded pipeline stage may override the remembered entry's harness.
-    let harness = crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?.id();
+    // Filter by the harness that will actually render the resume command
+    // (`effective_harness`): a recorded pipeline stage may override the
+    // remembered entry's harness.
     let newest = thegn_svc::sessions::discover(
         cfg,
         &thegn_svc::sessions::SessionFilter {
@@ -810,11 +809,7 @@ mod tests {
                 .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30))
                 .unwrap();
 
-            let codex_path = seed_codex_session(
-                &home,
-                &wt,
-                "rollout-2026-12-13T10-00-00-abc",
-            );
+            let codex_path = seed_codex_session(&home, &wt, "rollout-2026-12-13T10-00-00-abc");
             std::fs::File::options()
                 .write(true)
                 .open(&codex_path)
@@ -1428,7 +1423,10 @@ mod tests {
             let command = resume_command_override(&cfg, "claude", &wt, &db, None)
                 .expect("the remembered Claude harness has a resumable session");
 
-            assert!(command.contains("claude --resume claude-session"), "{command}");
+            assert!(
+                command.contains("claude --resume claude-session"),
+                "{command}"
+            );
             assert!(!command.contains("codex-session"), "{command}");
         });
     }

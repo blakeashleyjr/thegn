@@ -276,16 +276,8 @@ mod tests {
         for (width, expected_chip) in [(36, 0), (42, 0), (60, 20)] {
             let fitted_chip = header_chip_width(width, title_width, chip_width, false);
             assert_eq!(fitted_chip, expected_chip, "width {width}");
-            let layout = grid_layout(
-                4,
-                2,
-                width,
-                &[week],
-                false,
-                title_width,
-                fitted_chip,
-            )
-            .unwrap();
+            let layout =
+                grid_layout(4, 2, width, &[week], false, title_width, fitted_chip).unwrap();
             let clip = Rect {
                 x: 4,
                 y: 2,
@@ -293,13 +285,13 @@ mod tests {
                 rows: 10,
             };
             assert_eq!(
-                hit_grid(clip, &layout, layout.next.x + 1, 2),
+                hit_grid(clip, &layout, layout.next.x + 1, 2, 0),
                 Some(CalHit::NextMonth),
                 "next-month hit at width {width}"
             );
             if expected_chip > 0 {
                 assert_eq!(
-                    hit_grid(clip, &layout, layout.today.x, 2),
+                    hit_grid(clip, &layout, layout.today.x, 2, 0),
                     Some(CalHit::Today),
                     "today hit at width {width}"
                 );

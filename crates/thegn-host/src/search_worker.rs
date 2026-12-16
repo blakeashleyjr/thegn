@@ -96,13 +96,9 @@ where
     F: FnMut(String, String) -> bool,
     C: Fn() -> bool,
 {
-    walk_with_open(
-        root,
-        filter,
-        on_file,
-        cancelled,
-        |path: &Path| std::fs::File::open(path),
-    )
+    walk_with_open(root, filter, on_file, cancelled, |path: &Path| {
+        std::fs::File::open(path)
+    })
 }
 
 fn walk_with_open<F, C, O>(
@@ -415,7 +411,7 @@ mod tests {
         // result must not claim that more exist.
         let root = tmpdir();
         std::fs::write(root.join("a.txt"), "x x\n").unwrap();
-        let (matches, truncated) =
+        let (matches, truncated, _) =
             search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
         assert_eq!(matches.len(), 2);
         assert!(!truncated, "no match was dropped");
@@ -427,7 +423,7 @@ mod tests {
         let root = tmpdir();
         std::fs::write(root.join("a.txt"), "x x\n").unwrap();
         std::fs::write(root.join("b.txt"), "x\n").unwrap();
-        let (matches, truncated) =
+        let (matches, truncated, _) =
             search_collect(&root, &spec("x"), &WalkFilter::default(), 2).unwrap();
         assert_eq!(matches.len(), 2);
         assert!(truncated, "a third match exists");
@@ -493,7 +489,8 @@ mod tests {
             "foo\n",
         )
         .unwrap();
-        let (matches, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
+        let (matches, _, _) =
+            search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
         let paths: Vec<_> = matches.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["a\\b.txt"]);
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -512,7 +509,7 @@ mod tests {
         std::fs::write(root.join("many.txt"), many).unwrap();
         std::fs::write(root.join("one.txt"), "x\n").unwrap();
 
-        let (matches, truncated) =
+        let (matches, truncated, _) =
             search_collect(&root, &spec("x"), &WalkFilter::default(), 1).unwrap();
         assert_eq!(matches.len(), 1);
         assert!(truncated);
@@ -524,7 +521,8 @@ mod tests {
         let root = tmpdir();
         std::fs::write(root.join("bin"), b"foo\x00\x01bar").unwrap();
         std::fs::write(root.join("txt"), "foo\n").unwrap();
-        let (matches, _, _) = search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
+        let (matches, _, _) =
+            search_collect(&root, &spec("foo"), &WalkFilter::default(), 0).unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "txt");
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller

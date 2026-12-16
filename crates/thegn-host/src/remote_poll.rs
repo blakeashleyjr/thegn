@@ -42,10 +42,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::io::Read;
-use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
 use thegn_core::config::GitConfig;
@@ -906,8 +903,8 @@ fn poll_one(
             } else {
                 Ok(None)
             };
-            let result = ssh_config
-                .and_then(|ssh_config| run_fetch(&loc, &remote, ssh_config.as_deref()));
+            let result =
+                ssh_config.and_then(|ssh_config| run_fetch(&loc, &remote, ssh_config.as_deref()));
             let ok = result.is_ok();
             let after = remote_ref_fingerprint(&loc, &common_dir);
             (result, fetch_outcome(ok, before, after))

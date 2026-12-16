@@ -789,12 +789,13 @@ fn forward_press(f: &mut Fixture, id: u32, content: Rect) -> bool {
         &mut f.panes,
         &mut f.focus,
         &mut f.session,
-        None,
         &mut f.down,
         &mut f.selecting,
         &mut f.selection,
         &mut f.dirty,
         false,
+        None,
+        &mut f.forwarded_capture,
     )
 }
 

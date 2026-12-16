@@ -78,6 +78,7 @@ fn nav(st: &mut CalState, n: CalNav) -> DetailOutcome {
 }
 
 /// Handle a key while the calendar popup is up.
+#[cfg(test)]
 pub(crate) fn handle_calendar_key(
     st: &mut CalState,
     key: &KeyCode,
@@ -209,9 +210,7 @@ fn open_selected(st: &CalState, viewport_rows: Option<usize>) -> DetailOutcome {
     let window = super::render::agenda_window(st);
     let row_on_screen = viewport_rows.is_none_or(|rows| rows > grid_rows(st).saturating_add(2));
     match st.selected_events().get(st.agenda_sel) {
-        Some(e)
-            if row_on_screen && window.contains(&st.agenda_sel) && !e.url.trim().is_empty() =>
-        {
+        Some(e) if row_on_screen && window.contains(&st.agenda_sel) && !e.url.trim().is_empty() => {
             DetailOutcome::Act(DetailAction::OpenUrl(e.url.clone()))
         }
         // Nothing to open is not a reason to close the popup.

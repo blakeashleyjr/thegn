@@ -694,7 +694,7 @@ fn format_cpu_quota_hundredths(hundredths: u32) -> Option<String> {
     let fraction = hundredths % 100;
     if fraction == 0 {
         Some(format!("{whole}%"))
-    } else if fraction % 10 == 0 {
+    } else if fraction.is_multiple_of(10) {
         Some(format!("{whole}.{}%", fraction / 10))
     } else {
         Some(format!("{whole}.{fraction:02}%"))
@@ -1536,15 +1536,14 @@ pub fn wrap_control_argv_reporting_for_env(
     env: &[(String, String)],
 ) -> (Vec<String>, BackgroundWrap, Option<ScopeProbeKey>) {
     let bus_env = scope_bus_env_with_overlay(env);
-    let (wrapped, outcome) =
-        wrap_reporting_inner(
-            argv,
-            already_capped,
-            None,
-            false,
-            Some(bus_env.clone()),
-            false,
-        );
+    let (wrapped, outcome) = wrap_reporting_inner(
+        argv,
+        already_capped,
+        None,
+        false,
+        Some(bus_env.clone()),
+        false,
+    );
     let wrapped = match (has_systemd_scope(&wrapped), bus_env.as_ref()) {
         (true, Some(bus_env)) => keep_bus_for_scope_only(wrapped, bus_env),
         _ => wrapped,
@@ -3311,13 +3310,15 @@ mod tests {
         let online_invalid_possible_many_cpuinfo_four = |path: &str| match path {
             "/sys/devices/system/cpu/online" => Some("invalid".to_string()),
             "/sys/devices/system/cpu/possible" => Some("0-63".to_string()),
-            "/proc/cpuinfo" => Some(
-                "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n"
-                    .to_string(),
-            ),
+            "/proc/cpuinfo" => {
+                Some("processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n".to_string())
+            }
             _ => None,
         };
-        assert_eq!(physical_ncpu_from(&online_invalid_possible_many_cpuinfo_four), 4);
+        assert_eq!(
+            physical_ncpu_from(&online_invalid_possible_many_cpuinfo_four),
+            4
+        );
     }
 
     #[test]
@@ -3342,15 +3343,17 @@ mod tests {
         assert!(out.iter().any(|w| w == "CPUQuota=0.4%"), "{out:?}");
         assert!(systemd_cap_args(&l).iter().any(|w| w == "CPUQuota=0.4%"));
         let out_of_range = limits(Some("1e100"), None, Some("1e100"));
-        assert!(systemd_cap_args(&out_of_range)
-            .iter()
-            .all(|word| !word.starts_with("CPUQuota=")));
+        assert!(
+            systemd_cap_args(&out_of_range)
+                .iter()
+                .all(|word| !word.starts_with("CPUQuota="))
+        );
         assert_eq!(resolve_cpu_total("1e100", 8), None);
     }
 
     #[test]
     fn control_request_cache_lookup_does_not_wait_for_startup_probe() {
-        use std::sync::{mpsc, Arc};
+        use std::sync::{Arc, mpsc};
 
         let cache = Arc::new(ScopeProbeCache::default());
         let bus_env = ScopeBusEnv {
@@ -3377,9 +3380,11 @@ mod tests {
             let result = scope_probe_for_control_request_with(&request_cache, &request_env);
             request_tx.send(result).unwrap();
         });
-        assert!(!request_rx
-            .recv_timeout(std::time::Duration::from_millis(250))
-            .unwrap());
+        assert!(
+            !request_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .unwrap()
+        );
         request.join().unwrap();
         finish_tx.send(()).unwrap();
         assert!(probe.join().unwrap());

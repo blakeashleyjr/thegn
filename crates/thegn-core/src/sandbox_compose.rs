@@ -4249,6 +4249,7 @@ mod tests {
         let target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
+            profiles: Vec::new(),
         };
         let compose = ComposeSpec {
             files: vec!["/workspace/project/compose.yml".into()],
@@ -4256,10 +4257,24 @@ mod tests {
             run_services: Vec::new(),
         };
         let project = "p".repeat(243);
-        let first = pin_inspected_config(&state_home, &project, &target, &compose, "{\"a\":1}")
-            .expect("first launch pins");
-        let second = pin_inspected_config(&state_home, &project, &target, &compose, "{\"b\":2}")
-            .expect("second launch pins");
+        let first = pin_inspected_config(
+            &state_home,
+            &project,
+            &target,
+            &compose,
+            Path::new("/workspace/project"),
+            "{\"a\":1}",
+        )
+        .expect("first launch pins");
+        let second = pin_inspected_config(
+            &state_home,
+            &project,
+            &target,
+            &compose,
+            Path::new("/workspace/project"),
+            "{\"b\":2}",
+        )
+        .expect("second launch pins");
         let (first, second) = (first.file.unwrap(), second.file.unwrap());
         assert_ne!(first, second);
         std::fs::remove_file(&first).expect("first launch cleans up its own file");

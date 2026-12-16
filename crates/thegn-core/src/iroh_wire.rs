@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn oversized_stdout_encode_uses_stdout_frames() {
         let big = vec![7u8; MAX_WIRE_PAYLOAD + 1];
-        let bytes = encode(&Wire::Stdout(big.clone()));
+        let bytes = encode(&Wire::Stdout(big.clone())).unwrap();
         let mut decoder = WireDecoder::new();
         decoder.push(&bytes);
         let frames = decoder.drain().unwrap();

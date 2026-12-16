@@ -10,11 +10,10 @@ use std::collections::HashMap;
 use thegn_core::remote::GitLoc;
 use thegn_core::submodule::{
     AncestorFacts, SubmoduleConflict, SubmoduleDiff, SubmoduleDiffKind, SubmoduleDirection,
-    SubmoduleState, SubmoduleSummary, classify_pointer, direction_from_ancestors,
-    parse_submodule_status,
+    SubmoduleState, SubmoduleSummary, direction_from_ancestors,
 };
 
-use super::{FileStatus, parse_status_porcelain, run, run_text_strict, run_w};
+use super::{run, run_text_strict, run_w};
 
 /// Recursive initialization is blocked until the complete nested metadata
 /// closure can be pinned and approved at the executing repository authority.
@@ -118,7 +117,8 @@ fn has_gitmodules(loc: &GitLoc) -> bool {
     }
 }
 
-pub(super) fn status_marks_submodule(status: &[FileStatus], path: &str) -> (bool, bool) {
+#[cfg(test)]
+pub(super) fn status_marks_submodule(status: &[super::FileStatus], path: &str) -> (bool, bool) {
     let mut dirty = false;
     let mut untracked = false;
     for row in status {
@@ -242,9 +242,10 @@ pub(crate) fn dirty_from_states(states: &[SubmoduleState]) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn dirty_from_outputs(submodule_output: &str, ordinary_output: &str) -> Result<bool> {
-    let ordinary = parse_status_porcelain(ordinary_output)?;
-    let mut states = parse_submodule_status(submodule_output)
+    let ordinary = super::parse_status_porcelain(ordinary_output)?;
+    let mut states = thegn_core::submodule::parse_submodule_status(submodule_output)
         .map_err(|e| anyhow::anyhow!("parse submodule status: {e}"))?;
     for state in &mut states {
         let (dirty, untracked) = status_marks_submodule(&ordinary, &state.path);

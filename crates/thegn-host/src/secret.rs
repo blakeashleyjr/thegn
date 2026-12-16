@@ -590,7 +590,9 @@ fn store_file_using_memo(
     memo: &std::sync::Mutex<PresenceMemo>,
     dir: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<String> {
-    with_presence_invalidation(memo, || dir().and_then(|dir| store_file_in(&dir, name, token)))
+    with_presence_invalidation(memo, || {
+        dir().and_then(|dir| store_file_in(&dir, name, token))
+    })
 }
 
 fn store_file_in(dir: &std::path::Path, name: &str, token: &str) -> Result<String> {
@@ -3374,7 +3376,7 @@ mod tests {
             }
         });
         assert!(!present, "busy worker cannot confirm presence");
-        assert!(memo.lock().unwrap().entries.get(ref_name).is_none());
+        assert!(!memo.lock().unwrap().entries.contains_key(ref_name));
 
         release_tx.send(()).unwrap();
         finished_rx

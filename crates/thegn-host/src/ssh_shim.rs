@@ -227,8 +227,7 @@ mod tests {
         let _env = EnvGuard::set(&[("HOME", &home_s), ("XDG_STATE_HOME", &state_s)]);
 
         let mut spec = sandbox_spec(&home, &worktree, true);
-        spec.hidden_paths
-            .push(ssh.join("id_ed25519").to_string_lossy().into_owned());
+        spec.hidden_paths.push(ssh.join("id_ed25519"));
         spec.mounts.push(Mount {
             host: ssh.to_string_lossy().into_owned(),
             dest: ssh_copy.to_string_lossy().into_owned(),
