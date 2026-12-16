@@ -101,17 +101,35 @@ fn stage_local_archive_with(
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
+    let lock_path = dir.join(format!("{hex}.tar.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("archive cache lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("archive cache lock: {e}"))?;
     if tar.is_file()
         && let Ok(recorded) = std::fs::read_to_string(&sha_file)
         && let Ok(d) = Digest::parse(recorded.trim())
+        && sha256_file_local(&tar).is_ok_and(|actual| actual == d)
     {
         let size = tar.metadata().map_err(|e| e.to_string())?.len();
         return Ok((tar, d, size));
     }
     let target = format!("{}@{}", image.name, digest);
     let name_tag = image.name_tag();
-    let tmp = dir.join(format!("{hex}.tar.tmp"));
-    let _ = std::fs::remove_file(&tmp); // best-effort: stale partial cleanup
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| format!("archive cache temp name: {e}"))?;
+    let random = nonce
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let attempt = format!("{}-{random}", std::process::id());
+    let tmp = dir.join(format!("{hex}.tar.tmp-{attempt}"));
+    let sha_tmp = dir.join(format!("{hex}.tar.sha256.tmp-{attempt}"));
     let local_storage = local_storage();
     // LOCAL container storage FIRST, by name:tag — a `just image-build`-loaded
     // image has no RepoDigest, so a `name@digest` pull would miss; staging the
@@ -152,27 +170,45 @@ fn stage_local_archive_with(
         quote(&tmp.to_string_lossy()),
         quote(&target)
     ));
-    let mut staged = false;
-    for cmd in attempts {
-        if exec(&cmd) && tmp.is_file() {
-            staged = true;
-            break;
-        } else {
-            let _ = std::fs::remove_file(&tmp); // best-effort: cleanup on the error path; primary error returned above
+    let result = (|| {
+        let mut staged = false;
+        for cmd in attempts {
+            if exec(&cmd) && tmp.is_file() {
+                staged = true;
+                break;
+            } else {
+                let _ = std::fs::remove_file(&tmp); // best-effort attempt-local cleanup
+            }
         }
-    }
-    if !staged {
-        return Err(format!(
-            "no route to stage {target} — need the image in local container \
-             storage (`just image-build` / `podman pull`) or skopeo/podman with \
-             registry access"
-        ));
-    }
-    let sha = sha256_file_local(&tmp)?;
-    std::fs::write(&sha_file, sha.as_str()).map_err(|e| format!("archive cache: {e}"))?;
-    std::fs::rename(&tmp, &tar).map_err(|e| format!("archive cache: {e}"))?;
-    let size = tar.metadata().map_err(|e| e.to_string())?.len();
-    Ok((tar, sha, size))
+        if !staged {
+            return Err(format!(
+                "no route to stage {target} — need the image in local container \
+                 storage (`just image-build` / `podman pull`) or skopeo/podman with \
+                 registry access"
+            ));
+        }
+        let sha = sha256_file_local(&tmp)?;
+        std::fs::write(&sha_tmp, sha.as_str())
+            .map_err(|e| format!("archive cache checksum: {e}"))?;
+        if tar.exists() {
+            std::fs::remove_file(&tar).map_err(|e| format!("archive cache: {e}"))?;
+        }
+        if sha_file.exists() {
+            std::fs::remove_file(&sha_file)
+                .map_err(|e| format!("archive cache checksum: {e}"))?;
+        }
+        std::fs::rename(&tmp, &tar).map_err(|e| format!("archive cache: {e}"))?;
+        std::fs::rename(&sha_tmp, &sha_file)
+            .map_err(|e| format!("archive cache checksum: {e}"))?;
+        let size = tar.metadata().map_err(|e| e.to_string())?.len();
+        Ok((tar.clone(), sha, size))
+    })();
+    // Only this attempt's unique paths are removed. If publication stopped
+    // between the archive and checksum renames, the cache check above rejects
+    // the mismatched pair on the next call and stages it again.
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&sha_tmp);
+    result
 }
 
 /// The full SshStream delivery for `runner`'s host. Emits cumulative byte
@@ -649,11 +685,7 @@ mod tests {
             "--format".to_string(),
             "oci-archive".to_string(),
             "-o".to_string(),
-            staged
-                .0
-                .with_extension("tar.tmp")
-                .to_string_lossy()
-                .to_string(),
+            args[7].clone(),
             "registry.example/team/image:tag".to_string(),
         ];
         assert!(
@@ -661,6 +693,7 @@ mod tests {
                 .any(|window| window == expected_save.as_slice()),
             "podman save arguments were split or changed: {args:?}"
         );
+        assert!(args[7].contains(&format!(".tar.tmp-{}-", std::process::id())));
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
     }
 
@@ -703,13 +736,8 @@ mod tests {
             .collect();
         assert_eq!(args[0], "copy");
         assert_eq!(args[1], format!("{source}registry.example/team/image:tag"));
-        assert_eq!(
-            args[2],
-            format!(
-                "oci-archive:{}",
-                staged.0.with_extension("tar.tmp").display()
-            )
-        );
+        assert!(args[2].starts_with(&format!("oci-archive:{}/", cache.display())));
+        assert!(args[2].contains(&format!(".tar.tmp-{}-", std::process::id())));
         assert_eq!(std::fs::read(staged.0).unwrap(), b"archive");
     }
 
@@ -743,6 +771,133 @@ mod tests {
         )))
         .unwrap();
         assert!(Digest::parse(recorded.trim()).is_ok());
+    }
+
+    #[test]
+    fn concurrent_archive_staging_publishes_one_complete_pair() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let producers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let functions = r#"podman() {
+  if [ "$1" = image ]; then return 0; fi
+  if [ "$1" = save ]; then
+    shift; while [ "$1" != -o ]; do shift; done; shift
+    sleep 0.1
+    printf complete-archive > "$1"; return 0
+  fi
+  return 1
+}"#;
+        let mut callers = Vec::new();
+        for _ in 0..2 {
+            let start = std::sync::Arc::clone(&start);
+            let producers = std::sync::Arc::clone(&producers);
+            let cache = cache.clone();
+            let image = image.clone();
+            let digest = digest.clone();
+            callers.push(std::thread::spawn(move || {
+                start.wait();
+                stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |cmd| {
+                    producers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    run_staging_command(cmd, functions)
+                })
+                .unwrap()
+            }));
+        }
+        start.wait();
+        let first = callers.remove(0).join().unwrap();
+        let second = callers.remove(0).join().unwrap();
+
+        assert_eq!(producers.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.0, second.0);
+        assert_eq!(std::fs::read(&first.0).unwrap(), b"complete-archive");
+        assert_eq!(first.1, sha256_file_local(&first.0).unwrap());
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.2, second.2);
+        let recorded = std::fs::read_to_string(first.0.with_extension("tar.sha256")).unwrap();
+        assert_eq!(Digest::parse(recorded.trim()).unwrap(), first.1);
+    }
+
+    #[test]
+    fn failed_archive_producer_releases_lock_for_valid_retry() {
+        if !cfg!(unix) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let image = ImageRef::parse("registry.example/team/image:tag").unwrap();
+        let digest = Digest::parse(
+            "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        .unwrap();
+
+        assert!(
+            stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| false)
+                .is_err()
+        );
+
+        let hex = &digest.as_str()["sha256:".len()..];
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(cache.join(format!("{hex}.tar.lock")))
+            .unwrap();
+        holder.lock().unwrap();
+
+        let functions = r#"podman() {
+  if [ "$1" = image ]; then return 0; fi
+  if [ "$1" = save ]; then
+    shift; while [ "$1" != -o ]; do shift; done; shift
+    printf retry-archive > "$1"; return 0
+  fi
+  return 1
+}"#;
+        let (producer_tx, producer_rx) = std::sync::mpsc::channel();
+        let retry_cache = cache.clone();
+        let retry_image = image.clone();
+        let retry_digest = digest.clone();
+        let retry = std::thread::spawn(move || {
+            stage_local_archive_with(
+                &retry_cache,
+                &retry_image,
+                &retry_digest,
+                &mut || None,
+                &mut |cmd| {
+                    producer_tx.send(()).unwrap();
+                    run_staging_command(cmd, functions)
+                },
+            )
+            .unwrap()
+        });
+        assert!(matches!(
+            producer_rx.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(holder);
+        let staged = retry.join().unwrap();
+        producer_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(std::fs::read(&staged.0).unwrap(), b"retry-archive");
+        assert_eq!(staged.1, sha256_file_local(&staged.0).unwrap());
+        let recorded = std::fs::read_to_string(staged.0.with_extension("tar.sha256")).unwrap();
+        assert_eq!(Digest::parse(recorded.trim()).unwrap(), staged.1);
+
+        let reused = stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| {
+            panic!("a valid published archive should be reused")
+        })
+        .unwrap();
+        assert_eq!(reused, staged);
     }
 
     #[test]

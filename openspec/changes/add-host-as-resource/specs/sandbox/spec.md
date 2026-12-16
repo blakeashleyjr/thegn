@@ -111,6 +111,19 @@ boots from it; a mismatch refuses to boot.
   transport reference as intact arguments, preserving local-image staging
   before registry fallbacks
 
+#### Scenario: Concurrent local archive staging publishes one verified pair
+
+- **WHEN** multiple deliveries stage the same image digest concurrently
+- **THEN** staging for that digest is serialized, all callers reuse the
+  published archive and checksum, and the checksum matches the archive bytes
+- **AND** staging a different digest can proceed independently
+
+#### Scenario: Failed local archive staging can be retried
+
+- **WHEN** an archive producer fails while staging a digest
+- **THEN** only that attempt's temporary files are cleaned up, the lock is
+  released, and a later attempt can publish a complete archive and checksum
+
 #### Scenario: Digest mismatch refuses to boot
 
 - **WHEN** a delivered image's digest does not match the resolved per-arch
