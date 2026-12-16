@@ -781,13 +781,15 @@ fn staging_region(
                 // A clean tree has no Files detail; the commit selection stays
                 // available in the side list.
                 None => {
-                    vec![
+                    let mut rows = vec![
                         PanelRow::plain(Line::segs(vec![seg(
                             g2(),
                             "working tree clean · select a commit for its diff",
                         )])),
                         PanelRow::blank(),
-                    ]
+                    ];
+                    rows.truncate(avail);
+                    rows
                 }
             }
         }
@@ -901,12 +903,12 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let path = match rest.rsplit_once(" b/") {
-                Some((_, path)) => path.to_string(),
-                None => rest
-                    .rsplit_once(" \"b/")
-                    .map(|(_, path)| format!("\"{path}"))
-                    .unwrap_or_else(|| rest.to_string()),
+            let path = match rest.rsplit_once("\" \"b/") {
+                Some((_, path)) => format!("\"b/{path}"),
+                None => match rest.rsplit_once(" b/") {
+                    Some((_, path)) => path.to_string(),
+                    None => rest.to_string(),
+                },
             };
             let path = unquote_git_path(&path);
             current = Some((path, 0, 0));
@@ -930,7 +932,7 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
     )]))];
     for (path, added, deleted) in files.into_iter().take(avail.saturating_sub(1)) {
         rows.push(PanelRow::plain(Line::split(
-            vec![seg(d(), path)],
+            vec![seg(d(), path.replace('\t', "\\t"))],
             vec![
                 seg(hue(Hue::Green), format!("+{added}")),
                 sp(1),
@@ -1212,6 +1214,10 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
         PanelRow::plain(Line::segs(vec![seg(d(), s.message.clone())])),
         PanelRow::blank(),
     ];
+    out.truncate(avail);
+    if out.len() == avail {
+        return out;
+    }
     match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
         Some((_, text)) => {
             let body = avail.saturating_sub(out.len());
@@ -1219,6 +1225,7 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
         }
         None => out.push(spinner(ui.docs.tick, "stash diff")),
     }
+    out.truncate(avail);
     out
 }
 
@@ -1762,9 +1769,7 @@ pub(super) fn build_git_full(
         if ui.width == crate::layout::PanelWidth::Half && cols < SIDE_W + 40 {
             let side_rows_count = (body / 3).max(4).min(body.saturating_sub(1));
             let main_avail = body.saturating_sub(side_rows_count);
-            // Clamp each stack to its share: some regions (the Files summary's
-            // hunk lines) are not windowed, and an overflow here would push
-            // the help bar past the final `truncate`.
+            // Clamp each stack to its share to keep the help bar within the frame.
             let mut side = side_rows(model, ui, focused, side_rows_count, cols);
             side.truncate(side_rows_count);
             out.extend(side);
@@ -2364,6 +2369,22 @@ mod tests {
             "stage hint stays visible: {rendered}"
         );
         assert!(!rendered.contains("@@ -1 +1 @@"), "later hunks are windowed: {rendered}");
+        assert!(!rendered.contains("+line 0"), "only the first hunk header fits: {rendered}");
+    }
+
+    #[test]
+    fn clean_files_detail_respects_a_one_row_budget() {
+        let mut m = model();
+        m.panel.changes.clear();
+        let u = ui(GitView::Files);
+
+        let rows = staging_region(&m.panel, &u, true, 120, 1);
+        let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
+
+        assert_eq!(
+            rendered,
+            vec![String::from("working tree clean · select a commit for its diff")]
+        );
     }
 
     #[test]
@@ -3118,7 +3139,34 @@ mod tests {
         let rows = commit_stat_rows(text, 8);
         let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
 
-        assert_eq!(rendered[1], "x\t\u{00e9}.rs|+1 −1", "{rendered:?}");
+        assert_eq!(rendered[1], "x\\t\u{00e9}.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_splits_quoted_paths_at_the_operand_boundary() {
+        let text = concat!(
+            "diff --git \"a/dir b/file\\t.rs\" \"b/dir b/file\\t.rs\"\n",
+            "--- \"a/dir b/file\\t.rs\"\n",
+            "+++ \"b/dir b/file\\t.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "dir b/file\\t.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_keeps_diff_header_path_without_file_headers() {
+        let text = "diff --git \"a/dir b/file\\t.rs\" \"b/dir b/file\\t.rs\"\n";
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "dir b/file\\t.rs|+0 −0", "{rendered:?}");
     }
 
     #[test]
@@ -3139,6 +3187,29 @@ mod tests {
 
         assert_eq!(rows.len(), 3, "region must honor its row budget: {rendered}");
         assert!(!rendered.contains("patch line"), "no patch row fits: {rendered}");
+    }
+
+    #[test]
+    fn stash_header_respects_a_two_row_budget() {
+        let m = model();
+        let mut u = ui(GitView::Stash);
+        u.git.stash_diff = Some((m.panel.stashes[0].sha.clone(), "+patch line".into()));
+
+        let rows = stash_region(&m.panel, &u, 2);
+
+        assert_eq!(rows.len(), 2, "header must fit its region budget");
+    }
+
+    #[test]
+    fn stash_loading_row_respects_a_three_row_budget() {
+        let m = model();
+        let u = ui(GitView::Stash);
+
+        let rows = stash_region(&m.panel, &u, 3);
+        let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
+
+        assert_eq!(rows.len(), 3, "header must fit its region budget: {rendered:?}");
+        assert!(!rendered.iter().any(|line| line.contains("stash diff")), "{rendered:?}");
     }
 
     #[test]
