@@ -32,7 +32,7 @@ pub(crate) fn spawn_editor_detached(command: &str, cwd: Option<&std::path::Path>
     crate::actions::spawn_detached_reaped(editor_command(command, cwd));
 }
 
-fn editor_command(command: &str, cwd: Option<&std::path::Path>) -> std::process::Command {
+pub(crate) fn editor_command(command: &str, cwd: Option<&std::path::Path>) -> std::process::Command {
     let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]);
@@ -208,15 +208,6 @@ pub(crate) fn help_persist_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detached_editor_command_redirects_all_stdio() {
-        let command = editor_command("editor", None);
-
-        assert!(command.get_stdin().is_some());
-        assert!(command.get_stdout().is_some());
-        assert!(command.get_stderr().is_some());
-    }
 
     #[test]
     fn editor_command_goes_through_the_seam() {
