@@ -97,10 +97,9 @@ fn stage_local_archive_with(
     local_storage: &mut dyn FnMut() -> Option<String>,
     exec: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(PathBuf, Digest, u64), String> {
-    thegn_core::fsperm::ensure_private_dir(dir)
-        .map_err(|e| format!("archive cache: {e}"))?;
-    let private_dir = thegn_core::fsperm::open_private_dir(dir)
-        .map_err(|e| format!("archive cache: {e}"))?;
+    thegn_core::fsperm::ensure_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
+    let private_dir =
+        thegn_core::fsperm::open_private_dir(dir).map_err(|e| format!("archive cache: {e}"))?;
     let hex = &digest.as_str()["sha256:".len()..];
     let tar = dir.join(format!("{hex}.tar"));
     let sha_file = dir.join(format!("{hex}.tar.sha256"));
@@ -192,12 +191,10 @@ fn stage_local_archive_with(
             std::fs::remove_file(&tar).map_err(|e| format!("archive cache: {e}"))?;
         }
         if sha_file.exists() {
-            std::fs::remove_file(&sha_file)
-                .map_err(|e| format!("archive cache checksum: {e}"))?;
+            std::fs::remove_file(&sha_file).map_err(|e| format!("archive cache checksum: {e}"))?;
         }
         std::fs::rename(&tmp, &tar).map_err(|e| format!("archive cache: {e}"))?;
-        std::fs::rename(&sha_tmp, &sha_file)
-            .map_err(|e| format!("archive cache checksum: {e}"))?;
+        std::fs::rename(&sha_tmp, &sha_file).map_err(|e| format!("archive cache checksum: {e}"))?;
         let size = tar.metadata().map_err(|e| e.to_string())?.len();
         Ok((tar, sha, size))
     })();
@@ -830,8 +827,10 @@ mod tests {
         std::fs::write(&target, b"untouched").unwrap();
         std::os::unix::fs::symlink(&target, cache.join(format!("{hex}.tar.lock"))).unwrap();
 
-        assert!(stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| false)
-            .is_err());
+        assert!(
+            stage_local_archive_with(&cache, &image, &digest, &mut || None, &mut |_| false)
+                .is_err()
+        );
         assert_eq!(std::fs::read(target).unwrap(), b"untouched");
     }
 
@@ -885,8 +884,7 @@ mod tests {
                 },
             )
         });
-        let producer_wait = producer_entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2));
+        let producer_wait = producer_entered_rx.recv_timeout(std::time::Duration::from_secs(2));
         if producer_wait.is_err() {
             let released = release_producer_tx.send(()).is_ok();
             assert!(released, "release channel should still be connected");
@@ -928,14 +926,20 @@ mod tests {
                 .ok()?;
             Some(matches!(
                 lock.try_lock(),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                Err(std::fs::TryLockError::WouldBlock)
             ))
         })()
         .unwrap_or(false);
         let released = release_producer_tx.send(()).is_ok();
         assert!(released, "release channel should still be connected");
-        assert!(waiter_started, "second staging caller should start before release");
-        assert!(lock_is_contended, "digest lock should be held while producer is gated");
+        assert!(
+            waiter_started,
+            "second staging caller should start before release"
+        );
+        assert!(
+            lock_is_contended,
+            "digest lock should be held while producer is gated"
+        );
 
         let first = first.join().unwrap().unwrap();
         let second = second.join().unwrap().unwrap();
@@ -979,18 +983,29 @@ mod tests {
             }
         });
         assert!(failed.is_err());
-        assert!(std::fs::read_dir(&cache)
-            .unwrap()
-            .filter_map(Result::ok)
-            .all(|entry| !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.tmp-"))
-                && !entry.file_name().to_string_lossy().starts_with(&format!("{hex}.tar.sha256.tmp-"))));
+        assert!(
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{hex}.tar.tmp-"))
+                    && !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{hex}.tar.sha256.tmp-")))
+        );
         assert_eq!(std::fs::read(&unrelated_tmp).unwrap(), b"keep");
 
         let private_dir = thegn_core::fsperm::open_private_dir(&cache).unwrap();
         let probe = private_dir
             .open_or_create_regular_nofollow(&format!("{hex}.tar.lock"))
             .unwrap();
-        assert!(probe.try_lock().is_ok(), "failure must release the digest lock");
+        assert!(
+            probe.try_lock().is_ok(),
+            "failure must release the digest lock"
+        );
         drop(probe);
 
         let archive = cache.join(format!("{hex}.tar"));
@@ -1000,7 +1015,11 @@ mod tests {
         )
         .unwrap();
         assert_ne!(sha256_file_local(&archive).unwrap(), wrong_checksum);
-        std::fs::write(cache.join(format!("{hex}.tar.sha256")), wrong_checksum.as_str()).unwrap();
+        std::fs::write(
+            cache.join(format!("{hex}.tar.sha256")),
+            wrong_checksum.as_str(),
+        )
+        .unwrap();
 
         let functions = r#"podman() {
   if [ "$1" = image ]; then return 0; fi
