@@ -209,7 +209,7 @@ impl Cell {
     /// Display width the cell occupies in its column.
     fn width(&self) -> usize {
         match self {
-            Cell::Text(s, _) => crate::seg::cells(s),
+            Cell::Text(s, _) => rendered_cells(s),
             Cell::Bar(_, w, _) => *w,
         }
     }
@@ -583,7 +583,7 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
         .unwrap_or(0);
     let mut colw = vec![0usize; ncol];
     for (i, h) in t.header.iter().enumerate() {
-        colw[i] = colw[i].max(crate::seg::cells(h));
+        colw[i] = colw[i].max(rendered_cells(h));
     }
     for row in &t.rows {
         for (i, c) in row.iter().enumerate() {
@@ -591,6 +591,20 @@ fn table_col_widths(t: &TableSection) -> Vec<usize> {
         }
     }
     colw
+}
+
+/// Width of text after the render-boundary sanitizer replaces invisible or
+/// unsafe characters with visible replacement cells.
+fn rendered_cells(text: &str) -> usize {
+    crate::seg::cells(&crate::chrome_text::chrome_safe_text(text))
+}
+
+/// `text` padded to `width` display cells plus the one-space column separator.
+/// Width and padding use the sanitized text that `seg()` will render, so a
+/// replaced invisible character cannot shift every later column.
+fn pad_cells(text: &str, width: usize) -> String {
+    let pad = width.saturating_sub(rendered_cells(text));
+    format!("{text}{} ", " ".repeat(pad))
 }
 
 /// The columns a table occupies once drawn — every column plus its trailing
@@ -624,7 +638,7 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             segs.push(seg(Tok::Slot(S::Ghost), " "));
         }
         for (i, h) in t.header.iter().enumerate() {
-            segs.push(seg(Tok::Slot(S::Ghost), format!("{:<w$} ", h, w = colw[i])));
+            segs.push(seg(Tok::Slot(S::Ghost), pad_cells(h, colw[i])));
         }
         put_line(surface, clip, x, y, w, &Line::segs(segs), panel());
         y += 1;
@@ -646,7 +660,7 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
             let cw = colw[i];
             match cell {
                 Cell::Text(s, tone) => {
-                    segs.push(seg(*tone, format!("{s:<cw$} ")));
+                    segs.push(seg(*tone, pad_cells(s, cw)));
                 }
                 Cell::Bar(frac, bw, tone) => {
                     // Through the caps chokepoint, so the ASCII fallback
@@ -654,7 +668,14 @@ fn draw_table(surface: &mut Surface, clip: Rect, x: usize, y0: i64, w: usize, t:
                     // output is byte-identical to the old `viz::bar_track`.
                     let (bar, track) = crate::caps::bar_track(*frac, *bw);
                     segs.push(seg(*tone, bar));
-                    segs.push(seg(Tok::Slot(S::Ghost), format!("{track} ")));
+                    // A bar narrower than its column (a wider header or a
+                    // wider bar in another row) still fills the column, or
+                    // every column after it shifts left on this row.
+                    let rest = cw.saturating_sub(*bw);
+                    segs.push(seg(
+                        Tok::Slot(S::Ghost),
+                        format!("{track}{} ", " ".repeat(rest)),
+                    ));
                 }
             }
         }
@@ -690,4 +711,84 @@ pub(crate) fn render_stack(surface: &mut Surface, inner: Rect, scroll: usize, se
 /// measure its viewport against.
 pub(crate) fn stack_height(secs: &[Section]) -> usize {
     secs.iter().map(Section::height).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each screen cell's text; a wide glyph's continuation cell is its own
+    /// entry, so an index is a display column.
+    fn row_cells(surface: &mut Surface, y: usize) -> Vec<String> {
+        surface.screen_cells()[y]
+            .iter()
+            .map(|c| c.str().to_string())
+            .collect()
+    }
+
+    fn col_of(row: &[String], needle: &str) -> usize {
+        row.iter()
+            .position(|c| c == needle)
+            .unwrap_or_else(|| panic!("{needle:?} not drawn in {row:?}"))
+    }
+
+    /// Columns after a wide-glyph cell or a narrow bar land where
+    /// `table_cols` measured them: padding is by display cells, and a bar
+    /// narrower than its column still fills the column.
+    #[test]
+    fn table_columns_align_by_display_width_and_bar_fill() {
+        let t = TableSection {
+            header: vec!["name".into(), "usage".into(), "tail".into()],
+            rows: vec![
+                vec![
+                    Cell::Text("\u{4f60}\u{597d}".into(), Tok::Slot(S::Text)),
+                    Cell::Bar(0.5, 2, Tok::Slot(S::Text)),
+                    Cell::Text("X".into(), Tok::Slot(S::Text)),
+                ],
+                vec![
+                    Cell::Text("ab".into(), Tok::Slot(S::Text)),
+                    Cell::Bar(0.5, 2, Tok::Slot(S::Text)),
+                    Cell::Text("Y".into(), Tok::Slot(S::Text)),
+                ],
+            ],
+            sel: None,
+        };
+        let w = 30;
+        let mut surface = Surface::new(w, 3);
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            cols: w,
+            rows: 3,
+        };
+        draw_section(&mut surface, clip, 0, 0, w, &Section::Table(t));
+        // name col 4 + sep, usage col 5 + sep ⇒ tail starts at cell 11.
+        assert_eq!(col_of(&row_cells(&mut surface, 0), "t"), 11);
+        assert_eq!(col_of(&row_cells(&mut surface, 1), "X"), 11);
+        assert_eq!(col_of(&row_cells(&mut surface, 2), "Y"), 11);
+    }
+
+    #[test]
+    fn table_columns_align_after_text_sanitization() {
+        let t = TableSection {
+            header: vec!["name".into(), "tail".into()],
+            rows: vec![vec![
+                Cell::Text("a\u{200b}b".into(), Tok::Slot(S::Text)),
+                Cell::Text("X".into(), Tok::Slot(S::Text)),
+            ]],
+            sel: None,
+        };
+        let w = 16;
+        let mut surface = Surface::new(w, 2);
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            cols: w,
+            rows: 2,
+        };
+        draw_section(&mut surface, clip, 0, 0, w, &Section::Table(t));
+
+        assert_eq!(col_of(&row_cells(&mut surface, 0), "t"), 5);
+        assert_eq!(col_of(&row_cells(&mut surface, 1), "X"), 5);
+    }
 }

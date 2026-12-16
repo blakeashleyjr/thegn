@@ -18,7 +18,6 @@ use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::cell::{Cell, CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};
@@ -364,19 +363,11 @@ pub(crate) fn clip_end(s: &str, max: usize) -> String {
     if max < 2 {
         return String::new();
     }
-    // Reserve one cell for the ellipsis, then take whole chars until the next
-    // would exceed the budget.
-    let budget = max - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for c in s.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
+    // Reserve one cell for the ellipsis, then take whole grapheme clusters,
+    // measured the way `cells` measures them, until the next would exceed the
+    // budget. Per-`char` widths count a control character as 0 (so the result
+    // could exceed `max`) and split a ZWJ emoji mid-cluster.
+    let mut out = take_cols(s, max - 1).to_string();
     out.push('…');
     out
 }
@@ -428,7 +419,9 @@ pub(crate) fn cut(segs: &[Seg], max: usize) -> Vec<Seg> {
 /// rather than the leading gutter. Breaks on ASCII spaces where a word fits; a
 /// single token wider than the line body is hard-split on a display-width
 /// boundary (never mid-wide-glyph) via [`take_cols`]. Each seg's fg/bg/style is
-/// preserved across splits. Always returns at least one line.
+/// preserved across splits. A grapheme wider than the entire line body is
+/// skipped so wrapping can continue without exceeding the requested width.
+/// Always returns at least one line.
 pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Seg>> {
     if width == 0 {
         return vec![Vec::new()];
@@ -495,6 +488,18 @@ pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Se
                 let room = width.saturating_sub(cur_w);
                 let chunk = take_cols(rest, room);
                 if chunk.is_empty() {
+                    if cur_w <= line_indent {
+                        // Even a fresh line's body cannot seat this grapheme
+                        // (a 2-wide glyph into a 1-cell body). Skip it and
+                        // continue with the next grapheme; breaking again would
+                        // loop forever, growing `lines` without bound.
+                        let skip = Graphemes::new(rest).next().map_or(rest.len(), str::len);
+                        rest = &rest[skip..];
+                        if rest.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
                     // No room for even one cell (a 2-wide glyph with 1 left);
                     // break to a fresh line and retry.
                     break_line!();
@@ -932,6 +937,75 @@ mod tests {
         for l in &lines {
             assert!(seg_width(l) <= 3);
         }
+    }
+
+    /// A body narrower than one wide glyph used to break lines forever
+    /// (`take_cols` returned empty on every fresh line), hanging the render
+    /// thread and growing memory without bound. The subprocess bounds that
+    /// failure mode and is killed and reaped if wrapping stops making progress.
+    #[test]
+    fn wrap_terminates_when_a_wide_glyph_cannot_fit_the_body() {
+        const CHILD: &str = "THEGN_WRAP_TERMINATION_CHILD";
+        let t = Tok::Slot(S::Text);
+        if std::env::var_os(CHILD).is_some() {
+            let narrow = wrap(&[seg(t, "a\u{4f60}b")], 1, 0);
+            let indented = wrap(&[seg(t, "abc \u{4f60}x")], 3, 2);
+            for line in &narrow {
+                assert!(seg_width(line) <= 1, "{:?}", line_text(line));
+            }
+            for line in &indented {
+                assert!(seg_width(line) <= 3, "{:?}", line_text(line));
+            }
+            let joined: String = narrow.iter().map(|line| line_text(line)).collect();
+            assert_eq!(joined, "ab");
+            let resumed: String = indented.iter().map(|line| line_text(line)).collect();
+            assert_eq!(resumed, "abc  x");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("seg::tests::wrap_terminates_when_a_wide_glyph_cannot_fit_the_body")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn bounded wrap regression subprocess");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll wrap subprocess") {
+                assert!(status.success(), "wrap regression subprocess failed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Err(error) = child.kill() {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "kill stuck wrap subprocess: {error}"
+                    );
+                }
+                child.wait().expect("reap stuck wrap subprocess");
+                panic!("wrap must terminate within five seconds");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// `clip_end` measures what it keeps the same way it measured the
+    /// input: control characters count, and a ZWJ cluster stays whole.
+    #[test]
+    fn clip_end_counts_controls_and_keeps_clusters_whole() {
+        let controls = clip_end("\u{1}\u{1}\u{1}abcdef", 4);
+        assert!(
+            cells(&controls) <= 4,
+            "{controls:?} is {} cells",
+            cells(&controls)
+        );
+        let emoji = "\u{1F469}\u{200D}\u{1F4BB}\u{1F469}\u{200D}\u{1F4BB}abc";
+        assert_eq!(clip_end(emoji, 4), "\u{1F469}\u{200D}\u{1F4BB}…");
     }
 
     #[test]
