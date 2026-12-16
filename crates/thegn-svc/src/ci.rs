@@ -1614,19 +1614,81 @@ fn ci_backoff_gate(
     }
 }
 
+/// How long a resolved GitHub account is reused before `gh api user` runs again.
+const GITHUB_ACCOUNT_TTL: Duration = Duration::from_secs(600);
+/// How long a failed lookup is reused, so a failing or rate-limited `gh` is
+/// not retried by every cache reader.
+const GITHUB_ACCOUNT_MISS_TTL: Duration = Duration::from_secs(60);
+
+type AccountCache = std::collections::HashMap<String, (Instant, Option<String>)>;
+
+static GITHUB_ACCOUNTS: std::sync::LazyLock<std::sync::Mutex<AccountCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The authenticated GitHub account for `host`, memoised per process. Cache
+/// readers resolve it for every worktree on every refresh; without the memo
+/// each one spawned `gh api user`, which used up the account's whole API
+/// quota with many worktrees open. While the forge backoff is active the last
+/// known value is served without probing. A lookup cut short by cancellation
+/// is not remembered.
+fn cached_github_account(
+    host: &str,
+    now: Instant,
+    backed_off: impl FnOnce() -> bool,
+    cancelled: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let previous = GITHUB_ACCOUNTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(host)
+        .cloned();
+    if let Some((at, account)) = &previous {
+        let ttl = if account.is_some() {
+            GITHUB_ACCOUNT_TTL
+        } else {
+            GITHUB_ACCOUNT_MISS_TTL
+        };
+        if now.saturating_duration_since(*at) < ttl {
+            return account.clone();
+        }
+    }
+    if backed_off() {
+        return previous.and_then(|(_, account)| account);
+    }
+    let account = probe();
+    if account.is_some() || !cancelled() {
+        GITHUB_ACCOUNTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(host.to_owned(), (now, account.clone()));
+    }
+    account
+}
+
 impl CiProvider for GithubCi {
     fn system(&self) -> CiSystem {
         CiSystem::GithubActions
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
-        let output = run_account_probe(
-            self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
-            &self.cancel,
-            self.deadline,
-        )?;
-        let account = output.trim();
-        (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| account.to_owned())
+        let probe = || {
+            let output = run_account_probe(
+                self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
+                &self.cancel,
+                self.deadline,
+            )?;
+            let account = output.trim();
+            (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| account.to_owned())
+        };
+        // A remote worktree runs `gh` on its own host, under its own login.
+        if loc.is_remote() {
+            return probe();
+        }
+        let host = self.remote(loc).ok()?.host.to_ascii_lowercase();
+        let backed_off = || crate::forge::native::poll_backoff_error().is_some();
+        let cancelled = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        cached_github_account(&host, Instant::now(), backed_off, cancelled, probe)
     }
 
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
@@ -2761,6 +2823,56 @@ fn warn_unknown_gitlab_state(status: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_account_lookup_is_memoised_and_backs_off() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let probe = |value: Option<&str>| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                value.map(str::to_owned)
+            }
+        };
+        let t0 = Instant::now();
+        let host = "memo-test.example";
+        let get = |now, backed_off: bool, value| {
+            cached_github_account(host, now, || backed_off, || false, probe(value))
+        };
+        // A hit is reused for the TTL, then probed again.
+        assert_eq!(get(t0, false, Some("7")).as_deref(), Some("7"));
+        assert_eq!(
+            get(t0 + Duration::from_secs(599), false, Some("8")).as_deref(),
+            Some("7")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(get(t0 + GITHUB_ACCOUNT_TTL, false, None), None);
+        assert_eq!(calls.get(), 2);
+        // A miss is reused for the shorter miss TTL.
+        let t1 = t0 + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t1 + Duration::from_secs(59), false, Some("9")), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            get(t1 + GITHUB_ACCOUNT_MISS_TTL, false, Some("9")).as_deref(),
+            Some("9")
+        );
+        assert_eq!(calls.get(), 3);
+        // While backed off, an expired value is served without probing.
+        let t2 = t1 + GITHUB_ACCOUNT_MISS_TTL + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t2, true, Some("10")).as_deref(), Some("9"));
+        assert_eq!(calls.get(), 3);
+        // A cancelled miss is not remembered.
+        let host = "memo-cancel.example";
+        assert_eq!(
+            cached_github_account(host, t0, || false, || true, || None),
+            None
+        );
+        assert_eq!(
+            cached_github_account(host, t0, || false, || false, || Some("1".into())).as_deref(),
+            Some("1")
+        );
+    }
 
     #[test]
     fn only_typed_spawn_failure_maps_to_not_installed() {
