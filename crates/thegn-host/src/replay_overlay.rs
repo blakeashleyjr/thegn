@@ -164,11 +164,12 @@ impl ReplayOverlay {
 
     /// Reposition to an absolute time, rebuilding or extending the scratch grid.
     fn seek(&mut self, rec: &Recording, to_ms: u64) {
-        let mut to_ms = to_ms.clamp(rec.start_ms(), rec.end_ms());
+        let to_ms = to_ms.clamp(rec.start_ms(), rec.end_ms());
         if self.retained_floor_seq != rec.first_sequence() {
-            // Retention overtook the incremental cursor. Rebase to the retained
-            // front so no evicted state is assumed to still be available.
-            to_ms = rec.start_ms();
+            // Retention overtook the incremental cursor. Rebuild from the
+            // retained front so no evicted state is assumed to still be
+            // available — but still land on the requested (clamped) target:
+            // `End`, a search hit or a playback tick must not snap to the start.
             (self.scratch, self.fed_seq) = rec.reconstruct_with_cursor(to_ms);
             self.retained_floor_seq = rec.first_sequence();
         } else if to_ms >= self.cursor_ms {
@@ -273,7 +274,8 @@ impl ReplayOverlay {
         self.last_query = q.clone();
         // A bare time expression jumps a fixed delta in the search direction.
         if let Some(d) = parse_duration(&q) {
-            let delta = d.as_millis() as u64;
+            // `as u64` would wrap a huge duration to a small jump.
+            let delta = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
             let to = if reverse {
                 self.cursor_ms.saturating_sub(delta)
             } else {
@@ -470,7 +472,8 @@ impl ReplayOverlay {
     }
 
     /// Draw the scratch grid over `rect`, with a scrub/status bar on the bottom
-    /// row (and a search prompt row when typing a query).
+    /// row (and a search prompt row when typing a query). If the rect has only
+    /// one row, the prompt takes that row while search owns the keyboard.
     pub fn render(&self, surface: &mut Surface, rect: Rect, rec: &Recording) {
         if rect.rows == 0 || rect.cols == 0 {
             return;
@@ -480,7 +483,12 @@ impl ReplayOverlay {
         // focused pane's caret must not show through the replay.
         crate::caret::cover(rect);
 
-        let bar_rows = if self.searching { 2 } else { 1 };
+        // Search owns the keyboard, so keep its prompt visible even when the
+        // replay rect has one row. In that case the prompt takes the scrub bar's
+        // row; it must never be painted below the rect over neighboring chrome.
+        let show_prompt = self.searching && rect.rows >= 2;
+        let prompt_only = self.searching && rect.rows == 1;
+        let bar_rows = if show_prompt { 2 } else { 1 };
         let content = Rect {
             x: rect.x,
             y: rect.y,
@@ -551,22 +559,26 @@ impl ReplayOverlay {
             "space ⏯  ←→ seek  j/k step  [ ] speed  r rev  / find  e export  q quit",
         )];
         let min_left = seg::seg_width(&left).min(rect.cols);
-        seg::draw_line(
-            surface,
-            rect.x,
-            by,
-            rect.cols,
-            &Line::SplitMinLeft {
-                l: left,
-                r: right,
-                min_l: min_left,
-            },
-            panel,
-        );
+        if !prompt_only {
+            seg::draw_line(
+                surface,
+                rect.x,
+                by,
+                rect.cols,
+                &Line::SplitMinLeft {
+                    l: left,
+                    r: right,
+                    min_l: min_left,
+                },
+                panel,
+            );
+        }
 
         // ── Search prompt row ─────────────────────────────────────────────────
-        if self.searching {
-            by += 1;
+        if show_prompt || prompt_only {
+            if !prompt_only {
+                by += 1;
+            }
             let prompt = vec![
                 seg(Tok::Slot(S::Accent), "/ ").bold(),
                 seg(Tok::Slot(S::Text), self.query.clone()),
@@ -972,6 +984,87 @@ mod tests {
         assert_eq!(ov.cursor_ms, rec.start_ms());
         assert!(grid_text(&ov.scratch).contains("new"));
         assert!(!grid_text(&ov.scratch).contains("old"));
+    }
+
+    #[test]
+    fn seek_after_eviction_lands_on_the_requested_target_not_the_front() {
+        // Budget holds two small chunks; a third evicts the first. Before the
+        // fix, any seek after eviction (here `End`) snapped to the retained
+        // front instead of the live tail.
+        let cfg = ReplayConfig {
+            max_bytes_per_pane: 300,
+            max_duration_secs: 0,
+            keyframe_interval_bytes: u64::MAX,
+            keyframe_interval_ms: u64::MAX,
+            ..ReplayConfig::default()
+        };
+        let mut rec = Recording::from_config(&cfg, 24, 80);
+        let epoch = rec.epoch();
+        rec.push_bytes(b"one\r\n", epoch);
+        rec.push_bytes(b"two\r\n", epoch + Duration::from_millis(10));
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        rec.push_bytes(b"three\r\n", epoch + Duration::from_millis(20));
+        rec.push_bytes(b"four\r\n", epoch + Duration::from_millis(30));
+        assert!(rec.first_sequence() > ov.retained_floor_seq);
+        assert!(rec.start_ms() < rec.end_ms());
+
+        ov.handle_key(&KeyCode::End, Modifiers::NONE, &rec);
+        assert_eq!(ov.cursor_ms, rec.end_ms());
+        let text = grid_text(&ov.scratch);
+        assert!(text.contains("four"), "{text}");
+        assert!(!text.contains("one"), "{text}");
+        assert_eq!(ov.retained_floor_seq, rec.first_sequence());
+    }
+
+    #[test]
+    fn huge_duration_jump_saturates_instead_of_wrapping() {
+        let rec = recording_with(&[(b"a\r\n", 10), (b"b\r\n", 5_000)]);
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        ov.handle_key(&KeyCode::Char('g'), Modifiers::NONE, &rec);
+        // 18_446_744_073_709_552 s is more than u64::MAX ms: `as u64` wrapped
+        // it to a 384 ms hop instead of a jump to the live tail.
+        ov.last_query = "18446744073709552".into();
+        ov.run_search(&rec, false);
+        assert_eq!(ov.cursor_ms, rec.end_ms());
+    }
+
+    #[test]
+    fn search_prompt_never_paints_below_a_one_row_rect() {
+        let rec = recording_with(&[(b"hello", 10)]);
+        let mut ov = ReplayOverlay::new(1, &rec, 1000);
+        ov.handle_key(&KeyCode::Char('/'), Modifiers::NONE, &rec);
+        ov.handle_key(&KeyCode::Char('z'), Modifiers::NONE, &rec);
+        let mut surface = Surface::new(40, 3);
+        seg::draw_line(
+            &mut surface,
+            0,
+            1,
+            40,
+            &Line::segs(vec![seg(Tok::Slot(S::Text), "neighbor")]),
+            Tok::Slot(S::Panel),
+        );
+        ov.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 40,
+                rows: 1,
+            },
+            &rec,
+        );
+        let rows = surface.screen_cells();
+        let prompt: String = rows[0].iter().map(|cell| cell.str()).collect();
+        assert!(prompt.contains("/ z█"), "search prompt missing: {prompt:?}");
+        let below: String = rows[1]
+            .iter()
+            .map(|cell| cell.str().to_string())
+            .collect();
+        assert_eq!(
+            below.trim(),
+            "neighbor",
+            "neighboring row was overwritten: {below:?}"
+        );
     }
 
     #[test]
