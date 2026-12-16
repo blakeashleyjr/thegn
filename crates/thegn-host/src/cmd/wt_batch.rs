@@ -143,8 +143,20 @@ pub(crate) fn run(
 }
 
 fn read_batch(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading batch file {}", path.display()))?;
+    // Read at most one byte past the cap so a huge file is not buffered whole.
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("reading batch file {}", path.display()))?;
+    read_batch_reader(file, path)
+}
+
+fn read_batch_reader(mut reader: impl std::io::Read, path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_BATCH_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading batch file {}", path.display()))?;
     if bytes.len() > MAX_BATCH_BYTES {
         anyhow::bail!(
             "reading batch file {}: file exceeds {} KiB",
@@ -741,6 +753,39 @@ mod tests {
         std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
         let error = read_batch(&path).unwrap_err().to_string();
         assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("64 KiB"), "{error}");
+    }
+
+    #[test]
+    fn read_batch_reader_caps_reads_at_one_byte_over_limit() {
+        struct BoundedReader {
+            remaining: usize,
+        }
+
+        impl std::io::Read for BoundedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "reader was read past the batch limit",
+                    ));
+                }
+                let count = buffer.len().min(self.remaining);
+                buffer[..count].fill(b'x');
+                self.remaining -= count;
+                Ok(count)
+            }
+        }
+
+        let path = Path::new("bounded-reader");
+        let error = read_batch_reader(
+            BoundedReader {
+                remaining: MAX_BATCH_BYTES + 2,
+            },
+            path,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("64 KiB"), "{error}");
     }
 }
