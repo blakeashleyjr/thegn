@@ -73,7 +73,9 @@ writes confined to the private staging directory. The host home and runtime
 socket tree MUST be hidden. Renderer binaries shadowed by the previewed
 repository MUST be refused. When the containment profile is unavailable, the
 renderer MUST NOT run and the preview MUST show a safe text fallback with an
-explicit containment-unavailable state on every platform.
+explicit containment-unavailable state on every platform. A timed-out
+containment probe MAY be retried by a later preview, while a second renderer
+attempt in the same PDF preview reuses that timeout outcome.
 
 #### Scenario: CSV renders as a table
 

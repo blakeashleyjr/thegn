@@ -366,11 +366,29 @@ impl RendererLookup {
     }
 }
 
-/// The nearest ancestor of `previewed` (a file) that holds a `.git` entry (directory or gitfile):
-/// the repository or worktree whose content is being previewed. `None` outside any repository.
+/// The nearest ancestor of `previewed` that holds a `.git` entry (directory or gitfile): the
+/// repository or worktree whose content is being previewed. A directory `previewed` (the doctor's
+/// working-directory fallback) is itself a candidate. `None` outside any repository.
 fn untrusted_root_for(previewed: &Path) -> Option<PathBuf> {
     let start = previewed.canonicalize().ok()?;
-    let dir = start.parent()?;
+    let dir = if start.is_dir() {
+        start.as_path()
+    } else {
+        start.parent()?
+    };
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+        .map(Path::to_path_buf)
+}
+
+/// The checkout containing the path as supplied by the preview caller. Unlike
+/// `untrusted_root_for`, this preserves the source side of a symlink.
+fn source_untrusted_root_for(previewed: &Path) -> Option<PathBuf> {
+    let dir = if previewed.is_dir() {
+        previewed
+    } else {
+        previewed.parent()?
+    };
     dir.ancestors()
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
         .map(Path::to_path_buf)
@@ -450,76 +468,88 @@ fn repository_common_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn untrusted_roots_for(previewed: &Path) -> Result<Vec<PathBuf>, RendererLookup> {
-    let Some(nearest) = untrusted_root_for(previewed) else {
-        return Ok(Vec::new());
-    };
-    let common = repository_common_dir(&nearest).map_err(RendererLookup::Unverifiable)?;
-    let mut roots = vec![nearest, common.clone()];
-    if common.file_name() == Some(OsStr::new(".git"))
-        && let Some(main_worktree) = common.parent()
-    {
-        roots.push(main_worktree.to_path_buf());
+    let mut candidates = Vec::new();
+    if let Some(source) = source_untrusted_root_for(previewed) {
+        candidates.push(source);
     }
-
-    let admin = common.join("worktrees");
-    let entries = match std::fs::read_dir(&admin) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(roots),
-        Err(error) => {
-            return Err(RendererLookup::Unverifiable(format!(
-                "{}: {error}",
-                admin.display()
-            )));
+    if let Some(target) = untrusted_root_for(previewed) {
+        if !candidates.contains(&target) {
+            candidates.push(target);
         }
-    };
-    let mut seen: usize = 0;
-    for entry in entries {
-        seen += 1;
-        if seen > MAX_WORKTREE_ADMIN_ENTRIES {
-            return Err(RendererLookup::Unverifiable(format!(
-                "more than {MAX_WORKTREE_ADMIN_ENTRIES} worktree entries"
-            )));
-        }
-        let entry = entry.map_err(|error| {
-            RendererLookup::Unverifiable(format!("{}: {error}", admin.display()))
-        })?;
-        if !entry
-            .file_type()
-            .map_err(|error| {
-                RendererLookup::Unverifiable(format!("{}: {error}", entry.path().display()))
-            })?
-            .is_dir()
+    }
+    let mut roots = Vec::new();
+    for nearest in candidates {
+        let common = repository_common_dir(&nearest).map_err(RendererLookup::Unverifiable)?;
+        roots.push(nearest);
+        roots.push(common.clone());
+        if common.file_name() == Some(OsStr::new(".git"))
+            && let Some(main_worktree) = common.parent()
         {
-            continue;
+            roots.push(main_worktree.to_path_buf());
         }
-        let admin_entry = entry.path();
-        let gitdir_file = admin_entry.join("gitdir");
-        match std::fs::symlink_metadata(&gitdir_file) {
+
+        let admin = common.join("worktrees");
+        let entries = match std::fs::read_dir(&admin) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(RendererLookup::Unverifiable(format!(
                     "{}: {error}",
-                    gitdir_file.display()
+                    admin.display()
                 )));
             }
-            Ok(_) => {}
-        }
-        let pointer = read_git_pointer(&gitdir_file).map_err(RendererLookup::Unverifiable)?;
-        let gitdir_path = Path::new(&pointer);
-        let gitdir = if gitdir_path.is_absolute() {
-            gitdir_path.to_path_buf()
-        } else {
-            admin_entry.join(gitdir_path)
         };
-        let gitdir = gitdir.canonicalize().unwrap_or(gitdir);
-        let worktree = gitdir.parent().ok_or_else(|| {
-            RendererLookup::Unverifiable(format!(
-                "{} does not name a worktree git directory",
-                gitdir_file.display()
-            ))
-        })?;
-        roots.push(worktree.to_path_buf());
+        let mut seen: usize = 0;
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_WORKTREE_ADMIN_ENTRIES {
+                return Err(RendererLookup::Unverifiable(format!(
+                    "more than {MAX_WORKTREE_ADMIN_ENTRIES} worktree entries"
+                )));
+            }
+            let entry = entry.map_err(|error| {
+                RendererLookup::Unverifiable(format!("{}: {error}", admin.display()))
+            })?;
+            if !entry
+                .file_type()
+                .map_err(|error| {
+                    RendererLookup::Unverifiable(format!("{}: {error}", entry.path().display()))
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let admin_entry = entry.path();
+            let gitdir_file = admin_entry.join("gitdir");
+            match std::fs::symlink_metadata(&gitdir_file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(RendererLookup::Unverifiable(format!(
+                        "{}: {error}",
+                        gitdir_file.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+            let pointer = read_git_pointer(&gitdir_file).map_err(RendererLookup::Unverifiable)?;
+            let gitdir_path = Path::new(&pointer);
+            let gitdir = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                admin_entry.join(gitdir_path)
+            };
+            let gitdir = gitdir.canonicalize().unwrap_or(gitdir);
+            let worktree = gitdir.parent().ok_or_else(|| {
+                RendererLookup::Unverifiable(format!(
+                    "{} does not name a worktree git directory",
+                    gitdir_file.display()
+                ))
+            })?;
+            roots.push(worktree.to_path_buf());
+        }
     }
+    roots.sort();
+    roots.dedup();
     Ok(roots)
 }
 
@@ -711,14 +741,47 @@ static BWRAP_PROBES: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 static BWRAP_PROBE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
+/// Transient probe outcomes retained only for one preview request.
+#[derive(Default)]
+pub(crate) struct PreviewProbeState {
+    timed_out: std::collections::HashSet<(PathBuf, bool)>,
+}
+
 fn bwrap_usable(
     bwrap: &Path,
     stage: &RenderStage,
     host_home: Option<&Path>,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
+) -> bool {
+    bwrap_usable_with_probe(bwrap, host_home, cancel, preview_probe, || {
+        let mut command = Command::new(bwrap);
+        command
+            .args(renderer_bwrap_argv(
+                stage.path(),
+                host_home,
+                &renderer_hidden_dirs(),
+                &[],
+                &[OsString::from("true")],
+            ))
+            .env_clear()
+            .envs(renderer_env(std::env::vars_os(), stage.path()));
+        crate::preview_jobs::run_renderer_quiet(&mut command, cancel)
+    })
+}
+
+fn bwrap_usable_with_probe(
+    bwrap: &Path,
+    host_home: Option<&Path>,
+    cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
+    probe: impl FnOnce() -> Result<(), crate::preview_jobs::CaptureError>,
 ) -> bool {
     let probes = BWRAP_PROBES.get_or_init(Default::default);
     let probe_key = (bwrap.to_path_buf(), host_home.is_some());
+    if preview_probe.timed_out.contains(&probe_key) {
+        return false;
+    }
     if let Some(usable) = probes
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -752,29 +815,33 @@ fn bwrap_usable(
         return usable;
     }
 
-    let mut command = Command::new(bwrap);
-    command
-        .args(renderer_bwrap_argv(
-            stage.path(),
-            host_home,
-            &renderer_hidden_dirs(),
-            &[],
-            &[OsString::from("true")],
-        ))
-        .env_clear()
-        .envs(renderer_env(std::env::vars_os(), stage.path()));
-    let result = crate::preview_jobs::run_renderer_quiet(&mut command, cancel);
-    if matches!(&result, Err(crate::preview_jobs::CaptureError::Cancelled))
-        || cancel.load(std::sync::atomic::Ordering::Acquire)
-    {
+    let result = probe();
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let usable = result.is_ok();
+    let Some(usable) = cacheable_probe_verdict(&result) else {
+        if matches!(result, Err(crate::preview_jobs::CaptureError::Timeout)) {
+            preview_probe.timed_out.insert(probe_key);
+        }
+        return false;
+    };
     probes
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(probe_key, usable);
     usable
+}
+
+/// The process-lifetime verdict a bwrap probe outcome supports. A cancelled or
+/// timed-out probe (a loaded machine) says nothing about bwrap itself, so it is
+/// not cached: caching it would refuse every Linux PDF preview until restart.
+fn cacheable_probe_verdict(result: &Result<(), crate::preview_jobs::CaptureError>) -> Option<bool> {
+    use crate::preview_jobs::CaptureError as C;
+    match result {
+        Ok(()) => Some(true),
+        Err(C::Cancelled | C::Timeout) => None,
+        Err(C::Spawn(_) | C::Failed | C::Capped(_)) => Some(false),
+    }
 }
 
 fn renderer_launch(
@@ -834,6 +901,7 @@ fn contained_renderer_command_with_cancel(
     stage: &RenderStage,
     previewed: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<Command, RendererRefusal> {
     stage
         .verify()
@@ -841,7 +909,15 @@ fn contained_renderer_command_with_cancel(
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let bwrap = renderer_for("bwrap", previewed)
         .ok()
-        .filter(|bwrap| bwrap_usable(bwrap, stage, host_home.as_deref(), cancel));
+        .filter(|bwrap| {
+            bwrap_usable(
+                bwrap,
+                stage,
+                host_home.as_deref(),
+                cancel,
+                preview_probe,
+            )
+        });
     renderer_command_for_policy(
         program,
         stage,
@@ -873,7 +949,9 @@ pub(crate) struct RendererDoctorReport {
     pub(crate) rows: Vec<RendererDoctorRow>,
 }
 
-/// Pure: classify resolved lookups. Order of `lookups` is kept.
+/// Pure: classify resolved lookups. Order of `lookups` is kept. On Linux an
+/// uncontained renderer is refused (see `containment_policy`), so the row
+/// says so instead of implying the preview would run uncontained.
 fn renderer_doctor_rows(
     lookups: Vec<(&'static str, Result<PathBuf, RendererLookup>)>,
     bwrap_usable: bool,
@@ -928,10 +1006,13 @@ pub(crate) fn renderer_doctor_report(previewed: &Path) -> RendererDoctorReport {
     let bwrap = renderer_for("bwrap", previewed);
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let cancel = AtomicBool::new(false);
+    let mut preview_probe = PreviewProbeState::default();
     let usable = stage.as_ref().is_some_and(|stage| {
         bwrap
             .as_deref()
-            .is_ok_and(|path| bwrap_usable(path, stage, host_home.as_deref(), &cancel))
+            .is_ok_and(|path| {
+                bwrap_usable(path, stage, host_home.as_deref(), &cancel, &mut preview_probe)
+            })
     });
     let lookups = ["pdftoppm", "pdftotext", "mmdc"]
         .into_iter()
@@ -1101,20 +1182,29 @@ pub(crate) fn image_bytes_with_limits(
 /// reaped on every path. Blocking.
 #[cfg(test)]
 pub fn pdf_page1(path: &Path, cancel: &AtomicBool) -> Result<Raster, String> {
-    pdf_page1_with_status(path, cancel).map(|rendered| rendered.raster)
+    let mut preview_probe = PreviewProbeState::default();
+    pdf_page1_with_status_for_preview(path, cancel, &mut preview_probe)
+        .map(|rendered| rendered.raster)
 }
 
-pub(crate) fn pdf_page1_with_status(
+pub(crate) fn pdf_page1_with_status_for_preview(
     path: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<RenderedRaster, String> {
     let stage = RenderStage::new()?;
     let staged = stage_input(&stage, path, "input.pdf", MAX_PREVIEW_FILE_BYTES)
         .map_err(|e| format!("preview staging failed: {e}"))?;
     let program = renderer_for("pdftoppm", path)
         .map_err(|e| format!("pdftoppm: {}", e.describe("pdftoppm")))?;
-    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
-        .map_err(|error| error.to_string())?;
+    let mut cmd = contained_renderer_command_with_cancel(
+        &program,
+        &stage,
+        path,
+        cancel,
+        preview_probe,
+    )
+    .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftoppm_args(&staged));
     let out = crate::preview_jobs::run_renderer(&mut cmd, cancel)
@@ -1144,12 +1234,15 @@ fn pdftoppm_args(path: &Path) -> Vec<OsString> {
 /// truthful reason (absent tool, failure, timeout, cancel). Blocking.
 #[cfg(test)]
 pub fn pdf_text(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
-    pdf_text_with_status(path, cancel).map(|rendered| rendered.text)
+    let mut preview_probe = PreviewProbeState::default();
+    pdf_text_with_status_for_preview(path, cancel, &mut preview_probe)
+        .map(|rendered| rendered.text)
 }
 
-pub(crate) fn pdf_text_with_status(
+pub(crate) fn pdf_text_with_status_for_preview(
     path: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<RenderedText, String> {
     use crate::preview_jobs::CaptureError as C;
     let stage = RenderStage::new()?;
@@ -1160,8 +1253,14 @@ pub(crate) fn pdf_text_with_status(
         Err(RendererLookup::Missing) => return Err("no text extractor available".to_string()),
         Err(error) => return Err(error.describe("pdftotext")),
     };
-    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
-        .map_err(|error| error.to_string())?;
+    let mut cmd = contained_renderer_command_with_cancel(
+        &program,
+        &stage,
+        path,
+        cancel,
+        preview_probe,
+    )
+    .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftotext_args(&staged));
     match crate::preview_jobs::run_renderer(&mut cmd, cancel) {
@@ -1968,7 +2067,13 @@ mod tests {
         std::fs::create_dir(&fake_home).unwrap();
         if !thegn_core::testenv::require_or_skip(
             "bwrap with user namespaces",
-            bwrap_usable(&bwrap, &stage, None, &AtomicBool::new(false)),
+            bwrap_usable(
+                &bwrap,
+                &stage,
+                None,
+                &AtomicBool::new(false),
+                &mut PreviewProbeState::default(),
+            ),
         ) {
             return;
         }
@@ -2612,5 +2717,89 @@ mod tests {
             ["pdftoppm", "pdftotext", "mmdc"]
         );
         assert!(!report.rows[2].contained);
+    }
+
+    #[test]
+    fn untrusted_roots_for_a_repository_directory_include_that_repository() {
+        // The doctor falls back to the working directory (a directory, not a
+        // file); a repo-local renderer must still count as shadowed there.
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = renderer_fixture(temp.path());
+        let repo = fixture.repo.canonicalize().unwrap();
+        let roots = untrusted_roots_for(&fixture.repo).unwrap();
+        assert!(roots.contains(&repo), "{roots:?}");
+        let path = std::env::join_paths([fixture.repo_bin.as_os_str()]).unwrap();
+        assert!(matches!(
+            resolve_renderer("pdftoppm", Some(&path), &roots),
+            Err(RendererLookup::Shadowed(_))
+        ));
+    }
+
+    #[test]
+    fn previewed_symlink_keeps_source_checkout_in_renderer_shadow_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = renderer_fixture(temp.path());
+        let outside = temp.path().join("outside.pdf");
+        std::fs::write(&outside, b"pdf").unwrap();
+        let source = fixture.repo.join("linked.pdf");
+        crate::platform::test_symlink(&outside, &source).unwrap();
+
+        let roots = untrusted_roots_for(&source).unwrap();
+        let repo = fixture.repo.canonicalize().unwrap();
+        assert!(roots.contains(&repo), "{roots:?}");
+        let path = std::env::join_paths([fixture.repo_bin.as_os_str()]).unwrap();
+        assert!(matches!(
+            resolve_renderer("pdftoppm", Some(&path), &roots),
+            Err(RendererLookup::Shadowed(_))
+        ));
+    }
+
+    #[test]
+    fn pdf_fallback_reuses_probe_timeout_and_next_preview_retries() {
+        use crate::preview_jobs::CaptureError as C;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bwrap = temp.path().join("bwrap");
+        let cancel = AtomicBool::new(false);
+        let mut preview_probe = PreviewProbeState::default();
+        let mut probes = 0;
+
+        // The first call represents the pdftoppm attempt. The fallback's
+        // pdftotext attempt shares its preview state and must reuse timeout.
+        assert!(!bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut preview_probe,
+            || {
+                probes += 1;
+                Err(C::Timeout)
+            }
+        ));
+        assert!(!bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut preview_probe,
+            || {
+                probes += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(probes, 1, "text fallback must reuse this preview's timeout");
+
+        // A fresh preview has fresh transient state and can retry successfully.
+        let mut next_preview = PreviewProbeState::default();
+        assert!(bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut next_preview,
+            || {
+                probes += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(probes, 2);
     }
 }
