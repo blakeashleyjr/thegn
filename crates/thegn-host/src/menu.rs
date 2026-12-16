@@ -1260,7 +1260,7 @@ pub fn sandbox_profile_menu(
 
 /// Zone rows the palette picker lists before the overflow note.
 pub const ZONE_PICK_CAP: usize = 20;
-/// The `zone-pick` arg meaning "no zone" (unassign).
+/// The `zone-pick`/`zone-assign` arg meaning "no zone" (unassign).
 pub const ZONE_NONE_ARG: &str = "-";
 
 /// The zone picker: one row per zone (the current one noted `current` and

@@ -258,13 +258,6 @@ members is refused unless forced (which unassigns its members first).
 - **THEN** the repo's workspace belongs to zone `clientA` and the zone's member
   count includes it
 
-#### Scenario: A zone confirmation refuses a changed membership snapshot
-
-- **WHEN** a zone assignment confirmation describes a workspace's persisted
-  membership and that membership changes before the user confirms
-- **THEN** the confirmation refuses the write and leaves the newer membership
-  unchanged
-
 #### Scenario: Deleting a non-empty zone is refused
 
 - **WHEN** `thegn zone rm clientA` is run while `clientA` has members

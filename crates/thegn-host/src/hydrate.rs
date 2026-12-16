@@ -2663,12 +2663,7 @@ pub(crate) fn build_initial_model(
                 .map(|(_, _, _, repo)| repo.as_str()),
         )
     });
-    let active_repo = session
-        .repo_root()
-        .map(|root| root.to_string_lossy().into_owned());
-    let zone_catalog = db.map_or_else(ZoneCatalog::default, |db| {
-        ZoneCatalog::read(db, active_repo.as_deref())
-    });
+    let zone_catalog = db.map_or_else(ZoneCatalog::default, ZoneCatalog::read);
     // Policy is unknown here (no config in this seed pass): leave
     // `zones_unpoliced` empty so no `!` shows until the first full hydrate.
     let sidebar_status = crate::sidebar::SidebarStatus {
@@ -3344,10 +3339,7 @@ pub(crate) fn build_model(
             .iter()
             .map(|(_, _, _, repo)| repo.as_str()),
     );
-    let active_repo = session
-        .repo_root()
-        .map(|root| root.to_string_lossy().into_owned());
-    let zone_catalog = ZoneCatalog::read(db, active_repo.as_deref());
+    let zone_catalog = ZoneCatalog::read(db);
     // Folders for every workspace shown in the sidebar (not just the active
     // tab's): the sidebar filters this list per-workspace by `repo_path`, so a
     // worktree filed into a folder stays visible whichever tab is active.
@@ -3789,9 +3781,7 @@ fn tracked_files_from_ls_files(stdout: &[u8]) -> anyhow::Result<Vec<String>> {
 /// Run `git ls-files` through the shared process supervisor. It bounds process
 /// lifetime and descendant pipe cleanup as well as captured stdout.
 fn bounded_ls_files_output(loc: &thegn_core::remote::GitLoc) -> anyhow::Result<Vec<u8>> {
-    let mut policy = thegn_core::git_run::GitPolicy::read(
-        thegn_core::remote::GITLOC_READ_DEADLINE,
-    );
+    let mut policy = thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE);
     policy.stdout_cap = MAX_TRACKED_FILE_OUTPUT_BYTES + 1;
     let cancel = std::sync::atomic::AtomicBool::new(false);
     match loc.git_run(ls_files_args(loc.is_remote()), &policy, &cancel) {

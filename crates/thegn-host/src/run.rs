@@ -23957,8 +23957,11 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     Some(target) => {
-                                        model.status =
-                                            crate::zone_ui::apply(&target, arg, refresh_tx.clone());
+                                        model.status = crate::zone_ui::apply(
+                                            &target,
+                                            crate::zone_ui::decode_arg(arg),
+                                            refresh_tx.clone(),
+                                        );
                                     }
                                 }
                                 dirty = true;
