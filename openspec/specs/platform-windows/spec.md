@@ -124,6 +124,12 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
   contract as SIGTERM/SIGHUP on unix — so session state persists before exit
 
+#### Scenario: One console signal registration fails
+
+- **WHEN** Windows refuses to register one compositor shutdown signal
+- **THEN** the host logs a warning for that event and continues listening for
+  every event that registered successfully
+
 ### Requirement: Long-lived process owners fail closed and verify job quiescence
 
 `thegn-proc::spawn_tree` on Windows SHALL return owned pipes and an owner only

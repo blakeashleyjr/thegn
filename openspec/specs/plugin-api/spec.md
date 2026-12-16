@@ -267,6 +267,20 @@ because they configure dynamic loaders.
 - **THEN** admission may start the plugin unsandboxed with the user's full OS
   authority
 
+### Requirement: Worktree field values resolve only against live worktree identity
+
+The host SHALL project a `WorktreeField` value onto a sidebar row when its key
+matches that worktree's path or its currently scanned live branch. The host
+MUST NOT use the tab label or other stale row metadata as a branch key. A
+detached HEAD has no branch key and SHALL resolve path-keyed values only.
+
+#### Scenario: Detached worktree label matches another worktree's branch
+
+- **WHEN** a detached worktree's tab label matches a live worktree branch
+- **AND** a plugin stores a field value under that branch name
+- **THEN** the value appears only on the worktree whose live branch matches
+- **AND** the detached row receives no value from its tab label
+
 ### Requirement: Event verbs have observable direction and delivery semantics
 
 The host SHALL accept `subscribe` only for the host-to-plugin

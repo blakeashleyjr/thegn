@@ -1381,6 +1381,19 @@ mod tests {
 
     static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn console_signal_registration_keeps_successful_events_after_a_failure() {
+        let (ctrl_c, close, shutdown) = keep_console_events(
+            Ok("ctrl-c"),
+            Err(io::Error::new(io::ErrorKind::Other, "registration failed")),
+            Ok("shutdown"),
+        );
+
+        assert_eq!(ctrl_c, Some("ctrl-c"));
+        assert_eq!(close, None);
+        assert_eq!(shutdown, Some("shutdown"));
+    }
+
     /// A pid past `u32::MAX` must not wrap onto a live process: our own pid
     /// plus 2^32 used to truncate back to this process and report alive.
     #[test]
@@ -1534,17 +1547,24 @@ mod tests {
 pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
     tokio::spawn(async move {
         use tokio::signal::windows;
-        let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = (
+        let (mut ctrl_c, mut close, mut shut) = keep_console_events(
             windows::ctrl_c(),
             windows::ctrl_close(),
             windows::ctrl_shutdown(),
-        ) else {
-            return;
-        };
+        );
         tokio::select! {
-            _ = ctrl_c.recv() => {}
-            _ = close.recv() => {}
-            _ = shut.recv() => {}
+            _ = async { match ctrl_c.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match close.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match shut.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -1553,22 +1573,49 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
 
 /// Register daemon console-control events synchronously before the pipe bind.
 pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
-    let events = (
+    let (mut ctrl_c, mut close, mut shut) = keep_console_events(
         tokio::signal::windows::ctrl_c(),
         tokio::signal::windows::ctrl_close(),
         tokio::signal::windows::ctrl_shutdown(),
     );
     async move {
-        if let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = events {
-            tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = close.recv() => {}
-                _ = shut.recv() => {}
-            }
-        } else {
-            std::future::pending::<()>().await;
+        tokio::select! {
+            _ = async { match ctrl_c.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match close.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match shut.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
         }
     }
+}
+
+fn keep_console_events<C, F, S>(
+    ctrl_c: io::Result<C>,
+    close: io::Result<F>,
+    shutdown: io::Result<S>,
+) -> (Option<C>, Option<F>, Option<S>) {
+    fn keep<T>(event: &'static str, result: io::Result<T>) -> Option<T> {
+        match result {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                tracing::warn!(event, %error, "failed to register Windows shutdown signal");
+                None
+            }
+        }
+    }
+
+    (
+        keep("ctrl_c", ctrl_c),
+        keep("ctrl_close", close),
+        keep("ctrl_shutdown", shutdown),
+    )
 }
 
 /// Forward a registered console-control event to the daemon shutdown token.
