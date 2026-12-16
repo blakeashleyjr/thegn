@@ -283,7 +283,12 @@ different category is reported as unapplied. Refresh failures retain their
 error classification, and partial updates identify applied and unverified
 fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and
-hard breaks become newlines.
+hard breaks become newlines. Mentions, statuses, emoji and dates use their ADF
+attributes when rendered as plain text. Jira Cloud uses REST API v3 and
+token-based JQL pagination; Jira Server/Data Center can be selected with
+`[issues.jira] api_version = "2"`, which uses REST API v2 and plain-text
+descriptions. `[issues.jira] issue_type` (default `"Task"`) selects the issue
+type sent by create operations; both options can be set per named Jira account.
 
 Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]

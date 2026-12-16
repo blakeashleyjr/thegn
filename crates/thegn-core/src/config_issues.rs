@@ -178,6 +178,8 @@ impl IssuesConfig {
                 a.base_url = self.jira.base_url.clone();
                 a.email = self.jira.email.clone();
                 a.project_key = self.jira.project_key.clone();
+                a.api_version = self.jira.api_version.clone();
+                a.issue_type = self.jira.issue_type.clone();
             }
             IssueProviderKind::Github => {
                 a.extra_flags = self.github_issues.extra_flags.clone();
@@ -225,6 +227,10 @@ pub struct IssueAccount {
     pub email: String,
     /// Jira: restrict to a single project key (`""` = all).
     pub project_key: String,
+    /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
+    pub api_version: String,
+    /// Jira issue type name used when creating issues.
+    pub issue_type: String,
     /// Kaneo: restrict to a single workspace id (`""` = the first workspace).
     pub workspace_id: String,
     /// Kaneo: restrict to a single project id (`""` = all projects in the
@@ -252,6 +258,8 @@ impl Default for IssueAccount {
             base_url: String::new(),
             email: String::new(),
             project_key: String::new(),
+            api_version: "3".into(),
+            issue_type: "Task".into(),
             workspace_id: String::new(),
             project_id: String::new(),
             extra_flags: Vec::new(),
@@ -314,6 +322,10 @@ pub struct JiraConfig {
     pub api_token: String,
     /// Restrict to a single project key, e.g. `"PROJ"`. `""` = all projects.
     pub project_key: String,
+    /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
+    pub api_version: String,
+    /// Issue type name used when creating issues (Jira default: `"Task"`).
+    pub issue_type: String,
 }
 
 impl Default for JiraConfig {
@@ -323,6 +335,8 @@ impl Default for JiraConfig {
             email: String::new(),
             api_token: "env:JIRA_API_TOKEN".into(),
             project_key: String::new(),
+            api_version: "3".into(),
+            issue_type: "Task".into(),
         }
     }
 }
@@ -686,6 +700,8 @@ mod tests {
                 email: "me@x".into(),
                 api_token: "jt".into(),
                 project_key: "PROJ".into(),
+                api_version: "2".into(),
+                issue_type: "Story".into(),
             },
             ..Default::default()
         };
@@ -706,6 +722,8 @@ mod tests {
         assert_eq!(jira.token, "jt");
         assert_eq!(jira.base_url, "https://x");
         assert_eq!(jira.project_key, "PROJ");
+        assert_eq!(jira.api_version, "2");
+        assert_eq!(jira.issue_type, "Story");
     }
 
     #[test]
@@ -807,6 +825,7 @@ mod tests {
                 email: "me@work".into(),
                 api_token: "jira-token".into(),
                 project_key: "PROJ".into(),
+                ..Default::default()
             },
             ..Default::default()
         };

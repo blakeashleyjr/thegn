@@ -823,6 +823,8 @@ move_on_merge = false        # when a worktree's PR merges, move its linked issu
 # email = "me@myorg.com"
 # api_token = "env:JIRA_API_TOKEN"
 # project_key = ""                # restrict to one project ("" = all)
+# api_version = "3"                # "3" for Jira Cloud, "2" for Server/Data Center
+# issue_type = "Task"              # issue type name for created issues
 
 # [issues.kaneo]                  # self-hosted, open-source PM (usekaneo.com)
 # base_url = "https://kaneo.example.com"  # instance origin (no trailing /api)
@@ -846,6 +848,8 @@ move_on_merge = false        # when a worktree's PR merges, move its linked issu
 #   base_url = ""                   # Jira/Kaneo: instance URL
 #   email = ""                      # Jira: account email
 #   project_key = ""                # Jira: restrict to one project ("" = all)
+#   api_version = "3"                # Jira: "3" Cloud, "2" Server/Data Center
+#   issue_type = "Task"              # Jira: issue type used for creates
 #   workspace_id = ""               # Kaneo: restrict to one workspace ("" = first)
 #   project_id = ""                 # Kaneo: restrict to one project ("" = all)
 #   extra_flags = []                # GitHub: extra `gh issue list` flags
