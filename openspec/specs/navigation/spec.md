@@ -63,6 +63,25 @@ the terminal parser accepts.
 - **WHEN** the user presses Alt+Right
 - **THEN** the next tab within the active worktree is shown
 
+### Requirement: The worktree tab strip reflects the current tab list
+
+The center tab strip SHALL show every worktree tab when the available width
+permits, number tabs from their display order, and visibly highlight the active
+tab. When the full list does not fit, it SHALL keep the active tab visible and
+show an overflow count for hidden tabs. Tabs opened, resumed, or forked by an
+agent SHALL appear in the strip. A tab addition or rename SHALL be visible on
+the next rendered frame.
+
+#### Scenario: The active tab remains visible in a narrow strip
+
+- **WHEN** the worktree has more tabs than fit in the center tab strip
+- **THEN** the active tab remains visible and the strip announces hidden tabs
+
+#### Scenario: A newly added or renamed tab repaints
+
+- **WHEN** a tab is added or renamed
+- **THEN** the next rendered frame shows the updated tab list
+
 #### Scenario: Move between worktrees
 
 - **WHEN** the user presses Alt+Down

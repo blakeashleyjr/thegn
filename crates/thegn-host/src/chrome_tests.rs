@@ -3594,6 +3594,185 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
 }
 
 #[test]
+fn strip_lists_all_tabs_wide() {
+    for count in [1, 5, 30] {
+        let model = FrameModel {
+            tabs: (0..count).map(|index| (index + 1).to_string()).collect(),
+            active_tab: count - 1,
+            ..FrameModel::default()
+        };
+        for cols in [40usize, 80, 120] {
+            let strip = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let mut surface = Surface::new(cols, 1);
+            draw_center_tabs(&mut surface, strip, &model);
+            let row = lines(&surface).remove(0);
+            let chips = strip_chip_layout(&model, strip);
+            let rendered_tabs: Vec<_> = chips
+                .iter()
+                .filter_map(|chip| chip.tab_index)
+                .collect();
+            let announced_hidden: usize = chips
+                .iter()
+                .filter(|chip| chip.tab_index.is_none())
+                .map(|chip| {
+                    chip.text
+                        .strip_prefix('‹')
+                        .or_else(|| chip.text.strip_prefix('+'))
+                        .or_else(|| chip.text.strip_suffix('›'))
+                        .expect("overflow controls carry their hidden-tab count")
+                        .parse::<usize>()
+                        .expect("overflow controls carry a numeric count")
+                })
+                .sum();
+
+            assert!(rendered_tabs.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(rendered_tabs.contains(&model.active_tab));
+            assert_eq!(announced_hidden, count - rendered_tabs.len());
+            assert!(chips.iter().all(|chip| {
+                row.chars()
+                    .skip(chip.x)
+                    .take(chip.width)
+                    .collect::<String>()
+                    == if chip.tab_index.is_some() && chip.padded {
+                        format!(" {} ", chip.text)
+                    } else {
+                        chip.text.clone()
+                    }
+            }));
+            assert!(chips
+                .last()
+                .is_none_or(|chip| chip.x + chip.width <= cols));
+            let active = chips
+                .iter()
+                .find(|chip| chip.tab_index == Some(model.active_tab))
+                .expect("the active tab is always painted");
+            let active_bg =
+                theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            let cells = surface.screen_cells();
+            for cell in cells[0].iter().skip(active.x).take(active.width) {
+                assert_eq!(cell.attrs().background(), active_bg);
+            }
+
+            if count <= 5 && cols == 120 {
+                assert_eq!(rendered_tabs, (0..count).collect::<Vec<_>>());
+                for chip in &chips {
+                    if let Some(index) = chip.tab_index {
+                        assert_eq!(chip.text, model.tabs[index]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strip_overflow_shows_plus_n() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 17,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 18,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+
+    assert!(chips.iter().any(|chip| chip.text == "+29"));
+    assert!(lines(&surface)[0].contains("+29"));
+}
+
+#[test]
+fn focused_tab_never_dropped_when_narrow() {
+    let model = FrameModel {
+        tabs: (0..30).map(|index| format!("tab-{index}")).collect(),
+        active_tab: 29,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    assert!(chips
+        .iter()
+        .any(|chip| chip.tab_index == Some(model.active_tab)));
+}
+
+#[test]
+fn strip_repaints_after_tab_added() {
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    let mut model = FrameModel {
+        tabs: vec!["shell".into()],
+        active_tab: 0,
+        ..FrameModel::default()
+    };
+    draw_center_tabs(&mut surface, strip, &model);
+    let initial = lines(&surface).remove(0);
+
+    model.tabs.push("agent task".into());
+    model.active_tab = 1;
+    draw_center_tabs(&mut surface, strip, &model);
+    let added = lines(&surface).remove(0);
+    assert_ne!(initial, added);
+    assert!(added.contains("agent task"), "{added:?}");
+
+    model.tabs[1] = "renamed task".into();
+    draw_center_tabs(&mut surface, strip, &model);
+    let renamed = lines(&surface).remove(0);
+    assert_ne!(added, renamed);
+    assert!(renamed.contains("renamed task"), "{renamed:?}");
+}
+
+#[test]
+fn strip_includes_agent_opened_tab() {
+    let model = FrameModel {
+        tabs: vec![
+            "agent opened".into(),
+            "agent resumed".into(),
+            "agent forked".into(),
+        ],
+        active_tab: 2,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 1,
+    };
+    let chips = strip_chip_layout(&model, strip);
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let row = lines(&surface).remove(0);
+
+    assert_eq!(
+        chips.iter().filter_map(|chip| chip.tab_index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    for title in &model.tabs {
+        assert!(row.contains(title), "tab {title:?} missing from {row:?}");
+    }
+}
+
+#[test]
 fn a_long_worktree_label_yields_cells_to_the_active_tab() {
     let model = FrameModel {
         worktree: format!(
