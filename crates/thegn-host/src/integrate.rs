@@ -1008,7 +1008,7 @@ fn regenerate_merge(
             scratch.verify().ok()?;
             thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
-                .args(["checkout", "--theirs", "--", p])
+                .args(["--literal-pathspecs", "checkout", "--theirs", "--", p])
                 .output();
         }
         // Resolve only the declared conflict entries to establish the clean
@@ -1478,17 +1478,61 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
         line.push_str(&sanitized);
     }
     line.push('\n');
-    if diagnostics.len() + line.len() <= MAX_DIAGNOSTICS {
-        diagnostics.push_str(&line);
-    } else {
-        let keep = MAX_DIAGNOSTICS - TRUNCATED.len();
-        let mut boundary = keep;
+    append_bounded_diagnostic(
+        diagnostics,
+        &line,
+        " [source list truncated]\n",
+        TRUNCATED,
+        MAX_DIAGNOSTICS,
+    );
+}
+
+fn append_bounded_diagnostic(
+    diagnostics: &mut String,
+    line: &str,
+    line_truncated: &str,
+    truncated: &str,
+    max_bytes: usize,
+) {
+    if diagnostics.ends_with(truncated) {
+        return;
+    }
+    let marker_len = truncated.len().min(max_bytes);
+    let marker_boundary = (0..=marker_len)
+        .rev()
+        .find(|boundary| truncated.is_char_boundary(*boundary))
+        .unwrap_or(0);
+    let marker = &truncated[..marker_boundary];
+    let content_limit = max_bytes.saturating_sub(marker.len());
+    let recovered_marker_space = diagnostics.len() > content_limit;
+    if recovered_marker_space {
+        let mut boundary = content_limit;
         while !diagnostics.is_char_boundary(boundary) {
             boundary -= 1;
         }
         diagnostics.truncate(boundary);
-        diagnostics.push_str(TRUNCATED);
     }
+    let available = content_limit.saturating_sub(diagnostics.len());
+    if line.len() <= available {
+        diagnostics.push_str(line);
+        if recovered_marker_space {
+            diagnostics.push_str(marker);
+        }
+        return;
+    }
+    let suffix = if available > line_truncated.len() {
+        line_truncated
+    } else {
+        ""
+    };
+    let content_bytes = available - suffix.len();
+    let mut boundary = content_bytes;
+    while !line.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    diagnostics.push_str(&line[..boundary]);
+    diagnostics.push_str(suffix);
+    diagnostics.push_str(marker);
 }
 
 /// Render raw conflict paths while replacing typed gitlink paths with their
@@ -1620,8 +1664,7 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // nobody nominated. A DB that won't open means we cannot prove anything was
     // enqueued — fold nothing rather than fold everything.
     if mq.require_enqueue {
-        let enqueued = enqueued_worktrees(&db, &target);
-        hold_unenqueued(&mut cands, &enqueued);
+        apply_enqueue_guard(&mut cands, enqueued_worktrees(&db, &target))?;
     }
     run_selected_fold(mq, &repo_root, &cands, override_gpg, false)
 }
@@ -1650,19 +1693,36 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
     held
 }
 
+/// Apply queue membership only after the read succeeds, so an unreadable queue
+/// leaves every candidate available for a later retry and holds the fold.
+pub(crate) fn apply_enqueue_guard(
+    cands: &mut Candidates,
+    enqueued: anyhow::Result<HashSet<String>>,
+) -> anyhow::Result<Vec<String>> {
+    let enqueued = enqueued
+        .context("merge queue preparation hold: queue entries could not be read")?;
+    Ok(hold_unenqueued(cands, &enqueued))
+}
+
 /// The worktree paths currently sitting in this repo's queue awaiting a fold.
 ///
 /// Only `queued` counts. A `landed` row is history, and a `deferred` /
 /// `gate_failed` one is a branch that already had its turn and stopped — those
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
-pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> HashSet<String> {
-    db.list_merge_queue()
-        .unwrap_or_default()
+pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> anyhow::Result<HashSet<String>> {
+    enqueued_worktrees_from_rows(db.list_merge_queue(), target_branch)
+}
+
+fn enqueued_worktrees_from_rows(
+    rows: anyhow::Result<Vec<thegn_core::db::MergeQueueRow>>,
+    target_branch: &str,
+) -> anyhow::Result<HashSet<String>> {
+    Ok(rows?
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)
-        .collect()
+        .collect())
 }
 
 /// Collect a repo's foldable worktree branches: every linked worktree (not the
@@ -2046,7 +2106,13 @@ impl DiagnosisBudget {
 
     fn record_exhaustion(&mut self, diagnostics: &mut String) {
         if !self.exhausted_recorded {
-            diagnostics.push_str("[diagnosis] failure not localized within budget\n");
+            append_bounded_diagnostic(
+                diagnostics,
+                "[diagnosis] failure not localized within budget\n",
+                "",
+                "\n[additional gate diagnostics omitted]\n",
+                32 * 1024,
+            );
             self.exhausted_recorded = true;
         }
     }
@@ -6187,6 +6253,96 @@ mod tests {
     }
 
     #[test]
+    fn union_provenance_keeps_a_shortened_line_near_the_diagnostic_cap() {
+        let mut diagnostics = "x".repeat(30 * 1024);
+        let mut plan = empty_plan("tip");
+        for index in 0..36 {
+            plan.landed.push(fold::Landed {
+                branch: Branch {
+                    name: format!("source-branch-{index:02}"),
+                    tip: format!("{index:040x}"),
+                },
+                commit: "commit".into(),
+            });
+        }
+
+        record_gate_sources(&mut diagnostics, "base", &plan);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.contains("[union provenance] target base base; sources"));
+        assert!(diagnostics.contains("source-branch-00="));
+        assert!(diagnostics.contains("[source list truncated]"));
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+    }
+
+    #[test]
+    fn bounded_diagnostic_recovers_space_for_the_omission_marker() {
+        let marker = "\n[additional gate diagnostics omitted]\n";
+        let content_limit = 32 * 1024 - marker.len();
+        let mut diagnostics = format!("{}é", "x".repeat(content_limit - 1));
+        append_bounded_diagnostic(
+            &mut diagnostics,
+            "provenance text that does not fit\n",
+            " [source list truncated]\n",
+            marker,
+            32 * 1024,
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with(marker));
+        assert_eq!(diagnostics.len() - marker.len(), content_limit);
+    }
+
+    #[test]
+    fn bounded_diagnostic_prioritizes_content_over_the_line_suffix() {
+        let marker = "\n[additional gate diagnostics omitted]\n";
+        let suffix = " [source list truncated]\n";
+        let mut diagnostics = "x".repeat(32 * 1024 - marker.len() - suffix.len());
+        append_bounded_diagnostic(
+            &mut diagnostics,
+            "provenance text that does not fit\n",
+            suffix,
+            marker,
+            32 * 1024,
+        );
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with(marker));
+        assert!(diagnostics.contains("provenance text"));
+        assert!(!diagnostics.contains("[source list truncated]"));
+    }
+
+    #[test]
+    fn diagnosis_exhaustion_stays_within_the_diagnostic_cap() {
+        let marker = "\n[additional gate diagnostics omitted]\n";
+        let mut diagnostics = "x".repeat(32 * 1024 - marker.len() - 12);
+        let mut budget = DiagnosisBudget::new(0, Duration::from_secs(3600));
+
+        budget.record_exhaustion(&mut diagnostics);
+
+        assert!(diagnostics.len() <= 32 * 1024);
+        assert!(diagnostics.ends_with("\n[additional gate diagnostics omitted]\n"));
+        assert!(diagnostics.contains("[diagnosis]"));
+    }
+
+    #[test]
+    fn enqueue_database_read_errors_are_not_converted_to_an_empty_queue() {
+        let mut candidates = cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
+        let error = apply_enqueue_guard(
+            &mut candidates,
+            Err(anyhow::anyhow!("merge queue read failed")),
+        )
+        .expect_err("queue read errors must be reported as preparation holds");
+
+        assert!(format!("{error:#}").contains("merge queue read failed"));
+        assert!(error.to_string().contains("preparation hold"));
+        assert_eq!(
+            candidates.branches.iter().map(|branch| branch.name.as_str()).collect::<Vec<_>>(),
+            ["feat/a", "feat/b"]
+        );
+    }
+
+    #[test]
     fn gate_diagnostics_drop_bidi_formatting_and_preserve_readable_unicode() {
         for c in [
             '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
@@ -6263,6 +6419,71 @@ mod tests {
         git(&repo.dir, &["checkout", "-q", "main"]);
         repo.commit("Cargo.lock", "mainline\n", "main lock"); // diverge the lockfile
         repo
+    }
+
+    #[test]
+    fn enqueue_read_failure_holds_before_target_or_candidates_change() {
+        let repo = Repo::new("enqueue-read-failure");
+        repo.feature("b1", "candidate.txt", "candidate\n");
+        let original_target = repo.out(&["rev-parse", "main"]);
+        let worktree = repo.dir.to_string_lossy().into_owned();
+        let mut candidates = Candidates {
+            branches: vec![Branch {
+                name: "b1".into(),
+                tip: repo.out(&["rev-parse", "refs/heads/b1"]),
+            }],
+            skipped_dirty: Vec::new(),
+            worktrees: HashMap::from([("b1".into(), worktree)]),
+            identities: HashMap::new(),
+            pending_snapshots: HashSet::new(),
+        };
+
+        let error = apply_enqueue_guard(
+            &mut candidates,
+            Err(anyhow::anyhow!("injected queue database read failure")),
+        )
+        .expect_err("an unreadable queue must hold the fold");
+
+        assert!(error.to_string().contains("preparation hold"));
+        assert_eq!(candidates.branches.len(), 1);
+        assert_eq!(candidates.branches[0].name, "b1");
+        assert_eq!(repo.out(&["rev-parse", "main"]), original_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regeneration_checks_out_magic_pathspec_paths_literally() {
+        let repo = Repo::new("regen-literal-path");
+        let path = ":(glob)Cargo.lock";
+        let commit_literal = |body: &str, msg: &str| {
+            std::fs::write(repo.dir.join(path), body).unwrap();
+            git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+            git(
+                &repo.dir,
+                &["-c", "commit.gpgsign=false", "commit", "-q", "-m", msg],
+            );
+        };
+        commit_literal("base\n", "base magic path");
+        git(&repo.dir, &["checkout", "-q", "-b", "b1"]);
+        commit_literal("incoming\n", "incoming magic path");
+        let theirs = repo.out(&["rev-parse", "HEAD"]);
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        commit_literal("ours\n", "ours magic path");
+        let ours = repo.out(&["rev-parse", "HEAD"]);
+
+        let tree = regenerate_merge(
+            &repo.dir,
+            &ours,
+            &theirs,
+            &[path.into()],
+            "true",
+            DRIVER_SUBPROCESS_TIMEOUT,
+            &[],
+            thegn_core::config::GateSandbox::Off,
+        )
+        .expect("literal path conflict should regenerate");
+
+        assert_eq!(repo.out(&["show", &format!("{tree}:{path}")]), "incoming");
     }
 
     #[test]

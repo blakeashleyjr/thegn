@@ -120,6 +120,10 @@ still in progress. That test cannot tell a finished branch from one you
 are midway through, and a land is awkward to walk back even with the
 grace period below. Prefer `thegn merge add`.
 
+When enqueue is required, a queue database read failure holds the fold during
+preparation and reports that the queue could not be read. Candidates are never
+treated as unqueued just because the database was unavailable.
+
 `thegn merge land` and the section's `l` action land only a local, unclaimed
 `ready` queue row with a gate result for the checked-out branch, and the branch
 must still point at the commit the queue verified. A branch that moved after

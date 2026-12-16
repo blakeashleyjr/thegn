@@ -107,6 +107,21 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Enqueue guards report unreadable queue state as preparation holds
+
+When `require_enqueue` is enabled and the fold uses the enqueue guard, it SHALL
+read queue membership before folding candidates. Explicit `thegn integrate --all`
+and `thegn integrate --order` folds bypass this guard. If the queue database
+cannot be opened or its rows cannot be read, the guarded fold SHALL fold no candidates
+and SHALL report the read failure as a preparation hold rather than describing
+candidates as not enqueued.
+
+#### Scenario: Queue membership cannot be read
+
+- **WHEN** a fold that applies the enqueue guard cannot read the queue database
+- **THEN** no candidate is folded and the user is told the queue could not be
+  read as a preparation hold
+
 ### Requirement: Worktree removal retires merge-queue state
 
 When a worktree is closed by tab or removed from a workspace, thegn SHALL
