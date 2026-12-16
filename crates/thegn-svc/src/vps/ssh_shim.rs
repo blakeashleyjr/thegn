@@ -450,19 +450,7 @@ impl SshShim {
     /// it rides the single stdin channel to `sh -s` — binary-safe, and never on
     /// argv (which ssh would space-join + re-split).
     pub async fn write(&self, path: &str, data: &[u8], mode: &str) -> Result<()> {
-        use base64::Engine;
-        let p = thegn_core::util::sh_quote(path);
-        let dir = thegn_core::util::sh_quote(
-            std::path::Path::new(path)
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| ".".into())
-                .as_str(),
-        );
-        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-        let script =
-            format!("mkdir -p {dir} && printf %s {b64} | base64 -d > {p} && chmod {mode} {p}");
+        let script = write_script(path, data, mode);
         let raw = self.run_raw(&script).await?;
         if raw.code == 0 {
             Ok(())
@@ -478,7 +466,7 @@ impl SshShim {
     /// List a remote directory (GNU `find`, one level).
     pub async fn list_dir(&self, path: &str) -> Result<Vec<crate::provider::FileEntry>> {
         let p = thegn_core::util::sh_quote(path);
-        let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n'");
+        let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\0'");
         let raw = self.run_raw(&format!("{script}\n")).await?;
         if raw.code != 0 {
             return Err(anyhow!("list {path}: exit {}", raw.code));
@@ -500,6 +488,23 @@ impl SshShim {
             ))
         }
     }
+}
+
+fn write_script(path: &str, data: &[u8], mode: &str) -> String {
+    use base64::Engine;
+
+    let p = thegn_core::util::sh_quote(path);
+    let directory = std::path::Path::new(path)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".".into());
+    let dir = thegn_core::util::sh_quote(&directory);
+    let template = thegn_core::util::sh_quote(&format!("{directory}/.thegn-write.XXXXXXXXXX"));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    format!(
+        "mkdir -p {dir} && tmp=$(mktemp {template}) && {{ trap 'rm -f -- \"$tmp\"' EXIT; printf %s {b64} | base64 -d > \"$tmp\" && chmod {mode} \"$tmp\" && mv -fT -- \"$tmp\" {p}; }}"
+    )
 }
 
 /// The ControlMaster multiplex socket template (`…/cm-%C`, `%C` = OpenSSH's
@@ -632,9 +637,10 @@ fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option
     Some(template)
 }
 
-/// Parse `find -printf '%y\t%s\t%f\n'` output into entries. Pure (unit-tested).
+/// Parse NUL-delimited `find -printf '%y\t%s\t%f\0'` output into entries. Pure (unit-tested).
 pub fn parse_find_listing(out: &str) -> Vec<crate::provider::FileEntry> {
-    out.lines()
+    out.split('\0')
+        .filter(|entry| !entry.is_empty())
         .filter_map(|l| {
             let mut it = l.splitn(3, '\t');
             let ty = it.next()?;
@@ -686,7 +692,7 @@ mod tests {
         let executable = dir.path().join("ssh");
         std::fs::write(
             &executable,
-            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) printf 'f\\t3\\tfoo\\n'; printf 'f\\t99\\tfrom-stderr\\n' >&2 ;;\nesac\n",
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) case \"$script\" in *\"-printf '%y\\\\t%s\\\\t%f\\\\0'\"*) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;; *) exit 97 ;; esac ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1307,7 +1313,7 @@ mod tests {
 
     #[test]
     fn find_listing_parses_types_sizes_names() {
-        let out = "d\t4096\tsrc\nf\t120\tmain.rs\nl\t10\tlink\nbogus\n";
+        let out = "d\t4096\tsrc\0f\t120\tmain.rs\0l\t10\tlink\0bogus\0";
         let entries = parse_find_listing(out);
         assert_eq!(entries.len(), 3);
         assert!(entries[0].is_dir);
@@ -1316,5 +1322,96 @@ mod tests {
         assert_eq!(entries[1].size, 120);
         assert!(!entries[2].is_dir, "symlink is not a dir");
         assert!(parse_find_listing("").is_empty());
+    }
+
+    #[test]
+    fn find_listing_keeps_newlines_inside_names() {
+        let entries = parse_find_listing("f\t2\ta\nb\0f\t1\tlast\0");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a\nb");
+        assert_eq!(entries[0].size, 2);
+        assert_eq!(entries[1].name, "last");
+    }
+
+    #[test]
+    fn write_script_decodes_and_chmods_a_same_directory_temporary_before_rename() {
+        let script = write_script("/remote dir/script", b"echo safe", "700");
+        assert!(script.contains("mktemp '/remote dir/.thegn-write.XXXXXXXXXX'"), "{script}");
+        assert!(script.contains("trap 'rm -f -- \"$tmp\"' EXIT"));
+        assert!(script.contains("base64 -d > \"$tmp\" && chmod 700 \"$tmp\""));
+        assert!(script.contains("&& mv -fT -- \"$tmp\" '/remote dir/script'"));
+        assert!(!script.contains(" > '/remote dir/script'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_replaces_the_target_after_decode_and_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("sub dir").join("script");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(target.to_str().unwrap(), b"echo safe\n", "700"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"echo safe\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_handles_a_long_destination_basename() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("n".repeat(240));
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(target.to_str().unwrap(), b"long name\n", "600"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"long name\n");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_fails_for_a_directory_destination_without_staging_inside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(target.to_str().unwrap(), b"must not appear", "600"))
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_keeps_the_existing_target_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("script");
+        std::fs::write(&target, b"previous script\n").unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"partial replacement\n",
+                "invalid-mode",
+            ))
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous script\n");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }

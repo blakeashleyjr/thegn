@@ -516,6 +516,7 @@ fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
         instance_id: String::new(),
         ip: String::new(),
         created_at: thegn_core::util::now(),
+        intent_id: None,
         owner: String::new(),
         account: String::new(),
         worktree: String::new(),

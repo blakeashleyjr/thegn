@@ -175,6 +175,7 @@ mod tests {
             instance_id: "m-1".into(),
             ip: "203.0.113.7".into(),
             created_at: 0,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),

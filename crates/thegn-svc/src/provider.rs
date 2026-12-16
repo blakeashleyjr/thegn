@@ -1202,6 +1202,34 @@ impl SpritesProvider {
         }
     }
 
+    /// Remove only this fresh reservation after a definite create rejection.
+    /// The reservation identity and inherited state were captured under the
+    /// ledger lock before the provider request.
+    async fn forget_reservation(
+        &self,
+        dir: &std::path::Path,
+        guard: &crate::vps::registry::IntentGuard,
+        scope: &crate::sprites::ledger::OwnerScope,
+    ) {
+        let Some(record) = guard.record().cloned() else {
+            return;
+        };
+        let (dir, scope, inherited) = (dir.to_path_buf(), scope.clone(), guard.inherited());
+        match tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::forget_reservation_at(&dir, &scope, &record, inherited)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "thegn::sprites", error = %format!("{error:#}"), "sprites: rejected reservation left in place");
+            }
+            Err(error) => {
+                tracing::warn!(target: "thegn::sprites", %error, "sprites: reservation cleanup worker failed");
+            }
+        }
+    }
+
     /// The exec handle for a sprite: thegn's own `sprite-exec` self-bridge, which
     /// streams a PTY over the native exec API (reattaching across network blips),
     /// so the handle never depends on the vendor `sprite` CLI being installed.
@@ -1559,7 +1587,6 @@ impl RemoteProvider for SpritesProvider {
             // definitively refused (removed explicitly below), so the reaper can
             // resolve an ambiguous outcome.
             guard.preserve();
-            drop(guard);
 
             // Bounded per-request timeout + a small retry budget: a cold-booting
             // control plane can stall or transiently 5xx, and an untimed create is
@@ -1585,7 +1612,7 @@ impl RemoteProvider for SpritesProvider {
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
-                                self.forget_record(&dir, &self.name).await;
+                                self.forget_reservation(&dir, &guard, &scope).await;
                                 let shown = echoed
                                     .chars()
                                     .filter(|character| !character.is_control())
@@ -1607,7 +1634,7 @@ impl RemoteProvider for SpritesProvider {
                                     "sprites: an earlier create attempt may have succeeded; its ledger intent is retained",
                                 ));
                             }
-                            self.forget_record(&dir, &self.name).await;
+                            self.forget_reservation(&dir, &guard, &scope).await;
                             return Err(error);
                         }
                         if status == reqwest::StatusCode::CONFLICT {
@@ -1618,7 +1645,7 @@ impl RemoteProvider for SpritesProvider {
                             }
                             // Someone else's name: drop the fresh intent so it
                             // can never prove a foreign sprite ours.
-                            self.forget_record(&dir, &self.name).await;
+                            self.forget_reservation(&dir, &guard, &scope).await;
                             let ambiguity = if ambiguous {
                                 " (an earlier attempt in this create may have made it: thegn env reap --provider sprites --unrecorded lists it, and thegn env adopt records it)"
                             } else {
@@ -1657,7 +1684,7 @@ impl RemoteProvider for SpritesProvider {
             }
             let Some(name) = created else {
                 if refused {
-                    self.forget_record(&dir, &self.name).await;
+                    self.forget_reservation(&dir, &guard, &scope).await;
                 }
                 // Otherwise (transport failure, exhausted 5xx) the intent stays
                 // for the reaper: the sprite may exist.
