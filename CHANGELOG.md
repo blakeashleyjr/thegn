@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.175] — 2026-12-16
+
+### Fixed
+
+- The macOS release smoke runs from a staging directory the unprivileged test user can read, so the macOS build publishes. alpha.173 and alpha.174 were never published; this release carries their changes.
+
 ## [0.1.0-alpha.174] — 2026-12-16
 
 ### Fixed
