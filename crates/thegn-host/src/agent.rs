@@ -5078,7 +5078,12 @@ fn provision_provider_env_inner_run(
         })
         .collect();
 
-    let fg_tail = |base: Option<&str>| -> anyhow::Result<(
+    // `held` is the run lease this run already holds (All/Foreground take it
+    // up front). The lease is an flock, so a second open of the lock file in
+    // this same process would conflict with it and read as "busy".
+    let fg_tail = |base: Option<&str>,
+                   held: Option<thegn_core::provision_journal::RunLease>|
+     -> anyhow::Result<(
         Option<thegn_core::provision_journal::RunLease>,
         bool,
         bool,
@@ -5099,14 +5104,18 @@ fn provision_provider_env_inner_run(
                 name_override.is_none() && !credential_free,
             )?;
         }
-        let mut lease = None;
+        let mut lease = held;
         let mut journaled = false;
         let mut busy = false;
         if !deferred_steps.is_empty() {
-            match journal::run_lease(&id, journal::LeaseWait::Try) {
-                Ok(Some(found)) => lease = Some(found),
-                Ok(None) => busy = true,
-                Err(error) => {
+            match lease
+                .is_none()
+                .then(|| journal::run_lease(&id, journal::LeaseWait::Try))
+            {
+                None => {}
+                Some(Ok(Some(found))) => lease = Some(found),
+                Some(Ok(None)) => busy = true,
+                Some(Err(error)) => {
                     tracing::warn!(
                         target: "thegn::provider",
                         %id,
@@ -5390,7 +5399,7 @@ fn provision_provider_env_inner_run(
 
     for (i, step) in steps.iter().enumerate() {
         if i == fg_len && !deferred_only && !tail_done {
-            let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref())?;
+            let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref(), _held.take())?;
             if phase == Phase::Foreground && journaled {
                 return Ok(ProvisionOutcome {
                     provisioned: true,
@@ -5566,7 +5575,7 @@ fn provision_provider_env_inner_run(
     }
 
     if !deferred_only && !tail_done {
-        fg_tail(base_checkpoint.as_deref())?;
+        fg_tail(base_checkpoint.as_deref(), None)?;
         return Ok(ProvisionOutcome::ready(base_checkpoint));
     }
 
