@@ -28,29 +28,6 @@ detection/refusal table. A malformed trusted file or profile MUST refuse
 admission; a malformed repo overlay remains trust-clamped according to its
 own policy.
 
-Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
-sensitive actions (including remote Git operations, merge queue operations,
-quit, detach, key lock, pane synchronization, deletion, rollback, and port
-sharing), and other repo keybinds MUST have a modified first stroke or a leader
-first stroke followed by another stroke. Each ignored binding SHALL produce a
-warning.
-
-#### Scenario: Unsafe repo keybinds are ignored
-
-- **WHEN** a repo overlay binds `git-push` to `Enter` or `detach` to `e`
-- **THEN** neither binding is applied and the user receives an unsafe-keybind
-  warning
-
-#### Scenario: Safe repo keybind uses a modified chord
-
-- **WHEN** a repo overlay binds a non-sensitive action to `Ctrl Alt j`
-- **THEN** the binding is applied in that repo
-
-#### Scenario: A repo keybind's first stroke is safe
-
-- **WHEN** a repo overlay binds a non-sensitive action to `Enter Ctrl j`, `Space`, or `Leader`
-- **THEN** the binding is ignored and the interactive host displays an unsafe-keybind warning
-
 #### Scenario: Numeric-looking optional string override
 
 - **WHEN** `default_folder` is unset and `--set default_folder=1.5` is supplied

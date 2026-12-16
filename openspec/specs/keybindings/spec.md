@@ -5,8 +5,7 @@
 Every thegn action is reachable through a rebindable keymap registry that
 supports modal keymaps, a leader/prefix layer, and chorded sequences. Bindings
 layer from presets through user, profile, and workspace overrides; conflicts are
-detected at load; and pending sequences surface which-key hints. Repo overlays
-are the highest layer but are constrained as untrusted input.
+detected at load; and pending sequences surface which-key hints.
 
 ## Requirements
 
@@ -35,11 +34,7 @@ The keymap SHALL detect binding conflicts when configuration is loaded.
 
 ### Requirement: Bindings layer from presets through workspace overrides
 
-Bindings SHALL layer in order — preset (IDE/vim/emacs) → profile → user
-`[keybinds]` → per-workspace → repo-root overlay — so that more specific
-layers win, and a first-launch picker MAY choose a preset that persists. Repo
-overlays MUST NOT bind sensitive actions and MUST use a modifier or leader for
-other actions.
+Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` → per-profile → per-workspace — so that more specific layers win, and a first-launch picker MAY choose a preset that persists.
 
 #### Scenario: Per-workspace override wins
 

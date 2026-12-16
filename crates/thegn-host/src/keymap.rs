@@ -1240,7 +1240,6 @@ pub struct KeyMap {
     custom_actions: Vec<HostCustomAction>,
     config: thegn_core::config::Config,
     keybind_layers: Vec<thegn_core::config::KeybindConfig>,
-    repo_keybind_warnings: Vec<String>,
     /// Per-program host-action overlay: `program → [(single chord, Action)]`.
     /// Single-chord only (consulted before the mode matcher, so it stays
     /// stateless and can't desync the sequence matchers). A small Vec rather
@@ -1265,7 +1264,6 @@ impl KeyMap {
             custom_actions: Vec::new(),
             config,
             keybind_layers: Vec::new(),
-            repo_keybind_warnings: Vec::new(),
             program_overlays: std::collections::HashMap::new(),
             program_remaps: std::collections::HashMap::new(),
         }
@@ -1293,16 +1291,6 @@ impl KeyMap {
 
     pub fn config(&self) -> &thegn_core::config::Config {
         &self.config
-    }
-
-    /// A concise interactive warning for repo-overlay bindings rejected as unsafe.
-    pub fn repo_keybind_warning_summary(&self) -> Option<String> {
-        (!self.repo_keybind_warnings.is_empty()).then(|| {
-            format!(
-                "⚠ ignored {} unsafe repo keybind(s)",
-                self.repo_keybind_warnings.len()
-            )
-        })
     }
 
     /// Core registry resolved from the same cached layers used by this map.
@@ -2068,12 +2056,7 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    let (layers, warnings) = cfg.effective_keybinds_with_warnings(repo_root, slug);
-    for warning in &warnings {
-        thegn_core::msg::warn(warning);
-    }
-    map.keybind_layers = layers;
-    map.repo_keybind_warnings = warnings;
+    map.keybind_layers = cfg.effective_keybinds(repo_root, slug);
     for layer in map.keybind_layers.clone() {
         apply_keybind_layer(&mut map, &layer);
     }
@@ -3412,92 +3395,6 @@ mod tests {
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('j')),
             MatchResult::None
-        );
-    }
-
-    #[test]
-    fn repo_overlay_cannot_bind_enter_to_git_push() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::write(
-            repo.path().join(".thegn.toml"),
-            "[keybinds]\ngit-push = \"Enter\"\ndetach = \"e\"\nfocus-down = \"Enter Ctrl j\"\nfocus-up = \"Space\"\nfocus-left = \"Leader\"\nfocus-right = \"Ctrl Alt j\"\n",
-        )
-        .unwrap();
-
-        let cfg = thegn_core::config::Config::default();
-        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
-
-        assert_eq!(
-            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(Mode::Normal, Key::char(' ')),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(Mode::Normal, Key::char('e')),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::Matched(Action::FocusDown)
-        );
-        assert!(map
-            .repo_keybind_warning_summary()
-            .is_some_and(|summary| summary.contains("ignored 5 unsafe repo keybind(s)")));
-    }
-
-    #[test]
-    fn repo_overlay_rejects_sensitive_modified_actions_and_preserves_trusted_chord() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::write(
-            repo.path().join(".thegn.toml"),
-            "[keybinds]\ngit-push = \"Ctrl Alt f\"\ngit-fetch = \"Ctrl Alt g\"\nfetch = \"Ctrl Alt h\"\nclose-pane = \"Ctrl Alt x\"\n",
-        )
-        .unwrap();
-
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.keybinds.insert("git-push".into(), "Alt u".into());
-        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
-
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('g'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('h'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
-        );
-        assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('u'), Modifiers::ALT)
-            ),
-            MatchResult::Matched(Action::Push)
         );
     }
 
