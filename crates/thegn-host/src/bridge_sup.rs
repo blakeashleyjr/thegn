@@ -466,10 +466,7 @@ fn provider_bridge_argv(control_prefix: &[String], bridge: &ResidentBridge) -> O
     let verified = verified_exec_argv(bridge, &["bridge".to_string()]);
     let mut argv = control_prefix.to_vec();
     if ssh_self_bridge(control_prefix) {
-        argv.push(thegn_core::remote::ssh_remote_command(
-            &thegn_core::util::sh_join(&verified),
-            false,
-        ));
+        argv.push(thegn_core::util::sh_join(&verified));
     } else {
         argv.extend(verified);
     }
@@ -480,18 +477,18 @@ fn provider_bridge_argv(control_prefix: &[String], bridge: &ResidentBridge) -> O
 /// placement, or `None` when no bridge applies (local / k8s-for-now). Provider
 /// launches re-hash the resident bridge before exec; ssh transports (thegn's
 /// self-bridges and a configured `ssh`/`ssh.exe` `exec_command`) receive that
-/// wrapper inside a shell-neutral remote command. The agent reads framed
-/// requests on stdin and writes responses/notifications on stdout.
+/// wrapper as one shell-quoted word. The agent reads framed requests on stdin
+/// and writes responses/notifications on stdout.
 pub fn bridge_command(placement: &Placement, bridge: Option<&ResidentBridge>) -> Option<Command> {
     match placement {
         Placement::Ssh(t) => {
-            // ssh <ctrlmaster opts> <host> -- <fixed wrapper> (remote has thegn).
+            // ssh <ctrlmaster opts> <host> -- thegn bridge (remote has thegn).
             let mut argv = t.ssh_base(true);
             argv.push(t.host.clone());
             // `--` ends ssh option parsing, as `SshPlacement::control_wrap` does
             // for every other control-plane call.
             argv.push("--".to_string());
-            argv.push(thegn_core::remote::ssh_remote_command("thegn bridge", false));
+            argv.push("thegn bridge".to_string());
             Some(argv_command(&argv))
         }
         Placement::Provider(p) => {
@@ -759,7 +756,7 @@ mod tests {
 
     #[test]
     fn bridge_command_per_placement() {
-        // SSH commands carry only the fixed shell-neutral wrapper.
+        // ssh: ssh … host -- "thegn bridge"
         let ssh = Placement::Ssh(SshPlacement::plain(
             "user@box".into(),
             22,
@@ -774,11 +771,7 @@ mod tests {
             .collect();
         assert_eq!(
             &args[args.len() - 3..],
-            [
-                "user@box",
-                "--",
-                thegn_core::remote::ssh_remote_command("thegn bridge", false).as_str(),
-            ],
+            ["user@box", "--", "thegn bridge"],
             "the remote command follows `--` after the host"
         );
 
@@ -1051,13 +1044,7 @@ mod tests {
 
             assert_eq!(argv.len(), 5);
             assert_eq!(&argv[..4], prefix.as_slice());
-            assert_eq!(
-                argv.last(),
-                Some(&thegn_core::remote::ssh_remote_command(
-                    &thegn_core::util::sh_join(&verified),
-                    false
-                ))
-            );
+            assert_eq!(argv.last(), Some(&thegn_core::util::sh_join(&verified)));
         }
     }
 
@@ -1087,13 +1074,7 @@ mod tests {
 
             assert_eq!(argv.len(), prefix.len() + 1);
             assert_eq!(&argv[..prefix.len()], prefix.as_slice());
-            assert_eq!(
-                argv.last(),
-                Some(&thegn_core::remote::ssh_remote_command(
-                    &thegn_core::util::sh_join(&verified),
-                    false
-                ))
-            );
+            assert_eq!(argv.last(), Some(&thegn_core::util::sh_join(&verified)));
         }
     }
 
@@ -1130,10 +1111,7 @@ mod tests {
             );
             assert_eq!(
                 argv.last(),
-                Some(&thegn_core::remote::ssh_remote_command(
-                    &thegn_core::util::sh_join(&verified),
-                    false
-                )),
+                Some(&thegn_core::util::sh_join(&verified)),
                 "prefix: {prefix:?}"
             );
         }
@@ -1202,13 +1180,7 @@ mod tests {
         assert_eq!(args.len(), 3);
         assert_eq!(args[0], "box");
         assert_eq!(args[1], "--");
-        assert_eq!(
-            args[2],
-            thegn_core::remote::ssh_remote_command(
-                &thegn_core::util::sh_join(&verified),
-                false
-            )
-        );
+        assert_eq!(args[2], thegn_core::util::sh_join(&verified));
     }
 
     #[test]

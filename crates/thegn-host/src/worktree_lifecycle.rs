@@ -1779,21 +1779,6 @@ mod remote_session_reaper_tests {
     use std::os::unix::fs::PermissionsExt;
     use thegn_core::remote::SshTarget;
 
-    fn decoded_scripts(arguments: &str) -> Vec<String> {
-        use base64::Engine as _;
-
-        arguments
-            .lines()
-            .filter_map(|line| {
-                let payload = line.split_once("p=")?.1.split_once(';')?.0;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .ok()?;
-                String::from_utf8(bytes).ok()
-            })
-            .collect()
-    }
-
     #[test]
     fn reap_on_wt_rm_kills_dtach_and_removes_socket() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1826,28 +1811,18 @@ mod remote_session_reaper_tests {
         reap_ssh_sessions_for_teardown(&placement, &loc, fake_ssh.to_str().unwrap()).unwrap();
 
         let arguments = std::fs::read_to_string(log).unwrap();
-        let lines = arguments.lines().collect::<Vec<_>>();
-        let host = lines
-            .iter()
-            .position(|argument| *argument == "test-host.invalid")
-            .expect("SSH destination argument");
-        let wrapper = lines
-            .iter()
-            .position(|argument| argument.starts_with("/bin/sh -c '"))
-            .expect("wrapped remote command argument");
+        assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
+        assert!(arguments.contains("/srv/work/feature"), "{arguments}");
         assert!(
-            host < wrapper,
-            "SSH destination must precede command: {arguments}"
+            arguments.contains("THEGN_REAP_WORKTREE=/srv/work/feature awk "),
+            "{arguments}"
         );
-        let script = decoded_scripts(&arguments).join("\n");
-        assert!(script.contains("/srv/work/feature"), "{script}");
+        assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
         assert!(
-            script.contains("THEGN_REAP_WORKTREE=/srv/work/feature awk "),
-            "{script}"
+            arguments.contains(".cache/thegn/dtach/*) rel="),
+            "{arguments}"
         );
-        assert!(script.contains("kill -TERM \"$pid\""), "{script}");
-        assert!(script.contains(".cache/thegn/dtach/*) rel="), "{script}");
-        assert!(script.contains("*/*|.|.."), "{script}");
+        assert!(arguments.contains("*/*|.|.."), "{arguments}");
     }
 
     #[test]
@@ -1878,14 +1853,13 @@ mod remote_session_reaper_tests {
         }
 
         let arguments = std::fs::read_to_string(log).unwrap();
-        let scripts = decoded_scripts(&arguments).join("\n");
         for path in ["/srv/work/alpha", "/srv/work/beta"] {
-            assert!(scripts.contains(path), "{scripts}");
+            assert!(arguments.contains(path), "{arguments}");
         }
-        assert_eq!(scripts.matches(" awk ").count(), 2, "{scripts}");
-        assert!(scripts.contains("THEGN_REAP_WORKTREE=/srv/work/alpha "));
-        assert!(scripts.contains("THEGN_REAP_WORKTREE=/srv/work/beta "));
-        assert_eq!(scripts.matches("rm -f --").count(), 4, "{scripts}");
+        assert_eq!(arguments.matches(" awk ").count(), 2, "{arguments}");
+        assert!(arguments.contains("THEGN_REAP_WORKTREE=/srv/work/alpha "));
+        assert!(arguments.contains("THEGN_REAP_WORKTREE=/srv/work/beta "));
+        assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
     }
 
     #[test]
@@ -1900,12 +1874,11 @@ mod remote_session_reaper_tests {
             .map(|arg| arg.to_string_lossy())
             .collect::<Vec<_>>()
             .join("\n");
-        let script = decoded_scripts(&args).join("\n");
-        assert!(script.contains("worktree_command"), "{script}");
-        assert!(script.contains("length(worktree)"), "{script}");
-        assert!(script.contains("suffix == \"/\""), "{script}");
-        assert!(script.contains(".cache/thegn/dtach/*"), "{script}");
-        assert!(script.contains("*/*|.|.."), "{script}");
+        assert!(args.contains("worktree_command"), "{args}");
+        assert!(args.contains("length(worktree)"), "{args}");
+        assert!(args.contains("suffix == \"/\""), "{args}");
+        assert!(args.contains(".cache/thegn/dtach/*"), "{args}");
+        assert!(args.contains("*/*|.|.."), "{args}");
     }
 }
 

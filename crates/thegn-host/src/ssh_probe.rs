@@ -324,22 +324,6 @@ mod tests {
     use super::*;
     use thegn_core::placement::TransportKind;
 
-    fn decoded_script(command: &str) -> String {
-        use base64::Engine as _;
-
-        let payload = command
-            .split_once("p=")
-            .and_then(|(_, rest)| rest.split_once(';'))
-            .map(|(payload, _)| payload)
-            .expect("SSH wrapper payload");
-        String::from_utf8(
-            base64::engine::general_purpose::STANDARD
-                .decode(payload)
-                .expect("base64 payload"),
-        )
-        .expect("probe script is utf8")
-    }
-
     fn ssh() -> SshPlacement {
         SshPlacement::plain("test-host".into(), 22, false, TransportKind::Ssh)
     }
@@ -349,9 +333,8 @@ mod tests {
         let status = probe_with(&ssh(), Some("/srv/worktree"), |argv, timeout| {
             assert_eq!(timeout, PROBE_TIMEOUT);
             assert_eq!(argv[0], "ssh");
-            let script = decoded_script(argv.last().unwrap());
-            assert!(script.contains("dtach"));
-            assert!(script.contains("mosh-server"));
+            assert!(argv.iter().any(|arg| arg.contains("dtach")));
+            assert!(argv.iter().any(|arg| arg.contains("mosh-server")));
             Some((
                 SshProbeResult::Reachable,
                 format!("{PROBE_MARKER} DTACH=1 MOSH=0"),
@@ -375,7 +358,7 @@ mod tests {
                 // OpenSSH joins arguments after the host into one remote command.
                 // control_argv quotes the whole `sh -lc <script>` invocation so
                 // that joining and reparsing preserves the script as one argument.
-                let remote_command = decoded_script(argv.last().expect("quoted remote command"));
+                let remote_command = argv.last().expect("quoted remote command");
                 assert!(remote_command.contains("/bin/sh"), "{remote_command}");
                 assert!(remote_command.contains("-lc"), "{remote_command}");
                 assert!(

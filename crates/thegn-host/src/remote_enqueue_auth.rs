@@ -848,7 +848,7 @@ pub(crate) fn revoke_for_sandbox(
 fn ssh_command(target: &SshTarget, remote_script: &str) -> Command {
     let mut argv = target.ssh_base(true);
     argv.push(target.host.clone());
-    argv.push(thegn_core::remote::ssh_remote_command(remote_script, false));
+    argv.push(remote_script.to_string());
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
@@ -2251,7 +2251,9 @@ mod tests {
             pairing_id: "public-id".into(),
         };
         let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg(ssh_install_script("/host/worktree-a"));
+        command
+            .arg("-c")
+            .arg(ssh_install_script("/host/worktree-a"));
         command.env("HOME", temp.path());
 
         stream_credential_within(command, &credential, Duration::from_secs(5))
