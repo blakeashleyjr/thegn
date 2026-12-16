@@ -107,6 +107,7 @@ impl DetectedToolchainFiles {
                     config_files.push(relative);
                 }
             }
+            config_files.extend(mise_env_conf_d_files(worktree, &env));
         }
 
         for path in PIN_FILES {
@@ -164,6 +165,100 @@ impl DetectedToolchainFiles {
     }
 }
 
+fn mise_env_conf_d_files(worktree: &Path, env: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for root in ["mise/conf.d", ".mise/conf.d", ".config/mise/conf.d"] {
+        let absolute = worktree.join(root);
+        if !safe_directory_without_symlinks(worktree, root) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&absolute) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let relative = format!("{root}/{name}");
+            if readable_regular_file(worktree, &relative).is_some()
+                && is_mise_conf_d_file(&relative, env)
+            {
+                files.push(relative);
+                continue;
+            }
+            let fragment = entry.path();
+            if is_symlink(&fragment) || !fragment.is_dir() {
+                continue;
+            }
+            for file in [format!("mise.{env}.toml"), format!("mise.{env}.local.toml")] {
+                let nested = format!("{relative}/{file}");
+                if readable_regular_file(worktree, &nested).is_some() {
+                    files.push(nested);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn is_mise_conf_d_file(path: &str, env: &str) -> bool {
+    let Some(name) = ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+        .iter()
+        .find_map(|root| path.strip_prefix(root))
+    else {
+        return false;
+    };
+    match name.split_once('/') {
+        Some((fragment, file)) if !file.contains('/') && safe_conf_d_fragment(fragment) => {
+            file.strip_prefix("mise.")
+                .and_then(profile_suffix)
+                .is_some_and(|profile| profile == env)
+        }
+        Some(_) => false,
+        None => single_conf_d_profile(name).is_some_and(|profile| profile == env),
+    }
+}
+
+fn safe_conf_d_fragment(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn safe_directory_without_symlinks(worktree: &Path, relative: &str) -> bool {
+    let mut path = worktree.to_path_buf();
+    for component in Path::new(relative).components() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        path.push(part);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn profile_suffix(name: &str) -> Option<&str> {
+    let profile = name
+        .strip_suffix(".local.toml")
+        .or_else(|| name.strip_suffix(".toml"))?;
+    safe_env_name(profile).then_some(profile)
+}
+
+fn single_conf_d_profile(name: &str) -> Option<&str> {
+    let base = name
+        .strip_suffix(".local.toml")
+        .or_else(|| name.strip_suffix(".toml"))?;
+    let (fragment, profile) = base.rsplit_once('.')?;
+    (safe_conf_d_fragment(fragment) && safe_env_name(profile)).then_some(profile)
+}
+
 fn mise_env_config_names(env: &str) -> Vec<String> {
     [
         format!("mise.{env}.toml"),
@@ -219,6 +314,24 @@ fn is_config_name(path: &str) -> bool {
     }
     if let Some(name) = path.strip_prefix("conf.d/") {
         return safe_leaf_toml(name);
+    }
+    if ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+        .iter()
+        .any(|root| path.strip_prefix(root).is_some())
+    {
+        return ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+            .iter()
+            .filter_map(|root| path.strip_prefix(root))
+            .any(|name| {
+                match name.split_once('/') {
+                    Some((fragment, file)) if !file.contains('/') => {
+                        safe_conf_d_fragment(fragment)
+                            && file.strip_prefix("mise.").and_then(profile_suffix).is_some()
+                    }
+                    Some(_) => false,
+                    None => single_conf_d_profile(name).is_some(),
+                }
+            });
     }
     path.strip_prefix("mise.")
         .and_then(|name| name.strip_suffix(".toml"))
@@ -790,6 +903,7 @@ mod tests {
     fn env_scoped_mise_variants_change_the_detected_trust_identity() {
         let dir = temp("env-variants");
         let names = [
+            "mise.ci.toml",
             "mise.ci.local.toml",
             ".mise.ci.toml",
             ".mise.ci.local.toml",
@@ -801,6 +915,12 @@ mod tests {
             ".config/mise.ci.local.toml",
             ".config/mise/config.ci.toml",
             ".config/mise/config.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/conf.d/web/mise.ci.local.toml",
         ];
         for name in names {
             write(dir.path(), name, "initial");
@@ -809,7 +929,6 @@ mod tests {
         let expected = names
             .iter()
             .copied()
-            .chain(["mise.ci.toml"])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         assert_eq!(

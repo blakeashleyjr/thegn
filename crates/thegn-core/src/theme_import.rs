@@ -257,32 +257,34 @@ pub fn convert_gogh(scheme: &GoghScheme) -> Result<UserTheme, ThemeImportError> 
 }
 
 fn parse_json(text: &str) -> Result<GoghScheme, ThemeImportError> {
-    let fields: JsonFields = serde_json::from_str(text).map_err(|error| {
+    let JsonFields(entries) = serde_json::from_str(text).map_err(|error| {
         let message = error.to_string();
         if message.starts_with("THEGN_NOT_AN_OBJECT") {
-            return ThemeImportError::NotAnObject;
+            ThemeImportError::NotAnObject
+        } else {
+            ThemeImportError::InvalidJson(message)
         }
-        for (marker, make_error) in [
-            ("THEGN_UNKNOWN_FIELD:", 0),
-            ("THEGN_DUPLICATE_FIELD:", 1),
-            ("THEGN_NON_STRING_FIELD:", 2),
-        ] {
-            if let Some(field) = message.strip_prefix(marker) {
-                let field = field.split(" at line ").next().unwrap_or(field).to_owned();
-                return match make_error {
-                    0 => ThemeImportError::UnknownField(field),
-                    1 => ThemeImportError::DuplicateField(field),
-                    _ => ThemeImportError::NonStringField(field),
-                };
-            }
-        }
-        ThemeImportError::InvalidJson(message)
     })?;
-    let fields = fields.0;
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, _) in &entries {
+        if !FIELDS.contains(&key.as_str()) {
+            return Err(ThemeImportError::UnknownField(key.clone()));
+        }
+        if !seen.insert(key) {
+            return Err(ThemeImportError::DuplicateField(key.clone()));
+        }
+    }
+    let mut fields = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(value) = value.as_str() else {
+            return Err(ThemeImportError::NonStringField(key));
+        };
+        fields.insert(key, Some(value.to_owned()));
+    }
     from_fields(fields)
 }
 
-struct JsonFields(BTreeMap<String, Option<String>>);
+struct JsonFields(Vec<(String, serde_json::Value)>);
 
 impl<'de> Deserialize<'de> for JsonFields {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -302,25 +304,10 @@ impl<'de> Deserialize<'de> for JsonFields {
             where
                 A: MapAccess<'de>,
             {
-                let mut fields = BTreeMap::new();
+                let mut fields = Vec::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if !FIELDS.contains(&key.as_str()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "THEGN_UNKNOWN_FIELD:{key}"
-                        )));
-                    }
-                    if fields.contains_key(&key) {
-                        return Err(serde::de::Error::custom(format!(
-                            "THEGN_DUPLICATE_FIELD:{key}"
-                        )));
-                    }
                     let value = map.next_value::<serde_json::Value>()?;
-                    let Some(value) = value.as_str() else {
-                        return Err(serde::de::Error::custom(format!(
-                            "THEGN_NON_STRING_FIELD:{key}"
-                        )));
-                    };
-                    fields.insert(key, Some(value.to_owned()));
+                    fields.push((key, value));
                 }
                 Ok(JsonFields(fields))
             }
@@ -646,6 +633,22 @@ mod tests {
     fn json_duplicate_fields_are_rejected() {
         assert_eq!(
             parse_gogh(br##"{"background":"#000000","background":"#ffffff"}"##),
+            Err(ThemeImportError::DuplicateField("background".into()))
+        );
+    }
+
+    #[test]
+    fn json_field_errors_keep_full_keys_and_validate_complete_syntax() {
+        assert_eq!(
+            parse_gogh(br#"{"bad at line label": "x"}"#),
+            Err(ThemeImportError::UnknownField("bad at line label".into()))
+        );
+        assert!(matches!(
+            parse_gogh(br#"{"unknown"}"#),
+            Err(ThemeImportError::InvalidJson(_))
+        ));
+        assert_eq!(
+            parse_gogh(br##"{"background":0,"background":"#ffffff"}"##),
             Err(ThemeImportError::DuplicateField("background".into()))
         );
     }

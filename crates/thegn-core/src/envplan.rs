@@ -139,6 +139,7 @@ for env in ${MISE_ENV:-}; do
     '') ;;
     *[!A-Za-z0-9_-]*) echo MISE_ENV_INVALID=1 ;;
     *)
+      set +f
       for file in \
         "mise.${env}.toml" "mise.${env}.local.toml" \
         ".mise.${env}.toml" ".mise.${env}.local.toml" \
@@ -148,6 +149,20 @@ for env in ${MISE_ENV:-}; do
         ".config/mise/config.${env}.toml" ".config/mise/config.${env}.local.toml"; do
         emit_toolchain_file CONFIG "$file"
       done
+      for root in mise/conf.d .mise/conf.d .config/mise/conf.d; do
+        for file in "$root"/*."$env".toml "$root"/*."$env".local.toml; do
+          [ -f "$file" ] || continue
+          emit_toolchain_file CONFIG "$file"
+        done
+        for dir in "$root"/*; do
+          [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+          for file in "$dir"/mise."$env".toml "$dir"/mise."$env".local.toml; do
+            [ -f "$file" ] || continue
+            emit_toolchain_file CONFIG "$file"
+          done
+        done
+      done
+      set -f
       ;;
   esac
 done
@@ -2059,9 +2074,18 @@ mod tests {
             ".config/mise.ci.local.toml",
             ".config/mise/config.ci.toml",
             ".config/mise/config.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/conf.d/web/mise.ci.local.toml",
             "mise.staging.toml",
             "mise.other.toml",
         ] {
+            if let Some(parent) = d.join(name).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
             write(&d, name, "declared");
         }
         let shell = std::process::Command::new("sh")
@@ -2082,18 +2106,43 @@ mod tests {
         assert!(output.status.success());
         let remote = detect_from_probe(&String::from_utf8_lossy(&output.stdout));
         let local = detect_with_mise_env(&d, Some(envs));
-        assert!(remote
+        let expected = [
+            ".config/mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+            "mise.staging.toml",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            remote
+                .toolchain_files
+                .config_files()
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        assert!(!remote
             .toolchain_files
             .config_files()
-            .contains(&"mise.ci.local.toml".to_string()));
-        assert!(remote
-            .toolchain_files
-            .config_files()
-            .contains(&".config/mise/config.ci.local.toml".to_string()));
-        assert!(remote
-            .toolchain_files
-            .config_files()
-            .contains(&"mise.staging.toml".to_string()));
+            .contains(&"mise.other.toml".to_string()));
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
