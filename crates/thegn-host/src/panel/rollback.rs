@@ -9,6 +9,7 @@
 //! decoupled from the panel's hunk cache.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use termwiz::input::{KeyCode, Modifiers};
 
@@ -26,9 +27,13 @@ pub struct RollbackRow {
     pub path: String,
     /// Porcelain status glyph ("M", "A", "?", …) for display.
     pub status: String,
+    pub stage: Stage,
     /// Untracked files are *deleted* on discard (`clean -f`); tracked ones are
     /// restored from HEAD (`checkout HEAD --` — index and worktree both).
     pub untracked: bool,
+    /// Discard removes this file instead of restoring a HEAD version.
+    /// Includes staged-new files whose worktree copy was subsequently edited.
+    pub deletes: bool,
 }
 
 /// What a key meant to the modal.
@@ -46,12 +51,14 @@ pub struct RollbackModal {
     pub rows: Vec<RollbackRow>,
     pub marked: BTreeSet<usize>,
     pub cursor: usize,
+    worktree: PathBuf,
+    selection_invalidated: bool,
 }
 
 impl RollbackModal {
     /// Build from the changes section's rows. Conflicted entries are excluded —
     /// discarding mid-conflict is a separate, more dangerous operation.
-    pub fn from_changes(changes: &[ChangeRow]) -> Self {
+    pub fn from_changes(changes: &[ChangeRow], worktree: PathBuf) -> Self {
         let rows = changes
             .iter()
             .filter(|c| c.stage != Stage::Conflict)
@@ -59,12 +66,16 @@ impl RollbackModal {
                 path: c.path.clone(),
                 status: c.status.clone(),
                 untracked: c.stage == Stage::Untracked,
+                stage: c.stage,
+                deletes: c.stage == Stage::Untracked || c.added_in_index,
             })
             .collect();
         RollbackModal {
             rows,
             marked: BTreeSet::new(),
             cursor: 0,
+            worktree,
+            selection_invalidated: false,
         }
     }
 
@@ -72,18 +83,85 @@ impl RollbackModal {
         self.rows.is_empty()
     }
 
+    /// Drop modal entries whose current panel state no longer matches the
+    /// snapshot the user opened. Marks and cursor follow surviving row identities.
+    pub fn refresh_changes(&mut self, changes: &[ChangeRow]) {
+        let cursor_row = self.rows.get(self.cursor).cloned();
+        let marked_rows: Vec<(String, Stage)> = self
+            .marked
+            .iter()
+            .filter_map(|index| {
+                self.rows
+                    .get(*index)
+                    .map(|row| (row.path.clone(), row.stage))
+            })
+            .collect();
+        let had_marks = !self.marked.is_empty();
+        let had_cursor = cursor_row.is_some();
+        self.rows = self
+            .rows
+            .iter()
+            .filter_map(|old| {
+                let current = changes
+                    .iter()
+                    .find(|change| change.path == old.path && change.stage == old.stage)?;
+                let deletes = current.stage == Stage::Untracked || current.added_in_index;
+                (current.stage == old.stage
+                    && current.stage != Stage::Conflict
+                    && (current.stage == Stage::Untracked) == old.untracked
+                    && deletes == old.deletes)
+                    .then(|| RollbackRow {
+                        path: current.path.clone(),
+                        status: current.status.clone(),
+                        stage: current.stage,
+                        untracked: current.stage == Stage::Untracked,
+                        deletes,
+                    })
+            })
+            .collect();
+        self.marked = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                marked_rows
+                    .contains(&(row.path.clone(), row.stage))
+                    .then_some(index)
+            })
+            .collect();
+        let cursor_survived = cursor_row.as_ref().is_some_and(|cursor| {
+            self.rows
+                .iter()
+                .any(|row| row.path == cursor.path && row.stage == cursor.stage)
+        });
+        self.cursor = cursor_row
+            .and_then(|cursor| {
+                self.rows
+                    .iter()
+                    .position(|row| row.path == cursor.path && row.stage == cursor.stage)
+            })
+            .unwrap_or_else(|| self.cursor.min(self.rows.len().saturating_sub(1)));
+        let marked_survived = !self.marked.is_empty();
+        if (had_marks && !marked_survived) || (!had_marks && had_cursor && !cursor_survived) {
+            self.selection_invalidated = true;
+        }
+    }
+
     pub fn move_up(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
+        self.selection_invalidated = false;
     }
 
     pub fn move_down(&mut self) {
         if self.cursor + 1 < self.rows.len() {
             self.cursor += 1;
         }
+        self.selection_invalidated = false;
     }
 
     /// Toggle the mark on the cursor row.
     pub fn toggle(&mut self) {
+        self.selection_invalidated = false;
         if self.cursor < self.rows.len() && !self.marked.remove(&self.cursor) {
             self.marked.insert(self.cursor);
         }
@@ -91,15 +169,20 @@ impl RollbackModal {
 
     pub fn select_all(&mut self) {
         self.marked = (0..self.rows.len()).collect();
+        self.selection_invalidated = false;
     }
 
     pub fn clear_marks(&mut self) {
         self.marked.clear();
+        self.selection_invalidated = false;
     }
 
     /// The `(path, untracked)` pairs to discard — the marked rows, or (when
     /// nothing is marked) the cursor row as a convenience.
     pub fn marked_paths(&self) -> Vec<(String, bool)> {
+        if self.selection_invalidated {
+            return Vec::new();
+        }
         let idxs: Vec<usize> = if !self.marked.is_empty() {
             self.marked.iter().copied().collect()
         } else if self.rows.is_empty() {
@@ -113,9 +196,33 @@ impl RollbackModal {
             .collect()
     }
 
-    /// How many untracked files the current selection would delete.
-    pub fn untracked_in_selection(&self) -> usize {
-        self.marked_paths().iter().filter(|(_, u)| *u).count()
+    /// Return the confirmation payload only while the modal still belongs to
+    /// the active worktree.
+    pub fn paths_for_worktree(&self, worktree: &Path) -> Option<Vec<(String, bool)>> {
+        self.belongs_to_worktree(worktree)
+            .then(|| self.marked_paths())
+    }
+
+    pub fn belongs_to_worktree(&self, worktree: &Path) -> bool {
+        self.worktree.as_path() == worktree
+    }
+
+    /// How many selected rows will be removed rather than restored.
+    pub fn deletes_in_selection(&self) -> usize {
+        if self.selection_invalidated {
+            return 0;
+        }
+        let idxs: Vec<usize> = if !self.marked.is_empty() {
+            self.marked.iter().copied().collect()
+        } else if self.rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.cursor.min(self.rows.len() - 1)]
+        };
+        idxs.into_iter()
+            .filter_map(|index| self.rows.get(index))
+            .filter(|row| row.deletes)
+            .count()
     }
 
     /// Build the cursor row's preview lines from the panel hunk cache. Untracked
@@ -199,9 +306,9 @@ impl RollbackModal {
         const COLS: usize = 76;
         let list_rows = self.rows.len().min(10);
         let preview_rows = preview.len().min(8);
-        // Surface the irreversible part: untracked files are *deleted*, not
-        // restorable from HEAD, so call out their count in the badge.
-        let deletes = self.untracked_in_selection();
+        // Surface the irreversible part: rows without a HEAD version are
+        // deleted, so call out their count in the badge.
+        let deletes = self.deletes_in_selection();
         let badge = if deletes > 0 {
             format!(" {} marked · {deletes} delete ", self.marked.len())
         } else {
@@ -231,7 +338,7 @@ impl RollbackModal {
         for (row, r) in self.rows.iter().enumerate().skip(offset).take(list_rows) {
             let checked = self.marked.contains(&row);
             let box_glyph = if checked { "☑ " } else { "☐ " };
-            let status_tok = if r.untracked {
+            let status_tok = if r.deletes {
                 Tok::Slot(S::Ghost2)
             } else {
                 Tok::Slot(S::Text)
@@ -242,7 +349,7 @@ impl RollbackModal {
                 seg(status_tok, format!("{:<2} ", r.status)),
                 seg(Tok::Slot(S::Text), r.path.clone()),
             ];
-            if r.untracked {
+            if r.deletes {
                 segs.push(seg(Tok::Slot(S::Ghost2), "  (delete)"));
             }
             let bg = if row == self.cursor {
@@ -296,17 +403,21 @@ mod tests {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(0),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
 
     fn modal() -> RollbackModal {
-        RollbackModal::from_changes(&[
-            change("a.rs", Stage::Unstaged),
-            change("b.rs", Stage::Staged),
-            change("new.txt", Stage::Untracked),
-            change("conflict.rs", Stage::Conflict),
-        ])
+        RollbackModal::from_changes(
+            &[
+                change("a.rs", Stage::Unstaged),
+                change("b.rs", Stage::Staged),
+                change("new.txt", Stage::Untracked),
+                change("conflict.rs", Stage::Conflict),
+            ],
+            PathBuf::from("/worktree"),
+        )
     }
 
     #[test]
@@ -315,6 +426,99 @@ mod tests {
         assert_eq!(m.rows.len(), 3, "conflict row dropped");
         assert!(!m.rows[0].untracked);
         assert!(m.rows[2].untracked, "new.txt is untracked");
+        assert!(m.rows[2].deletes, "new.txt is deleted on discard");
+    }
+
+    #[test]
+    fn from_changes_warns_that_added_then_modified_files_will_be_deleted() {
+        let mut added_then_modified = change("new.rs", Stage::Unstaged);
+        added_then_modified.added_in_index = true;
+        let m = RollbackModal::from_changes(&[added_then_modified], PathBuf::from("/worktree"));
+
+        assert!(!m.rows[0].untracked, "the file is now present in the index");
+        assert!(m.rows[0].deletes, "there is no HEAD version to restore");
+        assert_eq!(m.deletes_in_selection(), 1);
+    }
+
+    #[test]
+    fn refresh_changes_drops_rows_that_changed_stage_and_preserves_survivors() {
+        let mut m = modal();
+        m.select_all();
+        let current = [
+            change("a.rs", Stage::Staged),
+            change("b.rs", Stage::Staged),
+            change("new.txt", Stage::Staged),
+        ];
+
+        m.refresh_changes(&current);
+
+        assert_eq!(
+            m.rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+            vec!["b.rs"]
+        );
+        assert_eq!(m.marked, BTreeSet::from([0]));
+        assert_eq!(m.cursor, 0);
+    }
+
+    #[test]
+    fn refresh_invalidates_marked_confirmation_when_no_marked_row_survives() {
+        let mut m = RollbackModal::from_changes(
+            &[change("new.txt", Stage::Untracked), change("other.rs", Stage::Unstaged)],
+            PathBuf::from("/worktree"),
+        );
+        m.toggle();
+        m.move_down();
+
+        m.refresh_changes(&[
+            change("new.txt", Stage::Staged),
+            change("other.rs", Stage::Unstaged),
+        ]);
+
+        assert_eq!(m.paths_for_worktree(Path::new("/worktree")), Some(Vec::new()));
+    }
+
+    #[test]
+    fn refresh_invalidates_cursor_confirmation_when_cursor_row_disappears() {
+        let mut m = RollbackModal::from_changes(
+            &[change("new.txt", Stage::Untracked), change("other.rs", Stage::Unstaged)],
+            PathBuf::from("/worktree"),
+        );
+
+        m.refresh_changes(&[
+            change("new.txt", Stage::Staged),
+            change("other.rs", Stage::Unstaged),
+        ]);
+
+        assert_eq!(m.paths_for_worktree(Path::new("/worktree")), Some(Vec::new()));
+    }
+
+    #[test]
+    fn refresh_preserves_duplicate_path_rows_by_stage() {
+        let untracked = change("file", Stage::Untracked);
+        let staged_delete = change("file", Stage::Staged);
+        let mut m = RollbackModal::from_changes(
+            &[staged_delete, untracked.clone()],
+            PathBuf::from("/worktree"),
+        );
+        m.cursor = 1;
+        m.toggle();
+
+        m.refresh_changes(&[change("file", Stage::Staged), untracked]);
+
+        assert_eq!(m.rows.len(), 2);
+        assert_eq!(m.rows[1].stage, Stage::Untracked);
+        assert_eq!(m.marked_paths(), vec![("file".into(), true)]);
+    }
+
+    #[test]
+    fn confirmation_payload_is_bound_to_opening_worktree() {
+        let m = modal();
+
+        assert!(m.paths_for_worktree(Path::new("/other-worktree")).is_none());
+        assert_eq!(
+            m.paths_for_worktree(Path::new("/worktree")),
+            Some(vec![("a.rs".into(), false)])
+        );
     }
 
     #[test]
@@ -350,7 +554,6 @@ mod tests {
         // a.rs/b.rs tracked (false), new.txt untracked (true).
         assert!(paths.contains(&("a.rs".to_string(), false)));
         assert!(paths.contains(&("new.txt".to_string(), true)));
-        assert_eq!(m.untracked_in_selection(), 1);
     }
 
     #[test]
