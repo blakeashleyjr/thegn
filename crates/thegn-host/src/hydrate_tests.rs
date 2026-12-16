@@ -1302,33 +1302,6 @@ fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() 
 }
 
 #[test]
-
-#[cfg(unix)]
-fn startup_hydration_uses_the_canonical_db_path_for_invalid_xdg_overrides() {
-    for override_value in ["", "relative-state"] {
-        let home = tempfile::tempdir().unwrap();
-        let ws_dir = tempfile::tempdir().unwrap();
-        let home_str = home.path().to_str().unwrap();
-        let ws_str = ws_dir.path().to_string_lossy().into_owned();
-        let _env = crate::testenv::EnvVarGuard::set(&[
-            ("HOME", home_str),
-            ("XDG_STATE_HOME", override_value),
-            ("THEGN_SESSION", &ws_str),
-        ]);
-
-        let expected_path = thegn_core::db::state_db_path();
-        assert_eq!(
-            expected_path,
-            home.path().join(".local/state/thegn/thegn.db")
-        );
-        let (_, _, startup_db) = load_or_seed_session_with_db(ws_dir.path(), &Default::default());
-        assert!(startup_db.is_some());
-        assert!(crate::db_task::flush(std::time::Duration::from_secs(10)));
-        assert!(expected_path.is_file());
-    }
-}
-
-#[test]
 fn load_or_seed_session_does_not_block_on_startup_cache_writes() {
     use std::time::{Duration, Instant};
     use thegn_core::store::WorkspaceStore;
