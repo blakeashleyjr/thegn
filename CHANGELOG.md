@@ -7,6 +7,20 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.173] — 2026-12-16
+
+### Fixed
+
+- Placement broker: releasing a tenancy works (it bound the wrong number of
+  parameters), hosts whose transport fails are skipped, and a reserved row is
+  released only by an exact compare-and-release.
+- Stable logging and CPU use, the dev CLI talking to the stable daemon, and
+  the `issues.get` / `issues.list` API calls returning the wrong team or a
+  generic error.
+- Refused commands no longer create the state logs directory to record their
+  error.
+- `just smoke` finds the binary when `CARGO_TARGET_DIR` is an absolute path.
+
 ## [0.1.0-alpha.172] — 2026-12-16
 
 Integrates about 240 reviewed fix lanes from the bug hunts and the Linear

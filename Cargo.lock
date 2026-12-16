@@ -7492,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-core"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7557,7 +7557,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-host"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7634,7 +7634,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-jobs"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -7653,7 +7653,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-media"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "futures",
  "libc",
@@ -7670,7 +7670,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-metrics"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "core-foundation",
  "libc",
@@ -7710,7 +7710,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-proc"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "libc",
  "nix 0.31.4",
@@ -7720,7 +7720,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-proxy"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "anyhow",
  "axum",
@@ -7741,7 +7741,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-sandbox-proto"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "serde",
  "serde_json",
@@ -7749,7 +7749,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-svc"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "anyhow",
  "axum",
@@ -7802,7 +7802,7 @@ dependencies = [
 
 [[package]]
 name = "thegn-voice"
-version = "0.1.0-alpha.172"
+version = "0.1.0-alpha.173"
 dependencies = [
  "anyhow",
  "cpal",
