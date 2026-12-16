@@ -42,10 +42,28 @@ impl Fixture {
         }
         let ssh_log = root.join("ssh-log");
         let dtach_log = root.join("dtach-log");
-        let ssh = "#!/bin/sh\ni=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i+1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\nhost=0\nfor arg do if [ \"$host\" = 1 ]; then [ \"$arg\" = -- ] || remote=\"${remote:+$remote }$arg\"; fi; [ \"$arg\" = example-host ] && host=1; done\n[ \"$host\" = 1 ] || exit 91\nHOME=$SSH_REMOTE_HOME\nPATH=$SSH_REMOTE_PATH\nDTACH_LOG=$SSH_DTACH_LOG\nTMPDIR=$SSH_REMOTE_TMP\nexport HOME PATH DTACH_LOG TMPDIR\neval \"$remote\"\n";
+        let ssh_body = "i=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i+1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\nhost=0\nfor arg do if [ \"$host\" = 1 ]; then [ \"$arg\" = -- ] || remote=\"${remote:+$remote }$arg\"; fi; [ \"$arg\" = example-host ] && host=1; done\n[ \"$host\" = 1 ] || exit 91\nHOME=$SSH_REMOTE_HOME\nPATH=$SSH_REMOTE_PATH\nDTACH_LOG=$SSH_DTACH_LOG\nTMPDIR=$SSH_REMOTE_TMP\nexport HOME PATH DTACH_LOG TMPDIR\neval \"$remote\"\n";
+        let remote_path = std::env::join_paths(std::iter::once(remote_bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("remote fixture PATH");
+        // Pane launches start from a curated environment, so the fake
+        // transport carries its fixture paths itself rather than reading
+        // variables the CLI set (an interactive session never sees them).
+        let preamble: String = [
+            ("SSH_LOG", ssh_log.as_os_str()),
+            ("SSH_REMOTE_HOME", remote_home.as_os_str()),
+            ("SSH_REMOTE_PATH", remote_path.as_os_str()),
+            ("SSH_DTACH_LOG", dtach_log.as_os_str()),
+            ("SSH_REMOTE_TMP", remote_tmp.as_os_str()),
+        ]
+        .iter()
+        .map(|(key, value)| format!("{key}={}\n", sh_quote(&value.to_string_lossy())))
+        .collect();
+        let ssh = format!("#!/bin/sh\n{preamble}{ssh_body}");
         let reject = "#!/bin/sh\necho unexpected transport invocation >&2\nexit 91\n";
         for (dir, name, script) in [
-            (&bin, "ssh", ssh),
+            (&bin, "ssh", ssh.as_str()),
             (&bin, "scp", reject),
             (&bin, "rsync", reject),
         ] {
@@ -76,7 +94,7 @@ impl Fixture {
             let out = git(&repo, args);
             assert!(out.status.success(), "git {args:?}: {out:?}");
         }
-        let daemon = Self::command_for(&root, &repo, &ssh_log, &["daemon"])
+        let daemon = Self::command_for(&root, &repo, &["daemon"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .stdin(Stdio::null())
@@ -94,16 +112,12 @@ impl Fixture {
         fixture.wait_ready();
         fixture
     }
-    fn command_for(root: &Path, repo: &Path, log: &Path, args: &[&str]) -> Command {
+    fn command_for(root: &Path, repo: &Path, args: &[&str]) -> Command {
         let bin = root.join("bin");
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         )))
         .expect("fixture PATH");
-        let remote_path = std::env::join_paths(std::iter::once(root.join("remote-bin")).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("remote fixture PATH");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_thegn"));
         cmd.env_clear()
             .envs(state_env_all(root))
@@ -112,11 +126,6 @@ impl Fixture {
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_RUNTIME_DIR", root.join("runtime"))
             .env("THEGN_DIR", root.join("app"))
-            .env("SSH_LOG", log)
-            .env("SSH_REMOTE_HOME", root.join("remote-home"))
-            .env("SSH_REMOTE_PATH", remote_path)
-            .env("SSH_DTACH_LOG", root.join("dtach-log"))
-            .env("SSH_REMOTE_TMP", root.join("remote-tmp"))
             .env("PATH", path)
             .current_dir(repo)
             .stdin(Stdio::null())
@@ -124,7 +133,7 @@ impl Fixture {
         cmd
     }
     fn command(&self, args: &[&str]) -> Command {
-        Self::command_for(&self.root, &self.repo, &self.ssh_log, args)
+        Self::command_for(&self.root, &self.repo, args)
     }
     pub(super) fn run(&self, args: &[&str]) -> Output {
         let out = self.command(args).output().expect("run thegn CLI");
@@ -267,12 +276,16 @@ impl Fixture {
         calls
             .into_iter()
             .map(|entry| {
-                std::fs::read(entry.path().join("argv"))
+                let mut argv: Vec<String> = std::fs::read(entry.path().join("argv"))
                     .expect("read ssh argv")
                     .split(|b| *b == 0)
                     .filter(|a| !a.is_empty())
                     .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .collect()
+                    .collect();
+                if let Some(remote) = argv.last_mut() {
+                    *remote = decode_remote_command(remote);
+                }
+                argv
             })
             .collect()
     }
@@ -384,4 +397,26 @@ fn find_git_dir(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Remote commands travel base64-wrapped (`ssh_remote_command`) so a login
+/// shell cannot reparse them; unwrap every layer so assertions see the script.
+fn decode_remote_command(remote: &str) -> String {
+    use base64::Engine as _;
+    const MARK: &str = "decoded=$(printf %s ";
+    let mut text = remote.to_owned();
+    while let Some(start) = text.find(MARK) {
+        let payload: String = text[start + MARK.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            .collect();
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&payload) else {
+            break;
+        };
+        text = String::from_utf8_lossy(&bytes).into_owned();
+    }
+    text
 }
