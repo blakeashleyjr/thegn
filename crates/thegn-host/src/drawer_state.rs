@@ -73,14 +73,21 @@ pub(crate) fn capture_registered_identity(
     (identity.common_dir() == &expected_common).then_some(identity)
 }
 
-pub(crate) fn capture_group_identities(
+#[derive(Default)]
+pub(crate) struct GroupIdentityCapturePlan {
+    by_root: HashMap<String, Vec<usize>>,
+}
+
+pub(crate) fn prepare_group_identity_capture(
     db: &thegn_core::db::Db,
     cfg: &thegn_core::config::Config,
     groups: &mut [crate::session::WorktreeGroup],
-) {
+) -> GroupIdentityCapturePlan {
     use thegn_core::store::WorkspaceStore;
 
-    let Ok(rows) = db.worktrees() else { return };
+    let Ok(rows) = db.worktrees() else {
+        return GroupIdentityCapturePlan::default();
+    };
     let mut rows_by_key = HashMap::new();
     for row in &rows {
         rows_by_key
@@ -127,7 +134,14 @@ pub(crate) fn capture_group_identities(
             .or_default()
             .push(index);
     }
-    for (root, indexes) in by_root {
+    GroupIdentityCapturePlan { by_root }
+}
+
+pub(crate) fn run_group_identity_capture(
+    groups: &mut [crate::session::WorktreeGroup],
+    plan: GroupIdentityCapturePlan,
+) {
+    for (root, indexes) in plan.by_root {
         let paths: Vec<&Path> = indexes
             .iter()
             .map(|&index| Path::new(groups[index].path.as_str()))
@@ -142,6 +156,15 @@ pub(crate) fn capture_group_identities(
             groups[index].git_identity = identity.ok();
         }
     }
+}
+
+pub(crate) fn capture_group_identities(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    groups: &mut [crate::session::WorktreeGroup],
+) {
+    let plan = prepare_group_identity_capture(db, cfg, groups);
+    run_group_identity_capture(groups, plan);
 }
 
 pub(crate) fn capture_renamed_identity(

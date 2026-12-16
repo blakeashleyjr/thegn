@@ -430,8 +430,9 @@ pub struct WorktreeGroup {
     pub kind: GroupKind,
     /// Worktree dir on disk.
     pub path: String,
-    /// Exact Git registration captured during off-loop session hydration.
-    /// `None` means this group is not a verified local Git worktree.
+    /// Exact Git registration captured by a background worker after hydration.
+    /// `None` means capture is pending or this is not a verified local Git
+    /// worktree.
     pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -816,8 +817,6 @@ impl Session {
                 }
             }
         });
-
-        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
 
         let active = db
             .active_tab(session)?
@@ -1236,10 +1235,10 @@ impl Session {
             registry_rows.as_deref(),
             &mut worktrees,
         );
-        // Only the adopted groups leave this function; re-capturing the live
-        // ones would cost a git inspection per existing worktree on the writer.
+        // Only adopted groups leave this function; the caller prepares their
+        // identity capture from these DB rows and runs Git after releasing the
+        // writer.
         let mut adopted = worktrees.split_off(before);
-        crate::drawer_state::capture_group_identities(db, cfg, &mut adopted);
         adopted
     }
 
@@ -1343,7 +1342,6 @@ impl Session {
                 GroupKind::Home,
                 repo_path,
             ));
-            crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
             // A path that resolves to a git main-worktree is a "repo"
             // workspace; anything else is a plain "dir" workspace.
             let kind = if thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some()

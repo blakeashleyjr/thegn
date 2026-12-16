@@ -986,6 +986,8 @@ pub async fn main(
     // order is behavior-neutral: `refresh_rx` still moves into `event_loop` and
     // the ticker still receives its clone at its spawn site below.
     let (refresh_tx, refresh_rx) = tokio_mpsc::unbounded_channel::<RefreshKind>();
+    let (group_identity_tx, group_identity_rx) =
+        tokio_mpsc::unbounded_channel::<Vec<crate::session::WorktreeGroup>>();
     crate::update_notice::spawn(
         cfg.update
             .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
@@ -1451,6 +1453,8 @@ pub async fn main(
         schedule,
         refresh_tx,
         refresh_rx,
+        group_identity_tx,
+        group_identity_rx,
         fold_tx,
         fold_rx,
         drive_tx,
@@ -7629,6 +7633,8 @@ async fn event_loop<T: Terminal>(
     mut schedule: ScheduleOwner,
     refresh_tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     mut refresh_rx: tokio_mpsc::UnboundedReceiver<RefreshKind>,
+    group_identity_tx: tokio_mpsc::UnboundedSender<Vec<crate::session::WorktreeGroup>>,
+    mut group_identity_rx: tokio_mpsc::UnboundedReceiver<Vec<crate::session::WorktreeGroup>>,
     fold_tx: tokio_mpsc::UnboundedSender<anyhow::Result<crate::integrate::FoldReport>>,
     mut fold_rx: tokio_mpsc::UnboundedReceiver<anyhow::Result<crate::integrate::FoldReport>>,
     drive_tx: crate::handlers::merge_queue::DriveTx,
@@ -10336,6 +10342,7 @@ async fn event_loop<T: Terminal>(
     // carried across iterations so sustained readiness cannot pin one source.
     let mut ingress_rotation: usize = 0;
     let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
+    let startup_identity_groups = session.worktrees.clone();
     loop {
         recorder_workers.reap();
         if help_registry.page("index").is_none()
@@ -10536,6 +10543,26 @@ async fn event_loop<T: Terminal>(
                 std::sync::Arc::clone(&heal_gate),
                 startup_heal_workspaces_dir.clone(),
             );
+            // Group identity capture reads the DB registry and probes Git.
+            // Start it only after the successful first frame and publish the
+            // result back to the loop, where group epochs reject stale rows.
+            let identity_groups = startup_identity_groups.clone();
+            let identity_cfg = current_config.clone();
+            let identity_tx = group_identity_tx.clone();
+            let identity_waker = waker.clone();
+            tokio::task::spawn_blocking(move || {
+                let Ok(db) = thegn_core::db::Db::open() else {
+                    return;
+                };
+                let mut groups = identity_groups;
+                crate::drawer_state::capture_group_identities(&db, &identity_cfg, &mut groups);
+                if let Err(error) = identity_tx.send(groups) {
+                    tracing::debug!(target: "thegn::startup", %error, "group identity result receiver is gone");
+                }
+                if let Err(error) = identity_waker.wake() {
+                    tracing::debug!(target: "thegn::startup", %error, "group identity result wake failed");
+                }
+            });
             // Startup discovery and maintenance scans are admitted only after
             // the writer confirms a successful composed-frame write.
             // Startup sweep of merged worktrees past their grace period
@@ -12399,6 +12426,18 @@ async fn event_loop<T: Terminal>(
                 }
                 pending_switch.clear(seq);
                 dirty = true;
+            }
+        }
+        while let Ok(captured_groups) = group_identity_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Other);
+            for captured in captured_groups {
+                if let Some(group) = session
+                    .worktrees
+                    .iter_mut()
+                    .find(|group| group.epoch == captured.epoch)
+                {
+                    group.git_identity = captured.git_identity;
+                }
             }
         }
         while let Ok((worktree, seq, cache)) = test_cache_rx.try_recv() {
@@ -34167,6 +34206,7 @@ mod startup_deferred_work_tests {
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
             "drawer_runtime.prewarm_files_with_identity(",
+            "crate::drawer_state::capture_group_identities(",
         ] {
             assert!(
                 gated.contains(work),
@@ -34196,6 +34236,7 @@ mod startup_deferred_work_tests {
             "startup_gc_wanted(&current_config)",
             "request_preview_scan(",
             "thegn-crashscan",
+            "crate::drawer_state::capture_group_identities(",
         ] {
             assert!(
                 !before_gate.contains(work),
@@ -34203,6 +34244,19 @@ mod startup_deferred_work_tests {
             );
         }
         assert!(startup_heal > frame_gate);
+    }
+
+    #[test]
+    fn startup_group_identity_capture_is_deferred_until_after_first_frame() {
+        let source = include_str!("run.rs");
+        let frame_gate = source
+            .find("if let Some(first_written_at) = writer.take_first_successful_frame(")
+            .expect("successful terminal write gate");
+        let capture = source
+            .find("crate::drawer_state::capture_group_identities(")
+            .expect("startup group identity capture");
+        assert!(capture > frame_gate);
+        assert!(source[frame_gate..capture].contains("tokio::task::spawn_blocking(move ||"));
     }
 }
 

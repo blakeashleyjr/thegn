@@ -65,7 +65,8 @@ Startup work needed only after launch SHALL not gate the first composed frame.
 The startup milestone and work deferred to it SHALL be triggered only after the
 terminal writer confirms a successful frame write. Help registry generation
 and optional host-cache binding SHALL proceed off the first-frame path; pane
-daemon routing checks SHALL be installed before pane launch.
+daemon routing checks SHALL be installed before pane launch. Group Git identity
+capture SHALL start only after that write and SHALL run outside the event loop.
 
 #### Scenario: The terminal writer is still pending
 
@@ -73,6 +74,13 @@ daemon routing checks SHALL be installed before pane launch.
 - **THEN** the compositor can queue its first frame without waiting for help,
   daemon probing, host-cache binding, or tracker results
 - **AND** deferred startup work does not start until a frame write succeeds
+
+#### Scenario: Group identity capture does not delay startup
+
+- **WHEN** startup restores groups whose drawer Git identities are not cached
+- **THEN** the first terminal frame is written without waiting for their Git
+  probes
+- **AND** the probes run in a blocking worker after that write succeeds
 
 #### Scenario: Help opens before its registry is ready
 
