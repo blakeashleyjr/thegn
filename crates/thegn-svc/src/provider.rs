@@ -15,6 +15,7 @@
 //! auth); field names are defensive and easy to retarget to another platform.
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -3557,10 +3558,14 @@ impl SpritesProvider {
 }
 
 impl SpritesProvider {
-    /// `GET /fs/read`, streaming the body and refusing it past `limit` bytes.
+    /// Read a file without exposing binary bytes to Sprites 2's text exec
+    /// stream. The encoded data is fetched in bounded chunks so each exec stays
+    /// under the HTTP exec output cap.
     async fn fs_read_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
-        self.require_sprites1("fs/read")?;
         let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
+        if self.api_version == 2 {
+            return self.fs_read_v2_capped(id, path, limit).await;
+        }
         let resp = self
             .client
             .get(self.fs_op_url(id, "read")?)
@@ -3580,6 +3585,115 @@ impl SpritesProvider {
             .into());
         }
         response_bytes(resp, "sprites", "GET /fs/read", limit).await
+    }
+
+    async fn fs_read_v2_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        const CHUNK_BYTES: usize = 393_216;
+        let id = checked_sprite_name(id)?;
+        let path_arg = path.to_string();
+        let (code, output) = self
+            .run_exec_within(
+                &id,
+                &["/usr/bin/wc".into(), "-c".into(), "--".into(), path_arg.clone()],
+                None,
+                &[],
+                FILE_TRANSFER_TIMEOUT,
+            )
+            .await?;
+        anyhow::ensure!(
+            code == 0,
+            "sprites: file size check for {path} exited {code}: {output}"
+        );
+        let size = output
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("sprites: invalid file size response for {path}"))?;
+        anyhow::ensure!(
+            size <= limit,
+            "sprites: file {path} is {size} bytes, over the {limit}-byte read limit"
+        );
+
+        let quoted_path = thegn_core::util::sh_quote(path);
+        let mut bytes = Vec::with_capacity(size);
+        for offset in (0..size).step_by(CHUNK_BYTES) {
+            let script = format!(
+                "dd if={quoted_path} bs={CHUNK_BYTES} skip={} count=1 status=none | base64 -w0",
+                offset / CHUNK_BYTES
+            );
+            let (code, output) = self
+                .run_exec_within(
+                    &id,
+                    &["/bin/bash".into(), "-o".into(), "pipefail".into(), "-c".into(), script],
+                    None,
+                    &[],
+                    FILE_TRANSFER_TIMEOUT,
+                )
+                .await?;
+            anyhow::ensure!(
+                code == 0,
+                "sprites: file read for {path} exited {code}: {output}"
+            );
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(output.as_bytes())
+                .with_context(|| format!("sprites: invalid base64 while reading {path}"))?;
+            bytes.extend_from_slice(&chunk);
+        }
+        anyhow::ensure!(
+            bytes.len() == size,
+            "sprites: file {path} changed while it was being read"
+        );
+        Ok(bytes)
+    }
+
+    async fn fs_list_v2(&self, id: &str, path: &str) -> Result<Vec<FileEntry>> {
+        let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+        let id = checked_sprite_name(id)?;
+        let quoted_path = thegn_core::util::sh_quote(path);
+        let script = format!(
+            "find -- {quoted_path} -mindepth 1 -maxdepth 1 -printf '%y\\0%s\\0%f\\0' | base64 -w0"
+        );
+        let (code, output) = self
+            .run_exec_within(
+                &id,
+                &["/bin/bash".into(), "-o".into(), "pipefail".into(), "-c".into(), script],
+                None,
+                &[],
+                CONTROL_TIMEOUT,
+            )
+            .await?;
+        anyhow::ensure!(code == 0, "sprites: directory listing for {path} exited {code}: {output}");
+        let entries = base64::engine::general_purpose::STANDARD
+            .decode(output.as_bytes())
+            .with_context(|| format!("sprites: invalid base64 while listing {path}"))?;
+        let fields = entries.split(|byte| *byte == 0).collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.last().is_some_and(|field| field.is_empty()) && fields.len() % 3 == 1,
+            "sprites: malformed directory listing under {path}"
+        );
+        fields
+            .chunks_exact(3)
+            .map(|entry| {
+                let kind = entry[0];
+                let size = std::str::from_utf8(entry[1])
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry size under {path}"))?;
+                let name = std::str::from_utf8(entry[2])
+                    .ok()
+                    .ok_or_else(|| anyhow!("sprites: invalid directory entry name under {path}"))?;
+                let is_dir = match kind {
+                    b"d" => true,
+                    b"f" => false,
+                    _ => anyhow::bail!("sprites: unsupported file type in listing under {path}"),
+                };
+                Ok(FileEntry {
+                    name: name.to_string(),
+                    is_dir,
+                    size,
+                })
+            })
+            .collect()
     }
 }
 
@@ -3632,7 +3746,9 @@ impl ProviderFiles for SpritesProvider {
 
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
         Box::pin(async move {
-            self.require_sprites1("fs/list")?;
+            if self.api_version == 2 {
+                return self.fs_list_v2(id, path).await;
+            }
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
@@ -10442,6 +10558,106 @@ mod tests {
                 "{body} must be refused"
             );
         }
+    }
+
+    fn sprites_v2_exec_response(stdout: &str, exit_status: i32) -> String {
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "stdout", "data": stdout}),
+            serde_json::json!({"type": "exec", "exit_status": exit_status})
+        )
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_uses_exec_for_binary_file_bytes() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([0x00, 0xff, 0x41, 0x0a]);
+        let (base, server) = http_sequence_server(
+            vec![
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("4 /tmp/data\n", 0),
+                ),
+                ("200 OK".into(), sprites_v2_exec_response(&encoded, 0)),
+            ],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let bytes = ProviderFiles::read(&provider, "sprite", "/tmp/data")
+            .await
+            .expect("binary file read over exec");
+        assert_eq!(bytes, [0x00, 0xff, 0x41, 0x0a]);
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_reports_a_missing_file_from_exec_exit_code() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("wc: /missing: No such file or directory\n", 1),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read(&provider, "sprite", "/missing")
+            .await
+            .expect_err("missing file must fail");
+        assert!(error.to_string().contains("exited 1"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_read_rejects_file_over_limit_before_fetching_content() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                sprites_v2_exec_response("5 /tmp/data\n", 0),
+            )],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let error = ProviderFiles::read_limited(&provider, "sprite", "/tmp/data", 4)
+            .await
+            .expect_err("oversized file must fail");
+        assert!(error.to_string().contains("over the 4-byte read limit"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_v2_list_dir_decodes_exec_entries() {
+        let entries = [
+            b'd', 0, b'0', 0, b's', b'r', b'c', 0, b'f', 0, b'1', b'2', 0, b'm', b'a', b'i',
+            b'n', b'.', b'r', b's', 0,
+        ];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(entries);
+        let (base, server) = http_sequence_server(
+            vec![("200 OK".into(), sprites_v2_exec_response(&encoded, 0))],
+            None,
+        )
+        .await;
+        let provider = SpritesProvider::new(&base, "tok", "sprite").with_api_version(2);
+        let entries = ProviderFiles::list_dir(&provider, "sprite", "/workspace")
+            .await
+            .expect("directory listing over exec");
+        assert_eq!(
+            entries,
+            vec![
+                FileEntry {
+                    name: "src".into(),
+                    is_dir: true,
+                    size: 0,
+                },
+                FileEntry {
+                    name: "main.rs".into(),
+                    is_dir: false,
+                    size: 12,
+                },
+            ]
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[test]
