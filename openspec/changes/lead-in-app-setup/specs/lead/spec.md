@@ -46,6 +46,12 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **THEN** both files are copied into the private home
 - **AND** an existing `.claude.json` in the private home is preserved
 
+#### Scenario: MCP config publication fails during prepare
+
+- **WHEN** Lead MCP prepare mints a pairing and cannot publish its config file
+- **THEN** prepare revokes the pairing minted by that call
+- **AND** any newer pairing for the same label remains live
+
 ### Requirement: Stable keeps an explicitly set-up Lead
 
 On the stable channel the config clamp SHALL keep `[lead]` only when `[lead] preview = true`, and
