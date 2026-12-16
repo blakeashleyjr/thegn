@@ -102,16 +102,3 @@ The latest per-target results and rollups SHALL persist per worktree so sidebar/
 
 - **WHEN** the host restarts after a test run
 - **THEN** the worktree's latest pass/fail rollup is restored without re-running
-
-### Requirement: Go test reruns preserve failed subtest paths
-
-Go selected and failed reruns SHALL escape and anchor each test name at every
-subtest level, and a multi-failure rerun MUST retain each full failed path in
-its own alternative so passing siblings under the same parent are excluded.
-Package and group reruns SHALL keep their existing narrowing behavior.
-
-#### Scenario: Different failed subtest branches rerun exactly
-
-- **WHEN** `TestA/case(1)[x]` and `TestB/target` fail while siblings pass
-- **THEN** rerunning failures selects those complete paths without selecting
-  the passing siblings

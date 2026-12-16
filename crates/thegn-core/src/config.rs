@@ -2433,12 +2433,8 @@ pub struct CustomAction {
     /// Short statusbar hint (defaults to `name`).
     #[serde(default)]
     pub hint: Option<String>,
-    /// `run` actions only: open the command in a visible pane (default) rather
-    /// than as a detached background process.
     #[serde(default = "default_true")]
     pub floating: bool,
-    /// `run` actions only: close the pane when the command exits (default);
-    /// `false` holds it open with the exit status until Enter.
     #[serde(default = "default_true")]
     pub close_on_exit: bool,
 }

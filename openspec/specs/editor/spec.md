@@ -87,16 +87,6 @@ their working directory.
 - **THEN** the editor profile receives the position through its supported argv
   form without shell interpolation
 
-### Requirement: External editor stdio is isolated from the TUI
-
-External editor commands and their shell wrappers SHALL receive null stdin,
-stdout, and stderr so they cannot consume terminal input or paint over the TUI.
-
-#### Scenario: External editor starts without the TUI terminal
-
-- **WHEN** an editor configured for external placement is launched
-- **THEN** its stdin, stdout, and stderr point to `/dev/null`
-
 ### Requirement: All UI handoffs use the editor provider seam
 
 Sidebar, diff, pull-request, and palette editor actions SHALL resolve and launch
