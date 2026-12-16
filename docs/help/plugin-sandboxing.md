@@ -73,8 +73,10 @@ plugin network access; the sandbox cannot restrict it to selected hosts.
 Untrusted plugins also start with a restricted environment. They receive a
 small set of ordinary process variables and their configured `env` entries;
 they do not inherit tokens, agent sockets, XDG paths, or the rest of the
-ambient environment. See [[plugins]] for the complete environment and
-filesystem details.
+ambient environment. Configured values are applied inside the OS sandbox, not
+to the launcher process. Sandboxed plugin manifests cannot set `LD_*` or
+`DYLD_*` dynamic-loader variables. See [[plugins]] for the complete environment
+and filesystem details.
 
 ## Inspect a decision
 

@@ -264,7 +264,8 @@ impl SandboxHost {
 #[derive(Clone)]
 pub struct PluginLaunch {
     pub argv: Vec<String>,
-    /// The resolved environment; values may be resolved secrets.
+    /// The outer process environment; sandboxed manifest values are applied
+    /// only after the sandbox boundary starts.
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     /// [`CONTAINMENT_BWRAP`], [`CONTAINMENT_SANDBOX_EXEC`] or [`CONTAINMENT_NONE`].
@@ -660,6 +661,7 @@ fn sandbox_exec_argv(
     executable: &Path,
     profile: &str,
     program: Option<&Path>,
+    env: &BTreeMap<String, String>,
     inner: &[String],
 ) -> Vec<String> {
     let mut argv = vec![
@@ -667,12 +669,42 @@ fn sandbox_exec_argv(
         "-p".to_string(),
         profile.to_string(),
     ];
-    let mut inner = inner.iter().cloned();
-    if let Some(given) = inner.next() {
-        argv.push(program.map_or(given, |path| path.display().to_string()));
-    }
-    argv.extend(inner);
+    argv.extend(inner_env_command(
+        env,
+        program.map_or_else(|| inner.first().cloned(), |path| {
+            Some(path.display().to_string())
+        }),
+        inner.get(1..).unwrap_or_default(),
+    ));
     argv
+}
+
+/// Start a small shell inside the sandbox to apply manifest values after
+/// containment. Values are passed as positional data and exported without
+/// shell evaluation; the command path and arguments follow a separate marker.
+fn inner_env_command(
+    env: &BTreeMap<String, String>,
+    program: Option<String>,
+    args: &[String],
+) -> Vec<String> {
+    let mut command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        concat!(
+            "count=$1; shift; while [ \"$count\" -gt 0 ]; do export \"$1\"; ",
+            "shift; count=$((count - 1)); done; shift; exec \"$@\""
+        )
+        .to_string(),
+        "plugin-env".to_string(),
+        env.len().to_string(),
+    ];
+    command.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
+    command.push("--".to_string());
+    if let Some(program) = program {
+        command.push(program);
+        command.extend(args.iter().cloned());
+    }
+    command
 }
 
 /// The plugin program as an absolute path: as given when it contains a `/`
@@ -793,7 +825,7 @@ pub fn resolve_launch_in(
         .cloned()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(
+    let mut plan = mount_plan(
         host,
         &needs,
         &own_paths(plugin, resolved_cwd.map(PathBuf::as_path)),
@@ -801,9 +833,38 @@ pub fn resolve_launch_in(
         &chdir,
     )
     .map_err(refuse)?;
+    // These names are deliberately removed from plugin environments by the
+    // spawn sites. Do not let a manifest reintroduce them inside the sandbox.
+    plan.unset_env = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "SSH_AUTH_SOCK",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let scrubbed = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "SSH_AUTH_SOCK",
+    ];
+    let inner_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| !scrubbed.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let inner = inner_env_command(
+        &inner_env,
+        plugin.spec.command.first().cloned(),
+        &plugin.spec.command[1..],
+    );
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
-            wrap_argv(launcher, &plan, &plugin.spec.command).map_err(refuse)?,
+            wrap_argv(launcher, &plan, &inner).map_err(refuse)?,
             CONTAINMENT_BWRAP,
         ),
         Backend::SandboxExec(_) => (
@@ -812,6 +873,7 @@ pub fn resolve_launch_in(
                 &sandbox_exec_profile(&plan.readable, &plan.writable, needs.network)
                     .map_err(refuse)?,
                 resolve_program(plugin, cwd.as_deref()).as_deref(),
+                &inner_env,
                 &plugin.spec.command,
             ),
             CONTAINMENT_SANDBOX_EXEC,
@@ -825,7 +887,10 @@ pub fn resolve_launch_in(
     };
     Ok(PluginLaunch {
         argv,
-        env,
+        // Manifest variables belong to the inner process. Applying them to
+        // bwrap or sandbox-exec would let loader variables affect the host
+        // launcher before containment starts.
+        env: BTreeMap::new(),
         cwd: launch_cwd,
         containment,
     })
