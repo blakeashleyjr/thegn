@@ -40,12 +40,16 @@ The **Execution placement** row shows the current process's cgroup path,
 delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
 Linux. On macOS it reports the process nice level instead. The JSON field is
 `execution_placement`.
-Doctor reads the state database read-only and never creates or migrates it.
-Its report shows `no database yet`, `not read` with the on-disk and build
-schema versions (older databases migrate on the next start; a newer database
-means this build is too old), or `unavailable` with an error. Host sections
-below may be incomplete when the database cannot be read. `doctor --json`
-reports this as `worktree_identity.state_db` (`ok` when read).
+Doctor reads the state database read-only by default and never creates or
+migrates it. Its report shows `no database yet`, `not read` with the on-disk
+and build schema versions (older databases migrate on the next start; a newer
+database means this build is too old), or `unavailable` with an error. Host
+sections below may be incomplete when the database cannot be read.
+`doctor --json` reports this as `worktree_identity.state_db` (`ok` when read).
+The worktree registry section previews stale rows without changing state. Run
+`thegn doctor --fix` to remove those rows after review; it waits for the shared
+database maintenance lock and reports which unchanged rows it removed. Remote
+rows and rows whose Git check fails are kept.
 
 Doctor output is designed to be pasted into an issue: the
 `host_discovery`/`tailnet` probe prints `***redacted***` where your tailnet

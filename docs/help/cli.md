@@ -1186,7 +1186,7 @@ background maintenance unless their worktree is still registered, an active
 autopilot run uses them, or a retained child points to them. `thegn db vacuum`
 does not run this prune.
 
-- `thegn doctor [--strict]` — resolved terminal capabilities, release channel,
+- `thegn doctor [--strict] [--fix]` — resolved terminal capabilities, release channel,
   environment, sandbox/replay/usage readiness, and configured SSH persistence.
   `--strict` exits nonzero only when a sandbox backend/floor, reachable daemon
   version, or configured SSH persistence precondition fails. Optional features
@@ -1197,6 +1197,9 @@ does not run this prune.
   the tailnet name and control URL by default; `thegn doctor --full` (alias
   `--unredacted`) prints them, and `doctor bundle` archives the redacted
   view.
+  By default it also previews stale worktree registry rows; `--fix` removes only
+  rows proven to belong to another workspace instance or to a missing local
+  checkout that Git no longer lists.
 - `thegn keys list` — every effective binding, from all three sources.
   The same set [[keybindings]] shows.
 - `thegn keys validate` — non-zero on a chord conflict, so it works in a
