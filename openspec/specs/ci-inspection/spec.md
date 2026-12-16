@@ -240,6 +240,14 @@ incomplete because of the deadline, job limit, or failed fetch.
 - **THEN** at most 16 are inspected and the summary reports the served count
   against the full failed-job count and identifies the job limit
 
+#### Scenario: The drill reports a partial log batch
+
+- **WHEN** the drill's log-fetch budget is exhausted before all failed-job
+  excerpts are loaded
+- **THEN** the drill identifies the batch as partial and reports how many of
+  the failed jobs were loaded, including when one or more excerpts were loaded
+- **AND** the loaded excerpts and their job log lines remain visible
+
 ### Requirement: CI cache reads require known matching provider context
 
 Run and log cache reads SHALL be treated as current only when the cached

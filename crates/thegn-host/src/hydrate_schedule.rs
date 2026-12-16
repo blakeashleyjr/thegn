@@ -573,6 +573,7 @@ mod tests {
                 log_tail: Vec::new(),
                 log_summary: None,
                 log_entries: Vec::new(),
+                fresh_log_jobs: Vec::new(),
             }))
         };
         assert!(scheduled_delivery(Some(&fence), ci_detail()).is_some());

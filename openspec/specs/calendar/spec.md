@@ -89,6 +89,9 @@ day-of-month when paging on to a month long enough for it.
   scrolls the wheel over the popup
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
+- **AND** when the today chip is omitted or replaced by a month status, only
+  controls that are visibly painted remain clickable; the replacement status
+  and any truncated keycap area do not navigate
 
 #### Scenario: Clicking an agenda row
 

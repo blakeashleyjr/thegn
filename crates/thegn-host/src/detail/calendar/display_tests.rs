@@ -1100,3 +1100,33 @@ fn an_undrawn_today_chip_is_not_clickable() {
     assert_eq!(hit(narrow, 0, &unavailable, 27, 0), None);
     assert_eq!(hit(narrow, 0, &unavailable, 21, 0), None);
 }
+
+#[test]
+fn a_today_chip_dropped_at_narrow_width_is_not_clickable() {
+    // At 30 columns the header has no room for `today · …`, so it is not
+    // painted. Clicking the blank space right of `⟨l⟩`, or the month title
+    // itself, used to hit an invisible chip rect and jump to today.
+    let st = status_state(BTreeMap::new(), true, None);
+    let narrow = Rect {
+        x: 0,
+        y: 0,
+        cols: 30,
+        rows: 40,
+    };
+    let mut surface = Surface::new(40, 40);
+    render::render_calendar(&mut surface, narrow, 0, &CalendarDetail { st: st.clone() });
+    let header: String = surface.screen_cells()[0]
+        .iter()
+        .map(|c| c.str().to_string())
+        .collect();
+    assert!(
+        !header.contains("today"),
+        "chip unexpectedly drawn: {header:?}"
+    );
+    for x in [14, 25, 29] {
+        assert_eq!(hit(narrow, 0, &st, x, 0), None, "header cell {x}");
+    }
+    // Where the chip is drawn, it stays the click target.
+    let roomy = Rect { cols: 44, ..narrow };
+    assert_eq!(hit(roomy, 0, &st, 43, 0), Some(layout::CalHit::Today));
+}

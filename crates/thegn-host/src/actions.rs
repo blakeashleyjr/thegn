@@ -697,6 +697,7 @@ struct DrillLogs {
     log_tail: Vec<String>,
     log_summary: Option<String>,
     log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
+    fresh_log_jobs: Vec<String>,
     /// The flight token was cancelled between jobs; deliver nothing.
     cancelled: bool,
 }
@@ -716,19 +717,22 @@ fn collect_drill_logs(params: &DrillLogParams<'_>) -> DrillLogs {
             out.cancelled = true;
             return out;
         }
-        let entry = match (params.cached)(job) {
-            Some(entry) => Some(entry),
+        let (entry, fresh) = match (params.cached)(job) {
+            Some(entry) => (Some(entry), false),
             None if std::time::Instant::now() >= params.deadline => {
                 time_limited = true;
-                None
+                (None, false)
             }
             None => params.client.and_then(|client| {
                 let log = client.logs(params.loc, params.run_id, &job.id).ok()?;
                 Some((params.fresh)(job, log))
-            }),
+            }).map_or((None, false), |entry| (Some(entry), true)),
         };
         if let Some(mut entry) = entry {
             served += 1;
+            if fresh {
+                out.fresh_log_jobs.push(job.id.clone());
+            }
             let (text, truncated) = thegn_core::ci_log::served_window(
                 &entry.text,
                 None,
@@ -876,6 +880,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
             log_tail: Vec::new(),
             log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
             generation.as_ref(),
@@ -943,6 +948,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         log_tail,
         log_summary,
         log_entries,
+        fresh_log_jobs,
         cancelled,
     } = collect_drill_logs(&DrillLogParams {
         client: client.as_deref(),
@@ -968,6 +974,7 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
         log_tail,
         log_summary,
         log_entries,
+        fresh_log_jobs,
     };
     if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
         generation.as_ref(),
