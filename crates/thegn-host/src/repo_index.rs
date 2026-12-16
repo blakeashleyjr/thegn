@@ -378,7 +378,7 @@ pub(crate) fn maybe_spawn_crawl(
     };
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Background);
         let Ok(db) = Db::open() else {
             return;
         };

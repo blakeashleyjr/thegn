@@ -26,7 +26,7 @@ pub fn spawn_dispatch_sample(
     let tx = refresh_tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Background);
         // A failed open/read is a typed failure, never an empty roster: the
         // loop keeps the last known-good rows and marks them stale.
         let rows = thegn_core::db::Db::open()
