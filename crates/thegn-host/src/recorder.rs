@@ -10,7 +10,6 @@
 //! caller's callback (THE-3518).
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -189,7 +188,9 @@ fn create_cast(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
     (0u32..)
         .find_map(|suffix| {
             let path = dir.join(format!("thegn_{timestamp}_{suffix}.cast"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            // Casts hold raw terminal output (echoed secrets included), so
+            // create them with the platform's private-file policy.
+            match crate::platform::create_private_file_new(&path) {
                 Ok(file) => Some(Ok((path, file))),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
                 Err(error) => Some(Err(error)),
@@ -398,6 +399,17 @@ mod tests {
         let error = write_cast(FailingWriter { writes: 0 }, 80, 24, "/bin/sh", rx).unwrap_err();
         assert!(format!("{error:#}").contains("write cast frame"));
         assert!(format!("{error:#}").contains("injected frame write failure"));
+    }
+
+    #[test]
+    fn cast_file_is_owner_only() {
+        let dir = tempfile::tempdir().expect("temporary recordings directory");
+        let (path, _file) = create_cast(dir.path()).expect("create cast");
+        assert!(
+            crate::platform::is_owner_only(&path),
+            "cast file {} is group/world accessible",
+            path.display()
+        );
     }
 
     #[test]

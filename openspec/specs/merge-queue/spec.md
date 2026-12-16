@@ -739,7 +739,9 @@ SHALL remain until fenced removal confirms that generation is gone or provider
 teardown confirms the resource is gone. Lifecycle entry points SHALL return
 secret-free, generation-scoped status and typed refresh and cleanup outcomes
 that distinguish reuse, rotation, recovery, deferral, completed cleanup, and
-cleanup requiring retry.
+cleanup requiring retry. SSH credential installation SHALL complete or
+fail within 60 seconds. A failed or timed out installation SHALL preserve any
+previous grant and revoke the newly minted grant.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -781,6 +783,13 @@ cleanup requiring retry.
   generation
 - **THEN** the cleanup removes only the retiring generation and retains the
   successor credential and its active status
+
+#### Scenario: SSH credential installation stalls
+
+- **WHEN** the SSH connection or remote filesystem stalls while installing a
+  replacement credential
+- **THEN** installation fails within 60 seconds, the previous grant remains
+  live, and the newly minted grant is revoked
 
 ### Requirement: Host enqueue resolves registered remote metadata
 

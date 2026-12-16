@@ -4,8 +4,7 @@
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use thegn_core::config::{Config, EnvProviderConfig, MergeRemoteMode, ServeExposure};
@@ -906,7 +905,8 @@ fn ssh_install_script(worktree: &str) -> String {
         "umask 077; d=\"$HOME/{CREDENTIAL_DIR}\"; p=\"$HOME/{path}\"; \
          mkdir -p \"$d\" && chmod 700 \"$d\" || exit 73; \
          t=$(mktemp \"$p.tmp.XXXXXX\") || exit 74; trap 'rm -f \"$t\"' EXIT HUP INT TERM; \
-         IFS= read -r origin && IFS= read -r token && [ -n \"$origin\" ] && [ -n \"$token\" ] || exit 65; \
+         IFS= read -r origin && IFS= read -r token && ! IFS= read -r extra && \
+         [ -n \"$origin\" ] && [ -n \"$token\" ] || exit 65; \
          printf '%s\\n%s\\n' \"$origin\" \"$token\" > \"$t\" && chmod 600 \"$t\" && mv -f \"$t\" \"$p\"; \
          rc=$?; trap - EXIT HUP INT TERM; [ $rc -eq 0 ] || {{ rm -f \"$t\"; exit $rc; }}"
     )
@@ -956,33 +956,58 @@ fn run_ssh_bounded(
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "SSH credential installation runs only on provisioning/CLI blocking workers"
-)]
-fn stream_credential(mut command: Command, credential: &RouteCredential) -> Result<()> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("start SSH route-to-host credential installation")?;
-    let write_result = (|| -> std::io::Result<()> {
-        let stdin = child.stdin.as_mut().expect("piped SSH stdin");
-        stdin.write_all(credential.origin.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.write_all(credential.token.as_bytes())?;
-        stdin.write_all(b"\n")
-    })();
-    drop(child.stdin.take());
-    let status = child
-        .wait()
-        .context("wait for SSH route-to-host credential installation")?;
-    write_result.context("stream route-to-host credential over SSH")?;
+fn stream_credential(command: Command, credential: &RouteCredential) -> Result<()> {
+    stream_credential_within(command, credential, SSH_CREDENTIAL_TIMEOUT)
+}
+
+/// Install over SSH under the same deadline as the read and removal commands:
+/// a stalled connection or remote filesystem must not hold the credential
+/// lifecycle locks (and the provisioning worker) forever.
+fn stream_credential_within(
+    mut command: Command,
+    credential: &RouteCredential,
+    timeout: Duration,
+) -> Result<()> {
+    let mut input = Vec::with_capacity(credential.origin.len() + credential.token.len() + 2);
+    input.extend_from_slice(credential.origin.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(credential.token.as_bytes());
+    input.push(b'\n');
+    let limits = thegn_proc::Limits {
+        quiesce_after_leader: Some(Duration::ZERO),
+        ..thegn_proc::Limits::silent(timeout)
+    };
+    let (run, feed) =
+        thegn_proc::run_with_input(&mut command, &limits, &input, &AtomicBool::new(false));
+    match &run.end {
+        thegn_proc::End::LeaderExited => {}
+        thegn_proc::End::TimedOut => {
+            anyhow::bail!("SSH route-to-host credential installation timed out after {timeout:?}")
+        }
+        thegn_proc::End::Spawn(error) => {
+            anyhow::bail!("start SSH route-to-host credential installation: {error}")
+        }
+        thegn_proc::End::Supervise(error) => {
+            anyhow::bail!("wait for SSH route-to-host credential installation: {error}")
+        }
+        thegn_proc::End::Cancelled | thegn_proc::End::OutputLimit(_) => {
+            anyhow::bail!("SSH route-to-host credential installation was interrupted")
+        }
+    }
+    if !feed.complete {
+        anyhow::bail!(
+            "stream route-to-host credential over SSH: {}",
+            feed.error.map_or_else(
+                || "input was not fully written".to_string(),
+                |kind| kind.to_string()
+            )
+        );
+    }
+    let code = run.exit_status().and_then(|status| status.code());
     anyhow::ensure!(
-        status.success(),
+        code == Some(0),
         "SSH rejected route-to-host credential installation (exit {})",
-        status.code().unwrap_or(-1)
+        code.unwrap_or(-1)
     );
     Ok(())
 }
@@ -2189,6 +2214,54 @@ mod tests {
         let timeout_error = run_ssh_bounded(sleeper, Duration::from_millis(200)).unwrap_err();
         assert!(timeout_error.to_string().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_install_is_bounded_by_a_deadline() {
+        let credential = RouteCredential {
+            origin: "https://control.example".into(),
+            token: "tg_1_token".into(),
+            pairing_id: "public-id".into(),
+        };
+        // A remote that reads the credential and then stalls (hung $HOME,
+        // dead connection) must not hold the lifecycle locks forever.
+        let mut stalled = Command::new("/bin/sh");
+        stalled.args(["-c", "read a; read b; sleep 5"]);
+        let started = std::time::Instant::now();
+        let error =
+            stream_credential_within(stalled, &credential, Duration::from_millis(200)).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut rejects = Command::new("/bin/sh");
+        rejects.args(["-c", "read a; exit 65"]);
+        let error =
+            stream_credential_within(rejects, &credential, Duration::from_secs(5)).unwrap_err();
+        assert!(error.to_string().contains("exit 65"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_install_waits_for_stdin_eof_before_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let credential = RouteCredential {
+            origin: "https://control.example".into(),
+            token: "tg_1_token".into(),
+            pairing_id: "public-id".into(),
+        };
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(ssh_install_script("/host/worktree-a"));
+        command.env("HOME", temp.path());
+
+        stream_credential_within(command, &credential, Duration::from_secs(5))
+            .expect("install succeeds after consuming stdin through EOF");
+
+        let installed = temp.path().join(credential_path("/host/worktree-a"));
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            "https://control.example\ntg_1_token\n"
+        );
     }
 
     #[test]
