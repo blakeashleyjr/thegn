@@ -119,7 +119,6 @@ crates/thegn-core/src/termcaps.rs
 crates/thegn-core/src/test_support/ratchet.rs
 crates/thegn-core/src/util.rs
 crates/thegn-core/src/worktree.rs
-crates/thegn-core/src/zone.rs
 crates/thegn-core/tests/devcontainer_e2e.rs
 crates/thegn-core/tests/merge_guard_hook.rs
 crates/thegn-core/tests/repo_issues_overlay.rs

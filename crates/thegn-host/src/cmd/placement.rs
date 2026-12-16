@@ -552,3 +552,55 @@ mod budget_parse_tests {
         assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
     }
 }
+
+#[cfg(test)]
+mod budget_config_precedence_tests {
+    use super::budget;
+    use thegn_core::store::ComputeLedgerStore;
+
+    #[test]
+    fn next_budget_sync_restores_configured_global_and_zone_caps_after_cli_override() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.placement.max_monthly_spend = 10.0;
+        cfg.zone.insert(
+            "clientA".into(),
+            thegn_core::zone::ZoneConfig {
+                budget: Some(thegn_core::zone::ZoneBudget {
+                    limit_compute_cost: Some(15.0),
+                }),
+                ..thegn_core::zone::ZoneConfig::default()
+            },
+        );
+
+        budget(&cfg, "global", Some(99.0), false, false, false).unwrap();
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(99.0)
+        );
+
+        budget(&cfg, "global", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(10.0)
+        );
+
+        budget(&cfg, "zone:clientA", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "zone:clientA", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(15.0)
+        );
+    }
+}
