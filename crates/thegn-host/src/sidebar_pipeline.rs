@@ -38,6 +38,13 @@ pub(crate) fn path_identity(path: &str) -> String {
     normalized.to_string_lossy().into_owned()
 }
 
+/// The last component after lexical normalisation: `/wt/a/` and `/wt/a/.`
+/// both name `a`. The borrowed `util::basename` alone would return an empty
+/// string for the trailing separator and `.` for the terminal dot component.
+fn path_basename(path: &str) -> String {
+    thegn_core::util::basename(&path_identity(path)).to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum LaneId {
     Issue {
@@ -208,9 +215,7 @@ pub(crate) fn lanes_with_persisted_paths(
                 } else {
                     seen.push(LaneWorktree {
                         path: path.to_string(),
-                        name: thegn_core::pipeline_report::display_cell(
-                            thegn_core::util::basename(path),
-                        ),
+                        name: thegn_core::pipeline_report::display_cell(&path_basename(path)),
                         at_ms: d.dispatched_at_ms,
                         settled: d.status.is_terminal(),
                     });
@@ -285,12 +290,12 @@ pub(crate) fn lanes_with_persisted_paths(
         // The whitespace namespace is reserved against canonical ids; any
         // raw roster key that equals this durable identity is disambiguated.
         key: format!("durable worktree:{}", path_identity(path)),
-        label: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
+        label: thegn_core::pipeline_report::display_cell(&path_basename(path)),
         finished: false,
         last_ms: 0,
         worktrees: vec![LaneWorktree {
             path: path.to_string(),
-            name: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
+            name: thegn_core::pipeline_report::display_cell(&path_basename(path)),
             at_ms: i64::MAX,
             settled: false,
         }],
@@ -309,7 +314,9 @@ pub(crate) fn lane_label(key: &str) -> &str {
 /// them, so the sidebar files them with ordinary worktrees. Takes a path or a
 /// branch name; only the last path segment is read.
 pub(crate) fn is_integration_path(path: &str) -> bool {
-    let name = thegn_core::util::basename(path.trim());
+    // Production callers pass path_identity keys; also tolerate raw branch
+    // names and paths with trailing separators without allocating a PathBuf.
+    let name = thegn_core::util::basename(path.trim().trim_end_matches(['/', '\\']));
     let rest = name
         .strip_prefix("tg-")
         .or_else(|| name.strip_prefix("tg/"))
@@ -362,8 +369,8 @@ fn lane_identity(d: &AgentDispatch) -> Option<LaneId> {
             },
         );
     }
-    let wt = thegn_core::util::basename(d.worktree_path.trim());
-    (!wt.is_empty()).then(|| LaneId::Raw(wt.to_string()))
+    let wt = path_basename(d.worktree_path.trim());
+    (!wt.is_empty()).then_some(LaneId::Raw(wt))
 }
 
 /// Choose a stable display spelling: the earliest prefixed row when present,
@@ -595,6 +602,36 @@ mod tests {
         let out = lanes(&rows);
         assert_eq!(out[0].key, "tg-no-issue");
         assert_eq!(out[0].label, "tg-no-issue");
+    }
+
+    #[test]
+    fn a_trailing_separator_still_names_the_worktree() {
+        // An alias spelled with a trailing `/` (path_identity treats it as the
+        // same worktree) must not yield an empty leaf name or lose its lane.
+        let out = lanes(&[dispatch(
+            1,
+            "THE-74",
+            "/wt/tg-the-74/",
+            AgentDispatchStatus::Running,
+            1_000,
+        )]);
+        assert_eq!(wt_names(&out[0]), vec!["tg-the-74"]);
+
+        let fallback = lanes(&[dispatch(
+            2,
+            "",
+            "/wt/tg-no-issue/",
+            AgentDispatchStatus::Running,
+            1_000,
+        )]);
+        assert_eq!(key_of(&fallback), vec!["tg-no-issue"], "lane not dropped");
+        assert_eq!(wt_names(&fallback[0]), vec!["tg-no-issue"]);
+
+        let durable = lanes_with_persisted_paths(&[], &["/repo/wt/old/".to_string()]);
+        assert_eq!(durable[0].label, "old");
+        assert_eq!(wt_names(&durable[0]), vec!["old"]);
+
+        assert!(is_integration_path("/wt/tg-b171-release/"));
     }
 
     #[test]
