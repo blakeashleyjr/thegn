@@ -389,6 +389,14 @@ pub fn state_env_all(root: &Path) -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
+/// Git environment pairs for a hermetic child process. The global config path
+/// is a writable file under `root`; callers should clear inherited variables
+/// before applying it so a stray `GIT_CONFIG` cannot redirect writes elsewhere.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn git_config_env(root: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![("GIT_CONFIG_GLOBAL", root.join("gitconfig"))]
+}
+
 /// Private filesystem roots and environment for a test that writes state.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct IsolatedState {
@@ -548,8 +556,8 @@ pub fn bind_unix_socket_for_test(path: &Path) -> std::io::Result<Box<dyn std::an
 #[cfg(test)]
 mod tests {
     use super::{
-        IsolatedState, SkipVerdict, ambient_roots_from, is_real_state_path, require_or_skip_in,
-        skip_verdict, state_env_for, symlinked_tempdir,
+        IsolatedState, SkipVerdict, ambient_roots_from, git_config_env, is_real_state_path,
+        require_or_skip_in, skip_verdict, state_env_for, symlinked_tempdir,
     };
     use crate::sandbox_backend::HostOs;
     use std::ffi::OsStr;
@@ -702,6 +710,15 @@ mod tests {
         assert!(state.state_home().starts_with(state.root()));
         assert!(state.config_home().starts_with(state.root()));
         assert!(state.thegn_dir().starts_with(state.root()));
+    }
+
+    #[test]
+    fn git_config_env_uses_a_writable_file_under_the_fixture_root() {
+        let root = Path::new("/tmp/fixture");
+        assert_eq!(
+            git_config_env(root),
+            vec![("GIT_CONFIG_GLOBAL", root.join("gitconfig"))]
+        );
     }
 
     #[test]

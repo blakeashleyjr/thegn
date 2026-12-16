@@ -179,7 +179,7 @@ struct UntrackedSize {
     bytes: u64,
 }
 
-/// Refuse an untracked set over [`MAX_SYNC_FILES`] or [`MAX_SYNC_BYTES`],
+/// Refuse an untracked set over `MAX_SYNC_FILES` or `MAX_SYNC_BYTES`,
 /// naming the counts and the fix.
 fn untracked_budget(size: UntrackedSize) -> Result<(), String> {
     if size.files <= MAX_SYNC_FILES && size.bytes <= MAX_SYNC_BYTES {
@@ -625,7 +625,7 @@ pub(crate) struct RemoteSyncPlan {
 
 /// Degrade an unavailable strong OCI runtime and plan remote-OCI worktree
 /// materialization without contacting the remote host or changing mounts. The
-/// probe only runs for a local Linux placement (see [`probes_apply`]); a remote
+/// probe only runs for a local Linux placement (see `probes_apply`); a remote
 /// or macOS-local engine keeps the requested runtime. Runtime degradation must
 /// happen before sandbox gates because those gates inspect the effective runtime
 /// and capabilities.
@@ -646,7 +646,7 @@ pub(crate) fn plan_spec_before_ensure(
     )
 }
 
-/// [`plan_spec_before_ensure`] with the host OS and the runtime probes injected,
+/// `plan_spec_before_ensure` with the host OS and the runtime probes injected,
 /// so the "probe only the machine that runs the engine" rule is testable from
 /// any machine.
 fn plan_spec_before_ensure_with_host(
@@ -732,7 +732,7 @@ pub(crate) fn probes_apply(
     placement_is_local && os == thegn_core::sandbox_backend::HostOs::Linux
 }
 
-/// The keep-or-degrade probe half of [`plan_spec_before_ensure`]: when `spec`
+/// The keep-or-degrade probe half of `plan_spec_before_ensure`: when `spec`
 /// requests a strong OCI runtime (`runsc`/`krun`) that cannot run here — the
 /// runtime binary is absent, or (for libkrun) `/dev/kvm` cannot be opened
 /// read-write — clear it so the container falls back to the daemon default
@@ -1531,7 +1531,11 @@ mod tests {
         run_git(&source, &["init", "-q"]);
         run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
         run_git(&source, &["config", "user.name", "thegn test"]);
-        std::fs::write(source.join("dir/tracked.txt"), "first\nmiddle original\nlast\n").unwrap();
+        std::fs::write(
+            source.join("dir/tracked.txt"),
+            "first\nmiddle original\nlast\n",
+        )
+        .unwrap();
         run_git(&source, &["add", "dir/tracked.txt"]);
         run_git(
             &source,
@@ -1554,7 +1558,10 @@ mod tests {
         let fsmonitor = home.join("hostile-fsmonitor");
         std::fs::write(
             &fsmonitor,
-            format!("#!/bin/sh\ntouch '{}'\nprintf 'token'\n", fsmonitor_marker.display()),
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'token'\n",
+                fsmonitor_marker.display()
+            ),
         )
         .unwrap();
         if thegn_core::fsperm::make_executable_for_test(&fsmonitor).is_err() {
@@ -1564,7 +1571,11 @@ mod tests {
             &source,
             &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
         );
-        std::fs::write(source.join("dir/tracked.txt"), "first\nmiddle changed\nlast\n").unwrap();
+        std::fs::write(
+            source.join("dir/tracked.txt"),
+            "first\nmiddle changed\nlast\n",
+        )
+        .unwrap();
 
         let argv = super::tracked_diff_argv(source.to_str().unwrap(), "HEAD");
         let patch = Command::new(&argv[0])
@@ -1574,7 +1585,10 @@ mod tests {
             .output()
             .unwrap();
         assert!(patch.status.success());
-        assert!(!fsmonitor_marker.exists(), "the host diff ran configured fsmonitor");
+        assert!(
+            !fsmonitor_marker.exists(),
+            "the host diff ran configured fsmonitor"
+        );
         let patch_path = home.join("tracked.patch");
         std::fs::write(&patch_path, patch.stdout).unwrap();
 
