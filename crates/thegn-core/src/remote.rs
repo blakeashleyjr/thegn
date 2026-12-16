@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Deadline for typed GitLoc reads, matching the thegn-svc default git read timeout.
-pub const GITLOC_READ_DEADLINE: Duration = Duration::from_secs(60);
+pub const GITLOC_READ_DEADLINE: Duration = crate::git_run::READ_DEADLINE;
 /// Remote checkout cleanup is best-effort and must not hold up a local delete.
 const REMOTE_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -1269,10 +1269,7 @@ impl GitLoc {
 
     /// Run a git command, returning trimmed stdout on success (None otherwise).
     pub fn git_out(&self, args: &[&str]) -> Option<String> {
-        let policy = crate::git_run::GitPolicy {
-            stdout_cap: 64 * 1024 * 1024,
-            ..crate::git_run::GitPolicy::read(GITLOC_READ_DEADLINE)
-        };
+        let policy = crate::git_run::GitPolicy::read(GITLOC_READ_DEADLINE);
         self.git_out_with_policy(args, &policy)
     }
 

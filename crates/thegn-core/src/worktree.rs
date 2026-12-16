@@ -8,12 +8,12 @@ use crate::util;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 64 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
 /// Bound for `git worktree list --porcelain -z`. The listing grows with the
 /// number of registered worktrees (~160 bytes each), and real repositories
 /// carry thousands, so the single-path identity bound would refuse them all.
 /// Still a bounded read: 64 MiB covers hundreds of thousands of worktrees.
-const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = 64 * 1024 * 1024;
+const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = crate::git_run::LIST_STDOUT_CAP;
 const WORKTREE_MUTATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]

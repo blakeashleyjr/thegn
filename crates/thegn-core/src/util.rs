@@ -387,7 +387,21 @@ pub(crate) fn git_stdout_bounded(
         .stderr(Stdio::null());
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
     crate::git_spawn_stats::record(args);
-    bounded_stdout(command, max_bytes)
+    let deadline = git_stdout_deadline(args);
+    let lane = if args == WORKTREE_LIST_Z {
+        worktree_list_capture_lane()
+    } else {
+        identity_lane()
+    };
+    bounded_stdout(command, max_bytes, deadline, lane)
+}
+
+fn git_stdout_deadline(args: &[&str]) -> Duration {
+    if args == WORKTREE_LIST_Z {
+        crate::git_run::READ_DEADLINE
+    } else {
+        crate::git_run::IDENTITY_DEADLINE
+    }
 }
 
 /// Identity probes run under `thegn_proc::run`, in their own process group,
@@ -498,6 +512,11 @@ fn identity_lane() -> &'static IdentityCaptureLane {
     &LANE
 }
 
+fn worktree_list_capture_lane() -> &'static IdentityCaptureLane {
+    static LANE: IdentityCaptureLane = IdentityCaptureLane::new(IDENTITY_CAPTURE_SLOTS);
+    &LANE
+}
+
 pub(crate) struct IdentityCaptureBudget {
     lane: &'static IdentityCaptureLane,
     withhold: AtomicBool,
@@ -520,15 +539,19 @@ impl Drop for IdentityCaptureBudget {
 }
 
 /// Hard wall-clock bound of one identity probe.
-const IDENTITY_PROBE_DEADLINE: Duration = Duration::from_secs(2);
-
-fn bounded_stdout(command: Command, max_bytes: usize) -> Result<Vec<u8>, String> {
-    bounded_stdout_with(command, max_bytes, identity_lane())
+fn bounded_stdout(
+    command: Command,
+    max_bytes: usize,
+    deadline: Duration,
+    lane: &'static IdentityCaptureLane,
+) -> Result<Vec<u8>, String> {
+    bounded_stdout_with(command, max_bytes, deadline, lane)
 }
 
 fn bounded_stdout_with(
     mut command: Command,
     max_bytes: usize,
+    deadline: Duration,
     lane: &'static IdentityCaptureLane,
 ) -> Result<Vec<u8>, String> {
     let budget = lane.acquire(IDENTITY_CAPTURE_WAIT)?;
@@ -536,7 +559,7 @@ fn bounded_stdout_with(
         stdout: thegn_proc::Stream::HeadOrFail { cap: max_bytes },
         stderr: thegn_proc::Stream::Null,
         reader_grace: Duration::from_millis(100),
-        ..thegn_proc::Limits::silent(IDENTITY_PROBE_DEADLINE)
+        ..thegn_proc::Limits::silent(deadline)
     };
     let cancel = AtomicBool::new(false);
     let run = thegn_proc::run(&mut command, &limits, &cancel);
@@ -2239,7 +2262,7 @@ pub fn git_out_strict(dir: &Path, args: &[&str]) -> Result<String, crate::git_ru
 
 fn bounded_git_read_policy() -> crate::git_run::GitPolicy {
     crate::git_run::GitPolicy {
-        stdout_cap: 64 * 1024 * 1024,
+        stdout_cap: crate::git_run::READ_STDOUT_CAP,
         ..crate::git_run::GitPolicy::read(crate::remote::GITLOC_READ_DEADLINE)
     }
 }
@@ -2496,6 +2519,18 @@ fn platform_hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_stdout_deadline_uses_the_read_budget_for_worktree_lists() {
+        assert_eq!(
+            git_stdout_deadline(&WORKTREE_LIST_Z),
+            crate::git_run::READ_DEADLINE
+        );
+        assert_eq!(
+            git_stdout_deadline(&["rev-parse", "--git-common-dir"]),
+            crate::git_run::IDENTITY_DEADLINE
+        );
+    }
 
     /// Two worktrees whose paths differ only in invalid UTF-8 bytes once shared
     /// one lossy rendering (`/w/\u{FFFD}/main`), so they resolved to one provider
@@ -2985,14 +3020,25 @@ mod tests {
         let mut idle = Command::new("/bin/sh");
         idle.args(["-c", "exit 0"]);
         assert!(
-            bounded_stdout_with(idle, 32, test_lane(4))
+            bounded_stdout_with(
+                idle,
+                32,
+                crate::git_run::IDENTITY_DEADLINE,
+                test_lane(4),
+            )
                 .unwrap()
                 .is_empty()
         );
 
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "head -c 128 /dev/zero"]);
-        let error = bounded_stdout_with(oversized, 32, test_lane(4)).unwrap_err();
+        let error = bounded_stdout_with(
+            oversized,
+            32,
+            crate::git_run::IDENTITY_DEADLINE,
+            test_lane(4),
+        )
+        .unwrap_err();
         assert!(error.contains("exceeded its bound"));
     }
 
@@ -3001,7 +3047,13 @@ mod tests {
     fn bounded_stdout_cleans_a_child_that_holds_stdout_after_exit() {
         let mut holding = Command::new("/bin/sh");
         holding.args(["-c", "(sleep 10) & exit 0"]);
-        let error = bounded_stdout_with(holding, 32, test_lane(4)).unwrap_err();
+        let error = bounded_stdout_with(
+            holding,
+            32,
+            crate::git_run::IDENTITY_DEADLINE,
+            test_lane(4),
+        )
+        .unwrap_err();
         assert!(error.contains("reader") || error.contains("time bound"));
     }
 
@@ -3255,7 +3307,10 @@ mod tests {
         let lane = test_lane(1);
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "printf ok"]);
-        assert_eq!(bounded_stdout_with(command, 32, lane).unwrap(), b"ok");
+        assert_eq!(
+            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).unwrap(),
+            b"ok"
+        );
         assert!(lane.acquire(Duration::ZERO).is_ok());
     }
 
@@ -3266,7 +3321,8 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 30"]);
         let started = Instant::now();
-        let error = bounded_stdout_with(command, 32, lane).unwrap_err();
+        let error =
+            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).unwrap_err();
         assert!(error.contains("time bound"));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(lane.acquire(Duration::ZERO).is_ok());
@@ -3276,7 +3332,9 @@ mod tests {
     fn identity_probe_spawn_failure_releases_the_slot() {
         let lane = test_lane(1);
         let command = Command::new("thegn-no-such-binary-729c");
-        assert!(bounded_stdout_with(command, 32, lane).is_err());
+        assert!(
+            bounded_stdout_with(command, 32, crate::git_run::IDENTITY_DEADLINE, lane).is_err()
+        );
         assert!(lane.acquire(Duration::ZERO).is_ok());
     }
 

@@ -9,6 +9,23 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Bounded Git reads use shared capture budgets
+
+Git identity probes SHALL cap stdout at 16 KiB and finish within 2 seconds.
+Git worktree listings SHALL cap stdout at 64 MiB and finish within 60 seconds.
+Other bounded Git reads SHALL cap stdout at 64 MiB and use the shared 60-second
+read deadline. These budgets SHALL be defined in the core Git execution policy.
+
+#### Scenario: Repository identity probe exceeds its budget
+
+- **WHEN** an identity probe produces more than 16 KiB or runs longer than 2 seconds
+- **THEN** the probe fails without returning partial output
+
+#### Scenario: Large worktree list remains readable
+
+- **WHEN** a worktree listing exceeds the identity cap but stays within 64 MiB
+- **THEN** the listing completes under the shared 60-second read deadline
+
 ### Requirement: Staged stash support follows the detected Git version
 
 thegn SHALL determine whether `git stash push --staged` is supported from the

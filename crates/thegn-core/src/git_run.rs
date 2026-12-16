@@ -14,6 +14,13 @@ use std::{
 
 use thegn_proc::{End, Leader, Limits, Stream, Which};
 
+/// Shared stdout and deadline budgets for the common Git command classes.
+pub const IDENTITY_STDOUT_CAP: usize = 16 * 1024;
+pub const LIST_STDOUT_CAP: usize = 64 * 1024 * 1024;
+pub const READ_STDOUT_CAP: usize = 64 * 1024 * 1024;
+pub const IDENTITY_DEADLINE: Duration = Duration::from_secs(2);
+pub const READ_DEADLINE: Duration = Duration::from_secs(60);
+
 /// THE-225: host-automatic mutating Git never runs repository hooks or fsmonitor.
 pub const HOST_MUTATION_FENCE: [&str; 4] = [
     "-c",
@@ -33,12 +40,12 @@ pub struct GitPolicy {
 }
 
 impl GitPolicy {
-    /// Read-oriented defaults: 8 MiB stdout, a 16 KiB stderr tail, and empty is
-    /// a valid answer. These per-call defaults are not a global limit.
+    /// Read-oriented defaults: 64 MiB stdout, a 16 KiB stderr tail, and empty
+    /// is a valid answer. Callers may still select a shorter deadline.
     pub const fn read(deadline: Duration) -> Self {
         Self {
             deadline,
-            stdout_cap: 8 * 1024 * 1024,
+            stdout_cap: READ_STDOUT_CAP,
             stderr_tail: 16 * 1024,
             empty_ok: true,
         }
@@ -322,6 +329,16 @@ mod tests {
 
     fn policy() -> GitPolicy {
         GitPolicy::read(Duration::from_secs(10))
+    }
+
+    #[test]
+    fn shared_git_budget_table_has_identity_list_and_read_limits() {
+        assert_eq!(IDENTITY_STDOUT_CAP, 16 * 1024);
+        assert_eq!(LIST_STDOUT_CAP, 64 * 1024 * 1024);
+        assert_eq!(READ_STDOUT_CAP, 64 * 1024 * 1024);
+        assert_eq!(IDENTITY_DEADLINE, Duration::from_secs(2));
+        assert_eq!(READ_DEADLINE, Duration::from_secs(60));
+        assert_eq!(GitPolicy::read(READ_DEADLINE).stdout_cap, READ_STDOUT_CAP);
     }
 
     fn git_alias(dir: &std::path::Path, alias: &str, name: &str) -> Command {

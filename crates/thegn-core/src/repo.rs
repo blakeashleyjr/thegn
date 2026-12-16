@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 16 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
 
 /// Resolve Git's canonical common directory as an exact, bounded path.
 ///
