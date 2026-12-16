@@ -1515,11 +1515,7 @@ pub fn add_checked_with_state(
             }
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let mut command = worktree_population_command(path, &admin_dir, &target);
-            let outcome = crate::git_run::run_command(
-                &mut command,
-                &destructive_policy(),
-                &cancel,
-            );
+            let outcome = crate::git_run::run_command(&mut command, &destructive_policy(), &cancel);
             match outcome {
                 outcome if outcome.is_success() => match inspect_registered(root, path) {
                     Ok(current) if current.generation() == generation => Ok(()),
@@ -2547,7 +2543,7 @@ mod tests {
         let read = read_small_file(&gitfile).unwrap();
         assert_eq!(trim_line_end(&read), b"gitdir: /tmp/admin");
         assert!(contents.len() < MAX_GIT_METADATA_FILE_SIZE);
-        assert!(MAX_GIT_METADATA_FILE_SIZE < MAX_GIT_WORKTREE_LIST_OUTPUT);
+        const { assert!(MAX_GIT_METADATA_FILE_SIZE < MAX_GIT_WORKTREE_LIST_OUTPUT) };
     }
 
     #[test]
@@ -2867,7 +2863,11 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(default_branch_checked(&repo).unwrap(), "main");
         }
-        assert_eq!(util::core_git_spawn_count(), before, "memo hits spawn no git");
+        assert_eq!(
+            util::core_git_spawn_count(),
+            before,
+            "memo hits spawn no git"
+        );
 
         assert!(
             util::git_cmd(&repo)
@@ -4370,7 +4370,10 @@ mod tests {
                     }
                     let default_branch = count();
                     let keys = crate::worktree_suppress::keys_for_many(&rows);
-                    assert!(keys.iter().all(|k| k.as_ref().is_ok_and(|k| k.admin.is_some())));
+                    assert!(
+                        keys.iter()
+                            .all(|k| k.as_ref().is_ok_and(|k| k.admin.is_some()))
+                    );
                     let suppression = count();
                     (main_worktree, default_branch, suppression)
                 })

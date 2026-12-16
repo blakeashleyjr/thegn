@@ -161,9 +161,11 @@ fn run_command_with_cleanup_requirement(
         End::Spawn(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && Path::new(cmd.get_program()).is_absolute()
-                && Path::new(cmd.get_program()).file_name().is_some_and(|name| name == "git") =>
+                && Path::new(cmd.get_program())
+                    .file_name()
+                    .is_some_and(|name| name == "git") =>
         {
-            cmd.program(crate::util::fresh_git_program());
+            *cmd = crate::util::with_program(cmd, crate::util::fresh_git_program());
             thegn_proc::run(cmd, &limits, cancel)
         }
         _ => run,

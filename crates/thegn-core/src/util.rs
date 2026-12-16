@@ -589,7 +589,7 @@ fn bounded_stdout_with(
                     .file_name()
                     .is_some_and(|name| name == "git") =>
         {
-            command.program(fresh_git_program());
+            command = with_program(&command, fresh_git_program());
             thegn_proc::run(&mut command, &limits, &cancel)
         }
         _ => run,
@@ -1350,6 +1350,28 @@ fn git_program() -> std::ffi::OsString {
 }
 
 /// Resolve Git again after a cached absolute executable vanished before spawn.
+/// A copy of `command` that runs `program` instead, keeping its arguments,
+/// environment overrides and working directory. `std::process::Command` has no
+/// program setter; stdio is configured by `thegn_proc::run` on every run.
+pub(crate) fn with_program(command: &Command, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut fresh = Command::new(program);
+    fresh.args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => {
+                fresh.env(key, value);
+            }
+            None => {
+                fresh.env_remove(key);
+            }
+        }
+    }
+    if let Some(dir) = command.get_current_dir() {
+        fresh.current_dir(dir);
+    }
+    fresh
+}
+
 pub(crate) fn fresh_git_program() -> std::ffi::OsString {
     #[cfg(unix)]
     {
@@ -3406,8 +3428,11 @@ mod tests {
 
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "head -c 128 /dev/zero"]);
-        let error = bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || oversized)
-        .unwrap_err();
+        let error =
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || {
+                oversized
+            })
+            .unwrap_err();
         assert!(error.contains("exceeded its bound"));
     }
 
@@ -3418,7 +3443,12 @@ mod tests {
         let mut listing = Command::new("/bin/sh");
         listing.args(["-c", "sleep 2.2; printf listed"]);
         assert_eq!(
-            bounded_stdout_with(crate::git_run::LIST_STDOUT_CAP, git_stdout_deadline(&WORKTREE_LIST_Z), list_lane, || listing)
+            bounded_stdout_with(
+                crate::git_run::LIST_STDOUT_CAP,
+                git_stdout_deadline(&WORKTREE_LIST_Z),
+                list_lane,
+                || listing
+            )
             .unwrap(),
             b"listed"
         );
@@ -3434,8 +3464,11 @@ mod tests {
     fn bounded_stdout_cleans_a_child_that_holds_stdout_after_exit() {
         let mut holding = Command::new("/bin/sh");
         holding.args(["-c", "(sleep 10) & exit 0"]);
-        let error = bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || holding)
-        .unwrap_err();
+        let error =
+            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, test_lane(4), || {
+                holding
+            })
+            .unwrap_err();
         assert!(error.contains("reader") || error.contains("time bound"));
     }
 
@@ -3703,11 +3736,26 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 30"]);
         let started = Instant::now();
-        let error =
-            bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, lane, || command).unwrap_err();
+        let error = bounded_stdout_with(32, crate::git_run::IDENTITY_DEADLINE, lane, || command)
+            .unwrap_err();
         assert!(error.contains("time bound"));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(lane.acquire(Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn with_program_keeps_arguments_environment_and_directory() {
+        let mut command = Command::new("/stale/git");
+        command
+            .args(["-C", "/repo", "status"])
+            .env("THEGN_WITH_PROGRAM_SET", "1")
+            .env_remove("GIT_DIR")
+            .current_dir("/tmp");
+        let fresh = with_program(&command, "/fresh/git");
+        assert_eq!(fresh.get_program(), "/fresh/git");
+        assert!(fresh.get_args().eq(command.get_args()));
+        assert!(fresh.get_envs().eq(command.get_envs()));
+        assert_eq!(fresh.get_current_dir(), Some(Path::new("/tmp")));
     }
 
     #[test]
@@ -4259,7 +4307,10 @@ mod tests {
                 .unwrap();
         }
         let path = std::env::join_paths([&plain, &first, &second]).unwrap();
-        assert_eq!(resolve_git_program(&path), first.join("git").into_os_string());
+        assert_eq!(
+            resolve_git_program(&path),
+            first.join("git").into_os_string()
+        );
         let relative_first = std::env::join_paths([Path::new("rel"), &first]).unwrap();
         assert_eq!(resolve_git_program(&relative_first), "git");
         let none = std::env::join_paths([&plain]).unwrap();
