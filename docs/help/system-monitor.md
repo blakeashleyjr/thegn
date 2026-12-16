@@ -54,6 +54,9 @@ nothing, and the footer leaves them out.
 
 ## Reading the graphs
 
+Compact axis labels keep negative signs when they shorten large values, and
+remain within the graph's five-cell gutter.
+
 A plot whose history does not cover the whole window is labelled `partial`.
 When the retained data starts inside the window, the label says how much is
 covered, for example `partial: last 3m of 15m`.

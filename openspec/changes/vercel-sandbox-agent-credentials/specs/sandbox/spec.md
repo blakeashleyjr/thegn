@@ -45,6 +45,16 @@ MUST refuse any value but `none` on a non-vercel kind.
 - **WHEN** a vercel env sets `model_credentials = "proxy"`
 - **THEN** provider admission refuses it
 
+### Requirement: OIDC doctor expiry is never reported as zero minutes while valid
+
+When an OIDC token is still valid but has less than one minute remaining,
+`thegn doctor` SHALL describe its expiry as `under 1m` rather than `0m`.
+
+#### Scenario: A valid OIDC token has under one minute remaining
+
+- **WHEN** doctor describes an OIDC token with 1 through 59 seconds remaining
+- **THEN** it reports `OIDC, expires in under 1m`
+
 ### Requirement: Orphan reap is a dry run by default
 
 `thegn env reap --provider vercel` SHALL list orphans without deleting, and
