@@ -58,7 +58,28 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    just rehearse-packages deb=thegn_<version>_amd64.deb rpm=thegn-<version>-1.x86_64.rpm manifest=thegn-<tag>-manifest.json
    ```
 
-6. **Tag + push.**
+6. **Pass the pre-tag first-run gate on both release platforms.** Dispatch CI
+   for the exact `main` commit you intend to tag, with the opt-in jobs enabled.
+   The Linux job builds the GNU release candidate with the 2.28 glibc floor,
+   checks that floor, and runs the first-run smoke and its harness test in the
+   release Ubuntu image. The macOS job builds the Darwin release candidate and
+   runs the same checks under the isolated `nobody` account.
+
+   ```sh
+   gh workflow run ci.yml --ref main -f extras=true
+   gh run list --workflow ci.yml --limit 1
+   gh run watch <run-id> --exit-status
+   gh run view <run-id> --json headSha
+   ```
+
+   Do not tag unless both `release-smoke-linux` and `macos` completed
+   successfully and `headSha` equals the commit being tagged. A missing or
+   failed result on either platform blocks the release. `just smoke` remains
+   the ordinary local and pre-push gate; the container-only release check is
+   run by this pre-tag workflow so ordinary Linux development does not require
+   Docker.
+
+7. **Tag + push.**
 
    ```sh
    git tag -a v<version> -m "thegn v<version>"

@@ -378,10 +378,10 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         env:
           TARGET: ${{ matrix.target }}
-        run: bash scripts/first-run-smoke.sh "target/$TARGET/release/thegn"
+        run: sudo -u nobody -- bash scripts/first-run-smoke.sh "target/$TARGET/release/thegn"
       - name: Check first-run smoke harness regressions on macOS
         if: matrix.target == 'aarch64-apple-darwin'
-        run: bash test/first-run-smoke-test.sh
+        run: sudo -u nobody -- bash test/first-run-smoke-test.sh
       - name: Stage archive and verified checksum
         env:
           TAG: ${{ needs.admit.outputs.tag }}

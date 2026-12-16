@@ -1219,18 +1219,25 @@ smoke: build
     ./test/instance-lifecycle.sh
     ./test/smoke.sh {{bin}}
     ./test/pty-smoke.sh {{bin}}
-    # Run the release first-run smoke and its harness regression test before
-    # tagging. Linux needs the same constrained container as release.yml;
-    # macOS runs natively so sandbox-exec and the Darwin PTY behavior are covered.
+
+# Release-only first-run gate. Supply the release-configured candidate binary;
+# Linux runs it in the release workflow's Ubuntu image, while Darwin runs as the
+# unprivileged nobody account so leak cleanup cannot signal unrelated jobs.
+release-smoke binary:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    candidate="{{binary}}"
+    [ -x "$candidate" ] || { echo "release-smoke: candidate is missing or not executable: $candidate" >&2; exit 1; }
     case "$(uname -s)" in
       Linux)
+        scripts/check-glibc-floor.sh "$candidate" 2.28
         docker build --file scripts/first-run-smoke.Containerfile --tag thegn-first-run-smoke scripts
         docker run --rm --network none --read-only \
           --tmpfs /run/thegn:rw,nosuid,nodev,size=64m \
           --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
           --env THEGN_FIRST_RUN_ROOT=/run/thegn \
           --volume "$PWD:/src:ro" --workdir /src \
-          thegn-first-run-smoke "{{bin}}"
+          thegn-first-run-smoke "$candidate"
         docker run --rm --network none --read-only \
           --tmpfs /run/thegn:rw,exec,nosuid,nodev,size=64m \
           --tmpfs /dev/shm:ro,noexec,nosuid,nodev,size=16m \
@@ -1239,11 +1246,11 @@ smoke: build
           thegn-first-run-smoke test/first-run-smoke-test.sh
         ;;
       Darwin)
-        bash scripts/first-run-smoke.sh "{{bin}}"
-        bash test/first-run-smoke-test.sh
+        sudo -u nobody -- bash scripts/first-run-smoke.sh "$candidate"
+        sudo -u nobody -- bash test/first-run-smoke-test.sh
         ;;
       *)
-        echo "first-run smoke supports Linux and macOS" >&2
+        echo "release first-run smoke supports Linux and macOS" >&2
         exit 1
         ;;
     esac

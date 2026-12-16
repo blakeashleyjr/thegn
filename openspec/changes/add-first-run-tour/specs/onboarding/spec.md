@@ -2,6 +2,25 @@
 
 ## ADDED Requirements
 
+### Requirement: Release candidates pass first-run checks before tagging
+
+Before a release tag is pushed, the exact commit SHALL have passing first-run
+smoke and harness regression results for both the GNU Linux and Darwin release
+candidates. The GNU result SHALL include the configured glibc floor check.
+Missing or failed results on either platform SHALL block tagging. The Linux
+candidate SHALL run in the constrained release container, and the Darwin smoke
+SHALL isolate process ownership so cleanup cannot signal unrelated jobs.
+
+#### Scenario: Both release platform checks pass
+
+- **WHEN** the pre-tag workflow completes for the commit being released
+- **THEN** the Linux and macOS candidate smoke and harness checks pass, and the GNU candidate meets glibc 2.28
+
+#### Scenario: A platform result is missing or failed
+
+- **WHEN** either platform has no completed passing result for the release commit
+- **THEN** the release procedure does not create or push the tag
+
 ### Requirement: First launch opens a skippable welcome tour
 
 On first launch (no `onboarding_done` marker) thegn SHALL open a full-screen

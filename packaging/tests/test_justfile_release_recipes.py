@@ -141,5 +141,98 @@ class ReleaseArtifactsRecipeTests(unittest.TestCase):
                 self.assertNotIn('"target/$target/release', extract_recipe_body(recipe_name))
 
 
+class ReleaseSmokeRecipeTests(unittest.TestCase):
+    def _write_executable(self, path, contents):
+        path.write_text(contents)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _run_recipe(self, system, *, fail_command=None, candidate_exists=True):
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            cwd = root / "checkout"
+            stub_dir = root / "stubs"
+            (cwd / "scripts").mkdir(parents=True)
+            stub_dir.mkdir()
+            log = root / "commands.log"
+            candidate = cwd / "release-candidate"
+            if candidate_exists:
+                candidate.write_bytes(b"candidate")
+                candidate.chmod(0o755)
+
+            self._write_executable(
+                stub_dir / "uname",
+                f"#!/bin/sh\nprintf '%s\\n' '{system}'\n",
+            )
+            self._write_executable(
+                cwd / "scripts" / "check-glibc-floor.sh",
+                "#!/bin/sh\nprintf 'floor %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n",
+            )
+            self._write_executable(
+                stub_dir / "docker",
+                "#!/bin/sh\n"
+                "printf 'docker %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n"
+                "[ \"${FAIL_COMMAND:-}\" != docker ]\n",
+            )
+            self._write_executable(
+                stub_dir / "sudo",
+                "#!/bin/sh\n"
+                "printf 'sudo %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n"
+                "[ \"${FAIL_COMMAND:-}\" != sudo ]\n",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "COMMAND_LOG": str(log),
+                    "FAIL_COMMAND": fail_command or "",
+                    "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                }
+            )
+            body = extract_recipe_body("release-smoke").replace(
+                "{{binary}}", str(candidate)
+            )
+            result = subprocess.run(
+                ["bash", "-c", body],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_linux_release_smoke_checks_floor_and_runs_both_container_checks(self):
+        result, commands = self._run_recipe("Linux")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(line.startswith("floor ") and "2.28" in line for line in commands))
+        docker_commands = [line for line in commands if line.startswith("docker ")]
+        self.assertEqual(len(docker_commands), 3)
+        self.assertTrue(any("release-candidate" in line for line in docker_commands))
+        self.assertTrue(
+            any("test/first-run-smoke-test.sh" in line for line in docker_commands)
+        )
+
+    def test_darwin_release_smoke_runs_both_checks_as_nobody(self):
+        result, commands = self._run_recipe("Darwin")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(line.startswith("sudo ") for line in commands), 2)
+        self.assertTrue(all("-u nobody" in line for line in commands))
+        self.assertIn("release-candidate", commands[0])
+        self.assertIn("test/first-run-smoke-test.sh", commands[1])
+
+    def test_missing_candidate_blocks_release_smoke(self):
+        result, commands = self._run_recipe("Linux", candidate_exists=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(commands, [])
+
+    def test_failed_release_smoke_check_stops_the_recipe(self):
+        result, commands = self._run_recipe("Darwin", fail_command="sudo")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(commands), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
