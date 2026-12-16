@@ -767,6 +767,16 @@ fn seed_mq_commands(
 ) {
     let mut managed_patterns = Vec::new();
     let mut user_patterns = Vec::new();
+    // The skill roots are symlink-checked by `checked_layout_root`; the legacy
+    // command directory needs the same proof, or a symlinked
+    // `.claude/commands` would let the reads, removals and writes below act
+    // on files outside the worktree.
+    if let Err(error) = checked_layout_root(worktree, ".claude/commands") {
+        let message = format!("claude: {error}");
+        diagnostics.push(message.clone());
+        access_failures.push(message);
+        return;
+    }
     for command in MQ_COMMANDS {
         let mut managed_path = false;
         let dest = worktree.join(command.relative);
@@ -791,11 +801,28 @@ fn seed_mq_commands(
         };
         if excludes.contains("mq") {
             user_patterns.push(command.relative.to_string());
-            if existing
-                .as_deref()
-                .and_then(inspect_managed)
-                .is_some_and(|managed| !managed.is_user_modified())
-            {
+            // The raw legacy body is thegn's output too (the disabled path
+            // and `managed_seed_files` both claim it), so exclusion removes
+            // it like an unmodified marked rendering instead of leaving it
+            // behind with its local ignore entry stripped.
+            let removable = existing.as_deref().is_some_and(|bytes| {
+                bytes == command.body.as_bytes()
+                    || inspect_managed(bytes).is_some_and(|managed| !managed.is_user_modified())
+            });
+            let tracked = if removable {
+                match legacy_command_is_tracked(worktree, command.relative) {
+                    Ok(tracked) => tracked,
+                    Err(error) => {
+                        let message = format!("{}: {error}", dest.display());
+                        diagnostics.push(message.clone());
+                        access_failures.push(message);
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            if removable && !tracked {
                 match std::fs::remove_file(&dest) {
                     Ok(()) => files.push(SeedFileResult {
                         harness: "claude".into(),
@@ -847,6 +874,7 @@ fn seed_mq_commands(
             Some(bytes) if bytes == command.body.as_bytes() => Some("updated"),
             Some(bytes) => match inspect_managed(bytes) {
                 None => {
+                    user_patterns.push(command.relative.to_string());
                     files.push(SeedFileResult {
                         harness: "claude".into(),
                         path: command.relative.into(),
@@ -855,6 +883,7 @@ fn seed_mq_commands(
                     None
                 }
                 Some(managed) if managed.is_user_modified() => {
+                    user_patterns.push(command.relative.to_string());
                     files.push(SeedFileResult {
                         harness: "claude".into(),
                         path: command.relative.into(),
@@ -898,6 +927,23 @@ fn seed_mq_commands(
     if let Err(error) = exclude_locally(worktree, managed_patterns, user_patterns) {
         diagnostics.push(error.clone());
         access_failures.push(error);
+    }
+}
+
+fn legacy_command_is_tracked(worktree: &Path, relative: &str) -> Result<bool, String> {
+    let output = thegn_core::util::git_cmd(worktree)
+        .args(["ls-files", "--error-unmatch", "--", relative])
+        .output()
+        .map_err(|error| format!("git ls-files failed: {error}"))?;
+    if output.status.success() {
+        Ok(true)
+    } else if output.status.code() == Some(1) {
+        Ok(false)
+    } else {
+        Err(format!(
+            "git ls-files failed with status {}",
+            output.status
+        ))
     }
 }
 
@@ -962,9 +1008,14 @@ fn exclude_locally(
     add_patterns: impl IntoIterator<Item = String>,
     remove_patterns: impl IntoIterator<Item = String>,
 ) -> Result<(), String> {
-    let exclude = thegn_core::util::git_common_dir(worktree)
-        .join("info")
-        .join("exclude");
+    let git_dir = thegn_core::git_memo::git_dir(worktree)
+        .ok_or_else(|| {
+            format!(
+                "{}: could not resolve worktree Git directory",
+                worktree.display()
+            )
+        })?;
+    let exclude = git_dir.join("info").join("exclude");
     if std::fs::symlink_metadata(&exclude).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(format!(
             "{}: is a symlink; local excludes skipped",
@@ -1172,6 +1223,28 @@ mod tests {
         dir
     }
 
+    fn git_output(worktree: &Path, args: &[&str]) -> std::process::Output {
+        thegn_core::util::git_cmd(worktree).args(args).output().unwrap()
+    }
+
+    fn git_status(worktree: &Path) -> String {
+        let output = git_output(worktree, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(output.status.success(), "git status failed: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn commit_fixture(worktree: &Path) {
+        for args in [
+            &["config", "user.name", "Lane Test"][..],
+            &["config", "user.email", "lane-test@example.invalid"][..],
+            &["add", "README.md"][..],
+            &["commit", "-qm", "fixture"][..],
+        ] {
+            let output = git_output(worktree, args);
+            assert!(output.status.success(), "git {:?} failed: {output:?}", args);
+        }
+    }
+
     #[test]
     fn discovers_immediate_valid_packages_and_builtin_wins_duplicates() {
         let user = tempfile::tempdir().unwrap();
@@ -1373,6 +1446,178 @@ mod tests {
             !exclude.contains(".claude/commands/mq-drain.md"),
             "{exclude}"
         );
+    }
+
+    #[test]
+    fn enabled_queue_user_edited_commands_are_not_hidden_from_git_status() {
+        let wt = worktree();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
+        let exclude_path = wt.path().join(".git/info/exclude");
+        assert!(
+            std::fs::read_to_string(&exclude_path)
+                .unwrap()
+                .contains(".claude/commands/mq-add.md")
+        );
+
+        let command = wt.path().join(".claude/commands/mq-add.md");
+        let mut edit = std::fs::read_to_string(&command).unwrap();
+        edit.push_str("\nUser command edit.\n");
+        std::fs::write(&command, &edit).unwrap();
+        std::fs::write(
+            wt.path().join(".claude/commands/mq-drain.md"),
+            "user command\n",
+        )
+        .unwrap();
+
+        let report = seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
+        assert!(
+            report.files.iter().any(|row| {
+                row.path.ends_with("mq-add.md") && row.status == "preserved_modified"
+            })
+        );
+        assert!(report.files.iter().any(|row| {
+            row.path.ends_with("mq-drain.md") && row.status == "preserved_unmarked"
+        }));
+        let exclude = std::fs::read_to_string(&exclude_path).unwrap();
+        assert!(!exclude.contains(".claude/commands/mq-add.md"), "{exclude}");
+        assert!(
+            !exclude.contains(".claude/commands/mq-drain.md"),
+            "{exclude}"
+        );
+        assert_eq!(std::fs::read_to_string(&command).unwrap(), edit);
+    }
+
+    #[test]
+    fn excluding_mq_removes_raw_legacy_command_bodies() {
+        let wt = worktree();
+        let commands = wt.path().join(".claude/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("mq-add.md"), MQ_COMMANDS[0].body).unwrap();
+        std::fs::write(commands.join("mq-drain.md"), "user command\n").unwrap();
+        // The disabled queue (the only state that keeps a raw body; enabled
+        // seeding migrates it) claims the raw body as managed and hides it.
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = false;
+        seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(commands.join("mq-add.md")).unwrap(),
+            MQ_COMMANDS[0].body
+        );
+        assert!(
+            std::fs::read_to_string(wt.path().join(".git/info/exclude"))
+                .unwrap()
+                .contains(".claude/commands/mq-add.md")
+        );
+
+        cfg.skills.exclude = vec!["mq".into()];
+        let report = seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
+        assert!(!commands.join("mq-add.md").exists());
+        assert!(
+            report
+                .files
+                .iter()
+                .any(|row| { row.path.ends_with("mq-add.md") && row.status == "removed_excluded" })
+        );
+        assert_eq!(
+            std::fs::read_to_string(commands.join("mq-drain.md")).unwrap(),
+            "user command\n"
+        );
+        let exclude = std::fs::read_to_string(wt.path().join(".git/info/exclude")).unwrap();
+        assert!(!exclude.contains(".claude/commands/mq-add.md"), "{exclude}");
+    }
+
+    #[test]
+    fn excluding_mq_preserves_tracked_raw_legacy_command_and_removes_untracked_copy() {
+        let wt = worktree();
+        std::fs::write(wt.path().join("README.md"), "fixture\n").unwrap();
+        commit_fixture(wt.path());
+        let commands = wt.path().join(".claude/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let tracked = commands.join("mq-add.md");
+        let untracked = commands.join("mq-drain.md");
+        std::fs::write(&tracked, MQ_COMMANDS[0].body).unwrap();
+        std::fs::write(&untracked, MQ_COMMANDS[1].body).unwrap();
+        let add = git_output(wt.path(), &["add", ".claude/commands/mq-add.md"]);
+        assert!(add.status.success(), "git add failed: {add:?}");
+        let commit = git_output(wt.path(), &["commit", "-qm", "track legacy command"]);
+        assert!(commit.status.success(), "git commit failed: {commit:?}");
+
+        let mut cfg = Config::default();
+        cfg.skills.exclude = vec!["mq".into()];
+        let report = seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap();
+
+        assert_eq!(std::fs::read(&tracked).unwrap(), MQ_COMMANDS[0].body.as_bytes());
+        assert!(!untracked.exists());
+        assert!(report.files.iter().any(|row| {
+            row.path.ends_with("mq-drain.md") && row.status == "removed_excluded"
+        }));
+        assert!(!git_status(wt.path()).contains("mq-add.md"));
+    }
+
+    #[test]
+    fn linked_worktree_excludes_keep_git_visibility_independent() {
+        let main = worktree();
+        std::fs::write(main.path().join("README.md"), "fixture\n").unwrap();
+        commit_fixture(main.path());
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling = sibling_root.path().join("sibling");
+        let add = git_output(
+            main.path(),
+            &["worktree", "add", "-b", "lane-sibling", sibling.to_str().unwrap()],
+        );
+        assert!(add.status.success(), "git worktree add failed: {add:?}");
+
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        seed(&cfg, main.path(), SeedPhase::Explicit).unwrap();
+        seed(&cfg, &sibling, SeedPhase::Explicit).unwrap();
+
+        let edited = main.path().join(".claude/commands/mq-add.md");
+        let mut contents = std::fs::read_to_string(&edited).unwrap();
+        contents.push_str("\nLocal edit.\n");
+        std::fs::write(&edited, contents).unwrap();
+        seed(&cfg, main.path(), SeedPhase::Explicit).unwrap();
+        let main_status = git_status(main.path());
+        let sibling_status = git_status(&sibling);
+        assert!(main_status.contains("mq-add.md"), "{main_status}");
+        assert!(!sibling_status.contains("mq-add.md"), "{sibling_status}");
+
+        seed(&cfg, &sibling, SeedPhase::Explicit).unwrap();
+        let main_status = git_status(main.path());
+        let sibling_status = git_status(&sibling);
+        assert!(main_status.contains("mq-add.md"), "{main_status}");
+        assert!(!sibling_status.contains("mq-add.md"), "{sibling_status}");
+    }
+
+    #[test]
+    fn preexisting_symlinked_command_directory_is_never_followed() {
+        let wt = worktree();
+        let outside = tempfile::tempdir().unwrap();
+        // A managed, unmodified rendering that exclusion would delete if the
+        // seeder followed the symlinked command directory.
+        let rendered = render_managed_legacy(MQ_COMMANDS[0].body);
+        std::fs::write(outside.path().join("mq-add.md"), &rendered).unwrap();
+        std::fs::create_dir_all(wt.path().join(".claude")).unwrap();
+        if crate::platform::symlink_dir_for_test(
+            outside.path(),
+            &wt.path().join(".claude/commands"),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut cfg = Config::default();
+        cfg.skills.exclude = vec!["mq".into()];
+
+        let error = seed(&cfg, wt.path(), SeedPhase::Explicit).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("mq-add.md")).unwrap(),
+            rendered
+        );
+        assert!(!outside.path().join("mq-drain.md").exists());
     }
 
     #[test]
