@@ -67,6 +67,9 @@ pub struct ScreenSnapshot {
     pub mouse: u16,
     #[serde(default)]
     pub sgr_mouse: bool,
+    /// DECSET 1005 UTF-8 mouse encoding (independent from SGR encoding).
+    #[serde(default)]
+    pub utf8_mouse: bool,
     #[serde(default)]
     pub focus_reporting: bool,
     #[serde(default)]
@@ -211,6 +214,9 @@ pub fn encode_ansi(s: &ScreenSnapshot) -> Vec<u8> {
     if s.mouse != 0 {
         out.extend_from_slice(format!("\x1b[?{}h", s.mouse).as_bytes());
     }
+    if s.utf8_mouse {
+        out.extend_from_slice(b"\x1b[?1005h");
+    }
     if s.sgr_mouse {
         out.extend_from_slice(b"\x1b[?1006h");
     }
@@ -264,6 +270,7 @@ mod tests {
             modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
+            utf8_mouse: false,
             focus_reporting: false,
             application_keypad: false,
             alternate_scroll: false,
@@ -340,6 +347,7 @@ mod tests {
         );
         let snapshot: ScreenSnapshot = serde_json::from_str(fixture).unwrap();
         assert!(!snapshot.focus_reporting);
+        assert!(!snapshot.utf8_mouse);
         assert!(!snapshot.application_keypad);
         assert!(!snapshot.alternate_scroll);
         assert_eq!(snapshot.kitty_keyboard_flags, 0);
@@ -479,6 +487,25 @@ mod tests {
                 "\x1b[?1002h\x1b[?1006h\x1b]2;pane\x07\x1b[1;1H\x1b[?25h\x1b[0m"
             )
         );
+    }
+
+    #[test]
+    fn mouse_encodings_restore_independently() {
+        let mut s = blank_snapshot(1, 1);
+        s.mouse = 1002;
+        let legacy = ansi(&s);
+        assert!(legacy.contains("\x1b[?1002h"));
+        assert!(!legacy.contains("\x1b[?1005h"));
+        assert!(!legacy.contains("\x1b[?1006h"));
+
+        s.utf8_mouse = true;
+        let utf8 = ansi(&s);
+        assert!(utf8.contains("\x1b[?1002h\x1b[?1005h"));
+        assert!(!utf8.contains("\x1b[?1006h"));
+
+        s.sgr_mouse = true;
+        let sgr = ansi(&s);
+        assert!(sgr.contains("\x1b[?1002h\x1b[?1005h\x1b[?1006h"));
     }
 
     #[test]

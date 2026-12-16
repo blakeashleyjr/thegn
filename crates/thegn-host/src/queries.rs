@@ -295,12 +295,6 @@ impl QueryParser {
         self.keyboard.modify_other_keys
     }
 
-    /// Effective kitty keyboard protocol flags at the last applied output
-    /// boundary; changes within synchronized output remain pending.
-    pub(crate) fn kitty_keyboard_flags(&self) -> u8 {
-        self.keyboard.current_kitty_flags()
-    }
-
     /// Track streaming terminal modes without producing terminal query replies.
     /// The daemon snapshot path uses this parser state but has no PTY reply path.
     pub(crate) fn track_modes(&mut self, bytes: &[u8]) {

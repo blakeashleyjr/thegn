@@ -1087,7 +1087,6 @@ impl SessionActor {
             history_lines,
             self.seq,
             self.mode_parser.modify_other_keys_level(),
-            self.mode_parser.kitty_keyboard_flags(),
         );
         EventFrame::PaneSnapshot {
             session: self.meta.id.clone(),
@@ -1746,7 +1745,6 @@ pub(crate) fn snapshot_of(
     history_lines: usize,
     seq: u64,
     modify_other_keys: u8,
-    kitty_keyboard_flags: u8,
 ) -> ScreenSnapshot {
     let (rows, cols) = emu.size();
     let alt_screen = emu.alt_screen();
@@ -1800,9 +1798,10 @@ pub(crate) fn snapshot_of(
         app_cursor: emu.application_cursor(),
         bracketed_paste: emu.bracketed_paste(),
         modify_other_keys,
-        kitty_keyboard_flags,
+        kitty_keyboard_flags: emu.kitty_flags(),
         mouse,
         sgr_mouse,
+        utf8_mouse: emu.utf8_mouse(),
         focus_reporting: emu.focus_reporting(),
         application_keypad: emu.application_keypad(),
         alternate_scroll: emu.alternate_scroll(),
@@ -2597,13 +2596,13 @@ mod tests {
             &mut partial,
             &mut stripper,
         );
-        let with = snapshot_of(&emu, &history, 2_000, 1, 0, 0);
+        let with = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(
             with.history_tail.contains("old-line"),
             "full snapshot carries the tail: {:?}",
             with.history_tail
         );
-        let without = snapshot_of(&emu, &history, 0, 1, 0, 0);
+        let without = snapshot_of(&emu, &history, 0, 1, 0);
         assert!(
             without.history_tail.is_empty(),
             "no-history snapshot must omit the tail: {:?}",
@@ -2623,7 +2622,7 @@ mod tests {
         let mut stripper = AnsiStripper::default();
         feed_bytes_to_history(b"ring-only\n", &mut history, &mut partial, &mut stripper);
 
-        let snapshot = snapshot_of(&emu, &history, 2_000, 1, 0, 0);
+        let snapshot = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(snapshot.history_tail.contains("grid-1"));
         assert!(!snapshot.history_tail.contains("ring-only"));
     }
@@ -2925,7 +2924,7 @@ mod tests {
         a.advance(b"third line");
         a.advance(b"\x1b[?1002h\x1b[?1006h\x1b]2;round-trip\x07");
         let history = HistoryBuffer::new(100);
-        let snap = snapshot_of(&a, &history, 0, 7, 0, 0);
+        let snap = snapshot_of(&a, &history, 0, 7, 0);
         assert_eq!(snap.seq, 7);
         let bytes = encode_ansi(&snap);
 
@@ -2957,57 +2956,69 @@ mod tests {
 
     #[test]
     fn snapshot_round_trips_authoritative_input_modes_with_and_without_history() {
-        let mut source = AlacrittyEmulator::new(4, 20, 100);
-        source.advance(
-            b"\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?1007h\x1b=\x1b[>4;2m\x1b[>5u",
+        let BuiltActor { actor: mut source, .. } =
+            build_actor_cfg("cat", None, "sh", Config::default());
+        source.on_output(
+            concat!(
+                "older-line\n\x1b[?1h\x1b[?2004h\x1b[?1002h",
+                "\x1b[?1005h\x1b[?1006h\x1b[?1004h\x1b[?1007h",
+                "\x1b=\x1b[>4;2m\x1b[>5u"
+            )
+            .as_bytes(),
         );
-        let mut history = HistoryBuffer::new(100);
-        let mut partial = Vec::new();
-        let mut stripper = AnsiStripper::default();
-        feed_bytes_to_history(b"older-line\n", &mut history, &mut partial, &mut stripper);
-
         for history_lines in [0, 2_000] {
-            let snapshot = snapshot_of(&source, &history, history_lines, 1, 2, 5);
-            assert_eq!(snapshot.history_tail.is_empty(), history_lines == 0);
-            assert!(snapshot.app_cursor);
-            assert!(snapshot.bracketed_paste);
-            assert_eq!(snapshot.mouse, 1002);
-            assert!(snapshot.sgr_mouse);
-            assert!(snapshot.focus_reporting);
-            assert!(snapshot.application_keypad);
-            assert!(snapshot.alternate_scroll);
-            assert_eq!(snapshot.modify_other_keys, 2);
-            assert_eq!(snapshot.kitty_keyboard_flags, 5);
-
-            let bytes = encode_ansi(&snapshot);
-            let replay = String::from_utf8(bytes.clone()).unwrap();
-            assert!(replay.contains("\x1b[=5;1u"));
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            assert!(bytes.contains("\x1b[?1005h"));
+            assert!(bytes.contains("\x1b[=5;1u"));
             let mut restored = AlacrittyEmulator::new(4, 20, 100);
-            restored.advance(&bytes);
+            restored.advance(bytes.as_bytes());
+            let mut modes = QueryParser::default();
+            modes.track_modes(bytes.as_bytes());
             assert!(restored.application_cursor());
             assert!(restored.bracketed_paste());
             assert_eq!(restored.mouse_mode(), (MouseMode::ButtonMotion, true));
+            assert!(restored.utf8_mouse());
             assert!(restored.focus_reporting());
             assert!(restored.application_keypad());
             assert!(restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags(), 5);
+            assert_eq!(modes.modify_other_keys_level(), 2);
         }
 
-        source.advance(
-            b"\x1b[?1l\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1004l\x1b[?1007l\x1b>\x1b[>4;0m\x1b[<99u",
+        source.on_output(
+            concat!(
+                "\x1b[?1l\x1b[?2004l\x1b[?1002l\x1b[?1005l",
+                "\x1b[?1006l\x1b[?1004l\x1b[?1007l\x1b>",
+                "\x1b[>4;0m\x1b[<99u"
+            )
+            .as_bytes(),
         );
-        let reset = snapshot_of(&source, &history, 0, 2, 0, 0);
-        assert!(!reset.app_cursor);
-        assert!(!reset.bracketed_paste);
-        assert_eq!(reset.mouse, 0);
-        assert!(!reset.sgr_mouse);
-        assert!(!reset.focus_reporting);
-        assert!(!reset.application_keypad);
-        assert!(!reset.alternate_scroll);
-        assert_eq!(reset.modify_other_keys, 0);
-        assert_eq!(reset.kitty_keyboard_flags, 0);
-        let replay = String::from_utf8(encode_ansi(&reset)).unwrap();
-        assert!(replay.contains("\x1b[=0;1u"));
-        assert!(replay.contains("\x1b[<99u"));
+        for history_lines in [0, 2_000] {
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            let mut restored = AlacrittyEmulator::new(4, 20, 100);
+            restored.advance(
+                concat!(
+                    "\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1005h",
+                    "\x1b[?1006h\x1b[?1004h\x1b[?1007h\x1b=\x1b[>5u"
+                )
+                .as_bytes(),
+            );
+            let mut modes = QueryParser::default();
+            modes.track_modes(b"\x1b[>4;2m\x1b[>5u");
+            restored.advance(bytes.as_bytes());
+            modes.track_modes(bytes.as_bytes());
+            assert!(!restored.application_cursor());
+            assert!(!restored.bracketed_paste());
+            assert_eq!(restored.mouse_mode(), (MouseMode::None, false));
+            assert!(!restored.utf8_mouse());
+            assert!(!restored.focus_reporting());
+            assert!(!restored.application_keypad());
+            assert!(!restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags(), 0);
+            assert_eq!(modes.modify_other_keys_level(), 0);
+        }
     }
 
     // ---- supervision: the primitives a fleet drives ------------------------

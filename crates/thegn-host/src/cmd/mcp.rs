@@ -3142,6 +3142,7 @@ api_key = "mcp-token-sentinel-9e0"
                 modify_other_keys: 0,
                 mouse: 0,
                 sgr_mouse: false,
+                utf8_mouse: false,
                 focus_reporting: false,
                 application_keypad: false,
                 alternate_scroll: false,

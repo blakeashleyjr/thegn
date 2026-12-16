@@ -116,12 +116,12 @@ wall-clock benchmarks kept advisory.
 
 The graphical client SHALL translate keyboard, paste and mouse input into the
 byte sequences the attached program expects, honouring the emulator's current
-modes: application cursor keys and keypad, the exact modifyOtherKeys level,
-effective kitty keyboard flags, bracketed paste, mouse tracking and encoding,
-focus reporting and alternate scroll. Terminal snapshots SHALL carry these
-modes and replay both enabled and disabled states so a reconnect or resync
-replaces stale input state. Text composed through an input method SHALL be
-delivered as committed text.
+modes: application cursor keys and keypad, modifyOtherKeys, effective kitty
+keyboard flags, bracketed paste, mouse tracking and encoding, focus reporting
+and alternate scroll. Terminal snapshots SHALL carry the exact modifyOtherKeys
+level and the other modes, then replay both enabled and disabled states so a
+reconnect or resync replaces stale input state. Text composed through an input
+method SHALL be delivered as committed text.
 
 #### Scenario: Snapshot restores input modes
 
