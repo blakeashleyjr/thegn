@@ -100,21 +100,29 @@ pub(super) fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Git may inspect a gitlink's worktree while collecting status/diff data,
     // which can start nested Git and load sandbox-controlled config. Status
     // keeps recorded pointer changes; worktree diffs ignore all submodule
-    // state. Cached diffs read only the superproject index and need no filter.
+    // state. Cached and tree-to-tree diffs (two revisions, or `A..B`) read only
+    // superproject objects and the index, never a submodule worktree, so they
+    // need no filter and keep their gitlink rows.
     if let Some(command_index) = args
         .iter()
         .position(|arg| matches!(*arg, "status" | "diff"))
     {
         let command = args[command_index];
-        let cached_diff = command == "diff"
-            && args
-                .iter()
+        let diff_args = || {
+            args.iter()
                 .skip(command_index + 1)
                 .take_while(|arg| **arg != "--")
-                .any(|arg| *arg == "--cached");
+        };
+        let cached_diff = command == "diff" && diff_args().any(|arg| *arg == "--cached");
+        let revisions: Vec<&str> = diff_args()
+            .filter(|arg| !arg.starts_with('-'))
+            .copied()
+            .collect();
+        let tree_diff = command == "diff"
+            && (revisions.len() >= 2 || revisions.iter().any(|rev| rev.contains("..")));
         let policy = if command == "status" {
             Some("--ignore-submodules=dirty")
-        } else if cached_diff {
+        } else if cached_diff || tree_diff {
             None
         } else {
             Some("--ignore-submodules=all")
@@ -4105,6 +4113,11 @@ mod tests {
             ],
         );
 
+        // Setting up the fixture runs Git inside the submodule, which may run
+        // its clean filter itself; only the host reads below are under test.
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
         CliGit.status(&loc).unwrap();
         CliGit.submodule_diffs(&loc, "HEAD").unwrap();
         let states = CliGit.submodule_states(&loc).unwrap();
