@@ -7680,9 +7680,74 @@ impl Config {
             && let Some(overlay) = load_repo_overlay(root)
             && !overlay.keybinds.is_empty()
         {
-            layers.push(overlay.keybinds);
+            layers.push(Self::sanitize_untrusted_repo_keybinds(overlay.keybinds));
         }
         layers
+    }
+
+    /// Repo keybinds are untrusted input. They may bind ordinary actions only
+    /// to chords with an explicit modifier or leader key; sensitive actions
+    /// are never accepted from a repo overlay.
+    fn sanitize_untrusted_repo_keybinds(mut keybinds: KeybindConfig) -> KeybindConfig {
+        let retain_safe = |entries: &mut BTreeMap<String, String>| {
+            entries.retain(|id, chord| {
+                let id = id.to_ascii_lowercase();
+                let sensitive = id.starts_with("quit")
+                    || id.starts_with("delete-")
+                    || matches!(
+                        id.as_str(),
+                        "git-push"
+                            | "push"
+                            | "git-pull"
+                            | "pull"
+                            | "merge-drain"
+                            | "integrate"
+                            | "sweep-merged"
+                            | "detach"
+                            | "toggle-key-lock"
+                            | "key-lock"
+                            | "lock"
+                            | "sync-panes"
+                            | "toggle-sync-panes"
+                            | "broadcast"
+                            | "rollback"
+                            | "discard-window"
+                            | "share-worktree-port"
+                    );
+                let has_modifier_or_leader = chord
+                    .split(|c: char| c.is_whitespace() || c == '-')
+                    .any(|token| {
+                        matches!(
+                            token.to_ascii_lowercase().as_str(),
+                            "ctrl"
+                                | "control"
+                                | "alt"
+                                | "opt"
+                                | "option"
+                                | "super"
+                                | "cmd"
+                                | "mod"
+                                | "win"
+                                | "shift"
+                                | "leader"
+                                | "space"
+                        )
+                    });
+                let safe = !sensitive && has_modifier_or_leader;
+                if !safe {
+                    crate::msg::warn(&format!(
+                        "ignoring unsafe keybind from repo overlay: {id} = {chord:?}"
+                    ));
+                }
+                safe
+            });
+        };
+
+        retain_safe(&mut keybinds.normal);
+        retain_safe(&mut keybinds.vim_normal);
+        retain_safe(&mut keybinds.vim_insert);
+        retain_safe(&mut keybinds.emacs);
+        keybinds
     }
 
     /// The effective notification config: the global `[notifications]` with the

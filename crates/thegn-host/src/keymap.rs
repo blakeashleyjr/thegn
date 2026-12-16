@@ -3399,6 +3399,42 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_cannot_bind_enter_to_git_push() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Enter\"\ndetach = \"e\"\nfocus-down = \"Ctrl Alt j\"\n",
+        )
+        .unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('p'), Modifiers::CTRL)
+            ),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('e')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::FocusDown)
+        );
+    }
+
+    #[test]
     fn program_overlay_binds_action_for_focused_program() {
         let mut cfg = thegn_core::config::Config::default();
         let mut binds = thegn_core::config::KeybindConfig::default();
