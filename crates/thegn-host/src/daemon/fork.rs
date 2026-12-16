@@ -34,6 +34,8 @@ pub(crate) struct SpawnRequest {
     pub cols: u16,
     pub worktree: Option<String>,
     pub program: String,
+    /// The daemon resolved this session from a configured agent launch.
+    pub agent_launch: bool,
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
     pub handoff: Option<HandoffOwner>,
@@ -159,6 +161,7 @@ pub(crate) async fn spawn_session(
         id: request.id.clone(),
         worktree: request.worktree.clone(),
         program: request.program,
+        agent_launch: request.agent_launch,
         cwd: request.cwd,
         created_at_ms: super::now_ms(),
         pid: pty.pid,
@@ -188,6 +191,7 @@ pub(crate) async fn spawn_session(
         service.tombs.clone(),
         service.db.clone(),
         service.config.clone(),
+        meta.agent_launch,
         request.handoff.as_ref().and_then(HandoffOwner::path),
         service.daemon_id.clone(),
     )
@@ -489,6 +493,7 @@ fn run_with_writer<'a>(
                 cols: source_geometry.1,
                 worktree: worktree.clone(),
                 program,
+                agent_launch: matches!(&recipe, DaemonRecipe::Agent { .. }),
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
                 handoff: handoff.map(|(_path, owner)| owner),

@@ -2749,6 +2749,7 @@ impl DaemonService {
                     cols,
                     worktree: worktree.clone(),
                     program,
+                    agent_launch: spec.agent.is_some(),
                     recipe,
                     forked_from: None,
                     handoff: None,
@@ -3655,20 +3656,32 @@ impl ControlApi for DaemonService {
                 .lock()
                 .await
                 .get(session)
-                .map(|entry| (entry.meta.worktree.clone(), entry.meta.program.clone()));
-            let (worktree, program, live) = match live {
-                Some((worktree, program)) => (worktree, program, true),
+                .map(|entry| {
+                    (
+                        entry.meta.worktree.clone(),
+                        entry.meta.program.clone(),
+                        entry.meta.agent_launch,
+                    )
+                });
+            let (worktree, program, agent_launch, live) = match live {
+                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
                         Some(tomb) => {
-                            (tomb.meta.worktree.clone(), tomb.meta.program.clone(), false)
+                            (
+                                tomb.meta.worktree.clone(),
+                                tomb.meta.program.clone(),
+                                tomb.meta.agent_launch,
+                                false,
+                            )
                         }
                         None => return Err(Self::not_found(session)),
                     }
                 }
             };
-            let is_agent_pane = super::session::is_agent_program(&program, &self.config);
+            let is_agent_pane = agent_launch
+                || super::session::is_agent_program(&program, &self.config);
             Ok(SessionFacts {
                 worktree,
                 is_agent_pane,
@@ -6806,6 +6819,7 @@ mod tests {
                 id: "s1".into(),
                 worktree: None,
                 program: "test".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
@@ -7122,6 +7136,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -7181,6 +7196,7 @@ mod tests {
                         cols: 80,
                         worktree: None,
                         program: "sh".into(),
+                        agent_launch: false,
                         recipe: None,
                         forked_from: None,
                         handoff: None,
@@ -7225,6 +7241,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -7453,6 +7470,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -11173,6 +11191,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "claude".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -11215,35 +11234,43 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn list_sessions_omits_agent_fields_for_ordinary_command() {
-        let (svc, _events) = service(0);
-        crate::daemon::fork::spawn_session(
-            &svc,
-            crate::daemon::fork::SpawnRequest {
-                id: "cat1".into(),
-                argv: vec!["/bin/cat".into()],
-                cwd: None,
-                env: Vec::new(),
-                rows: 24,
-                cols: 80,
-                worktree: None,
-                program: "/bin/cat".into(),
-                recipe: None,
-                forked_from: None,
-                handoff: None,
-                prompt_file: None,
-            },
-        )
+    async fn configured_agent_alias_does_not_classify_a_raw_cat_open_as_an_agent() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.agents.push(thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+            drawer_scope: Default::default(),
+            drawer_cwd: Default::default(),
+            name: "cat".into(),
+            command: "claude --model opus".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+        });
+        let (svc, _events) = service_with_config(0, cfg);
+        svc.open(OpenSpec {
+            argv: vec!["/bin/cat".into()],
+            already_capped: true,
+            ..Default::default()
+        })
         .await
-        .expect("spawn ordinary command");
+        .expect("open raw cat command");
 
         let rows = svc.list_sessions().await.expect("roster");
-        let row = rows.iter().find(|row| row.id == "cat1").expect("live row");
+        let row = rows.iter().find(|row| row.program == "cat").expect("live row");
         assert!(!row.agent);
         assert!(row.state.is_none());
         let json = serde_json::to_value(row).expect("serialize row");
         assert!(json.get("agent").is_none());
         assert!(json.get("state").is_none());
+        let facts = svc.session_facts(&row.id).await.expect("session facts");
+        assert!(!facts.is_agent_pane);
         svc.shutdown_sessions().await;
     }
 
@@ -11463,6 +11490,7 @@ mod tests {
                     id: "s1".into(),
                     worktree: None,
                     program: "claude".into(),
+                    agent_launch: false,
                     cwd: None,
                     created_at_ms: 0,
                     pid: None,
@@ -13903,6 +13931,7 @@ mod tests {
             id: id.into(),
             worktree: None,
             program: "sh".into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
@@ -14897,6 +14926,88 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_named_agent_open_keeps_agent_attribution_and_blocked_state() {
+        let state = crate::testenv::IsolatedState::new();
+        let config_dir = state.config_home().join("thegn");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            r#"[sandbox]
+enabled = false
+
+[[agents]]
+name = "claude-opus"
+command = "/bin/sh -c 'printf \"\\033]9;pick a branch\\007\"; exec cat'"
+"#,
+        )
+        .expect("fresh config");
+        let mut boot = thegn_core::config::Config::default();
+        boot.sandbox.enabled = false;
+        let (svc, mut events) = service_with_config(0, boot);
+        crate::config_source::install(Vec::new(), None);
+
+        let opened = svc
+            .open(OpenSpec {
+                rows: 24,
+                cols: 80,
+                agent: Some(thegn_svc::control::AgentLaunch {
+                    agent: "claude-opus".into(),
+                    backend: None,
+                    prompt: String::new(),
+                    headless: Some(false),
+                    bind_worktree: false,
+                    resume: None,
+                    continue_last: false,
+                    stage: None,
+                    permissions: Vec::new(),
+                    widen_permissions: false,
+                    fork: false,
+                    native_session_id: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("open fresh configured agent");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(frame) => {
+                        if let EventFrame::Activity { json } = &*frame
+                            && let Ok(event) = serde_json::from_str::<SessionActivityEvent>(json)
+                            && event.session == opened.id
+                            && event.state == "blocked"
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("activity feed closed"),
+                }
+            }
+        })
+        .await
+        .expect("fresh named agent reaches blocked state");
+
+        let row = svc
+            .list_sessions()
+            .await
+            .expect("roster")
+            .into_iter()
+            .find(|row| row.id == opened.id)
+            .expect("live row");
+        assert!(row.agent);
+        assert_eq!(row.state.as_deref(), Some("blocked"));
+        let facts = svc
+            .session_facts(&opened.id)
+            .await
+            .expect("session facts");
+        assert!(facts.is_agent_pane);
+        svc.shutdown_sessions().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     #[expect(
         clippy::disallowed_methods,
         reason = "synchronous Git fixture in a test"
@@ -15569,6 +15680,7 @@ mod tests {
                     cols: 80,
                     worktree: None,
                     program: "true".into(),
+                    agent_launch: false,
                     recipe: None,
                     forked_from: None,
                     handoff: None,
@@ -15616,6 +15728,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -15678,6 +15791,7 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: Some("source".into()),
                 handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),
