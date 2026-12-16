@@ -390,9 +390,7 @@ fn parse_request(header: &[u8]) -> Result<Request, &'static str> {
         (host, port, String::new())
     } else {
         let rest = target.strip_prefix("http://").ok_or("400 Bad Request")?;
-        let split = rest
-            .find('/')
-            .unwrap_or(rest.find('?').unwrap_or(rest.len()));
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..split];
         let tail = &rest[split..];
         let path = if tail.is_empty() {
@@ -695,6 +693,14 @@ mod tests {
 
     fn refused(_: &str, _: &[IpAddr], _: u16) -> thegn_core::lead_net::Decision {
         thegn_core::lead_net::Decision::Refuse(thegn_core::lead_net::Refusal::NonPublicAddress)
+    }
+
+    #[test]
+    fn absolute_http_query_cannot_extend_the_authority() {
+        let result = parse_request(
+            b"GET http://example.test?a=/b HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        assert!(matches!(result, Err("400 Bad Request")));
     }
 
     #[test]

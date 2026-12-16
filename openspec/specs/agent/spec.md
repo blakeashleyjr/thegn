@@ -220,6 +220,30 @@ login shell exit, including a nonzero exit, SHALL close the pane.
 - **WHEN** the selected login shell exits nonzero under direnv, devenv or nix
 - **THEN** the pane does not try another toolchain or start a bare shell
 
+### Requirement: Lead setup preserves the selected agent name as a string
+
+Lead setup SHALL write `lead.agent` as a TOML string, including when the
+configured agent name could otherwise be parsed as a boolean, integer, or
+float.
+
+#### Scenario: A numeric-looking agent name survives Lead setup
+
+- **WHEN** Lead setup selects an agent named `2`, `1.5`, or `true`
+- **THEN** `lead.agent` is stored as a string and remains valid configuration
+
+### Requirement: Lead wakes select matching tabs without creating control state
+
+A Lead wake SHALL paste into the newest live tab whose cwd and optional
+worktree match the canonical notes path.
+Checking for a tab SHALL derive the process marker from the state-home path
+without creating the Lead control directory.
+
+#### Scenario: A wake checks for tabs before control state exists
+
+- **WHEN** a wake checks for an open Lead tab and the control directory is
+  absent
+- **THEN** the check does not create the state home or control directory
+
 ### Requirement: The worktree remembers its agent
 
 thegn SHALL record which agent a worktree runs (the DB `worktrees.agent`
