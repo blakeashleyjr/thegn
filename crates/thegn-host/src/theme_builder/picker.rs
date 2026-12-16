@@ -128,19 +128,13 @@ pub(super) fn cell(sections: &[PickerSection], cursor: (usize, usize)) -> Option
         .map(String::as_str)
 }
 
-/// The first cell holding the same color as `value`: case-insensitive, and
-/// `#rgb` matches its `#rrggbb` expansion (cells are always long form, but a
-/// saved or imported theme may use the short form).
+/// The first cell whose value equals `value` (case-insensitive).
 pub(super) fn locate(sections: &[PickerSection], value: &str) -> Option<(usize, usize)> {
-    let wanted = parse_hex(value);
     sections.iter().enumerate().find_map(|(section, block)| {
         block
             .cells
             .iter()
-            .position(|cell| {
-                cell.eq_ignore_ascii_case(value)
-                    || wanted.is_some_and(|rgb| parse_hex(cell) == Some(rgb))
-            })
+            .position(|cell| cell.eq_ignore_ascii_case(value))
             .map(|index| (section, index))
     })
 }
@@ -327,14 +321,6 @@ mod tests {
         assert_eq!(parse_hex("fff"), None);
         assert_eq!(parse_hex("#ffff"), None);
         assert_eq!(parse_hex("#gggggg"), None);
-    }
-
-    #[test]
-    fn locate_finds_a_short_hex_value_by_its_long_form() {
-        let sections = palette_cells(&Palette::default());
-        let long = locate(&sections, "#FFFFFF").expect("white is in the ANSI 16");
-        assert_eq!(locate(&sections, "#fff"), Some(long));
-        assert_eq!(locate(&sections, "not a color"), None);
     }
 
     fn grid() -> Vec<PickerSection> {

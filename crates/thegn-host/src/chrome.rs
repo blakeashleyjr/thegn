@@ -41,7 +41,6 @@ thread_local! {
     static TEST_PALETTE: std::cell::RefCell<
         Option<(theme::Palette, [ColorAttribute; S::COUNT])>
     > = const { std::cell::RefCell::new(None) };
-    static TEST_PALETTE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The shipped network icon is the sentinel for automatic medium selection.
@@ -57,19 +56,6 @@ fn resolve_slots(p: &theme::Palette) -> [ColorAttribute; S::COUNT] {
 /// Install the resolved palette (startup and live config reload).
 pub fn set_palette(p: theme::Palette) {
     let resolved = resolve_slots(&p);
-    #[cfg(test)]
-    if TEST_PALETTE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if let Some(current) = slot.as_mut() {
-            *current = (p.clone(), resolved);
-            true
-        } else {
-            false
-        }
-    }) {
-        TEST_PALETTE_WRITES.with(|writes| writes.set(writes.get().saturating_add(1)));
-        return;
-    }
     if let Ok(mut g) = PALETTE.write() {
         *g = p;
     }
@@ -134,14 +120,8 @@ pub(crate) fn with_test_palette<R>(palette: theme::Palette, f: impl FnOnce() -> 
 
     let resolved = resolve_slots(&palette);
     let previous = TEST_PALETTE.with(|slot| slot.replace(Some((palette, resolved))));
-    TEST_PALETTE_WRITES.with(|writes| writes.set(0));
     let _restore = Restore(previous);
     f()
-}
-
-#[cfg(test)]
-pub(crate) fn test_palette_write_count() -> usize {
-    TEST_PALETTE_WRITES.with(std::cell::Cell::get)
 }
 
 /// A palette slot as an sRGB triple, for the callers that must *compute* with

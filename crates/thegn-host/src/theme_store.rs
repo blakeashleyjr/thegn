@@ -164,18 +164,6 @@ impl ThemeStore {
         }
     }
 
-    /// A store with no worker: requests fail fast and nothing is touched on
-    /// disk, for reducer/handler tests that never reach the store.
-    #[cfg(test)]
-    pub(crate) fn detached_for_test() -> Self {
-        let (_, results) = tokio_mpsc::unbounded_channel();
-        Self::new_degraded(
-            results,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(String::new())),
-        )
-    }
-
     pub(crate) fn scan(&self) -> Result<(), String> {
         self.send(Request::Scan)
     }

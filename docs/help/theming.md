@@ -73,9 +73,7 @@ catalog column is too narrow to fit a name beside it.
 Mouse clicks use the same popup rectangle as painting. Click a catalog row to
 select a theme, a token or element row to focus it, a group header to collapse
 or expand it, and an element's swatch to open the picker. In the picker, the
-first click on a swatch previews it and a second click keeps it. A click while
-typing a hex value first leaves the field: a valid value is kept, an invalid
-one reverts. Clicks preview live across the workspace just as keys do. The scroll
+first click on a swatch previews it and a second click keeps it. The scroll
 wheel scrolls the list under the pointer: the catalog, the element view, or
 the picker. A click outside follows the modal dismissal setting and cannot
 discard dirty edits. Apply failures stay visible in the popup; the theme
