@@ -125,7 +125,12 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 }
 
 fn right_label(r: &thegn_core::db::MergeQueueRow) -> String {
-    expiry_label(r).unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
+    expiry_label(
+        r,
+        crate::panel::scope::merged_ttl_secs(),
+        thegn_core::util::now(),
+    )
+        .unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
 }
 
 fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
@@ -372,20 +377,22 @@ fn claim_unavailable_notice(error: Option<&str>) -> Option<PanelRow> {
 /// waiting on the next sweep.
 ///
 /// `None` for anything that is not a landed row on a clock, so the caller falls
-/// back to the plain status text. Reads the mirrored TTL rather than a `Config`
-/// — the section builder has neither, and a zero there means "no expiry", which
-/// correctly yields no countdown.
-fn expiry_label(r: &thegn_core::db::MergeQueueRow) -> Option<String> {
+/// back to the plain status text. A zero TTL means "no expiry", which correctly
+/// yields no countdown.
+fn expiry_label(
+    r: &thegn_core::db::MergeQueueRow,
+    ttl: u64,
+    now: i64,
+) -> Option<String> {
     if MqStatus::parse(&r.status) != Some(MqStatus::Landed) {
         return None;
     }
-    let ttl = crate::panel::scope::merged_ttl_secs();
     if ttl == 0 {
         return None;
     }
     let gl = crate::caps::active_glyphs();
     Some(
-        match thegn_core::merge_sweep::remaining_secs(r.updated_at, thegn_core::util::now(), ttl) {
+        match thegn_core::merge_sweep::remaining_secs(r.updated_at, now, ttl) {
             Some(left) => format!(
                 "{} {}",
                 gl.check,
@@ -437,32 +444,41 @@ mod expiry_tests {
     /// Only a landed row is on a clock; everything else keeps its status text.
     #[test]
     fn only_landed_rows_get_a_countdown() {
-        crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
         let now = thegn_core::util::now();
         for s in ["queued", "deferred", "gate_failed", "ready", "needs_human"] {
-            assert_eq!(expiry_label(&row(s, now)), None, "{s}");
+            assert_eq!(expiry_label(&row(s, now), 7 * 24 * 3600, now), None, "{s}");
         }
-        assert!(expiry_label(&row("landed", now)).is_some());
+        assert!(expiry_label(&row("landed", now), 7 * 24 * 3600, now).is_some());
     }
 
     /// A zero mirror means no grace period at all (`move`/`remove`/ttl 0), so
     /// the row must not claim to be expiring.
     #[test]
     fn no_countdown_without_a_grace_period() {
-        crate::panel::scope::set_merged_ttl_secs(0);
-        assert_eq!(expiry_label(&row("landed", thegn_core::util::now())), None);
+        let now = thegn_core::util::now();
+        assert_eq!(
+            expiry_label(&row("landed", now), 0, now),
+            None
+        );
+    }
+
+    #[test]
+    fn countdown_uses_explicit_ttl_without_shared_state() {
+        let now = thegn_core::util::now();
+        let landed = row("landed", now);
+        assert_eq!(expiry_label(&landed, 0, now), None);
+        assert!(expiry_label(&landed, 7 * 24 * 3600, now).is_some());
     }
 
     #[test]
     fn the_countdown_reads_down_then_says_due() {
         let ttl = 7 * 24 * 3600u64;
-        crate::panel::scope::set_merged_ttl_secs(ttl);
         let now = thegn_core::util::now();
         // Just landed ⇒ the full window, in days.
-        let fresh = expiry_label(&row("landed", now)).unwrap();
+        let fresh = expiry_label(&row("landed", now), ttl, now).unwrap();
         assert!(fresh.ends_with("7d"), "{fresh}");
         // Past the window ⇒ waiting on the next sweep.
-        let old = expiry_label(&row("landed", now - ttl as i64 - 1)).unwrap();
+        let old = expiry_label(&row("landed", now - ttl as i64 - 1), ttl, now).unwrap();
         assert!(old.ends_with("due"), "{old}");
     }
 
