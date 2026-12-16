@@ -428,7 +428,7 @@ pub fn scoped_known_hosts_path(key: &ScopedKey) -> Result<PathBuf> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    Ok(dir().join("known_hosts.d").join(name))
+    Ok(dir().join("known_hosts.d").join(format!("scoped-{name}")))
 }
 
 fn validate_scoped_key(key: &ScopedKey) -> Result<()> {

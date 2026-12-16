@@ -1036,10 +1036,11 @@ transport's stdin.
 - **WHEN** multiple configured VPS/Fly environments can own the instance name
 - **THEN** the bridge refuses before selecting an endpoint, SSH key, or pin
 
-#### Scenario: A stale instance IP self-heals
+#### Scenario: A stale instance IP resolves within its configured scope
 
 - **WHEN** the attach bridge finds no usable ledger record for an instance
-- **THEN** it re-resolves the IP via the vendor API and re-persists the record
+- **THEN** it resolves the IP through the selected vendor account without
+  reading or writing the shared name-only IP cache
 
 ### Requirement: Provider exec resolves the worktree's configured environment
 

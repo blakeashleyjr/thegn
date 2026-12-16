@@ -69,8 +69,31 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
             K::Custom => "default",
         }
     };
-    thegn_core::secretref::SecretRef::parse(raw, thegn_core::secretref::BareAs::EnvName)
+    let credential = thegn_core::secretref::SecretRef::parse(
+        raw,
+        thegn_core::secretref::BareAs::EnvName,
+    )
+    .audit_name();
+    let api_base = if !pc.api_base.trim().is_empty() {
+        pc.api_base.trim()
+    } else if let Some(vps) = thegn_svc::vps::VpsKind::from_kind(kind) {
+        vps.api_base_default()
+    } else if kind == K::Fly {
+        thegn_svc::fly::machines::DEFAULT_API_BASE
+    } else {
+        ""
+    };
+    if api_base.is_empty() {
+        credential
+    } else {
+        let authority = thegn_svc::provider::authority_key(api_base)
+            .unwrap_or_else(|_| api_base.to_string());
+        thegn_core::secretref::SecretRef::parse(
+            &format!("{credential}@{authority}"),
+            thegn_core::secretref::BareAs::EnvName,
+        )
         .audit_name()
+    }
 }
 
 /// Exact value-free custody namespace written by the service layer. This is
@@ -80,6 +103,12 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
 pub(crate) fn managed_custody_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
     let basename =
         managed_key_scope().managed_key_basename(pc.provider.trim(), &managed_key_account(pc));
+    thegn_core::managed_ssh::account_label(std::path::Path::new(&basename))
+}
+
+fn bridge_custody_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
+    let basename = thegn_core::config::ManagedKeyScope::PerAccount
+        .managed_key_basename(pc.provider.trim(), &managed_key_account(pc));
     thegn_core::managed_ssh::account_label(std::path::Path::new(&basename))
 }
 
@@ -155,7 +184,7 @@ pub(crate) fn managed_custody_record_for_bridge(
     name: &str,
 ) -> anyhow::Result<Option<thegn_core::managed_ssh::AuthorizedKeyRecord>> {
     let provider = thegn_core::config::EnvProviderKind::of(&pc.provider).as_str();
-    thegn_core::managed_ssh::read(provider, &managed_custody_account(pc), name)
+    thegn_core::managed_ssh::read(provider, &bridge_custody_account(pc), name)
 }
 
 /// Resolve bridge custody from the configured namespace, or create the
@@ -168,7 +197,11 @@ pub(crate) fn managed_keypair_for_bridge(
     if let Some(record) = managed_custody_record_for_bridge(pc, name)? {
         return crate::agent_ssh::existing_managed_ssh_keypair(&record.key_path);
     }
-    crate::agent::managed_ssh_keypair(managed_key_scope(), provider, &managed_key_account(pc))
+    crate::agent::managed_ssh_keypair(
+        thegn_core::config::ManagedKeyScope::PerAccount,
+        provider,
+        &managed_key_account(pc),
+    )
 }
 
 fn same_custody_identity(

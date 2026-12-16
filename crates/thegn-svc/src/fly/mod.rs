@@ -680,6 +680,15 @@ impl FlyProvider {
         Ok(ip)
     }
 
+    /// Resolve a machine from this configured Fly account without consulting
+    /// or updating the shared name-only IP cache.
+    pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
+        registry::checked_name(name)?;
+        let app = app_name(name);
+        graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
+            .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))
+    }
+
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
         let ip = self.resolve_ip(name).await?;
         Ok(ssh_shim::SshShim {

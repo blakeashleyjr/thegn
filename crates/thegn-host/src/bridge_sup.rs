@@ -451,9 +451,13 @@ fn is_ssh_program(program: &str) -> bool {
 }
 
 fn ssh_self_bridge(control_prefix: &[String]) -> bool {
-    let thegn_self_bridge = control_prefix.len() == 4
+    let thegn_self_bridge = (control_prefix.len() == 4
         && matches!(control_prefix[1].as_str(), "vps-ssh" | "machine0-ssh")
-        && control_prefix[3] == "--";
+        && control_prefix[3] == "--")
+        || (control_prefix.len() == 6
+            && control_prefix[1] == "vps-ssh"
+            && control_prefix[2] == "--provider-env"
+            && control_prefix[5] == "--");
     let ssh_program_prefix = control_prefix.len() >= 2 && is_ssh_program(&control_prefix[0]);
 
     thegn_self_bridge || ssh_program_prefix
@@ -1045,6 +1049,20 @@ mod tests {
             assert_eq!(argv.len(), 5);
             assert_eq!(&argv[..4], prefix.as_slice());
             assert_eq!(argv.last(), Some(&thegn_core::util::sh_join(&verified)));
+
+            if kind == "vps-ssh" {
+                let scoped = vec![
+                    "/opt/thegn".to_string(),
+                    kind.to_string(),
+                    "--provider-env".to_string(),
+                    "work".to_string(),
+                    "tg-a-1".to_string(),
+                    "--".to_string(),
+                ];
+                let scoped_argv = provider_bridge_argv(&scoped, &bridge).expect("scoped ssh argv");
+                assert_eq!(scoped_argv.len(), scoped.len() + 1);
+                assert_eq!(scoped_argv.last(), Some(&thegn_core::util::sh_join(&verified)));
+            }
         }
     }
 

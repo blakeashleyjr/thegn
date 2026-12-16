@@ -1203,6 +1203,19 @@ impl VpsProvider {
         Ok(ip)
     }
 
+    /// Resolve an instance from this configured account without reading or
+    /// writing the shared name-only IP cache.
+    pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
+        registry::checked_name(name)?;
+        let instance = self
+            .find_by_name(name)
+            .await?
+            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
+        instance
+            .ip
+            .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))
+    }
+
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
         let ip = self.resolve_ip(name).await?;
         Ok(ssh_shim::SshShim {

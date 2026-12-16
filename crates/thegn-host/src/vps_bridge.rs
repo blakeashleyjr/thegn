@@ -73,7 +73,12 @@ fn select_candidate(
         let mut candidates = Vec::new();
         for (env_name, env) in &cfg.env {
             if let Some(candidate) = candidate(env_name, &env.provider, name)? {
-                candidates.push(candidate);
+                if !candidates
+                    .iter()
+                    .any(|existing: &Candidate| existing.identity == candidate.identity)
+                {
+                    candidates.push(candidate);
+                }
             }
         }
         candidates
@@ -133,20 +138,21 @@ fn resolve_ip(cfg: &Config, name: &str, provider_env: Option<&str>) -> Result<(C
     // rows must not be hidden by a scoped hit or an API fallback.
     let legacy = registry::read_checked(name)
         .context("vps-ssh: legacy ledger record is unreadable; refusing to guess its address")?;
-    if let Some(record) = &legacy
-        && (!record.provider.eq_ignore_ascii_case(&selected.provider)
-            || record.account.is_empty()
-            || record.account.as_str() != selected.account.as_str())
-    {
-        return Err(anyhow!(
-            "vps-ssh: legacy ledger row conflicts with the configured provider identity"
-        ));
-    }
     if let Some(row) = scoped
         && row.record.state == "ready"
         && !row.record.ip.is_empty()
     {
         return Ok((selected, row.record.ip));
+    }
+    if let Some(record) = &legacy {
+        let same_provider = record.provider.eq_ignore_ascii_case(&selected.provider);
+        let proven_foreign = !record.account.is_empty()
+            && (!same_provider || record.account != selected.account);
+        if !proven_foreign && !same_provider {
+            return Err(anyhow!(
+                "vps-ssh: legacy ledger row has ambiguous provider ownership"
+            ));
+        }
     }
 
     let provider_name = selected.provider.clone();
@@ -157,7 +163,7 @@ fn resolve_ip(cfg: &Config, name: &str, provider_env: Option<&str>) -> Result<(C
             })?;
         let rt = crate::agent::provider_runtime()?;
         let ip = rt
-            .block_on(provider.resolve_ip(name))
+            .block_on(provider.resolve_ip_readonly(name))
             .context("vps-ssh: configured Fly provider could not resolve the instance")?;
         return Ok((selected, ip));
     } else {
@@ -166,7 +172,7 @@ fn resolve_ip(cfg: &Config, name: &str, provider_env: Option<&str>) -> Result<(C
     };
     let rt = crate::agent::provider_runtime()?;
     let ip = rt
-        .block_on(provider.resolve_ip(name))
+        .block_on(provider.resolve_ip_readonly(name))
         .context("vps-ssh: configured VPS provider could not resolve the instance")?;
     Ok((selected, ip))
 }

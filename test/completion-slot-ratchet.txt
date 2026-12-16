@@ -165,7 +165,6 @@ vercel-exec	cmd
 vercel-exec	id
 vps-ssh	cmd
 vps-ssh	name
-vps-ssh	provider_env
 wt diff	file
 wt new	name
 wt new	repos

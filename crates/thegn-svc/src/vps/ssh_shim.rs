@@ -237,7 +237,7 @@ impl SshShim {
     /// The shared ssh option set (control plane): batch, safe multiplexing,
     /// pinned per-instance host key, quiet. Pure over `self` (unit-tested).
     pub fn base_argv(&self) -> Result<Vec<String>> {
-        let control = control_socket_path_for(&self.key_path);
+        let control = control_socket_path_for_scoped(&self.key_path, self.scope.as_ref());
         self.base_argv_with(control.as_deref())
     }
 
@@ -534,6 +534,26 @@ pub fn control_socket_path_for(key_path: &std::path::Path) -> Option<PathBuf> {
     control_socket_path_for_on(thegn_core::sandbox_backend::host_os(), key_path)
 }
 
+fn control_socket_path_for_scoped(
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    if scope.is_none() {
+        return control_socket_path_for(key_path);
+    }
+    if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
+        return None;
+    }
+    let dir = control_dir_candidate(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::temp_dir(),
+        std::env::var_os("HOME"),
+        crate::ipc::effective_uid(),
+        std::path::Path::new("/tmp"),
+    );
+    control_socket_path_in_scoped(&dir, key_path, scope)
+}
+
 /// [`control_socket_path_for`] with the host OS explicit: Win32-OpenSSH has no
 /// ControlMaster, so Windows connects without multiplexing (and creates no
 /// directory).
@@ -634,12 +654,50 @@ pub fn control_socket_path_in(
     Some(template)
 }
 
+fn control_socket_path_in_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    let Some(scope) = scope else {
+        return control_socket_path_in(dir, key_path);
+    };
+    if let Err(error) = thegn_core::fsperm::ensure_private_dir(dir) {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            tracing::warn!(target: "thegn::ssh", dir = %dir.display(), error = %error, "ControlMaster directory refused; connecting without multiplexing");
+        });
+        return None;
+    }
+    let Some(template) = control_template_scoped(dir, key_path, scope) else {
+        return None;
+    };
+    Some(template)
+}
+
 fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option<PathBuf> {
     let template = dir.join(format!("cm-{}-%C", control_identity(key_path)));
     if template.as_os_str().len() - 2 + 40 > 100 {
         return None;
     }
     Some(template)
+}
+
+fn control_template_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: &registry::ScopedKey,
+) -> Option<PathBuf> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn/ssh-control-scoped-identity/v1\0");
+    hasher.update(key_path.as_os_str().as_encoded_bytes());
+    hasher.update(serde_json::to_vec(scope).ok()?);
+    let digest = hasher.finalize()[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let template = dir.join(format!("cm-{digest}-%C"));
+    (template.as_os_str().len() - 2 + 40 <= 100).then_some(template)
 }
 
 /// Parse NUL-delimited `find -printf '%y\t%s\t%f\0'` output into entries. Pure (unit-tested).
@@ -1106,6 +1164,17 @@ mod tests {
         for token in expected {
             assert!(argv.contains(&token), "missing scoped host pin {token}: {argv:?}");
         }
+        let second_shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(second),
+        };
+        assert_ne!(
+            control_socket_path_for_scoped(&shim.key_path, shim.scope.as_ref()),
+            control_socket_path_for_scoped(&second_shim.key_path, second_shim.scope.as_ref()),
+        );
     }
 
     #[test]
