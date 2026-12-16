@@ -175,16 +175,18 @@ impl GrpcControl {
             .extensions()
             .get::<ConnectInfo<IpcConnectInfo>>()
             .map(|ConnectInfo(info)| &info.peer);
-        let ctx = if auth::implicit_local_admin(self.local_admin, self.daemon_euid, peer) {
+        let token = req
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(auth::strip_bearer_scheme)
+            .map(str::to_string);
+        let ctx = if token.is_none()
+            && auth::implicit_local_admin(self.local_admin, self.daemon_euid, peer)
+        {
             AuthCtx::local_admin()
         } else {
-            let Some(token) = req
-                .metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(auth::strip_bearer_scheme)
-                .map(str::to_string)
-            else {
+            let Some(token) = token else {
                 grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                 return Err(Status::unauthenticated("missing bearer token"));
             };
@@ -214,6 +216,18 @@ impl GrpcControl {
                 }
             }
         };
+        if ctx.device.is_some() {
+            grpc_audit(
+                &ctx.pairing_id,
+                &ctx.label,
+                verb,
+                target,
+                AuditOutcome::Unauthorized,
+            );
+            return Err(Status::unauthenticated(
+                "device credentials are not accepted on gRPC",
+            ));
+        }
         if let Err(e) = ctx.require(required_scope(verb)) {
             grpc_audit(
                 &ctx.pairing_id,

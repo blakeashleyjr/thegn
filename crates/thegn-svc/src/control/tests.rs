@@ -1766,6 +1766,152 @@ async fn call_as(
         .status()
 }
 
+fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
+    use thegn_core::store::ControlStore;
+
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read,admin"),
+        label,
+        None,
+        None,
+        1_000,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = policy.map(str::to_string);
+    minted.row.bound_peer = Some("device-peer".into());
+    rig.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    minted.token
+}
+
+#[tokio::test]
+async fn device_row_with_corrupt_policy_is_401() {
+    let r = rig(true);
+    let corrupt = device_token(&r, "phone", Some("{not json"));
+    let missing = device_token(&r, "phone", None);
+
+    for token in [&corrupt, &missing] {
+        assert_eq!(
+            call_as(&r, "GET", "/v1/me", Some(token), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call_as(
+                &r,
+                "GET",
+                "/v1/me",
+                Some(token),
+                Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_credentials_are_denied_on_http_and_local_management() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(true);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "lead", Some(&policy));
+
+    // Presented device credentials take precedence over implicit same-UID
+    // Admin and remain outside Lead confinement, including on the Lead listener.
+    let mut lead_state = r.state.clone();
+    lead_state.lead_listener = true;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/me")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(lead_state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&token),
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // The private pairing-management route never treats a bearer device as
+    // the matching Unix peer; tokenless same-UID management remains intact.
+    assert_eq!(
+        call_as(
+            &r,
+            "DELETE",
+            "/_local/pairings/unused",
+            Some(&token),
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    let row = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.revoked_at, None);
+    assert_eq!(
+        call_as(
+            &r,
+            "DELETE",
+            &format!("/_local/pairings/{}", row.pairing_id),
+            None,
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let mut grpc = grpc_rig(&r);
+    grpc.local_admin = true;
+    grpc.daemon_euid = Some(1000);
+
+    for peer in [None, Some(crate::ipc::PeerIdentity::UnixEuid(1000))] {
+        let mut request = tonic::Request::new(proto::MeRequest {});
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                crate::ipc::IpcConnectInfo {
+                    endpoint: "test".into(),
+                    peer,
+                },
+            ));
+        }
+        let status = grpc.me(request).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+    assert!(r.api.calls().is_empty());
+}
+
 /// A syntactically valid body per POST route (contents don't matter — the
 /// scope check runs first and must reject before any parsing side effect).
 fn default_body(path: &str) -> &'static str {

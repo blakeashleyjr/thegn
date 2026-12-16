@@ -23,10 +23,19 @@ pub struct AuthCtx {
     pub pairing_id: String,
     pub label: String,
     pub scopes: ScopeSet,
+    /// Parsed device authorization carried by a paired device credential.
+    pub device: Option<DeviceCtx>,
     /// The caller is the Lead ([`thegn_core::lead_confine`]): set only at
-    /// authentication time, from the stored pairing label the host minted or
-    /// from the listener the request arrived on. No request field reaches it.
+    /// authentication time, from a non-device pairing label or listener. No
+    /// request field reaches it; device credentials are never Lead-confined.
     pub lead_confined: bool,
+}
+
+/// The device policy and transport peer bound when the pairing was redeemed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCtx {
+    pub policy: thegn_core::device_policy::DevicePolicy,
+    pub bound_peer: Option<String>,
 }
 
 impl AuthCtx {
@@ -37,15 +46,18 @@ impl AuthCtx {
             pairing_id: "local".into(),
             label: "local unix-socket peer".into(),
             scopes: ScopeSet::parse("admin"),
+            device: None,
             lead_confined: false,
         }
     }
 
-    /// Confine this caller when it arrived on the Lead listener. Only ever
-    /// tightens: a Lead-labelled token stays confined on any listener.
+    /// Confine a non-device caller when it arrived on the Lead listener. Only
+    /// ever tightens: a Lead-labelled ordinary token stays confined anywhere.
     #[must_use]
     pub fn on_listener(mut self, lead_listener: bool) -> Self {
-        self.lead_confined |= lead_listener;
+        if self.device.is_none() {
+            self.lead_confined |= lead_listener;
+        }
         self
     }
 
@@ -215,11 +227,28 @@ pub fn verify_checked(
     if row.parent_id.is_some() && is_reserved_label(&row.label) {
         return Ok(None);
     }
+    let device = match row.device_kind.as_deref() {
+        None => None,
+        Some(_) => {
+            let Some(policy) = row
+                .device_policy
+                .as_deref()
+                .and_then(|json| thegn_core::device_policy::DevicePolicy::from_json(json).ok())
+            else {
+                return Ok(None);
+            };
+            Some(DeviceCtx {
+                policy,
+                bound_peer: row.bound_peer,
+            })
+        }
+    };
     Ok(Some(AuthCtx {
-        lead_confined: thegn_core::lead_confine::is_lead_label(&row.label),
+        lead_confined: device.is_none() && thegn_core::lead_confine::is_lead_label(&row.label),
         pairing_id: row.pairing_id,
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
+        device,
     }))
 }
 
@@ -1007,11 +1036,53 @@ mod tests {
         assert!(verified("lead").lead_confined);
         assert!(verified("lead:g/0").lead_confined);
         assert!(!verified("phone").lead_confined);
+        assert!(verified("phone").device.is_none());
         assert!(!verified("lead-phone").lead_confined);
         // The listener only ever tightens.
         assert!(verified("phone").on_listener(true).lead_confined);
         assert!(verified("lead:g/0").on_listener(false).lead_confined);
         assert!(!AuthCtx::local_admin().lead_confined);
+    }
+
+    #[test]
+    fn device_verification_loads_policy_and_peer_without_lead_confinement() {
+        let db = Db::open_memory().unwrap();
+        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+        let mut device = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read,admin"),
+            "lead",
+            None,
+            None,
+            1_000,
+        );
+        device.row.device_kind = Some("phone".into());
+        device.row.device_policy = Some(policy.to_json().unwrap());
+        device.row.bound_peer = Some("device-peer".into());
+        db.put_pairing(&device.row).unwrap();
+
+        let ctx = verify(&db, &device.token, 2_000).expect("device token verifies");
+        let device_ctx = ctx.device.as_ref().expect("device context");
+        assert_eq!(device_ctx.policy, policy);
+        assert_eq!(device_ctx.bound_peer.as_deref(), Some("device-peer"));
+        assert!(!ctx.lead_confined);
+        assert!(!ctx.clone().on_listener(true).lead_confined);
+        assert!(AuthCtx::local_admin().device.is_none());
+
+        for bad_policy in [None, Some("{not json".to_string())] {
+            let mut invalid = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read"),
+                "phone",
+                None,
+                None,
+                1_000,
+            );
+            invalid.row.device_kind = Some("phone".into());
+            invalid.row.device_policy = bad_policy;
+            db.put_pairing(&invalid.row).unwrap();
+            assert!(verify(&db, &invalid.token, 2_000).is_none());
+        }
     }
 
     #[test]
@@ -1112,6 +1183,7 @@ mod tests {
             pairing_id: id.into(),
             label: "lead".into(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: confined,
         }
     }

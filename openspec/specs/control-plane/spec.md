@@ -1453,6 +1453,44 @@ token policy regardless of local identity.
 - **WHEN** a same-UID peer connects with `local_admin = false`
 - **THEN** it must present the ordinary scoped token
 
+### Requirement: Device credentials are verified and remain HTTP-only
+
+After a control token's secret is verified, a row with a device kind SHALL
+carry a parseable stored device policy and its stored bound peer into the
+authorization context. Missing or invalid policy SHALL reject the credential
+as unauthorized, including when the request also has a same-UID Unix peer.
+Device credentials SHALL take precedence over implicit local Admin when
+presented, SHALL never receive implicit local Admin, and SHALL never be Lead-
+confined by their label or listener. `AuthCtx::local_admin()` and ordinary
+token rows SHALL have no device context. Until device policy enforcement is
+enabled at the HTTP verb gate, verified device credentials SHALL be denied
+there; the separately mounted gRPC adapter SHALL reject device credentials
+before scope or implicit Admin is granted.
+
+#### Scenario: Device credentials have a valid policy
+
+- **WHEN** a device bearer has a valid secret and a parseable stored policy
+- **THEN** HTTP authentication loads its policy and bound peer and denies the
+  request at the interim device verb gate
+
+#### Scenario: Device policy is missing or corrupt
+
+- **WHEN** a device bearer has no policy or its policy cannot be parsed
+- **THEN** HTTP authentication returns the existing unauthorized response,
+  even for a same-UID Unix peer
+
+#### Scenario: Device credentials are presented on a local or gRPC transport
+
+- **WHEN** a device bearer is presented with a matching local peer or to gRPC
+- **THEN** the bearer is evaluated as a credential, never as implicit Admin,
+  and gRPC rejects it before granting scope
+
+#### Scenario: Tokenless same-UID local access remains available
+
+- **WHEN** a same-UID Unix peer sends no bearer credential
+- **THEN** existing implicit local Admin and local-only management behavior
+  remain available
+
 ### Requirement: Local Admin requires secure socket ownership and modes
 
 With implicit local Admin enabled, startup SHALL verify owner-controlled run
