@@ -10,9 +10,10 @@
 //!    `~/.ssh/config` and its includes) is owned by `nobody` (the
 //!    user-namespace overflow uid), so ssh rejects it with "Bad owner or
 //!    permissions". [`prepare_ssh_config`] flattens top-level includes into
-//!    a single user-owned `0600` file under the state dir, while conditional
-//!    includes remain live so OpenSSH retains their scope; the caller
-//!    points sandboxed git at it via `GIT_SSH_COMMAND='ssh -F <file>'`. (We
+//!    a single user-owned `0600` file under the state dir. Configs with a
+//!    conditional include are declined because flattening would change its
+//!    scope. The caller points sandboxed git at it via
+//!    `GIT_SSH_COMMAND='ssh -F <file>'`. (We
 //!    cannot bind it over `~/.ssh/config`: when `$HOME` is rw-bound and that
 //!    path is a symlink, bwrap dereferences the symlink onto the read-only
 //!    store and fails with "Can't create file".)
@@ -28,7 +29,12 @@
 
 use crate::sandbox::Mount;
 use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SSH_CONFIG_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Materialize a flattened, user-owned copy of `~/.ssh/config` under the
 /// state dir. Returns its path (which is also its in-sandbox path, since it
@@ -50,18 +56,50 @@ pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let dir = state.join("thegn/sandbox");
     std::fs::create_dir_all(&dir).ok()?;
     let out = dir.join("ssh_config");
-    std::fs::write(&out, flattened).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // A failed tighten would leave the flattened ssh_config at the
-        // default 0644 inside `state/thegn/sandbox` — surface it rather than
-        // silently shipping a world-readable file.
-        if let Err(e) = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!(target: "thegn::sandbox", error = %e, "failed to tighten ssh_config to 0600");
+    let (temp, mut file) = open_private_ssh_config_temp(&dir)?;
+    if file.write_all(flattened.as_bytes()).is_err() {
+        drop(file);
+        if let Err(e) = std::fs::remove_file(&temp) {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                error = %e,
+                "failed to remove incomplete ssh config"
+            );
         }
+        return None;
+    }
+    drop(file);
+    if std::fs::rename(&temp, &out).is_err() {
+        if let Err(e) = std::fs::remove_file(&temp) {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                error = %e,
+                "failed to remove temporary ssh config"
+            );
+        }
+        return None;
     }
     Some(out.to_string_lossy().into_owned())
+}
+
+fn open_private_ssh_config_temp(dir: &Path) -> Option<(PathBuf, std::fs::File)> {
+    for _ in 0..16 {
+        let id = SSH_CONFIG_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!("ssh_config.tmp.{}.{}", std::process::id(), id));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Some((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Read `<home>/.ssh/config` and inline its `Include` directives.
@@ -69,11 +107,15 @@ fn flattened_config(home: &Path) -> Option<String> {
     let ssh_dir = home.join(".ssh");
     let content = std::fs::read_to_string(ssh_dir.join("config")).ok()?;
     let home_s = home.to_string_lossy().into_owned();
-    Some(flatten_ssh_config(
+    let flattened = flatten_ssh_config(
         &content,
         &|tok| read_ssh_include(&ssh_dir, &home_s, tok),
         0,
-    ))
+    );
+    if flattened.is_none() {
+        tracing::warn!(target: "thegn::sandbox", "could not safely flatten ssh config includes");
+    }
+    flattened
 }
 
 /// Read-only mounts for identity keys whose symlink chains leave the paths
@@ -183,7 +225,7 @@ fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String
         let abs = if target.is_absolute() {
             normalize(&target)
         } else {
-            normalize(&cur.parent()?.join(target))
+            normalize(&std::fs::canonicalize(cur.parent()?).ok()?.join(target))
         };
         if is_covered(&abs, covered) {
             cur = abs;
@@ -295,8 +337,22 @@ fn read_ssh_include(ssh_dir: &Path, home: &str, token: &str) -> Vec<String> {
 
 /// Inline ssh `Include` directives so the output is a single self-contained
 /// config. `read` returns the contents of every file an include token expands
-/// to. Depth-guarded against include cycles.
-fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: u8) -> String {
+/// to. Scoped includes and excessive recursive expansion fail closed.
+fn flatten_ssh_config(
+    content: &str,
+    read: &dyn Fn(&str) -> Vec<String>,
+    depth: u8,
+) -> Option<String> {
+    let mut remaining = 256usize;
+    flatten_ssh_config_inner(content, read, depth, &mut remaining)
+}
+
+fn flatten_ssh_config_inner(
+    content: &str,
+    read: &dyn Fn(&str) -> Vec<String>,
+    depth: u8,
+    remaining: &mut usize,
+) -> Option<String> {
     let mut out = String::new();
     let mut conditional = false;
     for line in content.lines() {
@@ -309,16 +365,12 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
         let include_args = parsed
             .filter(|(key, _)| key.eq_ignore_ascii_case("include"))
             .map(|(_, args)| args.trim());
-        if let Some(args) = include_args
-            && depth < 16
-        {
-            // Includes inside Host/Match blocks are parsed in that scope by
-            // OpenSSH. Keep them live rather than flattening Host/Match state
-            // from the included file into subsequent lines.
+        if let Some(args) = include_args {
             if conditional {
-                out.push_str(line);
-                out.push('\n');
-                continue;
+                return None;
+            }
+            if depth >= 16 {
+                return None;
             }
             let Some(tokens) = parse_include_args(args) else {
                 // Preserve syntax we cannot safely tokenize for OpenSSH.
@@ -330,7 +382,11 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
                 .expect("writing to String cannot fail");
             for token in tokens {
                 for body in read(&token) {
-                    out.push_str(&flatten_ssh_config(&body, read, depth + 1));
+                    if *remaining == 0 {
+                        return None;
+                    }
+                    *remaining -= 1;
+                    out.push_str(&flatten_ssh_config_inner(&body, read, depth + 1, remaining)?);
                     if !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -341,7 +397,7 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
             out.push('\n');
         }
     }
-    out
+    Some(out)
 }
 
 /// Parse whitespace-separated ssh_config include arguments, respecting
@@ -417,7 +473,12 @@ mod tests {
                 _ => vec![],
             }
         };
-        let out = flatten_ssh_config("Include inc\nHost *\n  AddKeysToAgent yes\n", &read, 0);
+        let out = flatten_ssh_config(
+            "Include inc\nHost *\n  AddKeysToAgent yes\n",
+            &read,
+            0,
+        )
+        .unwrap();
         assert!(out.contains("AddKeysToAgent yes"));
         assert!(out.contains("Host foo") && out.contains("User bar"));
         // No live (non-comment) Include directive should remain.
@@ -428,16 +489,16 @@ mod tests {
                     .is_some_and(|h| h.eq_ignore_ascii_case("include "))
         }));
         // Multiple expansions of one token are concatenated.
-        let multi = flatten_ssh_config("Include multi\n", &read, 0);
+        let multi = flatten_ssh_config("Include multi\n", &read, 0).unwrap();
         assert!(multi.contains("A") && multi.contains("B"));
         // Unknown include leaves only the marker comment (no panic).
-        assert!(flatten_ssh_config("Include missing\n", &read, 0).contains("inlined"));
+        assert!(flatten_ssh_config("Include missing\n", &read, 0).unwrap().contains("inlined"));
     }
 
     #[test]
     fn flatten_ssh_ignores_include_substrings() {
         let read = |_: &str| Vec::new();
-        let out = flatten_ssh_config("  IncludeFoo bar\n  Includes x\n", &read, 0);
+        let out = flatten_ssh_config("  IncludeFoo bar\n  Includes x\n", &read, 0).unwrap();
         assert!(out.contains("IncludeFoo bar"));
         assert!(out.contains("Includes x"));
     }
@@ -503,7 +564,7 @@ mod tests {
             }
         };
         for form in ["Include=inc\n", "Include = inc\n", "  include =inc\n"] {
-            let out = flatten_ssh_config(form, &read, 0);
+            let out = flatten_ssh_config(form, &read, 0).unwrap();
             assert!(out.contains("Host foo"), "{form:?} → {out:?}");
             assert!(
                 out.lines().all(|l| l.trim_start().starts_with('#')
@@ -523,20 +584,35 @@ mod tests {
                 vec!["Host team\n  User alice\n".to_string()]
             },
             0,
-        );
+        )
+        .unwrap();
         assert_eq!(*seen.borrow(), vec!["config.d/team keys.conf"]);
         assert!(out.contains("Host team") && out.contains("User alice"));
     }
 
     #[test]
-    fn flatten_ssh_keeps_conditional_include_scope_live() {
+    fn flatten_ssh_refuses_conditional_includes() {
         let out = flatten_ssh_config(
             "Host a\nInclude=extra\nPort 2222\n",
             &|_| vec!["Host *\nUser included\n".to_string()],
             0,
         );
-        assert!(out.contains("Host a\nInclude=extra\nPort 2222\n"));
-        assert!(!out.contains("User included"));
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn flatten_ssh_bounds_self_referential_include_globs() {
+        let reads = std::cell::Cell::new(0usize);
+        let flattened = flatten_ssh_config(
+            "Include *\n",
+            &|_| {
+                reads.set(reads.get() + 1);
+                vec!["Include *\n".to_string()]
+            },
+            0,
+        );
+        assert!(flattened.is_none());
+        assert!(reads.get() <= 16);
     }
 
     #[test]
@@ -574,8 +650,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&out).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        fs::write(ssh.join("config"), "Host a\nInclude extra\nUser alice\n").unwrap();
+        assert!(prepare_ssh_config_at(&home, &state).is_none());
         // No ~/.ssh/config at all → None.
         assert!(prepare_ssh_config_at(&root.join("nohome"), &state).is_none());
+    }
+
+    #[test]
+    fn ssh_config_temp_file_is_private_before_writing() {
+        let root = scratch("private-temp");
+        let (path, file) = open_private_ssh_config_temp(&root).unwrap();
+        assert_eq!(path.parent(), Some(root.as_path()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        drop(file);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -667,6 +756,25 @@ mod tests {
         let (dest, host) = out_of_tree_target(&ssh.join("id_ed25519"), &covered).unwrap();
         assert_eq!(dest, s(&out.join("key")));
         assert_eq!(host, s(&fs::canonicalize(out.join("key")).unwrap()));
+    }
+
+    #[test]
+    fn out_of_tree_target_resolves_relative_target_from_real_symlink_parent() {
+        let root = scratch("symlink-parent");
+        let home = root.join("home");
+        let ssh_real = root.join("ssh-real");
+        let secrets = root.join("secrets");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ssh_real).unwrap();
+        fs::create_dir_all(&secrets).unwrap();
+        fs::write(secrets.join("key"), "SECRET").unwrap();
+        symlink(&ssh_real, home.join(".ssh")).unwrap();
+        symlink(Path::new("../secrets/key"), ssh_real.join("id_rsa")).unwrap();
+
+        let covered = vec![s(&home)];
+        let (dest, host) = out_of_tree_target(&home.join(".ssh/id_rsa"), &covered).unwrap();
+        assert_eq!(dest, s(&secrets.join("key")));
+        assert_eq!(host, s(&fs::canonicalize(secrets.join("key")).unwrap()));
     }
 
     #[test]

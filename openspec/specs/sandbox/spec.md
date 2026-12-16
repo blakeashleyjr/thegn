@@ -73,9 +73,11 @@ legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
 
 When preparing SSH configuration for sandboxed Git, thegn SHALL inline
 well-formed top-level `Include` arguments, including double-quoted paths with
-spaces. It SHALL leave an `Include` inside a `Host` or `Match` section live so
-OpenSSH preserves the conditional scope and evaluates the included file. It
-SHALL preserve an include directive whose arguments it cannot safely parse.
+spaces. It SHALL decline to prepare the generated config when an `Include`
+occurs inside a `Host` or `Match` section, because flattening can change the
+scope and keeping the directive live can reference a file unavailable in the
+sandbox. It SHALL preserve a top-level include directive whose arguments it
+cannot safely parse.
 
 #### Scenario: Quoted top-level include is available to sandboxed SSH
 
@@ -83,12 +85,12 @@ SHALL preserve an include directive whose arguments it cannot safely parse.
   include can be read by the host
 - **THEN** the included settings remain in the prepared SSH config
 
-#### Scenario: Conditional include does not leak its host settings
+#### Scenario: Conditional include is declined instead of changing scope
 
 - **WHEN** `Include=extra` occurs under `Host a`, `extra` contains `Host *`,
   and a `Port` directive follows the include
-- **THEN** the prepared config leaves the include within `Host a` scope so
-  unrelated hosts do not inherit that port
+- **THEN** thegn does not create a generated SSH config and warns that the
+  config could not be safely flattened
 
 ### Requirement: Escape hatches are owner-controlled and visible
 
