@@ -1549,6 +1549,25 @@ mod user_error_tests {
     }
 
     #[test]
+    fn queue_preparation_refusal_hides_database_cause_from_public_text() {
+        let error = anyhow::anyhow!("SQLITE_SENTINEL: /private/state.db is corrupt").context(
+            crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ),
+        );
+
+        let message = user_error_message(&error);
+        assert_eq!(
+            message,
+            "Merge queue database could not be read during preparation; integration held."
+        );
+        assert!(!message.contains("SQLITE_SENTINEL"));
+        assert!(!message.contains("/private/state.db"));
+        assert!(format!("{error:#}").contains("SQLITE_SENTINEL"));
+    }
+
+    #[test]
     fn unclassified_error_chain_is_redacted_and_written_to_stderr_log() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs/thegn-stderr.log");
