@@ -69,8 +69,15 @@ pub(crate) fn begin_worktree_wizard(
         w.apply_template(tmpl);
     }
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-    // Carries a template's branch prefix so a typed name keeps it.
-    let ctx = w.worker_context(cfg, *create_gen, base_override);
+    let ctx = wizard::WorkerCtx {
+        cfg: cfg.clone(),
+        repo_root: root,
+        candidate: w.candidate(),
+        exact_branch: false,
+        generation: *create_gen,
+        db_path: None,
+        base_override,
+    };
     let tx = create_tx.clone();
     let wk = waker.clone();
     task::spawn_blocking(move || {
