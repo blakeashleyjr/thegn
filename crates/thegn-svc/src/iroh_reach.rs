@@ -255,6 +255,7 @@ async fn accept_loop(
             continue;
         };
         let verifier = verifier.clone();
+        let verifier_slots = verifier_slots.clone();
         let conns = conns.clone();
         let registered_tx = registered_tx.clone();
         tokio::spawn(async move {
