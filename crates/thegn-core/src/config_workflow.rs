@@ -39,6 +39,10 @@ pub struct Workflow {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) reserved: bool,
+    /// Legacy supervisor policy retained as planner input for the reserved chart.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) legacy_supervisor: Option<crate::config_pipeline::Supervisor>,
 }
 
 /// One named step in a workflow.
@@ -74,6 +78,20 @@ pub struct Step {
     pub choices: Vec<String>,
     /// A string is the legacy unconditional edge; a list is an ordered rule set.
     pub next: Option<Next>,
+    /// Legacy stage execution policy, present only on synthesized pipeline steps.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) legacy: Option<LegacyStepInputs>,
+}
+
+/// Resolved launch and execution settings needed while planning a legacy stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyStepInputs {
+    pub on_blocked: crate::config_pipeline::OnBlocked,
+    pub concurrency: u32,
+    pub timeout_secs: u64,
+    pub exec_env: Option<String>,
+    pub launch: Result<crate::agent_task::EffectiveAgent, String>,
 }
 
 /// Supported workflow step kinds. `custom` remains an alias for legacy agent steps.
@@ -204,27 +222,43 @@ pub fn default_pipeline_workflow() -> Workflow {
 
 /// Convert the legacy pipeline chart into the reserved workflow representation.
 /// Empty legacy charts use the shipped minimal workflow.
-pub fn desugar_legacy_pipeline(pipeline: &crate::config_pipeline::Pipeline) -> Workflow {
+pub fn desugar_legacy_pipeline(config: &crate::config::Config) -> Workflow {
+    let pipeline = &config.pipeline;
     let mut workflow = if pipeline.stages.is_empty() {
         default_pipeline_workflow()
     } else {
         let steps = pipeline
             .stages
             .iter()
-            .map(|stage| Step {
-                name: stage.name.clone(),
-                kind: WorkflowStepKind::Agent,
-                prompt: Some(stage.prompt.clone()),
-                requires: stage.requires.clone(),
-                agent: Some(stage.agent.clone()),
-                tasks: stage.validate.clone(),
-                next: stage.next_name().map(|name| Next::Step(name.to_string())),
-                ..Step::default()
+            .map(|stage| {
+                let launch = crate::config_pipeline::effective_stage_launch(config, stage);
+                Step {
+                    name: stage.name.clone(),
+                    kind: WorkflowStepKind::Agent,
+                    prompt: Some(stage.prompt.clone()),
+                    requires: stage
+                        .requires
+                        .iter()
+                        .map(|requirement| requirement.trim().to_string())
+                        .collect(),
+                    agent: Some(stage.agent.clone()),
+                    tasks: stage.validate_tasks().into_iter().map(str::to_string).collect(),
+                    next: stage.next_name().map(|name| Next::Step(name.to_string())),
+                    legacy: Some(LegacyStepInputs {
+                        on_blocked: stage.on_blocked.clone(),
+                        concurrency: stage.concurrency,
+                        timeout_secs: stage.timeout_secs,
+                        exec_env: stage.effective_exec_env(pipeline),
+                        launch,
+                    }),
+                    ..Step::default()
+                }
             })
             .collect();
         Workflow {
             start: pipeline.stages.first().map(|stage| stage.name.clone()),
             steps,
+            legacy_supervisor: Some(pipeline.supervisor.clone()),
             reserved: true,
             ..Workflow::default()
         }
@@ -242,7 +276,7 @@ pub(crate) fn install_pipeline_workflow(config: &mut crate::config::Config) {
     if pipeline_is_internal || !config.workflows.contains_key("pipeline") {
         config.workflows.insert(
             "pipeline".to_string(),
-            desugar_legacy_pipeline(&config.pipeline),
+            desugar_legacy_pipeline(config),
         );
     }
     if config.workflow.default.is_none() {
@@ -1428,6 +1462,133 @@ goto = "review"
         );
         assert_eq!(workflow.start.as_deref(), Some("architect"));
         assert!(workflow.reserved);
+    }
+
+    #[test]
+    fn legacy_pipeline_lowering_preserves_policy_and_effective_launch() {
+        let mut config: crate::config::Config = toml::from_str(
+            r#"
+            [pipeline]
+            exec_env = "pipeline-env"
+
+            [pipeline.supervisor]
+            enabled = true
+            validate_on_exit = false
+            advance = true
+            land = false
+            land_requires = ["approval", "parent_report"]
+
+            [[agents]]
+            name = "worker"
+            command = "codex"
+            harness = "codex"
+            model = "entry-model"
+            permissions = ["Read", "Edit"]
+            env = { SHARED = "agent", AGENT_ONLY = "yes" }
+
+            [env.pipeline-env]
+            [env.stage-env]
+
+            [[pipeline.stages]]
+            name = "code"
+            agent = "worker"
+            prompt = "Implement."
+            next = " review "
+            requires = [" parent_artifact ", "approval"]
+            validate = [" nextest ", "clippy"]
+            concurrency = 3
+            timeout_secs = 0
+            on_blocked = "escalate"
+            exec_env = "stage-env"
+            harness = "claude"
+            model = "stage-model"
+            permissions = ["Bash", "Read"]
+            env = { SHARED = "stage", STAGE_ONLY = "yes" }
+
+            [[pipeline.stages]]
+            name = "review"
+            agent = "claude"
+            prompt = "Review."
+            "#,
+        )
+        .unwrap();
+
+        install_pipeline_workflow(&mut config);
+        let workflow = &config.workflows["pipeline"];
+        assert_eq!(workflow.start.as_deref(), Some("code"));
+        let supervisor = workflow.legacy_supervisor.as_ref().unwrap();
+        assert!(supervisor.enabled);
+        assert!(!supervisor.validate_on_exit);
+        assert!(supervisor.advance);
+        assert!(!supervisor.land);
+        assert_eq!(
+            supervisor.land_requires,
+            vec!["approval", "parent_report"]
+        );
+
+        let lowered = &workflow.steps[0];
+        assert_eq!(lowered.next, Some(Next::Step("review".to_string())));
+        assert_eq!(lowered.requires, vec!["parent_artifact", "approval"]);
+        assert_eq!(lowered.tasks, vec!["nextest", "clippy"]);
+        let legacy = lowered.legacy.as_ref().unwrap();
+        assert_eq!(legacy.on_blocked, crate::config_pipeline::OnBlocked::Escalate);
+        assert_eq!(legacy.concurrency, 3);
+        assert_eq!(legacy.timeout_secs, 0, "zero timeout is preserved");
+        assert_eq!(legacy.exec_env.as_deref(), Some("stage-env"));
+
+        let launch = legacy.launch.as_ref().unwrap();
+        assert_eq!(launch.harness, "claude");
+        assert_eq!(launch.model.as_deref(), Some("stage-model"));
+        assert_eq!(launch.permissions, vec!["Bash", "Read"]);
+        assert_eq!(launch.env["SHARED"], "stage");
+        assert_eq!(launch.env["AGENT_ONLY"], "yes");
+        assert_eq!(launch.env["STAGE_ONLY"], "yes");
+        assert_eq!(
+            launch,
+            &crate::agent_task::effective_agent(&config, "worker", Some("code")).unwrap()
+        );
+
+        let defaulted = workflow.steps[1].legacy.as_ref().unwrap();
+        assert_eq!(defaulted.concurrency, 1);
+        assert_eq!(defaulted.timeout_secs, 3600);
+        assert_eq!(defaulted.exec_env.as_deref(), Some("pipeline-env"));
+        assert_eq!(defaulted.launch.as_ref().unwrap().harness, "claude");
+    }
+
+    #[test]
+    fn legacy_pipeline_lowering_keeps_launch_errors_and_empty_chart_inert() {
+        let mut invalid: crate::config::Config = toml::from_str(
+            r#"
+            [[agents]]
+            name = "worker"
+            command = "codex"
+
+            [[pipeline.stages]]
+            name = "code"
+            agent = "worker"
+            prompt = "Implement."
+            harness = "unknown-harness"
+            "#,
+        )
+        .unwrap();
+        install_pipeline_workflow(&mut invalid);
+        let launch_error = invalid.workflows["pipeline"].steps[0]
+            .legacy
+            .as_ref()
+            .unwrap()
+            .launch
+            .as_ref()
+            .unwrap_err();
+        let legacy_error = crate::agent_task::effective_agent(&invalid, "worker", Some("code"))
+            .unwrap_err();
+        assert_eq!(launch_error, &legacy_error);
+
+        let mut empty = crate::config::Config::default();
+        install_pipeline_workflow(&mut empty);
+        let workflow = &empty.workflows["pipeline"];
+        assert!(workflow.reserved);
+        assert!(workflow.legacy_supervisor.is_none());
+        assert!(workflow.steps.iter().all(|step| step.legacy.is_none()));
     }
 
     #[test]
