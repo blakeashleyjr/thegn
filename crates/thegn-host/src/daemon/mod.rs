@@ -72,8 +72,10 @@ const DAEMON_RUNTIME_WORKERS: usize = 4;
 /// of idle Tokio blocking threads.
 const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
 
-/// Keep an unresponsive control peer from holding the daemon past shutdown.
-const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long in-flight control requests get to finish once shutdown fires.
+/// Long enough for a slow Git or provider call to answer; an unresponsive
+/// control peer still cannot hold the daemon open past it (THE-3659).
+const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
