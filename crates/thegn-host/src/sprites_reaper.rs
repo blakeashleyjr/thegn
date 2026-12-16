@@ -541,7 +541,8 @@ fn remove_record(
         {
             // Re-checks owner and state under the ledger lock, so a record that
             // changed since the read above is left alone.
-            ledger::forget_reaped(scope, name, creating).map_err(|error| format!("{error:#}"))?;
+            ledger::forget_reaped(scope, &record, creating)
+                .map_err(|error| format!("{error:#}"))?;
             Ok(true)
         }
         Ok(Some(_)) => Err("the record changed; left alone".into()),
@@ -922,10 +923,7 @@ mod tests {
         };
 
         let summary = pass(
-            &[
-                reap_env("sx-opted-in", &fake, true, 3600),
-                unscoped,
-            ],
+            &[reap_env("sx-opted-in", &fake, true, 3600), unscoped],
             &BoundSet::default(),
             NOW_MS,
         );
