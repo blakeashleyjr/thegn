@@ -2462,6 +2462,7 @@ fn badge_detail(
                 &model.usage,
                 &model.usage_history,
                 model.usage_tokens.as_ref(),
+                model.model_proxy_spend.as_ref(),
                 &model.usage_cfg,
                 false,
                 ctx.screen.cols,
