@@ -42,10 +42,12 @@ fi
 
 # PID comparison avoids executable-name assumptions (Darwin may show argv[0]
 # as an absolute path). Omit the short-lived snapshot pipeline itself. On the
-# native release runner, every other new PID during the bounded smoke window is
-# treated as run-owned, including re-parented descendants.
+# native release runner, every other new PID owned by the user thegn runs as
+# during the bounded smoke window is treated as run-owned, including
+# re-parented descendants. Other users' processes are the runner's own daemons.
+if [[ $(uname -s) == Linux ]]; then RUN_UID="$(id -u nobody)"; else RUN_UID="$(id -u)"; fi
 snapshot_processes() {
-  ps -axo pid=,comm= | awk '{ name=$2; sub(".*/", "", name); if (name != "ps" && name != "awk" && name != "sort") print $1 }' | LC_ALL=C sort -n
+  ps -axo pid=,uid=,comm= | awk -v uid="$RUN_UID" '{ name=$3; sub(".*/", "", name); if ($2 == uid && name != "ps" && name != "awk" && name != "sort") print $1 }' | LC_ALL=C sort -n
 }
 snapshot_processes >"$ROOT/processes-before"
 
