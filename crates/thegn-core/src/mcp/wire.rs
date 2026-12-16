@@ -714,10 +714,10 @@ pub fn apply_yaml(
     // A compact sequence (`key:\n- a`) sits at indent zero, so
     // `yaml_body_end` reads it as an empty mapping and the entry would be
     // spliced in above it, corrupting the file.
-    if let Some(first) = lines[hdr + 1..].iter().find(|l| !yaml_blank_or_comment(l)) {
-        if first == "-" || first.starts_with("- ") || first.starts_with("-\t") {
-            return Err(format!("`{container}` is a sequence — refusing to edit"));
-        }
+    if let Some(first) = lines[hdr + 1..].iter().find(|l| !yaml_blank_or_comment(l))
+        && (first == "-" || first.starts_with("- ") || first.starts_with("-\t"))
+    {
+        return Err(format!("`{container}` is a sequence — refusing to edit"));
     }
     let end = yaml_body_end(&lines, hdr);
     let content: Vec<usize> = (hdr + 1..end)
