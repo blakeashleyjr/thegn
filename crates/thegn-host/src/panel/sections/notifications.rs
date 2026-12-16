@@ -573,6 +573,16 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             )
         })
         .collect();
+    let mut list_rows = list_rows;
+    if items.iter().any(|n| is_approval(n)) {
+        list_rows.insert(
+            0,
+            (
+                vec![seg(d(), "Approvals  "), seg(f(), "y approve · n reject")],
+                None,
+            ),
+        );
+    }
 
     // Right column: detail for cursor item
     let detail_rows: Vec<Vec<Seg>> = if let Some(n) = items.get(cursor) {
@@ -595,16 +605,22 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     ));
 
     rows.push(rule());
-    rows.push(hint_row(&[
+    let mut hints = vec![
         ("↵", "jump"),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
+    ];
+    if items.iter().any(|n| is_approval(n)) {
+        hints.extend([("y", "approve"), ("n", "reject")]);
+    }
+    hints.extend([
         ("x", "read"),
         ("d", "delete"),
         ("a", "clear all"),
         ("A", "show all"),
-    ]));
+    ]);
+    rows.push(hint_row(&hints));
     rows
 }
 
@@ -1028,5 +1044,43 @@ mod tests {
             ..base()
         });
         assert!(text.contains("1 shown"), "{text}");
+    }
+
+    #[test]
+    fn full_view_labels_approval_group_and_shows_approval_hints() {
+        let mut model = crate::chrome::FrameModel::default();
+        model
+            .panel
+            .notifications
+            .push(approval_row(2, "abcdef1", "untrusted message"));
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let text = rendered_text(&rows);
+        assert!(text.contains("Approvals  y approve · n reject"), "{text}");
+        let hint = rows.last().expect("full view hints");
+        let Line::Segs(hint_segs) = &hint.line else {
+            panic!("full view hint row should contain segments");
+        };
+        let hint_text = hint_segs
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<String>();
+        assert!(hint_text.contains("y approve") && hint_text.contains("n reject"));
+        assert!(rows.iter().any(|row| {
+            row.hit.is_none()
+                && matches!(
+                    &row.line,
+                    Line::Segs(segs) if segs.iter().any(|seg| seg.text == "Approvals  ")
+                )
+        }));
     }
 }
