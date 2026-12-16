@@ -28,14 +28,10 @@ pub(crate) fn editor_launch(
 
 /// Run an editor shell line as a detached, reaped process (windowed editors
 /// and the explicit "open externally" keys).
+/// Stdio is nulled: the TUI owns the tty, and an editor's or the shell's
+/// output (e.g. `code: command not found`) would otherwise paint over it.
 pub(crate) fn spawn_editor_detached(command: &str, cwd: Option<&std::path::Path>) {
-    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
-    let mut c = std::process::Command::new(&argv[0]);
-    c.args(&argv[1..]);
-    if let Some(d) = cwd {
-        c.current_dir(d);
-    }
-    crate::actions::spawn_detached_reaped(c);
+    crate::actions::spawn_detached_reaped(crate::actions::detached_shell_command(command, cwd));
 }
 
 /// Open `path` in the editor the way its placement wants: terminal editors
@@ -215,6 +211,43 @@ mod tests {
             editor_launch(&cfg, "a'b.rs", None).command,
             r"ed 'a'\''b.rs' +"
         );
+    }
+
+    #[test]
+    fn external_editor_launch_nulls_stdio() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("fds");
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.editor.open_in = thegn_core::config::EditorOpenIn::External;
+        cfg.editor.command =
+            "/bin/sh -c 'for fd in 0 1 2; do readlink /proc/$$/fd/$fd; done > {path}'".into();
+        // The test executable is fixed; the outer shell only passes a simple
+        // quoted command and does not supply any shell-specific syntax.
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut session = crate::session::Session::default();
+        assert!(!open_editor(
+            &mut session,
+            &mut panes,
+            &cfg,
+            "fds",
+            None,
+            Some(dir.path()),
+            crate::compositor::Rect::default(),
+            None,
+        ));
+
+        for _ in 0..100 {
+            if report.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fds = std::fs::read_to_string(&report).expect("editor fd report");
+        assert_eq!(fds.lines().collect::<Vec<_>>(), ["/dev/null", "/dev/null", "/dev/null"]);
     }
 
     #[test]

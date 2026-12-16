@@ -115,15 +115,144 @@ pub(crate) fn open_command_pane(
     center: Rect,
 ) {
     let argv = tool_drawer_argv(command);
-    let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
-        return;
+    let _ = open_argv_split(session, panes, &argv, cwd, center);
+}
+
+/// Spawn structured argv into a split beside the focused center pane (the
+/// argv twin of `open_command_pane`, for callers whose command line must not
+/// be `exec`-prefixed). Returns whether a pane was placed.
+pub(crate) fn open_argv_split(
+    session: &mut Session,
+    panes: &mut Panes,
+    argv: &[String],
+    cwd: Option<&std::path::Path>,
+    center: Rect,
+) -> bool {
+    let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
+        return false;
     };
     if let Some(tab) = session.active_tab_mut()
         && tab.split_focused(crate::center::Dir::Row, id)
     {
-        return;
+        return true;
     }
     panes.table.remove(&id);
+    false
+}
+
+/// How a `[[actions]] run = "…"` entry launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShellActionLaunch {
+    /// A visible pane running this argv (`floating = true`, the default), so
+    /// interactive tools like `lazygit` get a terminal.
+    Pane(Vec<String>),
+    /// A detached, reaped background process with null stdio
+    /// (`floating = false`).
+    Background(Vec<String>),
+}
+
+/// Result of carrying a planned shell action through its real host dispatch.
+pub(crate) enum ShellActionDispatch {
+    Pane(u32),
+    Background,
+    Failed,
+}
+
+/// Dispatch a custom shell action to its configured placement. Kept as one
+/// host chokepoint so the event loop and regression tests exercise the same
+/// pane/background behavior.
+pub(crate) fn dispatch_shell_action(
+    launch: ShellActionLaunch,
+    session: &mut Session,
+    panes: &mut Panes,
+    cwd: Option<&std::path::Path>,
+    center: Rect,
+) -> ShellActionDispatch {
+    match launch {
+        ShellActionLaunch::Pane(argv) => {
+            if open_argv_split(session, panes, &argv, cwd, center) {
+                return session
+                    .active_tab()
+                    .map(|tab| ShellActionDispatch::Pane(tab.focused_pane))
+                    .unwrap_or(ShellActionDispatch::Failed);
+            }
+            ShellActionDispatch::Failed
+        }
+        ShellActionLaunch::Background(argv) => {
+            if spawn_detached_reaped(detached_argv_command(&argv, cwd)) {
+                ShellActionDispatch::Background
+            } else {
+                ShellActionDispatch::Failed
+            }
+        }
+    }
+}
+
+/// Plan a shell custom action from its `floating` / `close_on_exit` flags.
+/// With `close_on_exit = false` the pane is held open after the command ends
+/// (its exit status shown, Enter closes it).
+pub(crate) fn shell_action_launch(
+    shell: &str,
+    run: &str,
+    floating: bool,
+    close_on_exit: bool,
+) -> ShellActionLaunch {
+    if !floating {
+        return ShellActionLaunch::Background(thegn_core::shellinv::run_argv(shell, run));
+    }
+    if close_on_exit {
+        return ShellActionLaunch::Pane(thegn_core::shellinv::run_argv(shell, run));
+    }
+    use thegn_core::shellinv::ShellFlavor;
+    let line = match thegn_core::shellinv::flavor_of(shell) {
+        ShellFlavor::Posix => {
+            return ShellActionLaunch::Pane(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "\"$0\" -lc \"$1\"; printf '\\n[exited %s - press Enter to close] ' \"$?\"; read -r _"
+                    .into(),
+                shell.into(),
+                run.into(),
+            ]);
+        }
+        ShellFlavor::Pwsh => format!(
+            "& {{ {} }}; $thegnStatus = $LASTEXITCODE; Write-Host \"`n[exited $thegnStatus - press Enter to close]\"; [void](Read-Host)",
+            run
+        ),
+        ShellFlavor::Cmd => format!(
+            "{} & call echo([exited %%errorlevel%% - press Enter to close] & set /p= ",
+            run
+        ),
+    };
+    let argv = thegn_core::shellinv::run_argv(shell, &line);
+    ShellActionLaunch::Pane(argv)
+}
+
+/// A command that runs the shell line `command` detached from the TUI: stdio
+/// is nulled so the child's output (or a `sh: …: not found`) can never paint
+/// over the frame, mirroring `ide_handoff`'s external launch.
+pub(crate) fn detached_shell_command(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+) -> std::process::Command {
+    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
+    detached_argv_command(&argv, cwd)
+}
+
+/// `detached_shell_command` for an already-built argv.
+pub(crate) fn detached_argv_command(
+    argv: &[String],
+    cwd: Option<&std::path::Path>,
+) -> std::process::Command {
+    let mut c = std::process::Command::new(&argv[0]);
+    c.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    c
 }
 
 /// Spawn structured argv into a split beside the focused center pane.
@@ -3759,6 +3888,192 @@ mod tests {
             &panel,
             &remote_named_snapshot
         ));
+    }
+
+    /// THE-3522: `[[actions]] floating` / `close_on_exit` were parsed and then
+    /// ignored — every shell action ran as an invisible background process,
+    /// so `run = "lazygit"` never got a terminal. `floating` (the default) now
+    /// plans a visible pane; `close_on_exit = false` holds it open.
+    #[test]
+    fn shell_action_launch_honours_floating_and_close_on_exit() {
+        use super::{ShellActionLaunch, shell_action_launch};
+        // Default: a pane receives the complete shell line, including operators.
+        assert_eq!(
+            shell_action_launch("/bin/bash", "git status && git diff", true, true),
+            ShellActionLaunch::Pane(vec![
+                "/bin/bash".into(),
+                "-c".into(),
+                "git status && git diff".into()
+            ])
+        );
+        // Not floating: today's detached background run.
+        assert_eq!(
+            shell_action_launch("/bin/bash", "make fmt", false, true),
+            ShellActionLaunch::Background(vec!["/bin/bash".into(), "-c".into(), "make fmt".into()])
+        );
+        // Held: the user's shell runs the command, then the pane waits.
+        let ShellActionLaunch::Pane(argv) =
+            shell_action_launch("/usr/bin/fish", "  git log  ", true, false)
+        else {
+            panic!("a floating action must plan a pane");
+        };
+        assert_eq!(argv[0], "/bin/sh");
+        assert!(argv[2].starts_with("\"$0\" -lc \"$1\";"), "{argv:?}");
+        assert!(argv[2].contains("read -r _"), "{argv:?}");
+        assert_eq!(&argv[3..], ["/usr/bin/fish", "  git log  "]);
+        let ShellActionLaunch::Pane(pwsh) =
+            shell_action_launch("pwsh", "git log", true, false)
+        else {
+            panic!("expected a PowerShell pane");
+        };
+        assert!(pwsh[3].contains("Read-Host"), "{pwsh:?}");
+        let ShellActionLaunch::Pane(cmd) =
+            shell_action_launch("cmd.exe", "git log", true, false)
+        else {
+            panic!("expected a cmd pane");
+        };
+        assert_eq!(cmd[1], "/C");
+        assert!(cmd[2].contains("%%errorlevel%%"), "{cmd:?}");
+        assert!(cmd[2].contains("set /p="), "{cmd:?}");
+    }
+
+    #[test]
+    fn shell_action_dispatch_uses_pane_and_background_placements() {
+        use super::{
+            ShellActionDispatch, ShellActionLaunch, dispatch_shell_action, shell_action_launch,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        panes.insert_test_pane(7);
+        let mut session = crate::session::Session {
+            id: "dispatch-test".into(),
+            worktrees: vec![crate::session::WorktreeGroup::new(
+                "test/home",
+                crate::session::GroupKind::Home,
+                "/tmp/dispatch-test",
+            )],
+            active: 0,
+        };
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Leaf(7);
+        session.worktrees[0].tabs[0].focused_pane = 7;
+
+        let pane = dispatch_shell_action(
+            shell_action_launch("/bin/sh", "sleep 5", true, true),
+            &mut session,
+            &mut panes,
+            None,
+            crate::compositor::Rect::default(),
+        );
+        let ShellActionDispatch::Pane(pane_id) = pane else {
+            panic!("default custom action must open a pane");
+        };
+        assert!(panes.table.contains_key(&pane_id));
+        assert!(session.active_tab().unwrap().center.pane_ids().contains(&pane_id));
+
+        let pane_count = panes.table.len();
+        assert!(matches!(
+            dispatch_shell_action(
+                shell_action_launch("/bin/sh", "true", false, true),
+                &mut session,
+                &mut panes,
+                None,
+                crate::compositor::Rect::default(),
+            ),
+            ShellActionDispatch::Background
+        ));
+        assert_eq!(panes.table.len(), pane_count);
+
+        let held = shell_action_launch("/bin/sh", "printf held", true, false);
+        assert!(matches!(&held, ShellActionLaunch::Pane(_)));
+        let held = dispatch_shell_action(
+            held,
+            &mut session,
+            &mut panes,
+            None,
+            crate::compositor::Rect::default(),
+        );
+        let ShellActionDispatch::Pane(held_id) = held else {
+            panic!("held custom action must open a pane");
+        };
+        assert!(panes.table.contains_key(&held_id));
+        assert!(session.active_tab().unwrap().center.pane_ids().contains(&held_id));
+    }
+
+    /// The hold wrapper really runs the command, keeps going after it fails,
+    /// and reports its status before waiting for Enter.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test waits on a short child, not the event loop"
+    )]
+    fn held_shell_action_reports_status_then_waits_for_enter() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("child-exited");
+        let run = format!(
+            "echo hi; : > {}; exit 3",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let super::ShellActionLaunch::Pane(argv) =
+            super::shell_action_launch("/bin/sh", &run, true, false)
+        else {
+            panic!("expected a pane");
+        };
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run held wrapper");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "child did not reach its exit marker");
+        assert!(child.try_wait().expect("check held wrapper").is_none());
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("wrapper stdin")
+            .write_all(b"\n")
+            .expect("send Enter");
+        let out = child.wait_with_output().expect("wait for held wrapper");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("hi"), "{stdout}");
+        assert!(stdout.contains("[exited 3"), "{stdout}");
+    }
+
+    /// THE-3522: detached editor / background launches inherited the TUI's
+    /// tty, so `code: command not found` painted over the frame. Every stdio
+    /// stream of the detached shell must be `/dev/null`.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test waits on a short child, not the event loop"
+    )]
+    fn detached_shell_command_nulls_stdio() {
+        // Reads the shell's own fds through procfs.
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("fds");
+        let line = format!(
+            "readlink /proc/$$/fd/0 /proc/$$/fd/1 /proc/$$/fd/2 > '{}'",
+            out.display()
+        );
+        let status = super::detached_shell_command(&line, Some(dir.path()))
+            .status()
+            .expect("run detached shell");
+        assert!(status.success());
+        let fds = std::fs::read_to_string(&out).expect("fd report");
+        let fds: Vec<&str> = fds.lines().collect();
+        assert_eq!(fds, ["/dev/null", "/dev/null", "/dev/null"], "{fds:?}");
     }
 
     /// The shared reaper must actually reap, and must not park a thread per
