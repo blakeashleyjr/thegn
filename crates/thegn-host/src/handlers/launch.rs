@@ -900,7 +900,7 @@ mod tests {
         );
         let frame = surface.screen_chars_to_string();
         assert!(
-            frame.contains(" 1  2  3  4 "),
+            frame.contains(" 1   2   3   4 "),
             "agent tabs missing from frame: {frame:?}"
         );
     }

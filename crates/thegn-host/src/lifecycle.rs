@@ -1392,9 +1392,10 @@ mod tests {
         assert!(claimed_recycle_checkpoint(&spare, "other", "lock-a").is_none());
         assert!(claimed_recycle_checkpoint(&spare, "sprites", "lock-b").is_none());
 
-        // What recycle_spare does after a successful restore:
-        db.set_pool_spare_ready(&name, Some("cp-1"), "lock-a")
-            .unwrap();
+        // What recycle_spare does after a successful restore: a CAS publish
+        // against the claimed row it read (set_pool_spare_ready now only
+        // moves provisioning rows, THE-3641).
+        db.recycle_pool_spare(&spare, "cp-1", "lock-a").unwrap();
         let spare = db.pool_spare_by_name(&name).unwrap().unwrap();
         assert_eq!(spare.state, "ready");
         assert_eq!(spare.checkpoint_id.as_deref(), Some("cp-1"), "id kept");
@@ -1668,9 +1669,7 @@ mod tests {
             .unwrap();
 
         reconcile_claiming_row(&db, &row, thegn_core::util::now(), || {
-            LeaseProbe::Free(
-                crate::pool_lease::spare_lease("undated-claim-quarantine").unwrap(),
-            )
+            LeaseProbe::Free(crate::pool_lease::spare_lease("undated-claim-quarantine").unwrap())
         });
         assert_eq!(
             db.pool_spare_by_name("undated-claim-quarantine")
