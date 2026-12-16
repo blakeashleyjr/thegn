@@ -41,7 +41,9 @@
 //! with a single CUP. Child IDs are translated through a bounded reserved ID
 //! block, and delete APCs are rebuilt with an explicit scope and quiet mode. An orphan `Gm=`
 //! is rejected until a fresh `a=T` or `a=d`. A query (`a=q`) is answered locally
-//! and never forwarded (forwarding it would make the OUTER terminal reply to us).
+//! when `q` is absent or zero, and never forwarded (forwarding it would make
+//! the OUTER terminal reply to us). Quiet queries and deletes of unmapped child
+//! IDs have no effect on pending transfers.
 //!
 //! The child acknowledgement contract is deliberately limited to local `a=q`
 //! capability replies. Transmit and placement commands never receive synthetic
@@ -63,6 +65,8 @@ pub enum Piece {
     GfxDisplay(Vec<u8>),
     /// Any other accepted APC-`G` (for example delete): no CUP.
     GfxOther(Vec<u8>),
+    /// An accepted graphics command with no outward effect and no transfer effect.
+    GfxNoop,
     /// An APC-`G` query (`a=q`): write this reply back to the pane; never forward.
     GfxAnswer(Vec<u8>),
     /// A malformed or unsupported graphics command; the caller drops it.
@@ -429,6 +433,7 @@ impl KittyRelay {
                 self.drop_transfer(None, &mut None);
                 emit(Piece::Rejected);
             }
+            Piece::GfxNoop => emit(Piece::GfxNoop),
             other => emit(other),
         }
     }
@@ -464,7 +469,8 @@ fn classify(
         &[]
     };
     match canonical_graphics(ctrl, payload, content_size, ids, reservation) {
-        Some(Canonical::Query) => Piece::GfxAnswer(answer_for(ctrl)),
+        Some(Canonical::Query { quiet: false }) => Piece::GfxAnswer(answer_for(ctrl)),
+        Some(Canonical::Query { quiet: true }) | Some(Canonical::Noop) => Piece::GfxNoop,
         Some(Canonical::Display(bytes)) => Piece::GfxDisplay(bytes),
         Some(Canonical::Other(bytes)) => Piece::GfxOther(bytes),
         None => Piece::Rejected,
@@ -577,7 +583,8 @@ fn valid_transfer(bytes: &[u8]) -> bool {
 }
 
 enum Canonical {
-    Query,
+    Query { quiet: bool },
+    Noop,
     Display(Vec<u8>),
     Other(Vec<u8>),
 }
@@ -637,7 +644,7 @@ fn canonical_graphics(
         if control
             .fields
             .iter()
-            .any(|(k, _)| !matches!(*k, b"a" | b"i" | b"s" | b"v" | b"t" | b"f"))
+            .any(|(k, _)| !matches!(*k, b"a" | b"i" | b"s" | b"v" | b"t" | b"f" | b"q"))
         {
             return None;
         }
@@ -648,7 +655,9 @@ fn canonical_graphics(
         {
             return None;
         }
-        return Some(Canonical::Query);
+        return Some(Canonical::Query {
+            quiet: get(b"q").is_some_and(|q| q != b"0"),
+        });
     }
     if get(b"q").is_some_and(|q| !matches!(q, b"0" | b"1" | b"2"))
         || get(b"C").is_some_and(|c| !matches!(c, b"0" | b"1"))
@@ -724,7 +733,9 @@ fn canonical_graphics(
         }
         let bytes = if let Some(child_id) = get(b"i") {
             let child_id = parse_u32_positive(child_id)?;
-            let slot = ids.slot_for(child_id)?;
+            let Some(slot) = ids.slot_for(child_id) else {
+                return Some(Canonical::Noop);
+            };
             ids.child[slot] = None;
             delete_id(CornerIds::host_id(slot))
         } else {
@@ -1526,6 +1537,15 @@ mod tests {
     }
 
     #[test]
+    fn delete_of_unknown_child_id_does_not_cancel_incomplete_transfer() {
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,i=2,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(relay.feed(&apc("Ga=d,i=999;")), [Piece::GfxNoop]);
+        let pieces = relay.feed(&apc("Gm=0;ID"));
+        assert!(matches!(pieces.as_slice(), [Piece::GfxDisplay(_)]));
+    }
+
+    #[test]
     fn empty_delete_all_emits_no_graphics_piece_and_cancels_transfer() {
         let mut relay = KittyRelay::new();
         assert!(relay.feed(&apc("Ga=d;")).is_empty());
@@ -1546,6 +1566,21 @@ mod tests {
             pieces,
             vec![Piece::GfxAnswer(b"\x1b_Gi=31;OK\x1b\\".to_vec())]
         );
+    }
+
+    #[test]
+    fn query_q_key_is_accepted_and_quiet_modes_suppress_the_reply() {
+        let mut relay = KittyRelay::new();
+        assert_eq!(
+            relay.feed(&apc("Gi=31,a=q,q=0;")),
+            [Piece::GfxAnswer(b"\x1b_Gi=31;OK\x1b\\".to_vec())]
+        );
+        for quiet in [1, 2] {
+            assert_eq!(
+                relay.feed(&apc(&format!("Gi=31,a=q,q={quiet};"))),
+                [Piece::GfxNoop]
+            );
+        }
     }
 
     #[test]
@@ -1759,7 +1794,7 @@ mod tests {
         );
         let mut unknown = Vec::new();
         relay.feed_with_rect(&apc("Ga=d,i=5;"), (8, 5), |piece| unknown.push(piece));
-        assert_eq!(unknown, [Piece::Rejected]);
+        assert_eq!(unknown, [Piece::GfxNoop]);
 
         let mut relay = KittyRelay::new();
         let mut emitted = Vec::new();
@@ -1904,6 +1939,6 @@ mod tests {
     #[test]
     fn image_ids_must_fit_the_kitty_u32_protocol() {
         assert_eq!(relayed("Ga=d,i=4294967296;", (8, 5)), [Piece::Rejected]);
-        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::Rejected]);
+        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::GfxNoop]);
     }
 }

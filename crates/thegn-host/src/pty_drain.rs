@@ -1001,6 +1001,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
                             );
                         }
                     }
+                    crate::kitty_relay::Piece::GfxNoop => {}
                     crate::kitty_relay::Piece::Rejected => {}
                 }
             });

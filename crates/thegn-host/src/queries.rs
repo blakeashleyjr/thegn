@@ -1178,6 +1178,7 @@ mod tests {
                     query_replies.extend(parser.feed(&bytes, (4, 9), (24, 80), COLORS));
                 }
                 crate::kitty_relay::Piece::Rejected => {}
+                crate::kitty_relay::Piece::GfxNoop => {}
             },
         );
         assert!(relay_replies.starts_with(b"\x1b_Gi=31;"));
