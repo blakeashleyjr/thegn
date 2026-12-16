@@ -377,6 +377,12 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- If the bounded tail contains a failed Codex command event with the complete
+  bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
+  task completion is unverified even when the harness exits 0. `--json` adds
+  `sandbox_warning`; successful commands, partial `bwrap` mentions, quoted
+  agent prose and unrelated command failures do not trigger it. The observed
+  process exit code remains unchanged.
 
 ### Reading a run you did not wait for
 

@@ -25,6 +25,13 @@ thegn's existing launch settings; Claude user settings may independently
 enable Claude's bash sandbox. Text and JSON launch summaries SHALL report the
 policy applied by daemon-side composition for the session returned to the
 caller, including launch-time fallback and backend retry.
+For `agent run --wait`, thegn SHALL also warn when the bounded output tail
+contains a failed Codex `command_execution` event whose output includes the
+complete diagnostic `bwrap: Unexpected capabilities but not setuid, old file
+caps config?` (`sandbox_warning` in JSON). The warning MUST ignore successful
+command output, generic or partial `bwrap` mentions, and agent prose that quotes
+the diagnostic. It MUST preserve the observed process exit code and explain
+that an exit 0 does not verify task completion.
 
 #### Scenario: Codex launches inside a provider VM
 
@@ -57,6 +64,22 @@ caller, including launch-time fallback and backend retry.
 - **WHEN** Claude launches on a provider VM
 - **THEN** thegn does not change Claude's launch settings, while Claude user
   settings may still enable its bash sandbox
+
+#### Scenario: A failed Codex sandbox bootstrap is not silent
+
+- **GIVEN** a failed Codex command event's output contains
+  `bwrap: Unexpected capabilities but not setuid, old file caps config?`
+- **WHEN** `agent run --wait` reports the exit
+- **THEN** it prints the warning in human and JSON results, even if the harness
+  exited 0
+- **AND** it preserves the observed process exit code
+
+#### Scenario: Non-diagnostic output does not warn
+
+- **GIVEN** a successful command, a generic `bwrap` mention, quoted agent prose, or
+  a failed command with another error
+- **WHEN** `agent run --wait` reports the exit
+- **THEN** no sandbox bootstrap warning is emitted
 
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
