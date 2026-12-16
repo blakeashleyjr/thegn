@@ -22,12 +22,7 @@ pub const IDENTITY_DEADLINE: Duration = Duration::from_secs(2);
 pub const READ_DEADLINE: Duration = Duration::from_secs(60);
 
 /// THE-225: host-automatic mutating Git never runs repository hooks or fsmonitor.
-pub const HOST_MUTATION_FENCE: [&str; 4] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-];
+pub const HOST_MUTATION_FENCE: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// Per-call execution and capture budgets. The defaults in [`GitPolicy::read`]
 /// are starting points for callers to override; they are not a global limit.
@@ -162,6 +157,17 @@ fn run_command_with_cleanup_requirement(
         ..Limits::silent(policy.deadline)
     };
     let run = thegn_proc::run(cmd, &limits, cancel);
+    let run = match &run.end {
+        End::Spawn(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && Path::new(cmd.get_program()).is_absolute()
+                && Path::new(cmd.get_program()).file_name().is_some_and(|name| name == "git") =>
+        {
+            cmd.program(crate::util::fresh_git_program());
+            thegn_proc::run(cmd, &limits, cancel)
+        }
+        _ => run,
+    };
     if require_cleanup {
         outcome_from_confirmed_run(run, policy)
     } else {
@@ -308,8 +314,9 @@ mod tests {
     };
 
     use super::{
-        GitOutcome, GitPolicy, GitTextError, HOST_MUTATION_FENCE, fenced_git_cmd, git_run,
-        outcome_from_run, run_command,
+        GitOutcome, GitPolicy, GitTextError, HOST_MUTATION_FENCE, IDENTITY_DEADLINE,
+        IDENTITY_STDOUT_CAP, LIST_STDOUT_CAP, READ_DEADLINE, READ_STDOUT_CAP, fenced_git_cmd,
+        git_run, outcome_from_run, run_command,
     };
     use crate::util;
     use thegn_proc::{Capture, Containment, End, GroupState, Leader, Run, Which};
@@ -405,6 +412,19 @@ mod tests {
         assert!(
             matches!(run_command(&mut cmd, &policy(), &AtomicBool::new(false)), GitOutcome::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_when_cached_absolute_git_executable_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("git");
+        let mut cmd = Command::new(missing);
+        cmd.arg("--version");
+        assert!(matches!(
+            run_command(&mut cmd, &policy(), &AtomicBool::new(false)),
+            GitOutcome::Ok(bytes) if String::from_utf8_lossy(&bytes).starts_with("git version ")
+        ));
     }
 
     #[test]
@@ -551,6 +571,34 @@ mod tests {
             .map(std::ffi::OsString::from)
             .collect::<Vec<_>>();
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn fenced_git_cmd_has_one_fsmonitor_override_and_suppresses_hooks() {
+        let dir = repo();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[core]\n\tfsmonitor = !printf configured-fsmonitor\n",
+        )
+        .unwrap();
+        let args = fenced_git_cmd(dir.path())
+            .get_args()
+            .map(std::ffi::OsStr::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.as_os_str() == "core.fsmonitor=false")
+                .count(),
+            1
+        );
+        let mut cmd = fenced_git_cmd(dir.path());
+        cmd.args(["config", "--get", "core.fsmonitor"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(matches!(
+            run_command(&mut cmd, &policy(), &AtomicBool::new(false)),
+            GitOutcome::Ok(bytes) if bytes == b"false\n"
+        ));
     }
 
     #[test]

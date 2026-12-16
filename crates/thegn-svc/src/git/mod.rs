@@ -76,12 +76,10 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
     "-U3",
 ];
 
-/// F18 audit: UI Git reads must not invoke repository-configured fsmonitor or
-/// hooks. Keep this in the service read runners; the core Git helper also
-/// serves writes, which intentionally retain the user's hooks and signers.
+/// F18 audit: UI Git reads must not invoke repository-configured hooks. Local
+/// commands get the shared fsmonitor override from `util::git_cmd`; remote
+/// commands preserve this runner's existing argv contract.
 const READ_ONLY_CONFIG: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
 ];
@@ -1209,7 +1207,7 @@ fn git_read_timeout() -> Option<std::time::Duration> {
     let secs = std::env::var("THEGN_GIT_READ_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(60);
+        .unwrap_or(thegn_core::git_run::READ_DEADLINE.as_secs());
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
@@ -1284,7 +1282,14 @@ fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// never the compositor loop, so the poll costs nothing the UI can feel.
 #[track_caller]
 fn output_bounded(cmd: std::process::Command, args: &[&str]) -> Result<std::process::Output> {
-    output_bounded_with(cmd, args, git_read_timeout())
+    output_bounded_with_input_caps(
+        cmd,
+        args,
+        None,
+        git_read_timeout(),
+        thegn_core::git_run::READ_STDOUT_CAP,
+        GIT_STDERR_CAP,
+    )
 }
 
 /// Every `git` process this crate has spawned, process-wide.

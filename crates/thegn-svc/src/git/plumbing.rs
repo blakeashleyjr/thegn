@@ -68,8 +68,9 @@ fn classify_cas_failure(reread: &RefRead, old: &str, stderr: &str) -> CasOutcome
     }
 }
 
-/// Host-automatic fold plumbing never runs repository hooks or fsmonitor;
-/// local only, like the read fence. User-invoked commits keep their hooks.
+/// Host-automatic fold plumbing never runs repository hooks. Local commands
+/// get the shared fsmonitor override from `util::git_cmd`; user-invoked commits
+/// keep their hooks.
 fn fenced<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     super::read_argv(loc, args)
 }
@@ -763,14 +764,12 @@ mod tests {
     }
 
     #[test]
-    fn fenced_argv_is_local_only() {
+    fn fenced_argv_leaves_fsmonitor_to_the_shared_git_command() {
         let local = GitLoc::Local(Path::new("/repo").to_path_buf());
         let args = ["update-ref", "--stdin"];
         assert_eq!(
             fenced(&local, &args),
             [
-                "-c",
-                "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=/dev/null",
                 "update-ref",

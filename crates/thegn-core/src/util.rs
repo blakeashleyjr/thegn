@@ -385,15 +385,20 @@ pub(crate) fn git_stdout_bounded(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
-    crate::git_spawn_stats::record(args);
     let deadline = git_stdout_deadline(args);
     let lane = if args == WORKTREE_LIST_Z {
         worktree_list_capture_lane()
     } else {
         identity_lane()
     };
-    bounded_stdout(command, max_bytes, deadline, lane)
+    let result = bounded_stdout(command, max_bytes, deadline, lane);
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.starts_with("git identity capture capacity is held"))
+    {
+        crate::git_spawn_stats::record(args);
+    }
+    result
 }
 
 fn git_stdout_deadline(args: &[&str]) -> Duration {
@@ -555,6 +560,7 @@ fn bounded_stdout_with(
     lane: &'static IdentityCaptureLane,
 ) -> Result<Vec<u8>, String> {
     let budget = lane.acquire(IDENTITY_CAPTURE_WAIT)?;
+    GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
     let limits = thegn_proc::Limits {
         stdout: thegn_proc::Stream::HeadOrFail { cap: max_bytes },
         stderr: thegn_proc::Stream::Null,
@@ -563,6 +569,19 @@ fn bounded_stdout_with(
     };
     let cancel = AtomicBool::new(false);
     let run = thegn_proc::run(&mut command, &limits, &cancel);
+    let run = match &run.end {
+        thegn_proc::End::Spawn(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && Path::new(command.get_program()).is_absolute()
+                && Path::new(command.get_program())
+                    .file_name()
+                    .is_some_and(|name| name == "git") =>
+        {
+            command.program(fresh_git_program());
+            thegn_proc::run(&mut command, &limits, &cancel)
+        }
+        _ => run,
+    };
     let (result, withhold) = identity_outcome(run);
     if withhold {
         budget.withhold_slot();
@@ -1165,21 +1184,26 @@ pub fn detached(program: &str) -> Command {
 fn git_program() -> std::ffi::OsString {
     #[cfg(unix)]
     {
-        static RESOLVED: std::sync::Mutex<Option<(std::ffi::OsString, std::ffi::OsString)>> =
-            std::sync::Mutex::new(None);
+        static RESOLVED: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+        RESOLVED
+            .get_or_init(|| {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                resolve_git_program(&path)
+            })
+            .clone()
+    }
+    #[cfg(not(unix))]
+    {
+        std::ffi::OsString::from("git")
+    }
+}
+
+/// Resolve Git again after a cached absolute executable vanished before spawn.
+pub(crate) fn fresh_git_program() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut resolved = RESOLVED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((for_path, program)) = resolved.as_ref()
-            && *for_path == path
-            && (program == "git" || Path::new(program).is_file())
-        {
-            return program.clone();
-        }
-        let program = resolve_git_program(&path);
-        *resolved = Some((path, program.clone()));
-        program
+        resolve_git_program(&path)
     }
     #[cfg(not(unix))]
     {
@@ -3040,6 +3064,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("exceeded its bound"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_list_runner_uses_read_deadline_and_its_own_lane() {
+        let list_lane = test_lane(1);
+        let mut listing = Command::new("/bin/sh");
+        listing.args(["-c", "sleep 2.2; printf listed"]);
+        assert_eq!(
+            bounded_stdout_with(
+                listing,
+                crate::git_run::LIST_STDOUT_CAP,
+                git_stdout_deadline(&WORKTREE_LIST_Z),
+                list_lane,
+            )
+            .unwrap(),
+            b"listed"
+        );
+        assert!(git_stdout_deadline(&WORKTREE_LIST_Z) > crate::git_run::IDENTITY_DEADLINE);
+
+        let list_budget = list_lane.acquire(Duration::ZERO).unwrap();
+        assert!(identity_lane().acquire(Duration::ZERO).is_ok());
+        drop(list_budget);
     }
 
     #[cfg(unix)]

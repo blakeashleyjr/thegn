@@ -1266,8 +1266,6 @@ fn cleanup_current_branch_after_merge(
                 &[
                     "-c",
                     "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
                     "switch",
                     "--quiet",
                     &pr.base_ref_name,
@@ -1282,8 +1280,6 @@ fn cleanup_current_branch_after_merge(
         &[
             "-c",
             "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
             "branch",
             "-D",
             "--",
@@ -1293,16 +1289,23 @@ fn cleanup_current_branch_after_merge(
 }
 
 fn git_action(loc: &GitLoc, args: &[&str]) -> bool {
-    let mut command = loc.git_command(args);
-    let limits = thegn_proc::Limits::silent(Duration::from_secs(60));
-    let run = thegn_proc::run(
-        &mut command,
-        &limits,
-        &AtomicBool::new(false),
+    let mut fenced_args = Vec::with_capacity(args.len() + 2);
+    if loc.is_remote() {
+        fenced_args.extend(["-c", "core.fsmonitor=false"]);
+    }
+    fenced_args.extend_from_slice(args);
+    let cancel = AtomicBool::new(false);
+    let outcome = loc.git_run(
+        &fenced_args,
+        &crate::git_run::GitPolicy {
+            deadline: Duration::from_secs(60),
+            stdout_cap: crate::git_run::IDENTITY_STDOUT_CAP,
+            stderr_tail: 16 * 1024,
+            empty_ok: true,
+        },
+        &cancel,
     );
-    matches!(run.end, thegn_proc::End::LeaderExited)
-        && matches!(run.leader, thegn_proc::Leader::Reaped(status) if status.success())
-        && run.group == thegn_proc::GroupState::Drained
+    outcome.is_success()
 }
 
 /// Convert the worktree's PR to a draft (`draft = true`) or mark it ready for

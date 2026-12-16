@@ -464,13 +464,16 @@ pub(crate) fn spawn_main_checkout_heal(
 ) {
     tokio::task::spawn_blocking(move || {
         // off-loop: inside spawn_blocking
-        #[expect(clippy::disallowed_methods)]
-        let Some(common_parent) = thegn_core::util::git_cmd(&from)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let outcome = thegn_core::git_run::git_run(
+            &from,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &thegn_core::git_run::GitPolicy::read(thegn_core::git_run::READ_DEADLINE),
+            &cancel,
+        );
+        let Some(common_parent) = outcome
+            .into_text()
             .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| std::path::PathBuf::from(s.trim()))
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         else {

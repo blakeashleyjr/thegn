@@ -436,8 +436,6 @@ fn git_input(root: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "gc.auto=0",
