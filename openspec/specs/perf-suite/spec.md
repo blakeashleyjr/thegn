@@ -419,3 +419,14 @@ control DTO field is telemetry-only and MUST NOT affect launch idempotency.
 - **WHEN** pane request tracing is enabled
 - **THEN** trace fields contain only the opaque ID, phase, and timing
 - **AND** no argv, environment value, or credential identifier is emitted
+
+### Requirement: Worktree listing stays responsive with a large registry
+
+The performance suite SHALL provide an end-to-end `wt list --json` benchmark
+with 1,600 registered worktrees and a five-second command budget. Fixture
+construction SHALL be outside the timed interval.
+
+#### Scenario: Listing 1,600 registered worktrees
+
+- **WHEN** the worktree-list benchmark runs against its isolated 1,600-row registry
+- **THEN** `wt list --json` emits at least 1,600 rows within five seconds
