@@ -132,6 +132,34 @@ operation.
   returns, so a mutation using the same configured secrets directory cannot
   be accepted and then overtaken by it
 
+### Requirement: Managed secret writes return resolvable references
+
+`thegn secret set` SHALL trim submitted tokens before writing either backend
+and refuse a token that is empty after trimming. Managed file writers SHALL
+refuse tokens whose trimmed UTF-8 representation exceeds the 64 KiB file
+resolution limit before writing account metadata or replacing a token. They
+SHALL refuse managed paths that cannot be represented as UTF-8 SecretRefs
+before writing a token or account metadata file.
+
+#### Scenario: A pasted token is normalized consistently
+
+- **WHEN** `thegn secret set` receives a token with surrounding whitespace
+- **THEN** it stores and resolves the trimmed token, while a whitespace-only
+  token is refused before the keyring is called
+
+#### Scenario: A managed file write stays within the reader limit
+
+- **WHEN** a managed file writer receives a token whose trimmed size exceeds
+  64 KiB
+- **THEN** it refuses the write before creating account metadata or replacing
+  an existing token
+
+#### Scenario: A managed path can be represented in configuration
+
+- **WHEN** a managed file write would need to return a path that is not valid
+  UTF-8
+- **THEN** it refuses before creating account metadata or writing the token
+
 ### Requirement: Secret values never persist in config, argv, logs, or the DB
 
 Legacy issue-account and GitLab CI plaintext token values MUST be warned and
