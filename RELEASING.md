@@ -86,7 +86,12 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    ```sh
    git tag -a v<version> -m "thegn v<version>"
    git push origin v<version>
+   gh run list --workflow release.yml --branch main --limit 5
+   scripts/release-alpha.py watch <run-id>
    ```
+
+   The checked-in release watcher polls the same run until it completes, retries
+   transient GitHub reads, and stops when the run concludes with a failure.
 
    Release tags must be annotated, SemVer-shaped, and equal
    `v<workspace version>`. The `admit` job runs in the protected

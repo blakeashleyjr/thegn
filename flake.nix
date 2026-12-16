@@ -525,7 +525,7 @@
           cargo-test = {
             enable = true;
             name = "cargo test";
-            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just test";
+            entry = "scripts/pre-push-test-gate.sh env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just test";
             language = "system";
             pass_filenames = false;
             stages = ["pre-push"];

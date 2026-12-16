@@ -30,7 +30,7 @@ compile, so treat every `Mac` row as off-limits locally. Iterate with
 | Full lint                           | `just lint` (clippy, treefmt, shellcheck, yamllint, taplo, delivery-check; Mac)                                                                                                                                    |
 | Format                              | `just fmt`                                                                                                                                                                                                         |
 | Pre-push gate                       | `just test`, `just smoke`, `just lint`; `just ci` for everything (Mac)                                                                                                                                             |
-| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; publish with the personal `release-alpha.py`       |
+| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; watch with `scripts/release-alpha.py watch <run-id>` |
 
 ### `just update`
 
@@ -245,7 +245,7 @@ Machine-dependent benchmarks run as developer commands. The release flood gate a
 
 ## Release and packaging
 
-The actual release is driven by RELEASING.md and the personal `release-alpha.py`; these recipes are the local rehearsals.
+The actual release is driven by RELEASING.md and `.github/workflows/release.yml`; use `scripts/release-alpha.py watch <run-id>` to monitor the release run. These recipes are the local rehearsals.
 
 | Recipe                          | Params            | Purpose                                                         | Heavy              | Status  |
 | ------------------------------- | ----------------- | --------------------------------------------------------------- | ------------------ | ------- |

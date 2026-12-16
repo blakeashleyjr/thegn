@@ -149,6 +149,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          persist-credentials: false
       - name: Verify tag still names the admitted commit
         env:
           TAG: ${{ needs.admit.outputs.tag }}
@@ -173,7 +177,7 @@ jobs:
           TAG: ${{ needs.admit.outputs.tag }}
         run: |
           set -euo pipefail
-          rows="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+          rows="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
             --jq '.[] | [.tag_name, (.draft | tostring)] | @tsv')"
           matches="$(printf '%s\n' "$rows" | awk -F '\t' -v tag="$TAG" '$1 == tag')"
           if [ -n "$matches" ]; then
@@ -270,6 +274,15 @@ jobs:
             os: macos-15
             voice: true
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          path: trusted-workflow
+          persist-credentials: false
+      - name: Stage trusted release retry helper
+        run: |
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.admit.outputs.sha }}
@@ -446,6 +459,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          path: trusted-workflow
+          persist-credentials: false
+      - name: Stage trusted release retry helper
+        run: |
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -570,7 +592,7 @@ jobs:
           }
           echo "asset_digests=$asset_digests" >> "$GITHUB_OUTPUT"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash "$RUNNER_TEMP/gh-retry.sh" gh release view "$TAG" --json isDraft --jq .isDraft)"
           assets=("$release"/thegn-"$TAG"-*.tar.gz "$release"/thegn-"$TAG"-*.sha256)
           assets+=("$release/thegn-$TAG-release.json")
           bash .github/scripts/upload-release-assets.sh "${assets[@]}"
@@ -670,6 +692,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          path: trusted-workflow
+          persist-credentials: false
+      - name: Stage trusted release retry helper
+        run: |
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
       - name: Prepare trusted workflow action
@@ -701,12 +732,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
+          bash "$RUNNER_TEMP/gh-retry.sh" gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
           python3 packaging/release.py check-asset-sizes \
             --assets-json "$RUNNER_TEMP/release-assets.json" \
             --pattern "thegn-$TAG-*.tar.gz" \
             --pattern "thegn-$TAG-*.sha256"
-          gh release download "$TAG" --dir "$PACKAGE_ROOT/assets" \
+          bash "$RUNNER_TEMP/download-release-assets.sh" "$TAG" "$PACKAGE_ROOT/assets" \
             --pattern "thegn-$TAG-*.tar.gz" \
             --pattern "thegn-$TAG-*.sha256" \
             --pattern "thegn-$TAG-release.json"
@@ -900,7 +931,7 @@ jobs:
           }
           echo "package_digests=$package_digests" >> "$GITHUB_OUTPUT"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash "$RUNNER_TEMP/gh-retry.sh" gh release view "$TAG" --json isDraft --jq .isDraft)"
           package_assets=("$PACKAGE_ROOT/release-assets/"*)
           bash .github/scripts/upload-release-assets.sh "${package_assets[@]}"
       - name: Summarize package outputs
@@ -940,6 +971,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.admit.outputs.workflow_sha }}
+          path: trusted-workflow
+          persist-credentials: false
+      - name: Stage trusted release retry helper
+        run: |
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/gh-retry.sh" "$RUNNER_TEMP/gh-retry.sh"
+          cp "$GITHUB_WORKSPACE/trusted-workflow/.github/scripts/download-release-assets.sh" "$RUNNER_TEMP/download-release-assets.sh"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: ${{ needs.admit.outputs.sha }}
           persist-credentials: false
       - name: Download every draft asset
@@ -951,10 +991,10 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXX")"
           echo "VERIFY_ROOT=$root" >> "$GITHUB_ENV"
           mkdir -p "$root/assets" "$RUNNER_TEMP/manifest"
-          gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
+          bash "$RUNNER_TEMP/gh-retry.sh" gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
           python3 packaging/release.py check-asset-sizes \
             --assets-json "$RUNNER_TEMP/release-assets.json"
-          gh release download "$TAG" --dir "$root/assets"
+          bash "$RUNNER_TEMP/download-release-assets.sh" "$TAG" "$root/assets"
       - name: Require this workflow's draft generation
         env:
           TAG: ${{ needs.admit.outputs.tag }}
@@ -1053,7 +1093,7 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/manifest/thegn-$TAG-manifest.json"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash "$RUNNER_TEMP/gh-retry.sh" gh release view "$TAG" --json isDraft --jq .isDraft)"
           bash .github/scripts/upload-release-assets.sh "$manifest"
           asset_count="$(jq '.assets | length' "$manifest")"
           echo "Verified and attached $asset_count release assets in the manifest for $TAG." >> "$GITHUB_STEP_SUMMARY"
@@ -1087,9 +1127,9 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/publish-release.XXXXXX")"
           echo "PUBLISH_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
           release_json="$RUNNER_TEMP/publish-release.json"
-          gh release view "$TAG" --json isDraft,assets > "$release_json"
+          bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh release view "$TAG" --json isDraft,assets > "$release_json"
           python3 packaging/release.py check-asset-sizes --assets-json "$release_json"
-          gh release download "$TAG" --dir "$root"
+          bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$root"
           manifest="$root/thegn-$TAG-manifest.json"
           [ -f "$manifest" ] || {
             echo "::error::draft is missing its signed release manifest"
@@ -1171,13 +1211,10 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-            echo "::error::Publish the draft release before external publication."
-            exit 1
-          fi
+          bash "$GITHUB_WORKSPACE/.github/scripts/require-published-release.sh" "$TAG"
           source_root="$(mktemp -d "$RUNNER_TEMP/srcinfo.XXXXXX")"
           echo "SOURCE_ROOT=$source_root" >> "$GITHUB_ENV"
-          gh release download "$TAG" --dir "$source_root" \
+          bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$source_root" \
             --pattern "thegn-$TAG-PKGBUILD"
       - name: Generate and bound AUR source metadata
         id: metadata-digests
@@ -1255,6 +1292,10 @@ jobs:
             echo "::error::Homebrew publication must be dispatched from the main branch."
             exit 1
           fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Verify the active publication ledger ruleset
         env:
           GH_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
@@ -1266,7 +1307,7 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1289,10 +1330,6 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
       - name: Check Homebrew publication enablement
         id: publication
         env:
@@ -1324,17 +1361,14 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-            echo "::error::Publish the draft release before external publication."
-            exit 1
-          fi
+          bash "$GITHUB_WORKSPACE/.github/scripts/require-published-release.sh" "$TAG"
           publish_root="$(mktemp -d "$RUNNER_TEMP/publish.XXXXXX")"
           echo "PUBLISH_ROOT=$publish_root" >> "$GITHUB_ENV"
           mkdir -p "$publish_root/metadata" "$publish_root/keys"
-          gh release download "$TAG" --dir "$publish_root/metadata" \
+          bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$publish_root/metadata" \
             --pattern "thegn-$TAG-homebrew.rb"
           manifest="$publish_root/metadata/thegn-$TAG-manifest.json"
-          if ! gh release download "$TAG" --dir "$publish_root/metadata" \
+          if ! bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$publish_root/metadata" \
             --pattern "thegn-$TAG-manifest.json" || [ ! -f "$manifest" ]; then
             echo "::error::release manifest missing: run the build to completion (verify-manifest) before publishing"
             exit 1
@@ -1677,6 +1711,10 @@ jobs:
             echo "::error::External publication must be dispatched from the main branch."
             exit 1
           fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Verify the active publication ledger ruleset
         env:
           GH_TOKEN: ${{ secrets.RELEASE_LEDGER_TOKEN }}
@@ -1688,7 +1726,7 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash "$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh" gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1711,10 +1749,6 @@ jobs:
             echo "::error::invalid release tag"
             exit 1
           }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
       - name: Check AUR publication enablement
         id: publication
         env:
@@ -1781,17 +1815,14 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-            echo "::error::Publish the draft release before external publication."
-            exit 1
-          fi
+          bash "$GITHUB_WORKSPACE/.github/scripts/require-published-release.sh" "$TAG"
           publish_root="$(mktemp -d "$RUNNER_TEMP/publish.XXXXXX")"
           echo "PUBLISH_ROOT=$publish_root" >> "$GITHUB_ENV"
           mkdir -p "$publish_root/metadata" "$publish_root/keys"
-          gh release download "$TAG" --dir "$publish_root/metadata" \
+          bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$publish_root/metadata" \
             --pattern "thegn-$TAG-PKGBUILD"
           manifest="$publish_root/metadata/thegn-$TAG-manifest.json"
-          if ! gh release download "$TAG" --dir "$publish_root/metadata" \
+          if ! bash "$GITHUB_WORKSPACE/.github/scripts/download-release-assets.sh" "$TAG" "$publish_root/metadata" \
             --pattern "thegn-$TAG-manifest.json" || [ ! -f "$manifest" ]; then
             echo "::error::release manifest missing: run the build to completion (verify-manifest) before publishing"
             exit 1
