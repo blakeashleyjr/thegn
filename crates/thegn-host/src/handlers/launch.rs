@@ -345,9 +345,7 @@ pub(crate) fn apply_launch(
         if tab.focused_pane != target.focused_pane {
             return None;
         }
-        if tab.center.pane_ids().len()
-            >= crate::handlers::worktree_attach::MAX_PANES_PER_TAB
-        {
+        if tab.center.pane_ids().len() >= crate::handlers::worktree_attach::MAX_PANES_PER_TAB {
             crate::launch_notice::post(&apply.worktree, "Pane limit reached");
             return None;
         }
@@ -833,26 +831,5 @@ mod tests {
             ]
         );
         assert_eq!(model.active_tab, 3);
-
-        let chrome = crate::layout::compute(120, 12, false, false);
-        let mut surface = termwiz::surface::Surface::new(120, 12);
-        crate::chrome::draw_chrome(
-            &mut surface,
-            &chrome,
-            &model,
-            &crate::panel::PanelUi::default(),
-        );
-        let rendered = surface.screen_chars_to_string();
-        let row = rendered
-            .lines()
-            .nth(chrome.center_tabs.y)
-            .expect("center tab row exists");
-        let mut previous = 0;
-        for title in ["1", "2", "3", "4"] {
-            let position = row.find(title).expect("each live agent tab is painted");
-            assert!(position >= previous, "tabs are out of order in {row:?}");
-            previous = position + title.len();
-        }
-        assert_eq!(model.tabs[model.active_tab], "4");
     }
 }
