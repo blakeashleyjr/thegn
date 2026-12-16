@@ -6941,7 +6941,6 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
-                agent_launch: false,
             },
         )
         .await
@@ -7001,7 +7000,6 @@ mod tests {
                         forked_from: None,
                         handoff: None,
                         prompt_file: None,
-                        agent_launch: false,
                     },
                 )
                 .await
@@ -7046,7 +7044,6 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
-                agent_launch: false,
             },
         )
         .await;

@@ -15,7 +15,7 @@ fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
         db.create_zone(&format!("zone-{index:03}"), index).unwrap();
     }
 
-    let catalog = ZoneCatalog::read(&db, None);
+    let catalog = ZoneCatalog::read(&db);
     assert_eq!(catalog.names.len(), 100);
     let menu = crate::zone_ui::pick_menu(&catalog, None);
     assert_eq!(

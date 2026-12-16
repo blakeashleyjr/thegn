@@ -341,7 +341,6 @@ fn token_sections(v: &TokenRollupView) -> Vec<Section> {
 }
 
 /// Render provider groups in configured order, with actionable account rows.
-#[cfg(test)]
 fn usage_sections(
     p: &UsagePayload,
     tokens: Option<&TokenRollupView>,

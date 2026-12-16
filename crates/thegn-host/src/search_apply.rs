@@ -19,7 +19,7 @@
 //! `spawn_blocking`, the CLI directly).
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use crate::platform::open_beneath::open_dir_beneath;
 
