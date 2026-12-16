@@ -237,7 +237,7 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                 } else if hc.ssh.port == 0 || hc.ssh.port == 22 {
                     hc.ssh.host.clone()
                 } else {
-                    format!("{}:{}", hc.ssh.host, hc.ssh.port)
+                    format_ssh_target(&hc.ssh.host, hc.ssh.port)
                 },
                 state: row
                     .and_then(|r| r.state.durable_tag())
@@ -304,6 +304,21 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
             snap
         })
         .collect()
+}
+
+fn format_ssh_target(host: &str, port: u16) -> String {
+    let (user, address) = host
+        .rsplit_once('@')
+        .map_or((None, host), |(user, address)| (Some(user), address));
+    let address = if address.contains(':') && !(address.starts_with('[') && address.ends_with(']')) {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    };
+    match user {
+        Some(user) => format!("{user}@{address}:{port}"),
+        None => format!("{address}:{port}"),
+    }
 }
 
 /// Merge the loop's live per-host view onto the DB-built snapshots. Called on
@@ -563,6 +578,17 @@ mod tests {
         host.ssh.port = 2222;
         let db = Db::open_memory().unwrap();
         assert_eq!(host_snapshots(&cfg, &db)[0].target, "builder.example:2222");
+    }
+
+    #[test]
+    fn snapshots_bracket_ipv6_ssh_targets_when_adding_a_port() {
+        let mut cfg = cfg_with_host("box");
+        let host = cfg.host.get_mut("box").unwrap();
+        host.reach = HostReach::Ssh;
+        host.ssh.host = "::1".into();
+        host.ssh.port = 2222;
+        let db = Db::open_memory().unwrap();
+        assert_eq!(host_snapshots(&cfg, &db)[0].target, "[::1]:2222");
     }
 
     #[test]
