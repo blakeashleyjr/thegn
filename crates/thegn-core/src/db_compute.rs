@@ -109,22 +109,21 @@ fn check_compute_budget_at<S: ComputeLedgerStore>(
         scopes.push(format!("zone:{z}"));
     }
     for scope in scopes {
-        if let Err(e) = db.recover_compute_budget_window(&scope, now_ms) {
-            return ComputeVerdict::Refuse(format!("compute budget unavailable ({scope}): {e:#}"));
-        }
         // Fail closed: an unreadable ledger (SQLITE_BUSY past the timeout, a
         // missing/corrupt table) must stop new spend, never read as "no
         // budget row" and wave a killed or cap-breached scope through.
-        let b = match db.compute_budget(&scope) {
+        let read = db
+            .recover_compute_budget_window(&scope, now_ms)
+            .and_then(|()| db.compute_budget(&scope));
+        let b = match read {
             Ok(Some(b)) => b,
             Ok(None) => continue,
             Err(e) => {
+                let why = format!("compute ledger unreadable ({scope}): {e:#}");
                 return if queue_on_breach {
-                    ComputeVerdict::Queue(format!(
-                        "compute ledger unreadable ({scope}): {e:#}"
-                    ))
+                    ComputeVerdict::Queue(why)
                 } else {
-                    ComputeVerdict::Refuse(format!("compute ledger unreadable ({scope}): {e:#}"))
+                    ComputeVerdict::Refuse(why)
                 };
             }
         };
@@ -667,7 +666,9 @@ mod tests {
         );
         assert_eq!(
             check_compute_budget_at(&db, Some("clientA"), true, 2),
-            ComputeVerdict::Queue("compute cap reached (zone:clientA: 10.00/10.00 USD)".to_string())
+            ComputeVerdict::Queue(
+                "compute cap reached (zone:clientA: 10.00/10.00 USD)".to_string()
+            )
         );
         assert!(matches!(
             check_compute_budget_at(&db, Some("clientA"), false, 2),

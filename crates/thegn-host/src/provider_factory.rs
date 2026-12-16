@@ -143,7 +143,8 @@ pub(crate) fn managed_custody_record(
         "managed SSH custody for {}/{name} is ambiguous across configured scope namespaces",
         pc.provider.trim()
     );
-    Ok(matches.pop())
+    // Every match names the same custody; prefer the canonical kind's record.
+    Ok(matches.into_iter().next())
 }
 
 fn same_custody_identity(
@@ -1517,8 +1518,7 @@ mod tests {
     #[test]
     fn long_minted_spare_name_remains_a_valid_persisted_binding() {
         let name =
-            crate::provision_gate::mint_spare_name(&format!("/repos/{}", "r".repeat(33)))
-                .unwrap();
+            crate::provision_gate::mint_spare_name(&format!("/repos/{}", "r".repeat(33))).unwrap();
         assert!(name.len() <= 63, "{name}");
         assert_eq!(
             sandbox_id_from(Ok(Some(name.clone())), "derived").unwrap(),

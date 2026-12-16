@@ -890,6 +890,19 @@ impl EventThrottle {
         }
         self.pending_head |= kicks.head_move;
         self.pending_remote |= kicks.remote_ref;
+        self.drain_pending(now, &mut out);
+        out
+    }
+
+    /// The pending HEAD / remote-ref kicks whose windows have reopened, without
+    /// the model refresh a real filesystem event asks for.
+    fn flush_pending(&mut self, now: Instant) -> Vec<RefreshKind> {
+        let mut out = Vec::new();
+        self.drain_pending(now, &mut out);
+        out
+    }
+
+    fn drain_pending(&mut self, now: Instant, out: &mut Vec<RefreshKind>) {
         if self.pending_head && window_open(&mut self.head, now) {
             out.push(RefreshKind::Pr);
             self.pending_head = false;
@@ -900,7 +913,6 @@ impl EventThrottle {
             out.push(RefreshKind::PrQueue);
             self.pending_remote = false;
         }
-        out
     }
 
     fn schedule_pending_flush(&mut self) -> bool {
@@ -960,7 +972,7 @@ fn schedule_pending_kick_flush(
             let _coverage = coverage;
             let (kinds, pending) = {
                 let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
-                let kinds = throttle.plan(Instant::now(), EventKicks::default());
+                let kinds = throttle.flush_pending(Instant::now());
                 let pending = throttle.pending_head || throttle.pending_remote;
                 if !pending {
                     throttle.flush_scheduled = false;
@@ -2451,7 +2463,15 @@ mod tests {
         assert!(th.plan(ms(200), remote).is_empty());
         assert_eq!(
             kinds(&th.plan(ms(800), tree)),
-            ["Pr", "Pr", "Ci { force: false }", "PrQueue"],
+            [
+                "Model",
+                "Loc { watch: true }",
+                "Disk",
+                "Pr",
+                "Pr",
+                "Ci { force: false }",
+                "PrQueue"
+            ],
             "the pending HEAD and remote-ref kicks flush after the burst"
         );
         // After the window everything flows again, in the original order.

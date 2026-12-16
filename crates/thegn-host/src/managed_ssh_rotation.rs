@@ -1353,7 +1353,7 @@ fn awk_key_match(key_id: &(String, String), program: &str) -> String {
     // a backslash escapes only a following double quote. Then compare only
     // the key pair immediately after that boundary.
     format!(
-        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( n, line, pos, start, quoted, c, first, rest, f) {{ if ($0 ~ /^[ \\t]*#/) return 0; line = $0; start = 1; while (substr(line, start, 1) == \" \" || substr(line, start, 1) == \"\\t\") start++; pos = start; quoted = 0; while (pos <= length(line)) {{ c = substr(line, pos, 1); if (c == \"\\\\\" && substr(line, pos + 1, 1) == \"\\\"\") {{ pos += 2; continue }} if (c == \"\\\"\") quoted = !quoted; if (!quoted && (c == \" \" || c == \"\\t\")) break; pos++ }} first = substr(line, start, pos - start); rest = substr(line, pos); sub(/^[ \\t]+/, \"\", rest); n = split(rest, f, /[ \\t]+/); if (first == key_type) return (f[1] == key_body); return (f[1] == key_type && f[2] == key_body) }} {program}'"
+        "awk -v key_type={key_type} -v key_body={body} 'function key_matches( n, line, pos, start, quoted, c, first, rest, f) {{ if ($0 ~ /^[ \\t]*#/) return 0; line = $0; start = 1; while (substr(line, start, 1) ~ /^[ \\t]$/) start++; pos = start; quoted = 0; while (pos <= length(line)) {{ c = substr(line, pos, 1); if (c == \"\\\\\" && substr(line, pos + 1, 1) == \"\\\"\") {{ pos += 2; continue }} if (c == \"\\\"\") quoted = !quoted; if (!quoted && c ~ /^[ \\t]$/) break; pos++ }} first = substr(line, start, pos - start); rest = substr(line, pos); sub(/^[ \\t]+/, \"\", rest); n = split(rest, f, /[ \\t]+/); if (first == key_type) return (f[1] == key_body); return (f[1] == key_type && f[2] == key_body) }} {program}'"
     )
 }
 

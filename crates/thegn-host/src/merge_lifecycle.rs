@@ -803,7 +803,28 @@ fn hold_removed_branch_if_unchanged(
     db: &Db,
     expected_queue: &thegn_core::db::MergeQueueRow,
 ) -> anyhow::Result<bool> {
-    db.hold_merge_cleanup(expected_queue)
+    if db.hold_merge_cleanup(expected_queue)? {
+        return Ok(true);
+    }
+    // The bookkeeping transaction may already have placed the hold on this
+    // exact observed row; that is the retained state we want, not a mismatch.
+    let held = thegn_core::merge_sweep::CleanupHold::BranchRetained;
+    Ok(db.list_merge_queue()?.into_iter().any(|row| {
+        row.worktree == expected_queue.worktree
+            && row.branch == expected_queue.branch
+            && row.target_branch == expected_queue.target_branch
+            && row.status == expected_queue.status
+            && row.queued_at == expected_queue.queued_at
+            && row.result_oid == expected_queue.result_oid
+            && row.location == expected_queue.location
+            && row.updated_at == expected_queue.updated_at
+            && thegn_core::merge_sweep::CleanupHold::from_detail(
+                expected_queue.error_detail.as_deref(),
+            )
+            .is_none()
+            && thegn_core::merge_sweep::CleanupHold::from_detail(row.error_detail.as_deref())
+                == Some(held)
+    }))
 }
 
 fn remove_landed_unaudited(
@@ -1297,7 +1318,6 @@ fn remove_landed_with_config_unaudited(
         bookkeeping_errors,
     }
 }
-
 
 /// Probe local session groups for out-of-band removals on a worker. SQLite and
 /// filesystem access, including the cache/session writes, stay off the loop.
@@ -3287,8 +3307,8 @@ mod tests {
             .into_iter()
             .find(|row| row.worktree == feat_s)
             .expect("landed queue row");
-        assert!(db
-            .defer_merge_cleanup(
+        assert!(
+            db.defer_merge_cleanup(
                 &selected,
                 thegn_core::merge_sweep::CleanupRetry {
                     attempts: 1,
@@ -3296,7 +3316,8 @@ mod tests {
                     class_id: None,
                 },
             )
-            .unwrap());
+            .unwrap()
+        );
 
         assert!(!hold_removed_branch_if_unchanged(&db, &selected).unwrap());
         let current = db
@@ -3305,10 +3326,12 @@ mod tests {
             .into_iter()
             .find(|row| row.worktree == feat_s)
             .unwrap();
-        assert!(current
-            .error_detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with("thegn-cleanup-retry:")));
+        assert!(
+            current
+                .error_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("thegn-cleanup-retry:"))
+        );
         assert_eq!(current.result_oid.as_deref(), Some(commit.as_str()));
         let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }

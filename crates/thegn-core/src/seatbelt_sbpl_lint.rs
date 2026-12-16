@@ -33,7 +33,7 @@ fn validate_form(form: &Expr) -> Result<(), String> {
     if head == "deny" && atom(items.get(1)) == Some("default") {
         return match items.as_slice() {
             [_, _, Expr::List(message)] if atom(message.first()) == Some("with") => {
-                validate_filter(message)
+                validate_message_tag(message)
             }
             [_, _] => Ok(()),
             _ => Err("malformed deny default rule".to_owned()),
@@ -165,9 +165,7 @@ fn validate_filter(items: &[Expr]) -> Result<(), String> {
     for value in &items[1..] {
         match value {
             Expr::List(child) => validate_filter(child)?,
-            Expr::Atom(name)
-                if !matches!(head, "target" | "socket-domain" | "extension") =>
-            {
+            Expr::Atom(name) if !matches!(head, "target" | "socket-domain" | "extension") => {
                 return Err(format!("unexpected atom {name:?} in filter"));
             }
             Expr::Atom(_) | Expr::String(_) | Expr::Regex(_) => {}

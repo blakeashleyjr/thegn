@@ -513,9 +513,11 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let rest = &rest[start..];
 
     let mut parts: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
-    // When the blob ends before argc arguments, the piece after its final NUL
-    // is the unterminated remainder: empty means there is no further argument.
-    if parts.len() <= argc && rest.last() == Some(&0) {
+    // The piece after the final NUL is the unterminated remainder. Empty means
+    // there is no further argument; a non-empty one was cut mid-string, so it
+    // is not a whole argument either. Past argc it is environment and `take`
+    // already drops it.
+    if parts.len() <= argc || rest.last() != Some(&0) {
         parts.pop();
     }
     let argv: Vec<String> = parts

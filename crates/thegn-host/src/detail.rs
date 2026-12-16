@@ -635,8 +635,15 @@ impl DetailOverlay {
         if !self.title.starts_with("CI ") {
             return;
         }
+        // A drill scrolled to its last row stays there when the box changes
+        // height; any other offset is only clamped.
+        let at_end = self.scroll > 0 && self.scroll >= self.scroll_max();
         self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
-        self.scroll = self.scroll.min(self.scroll_max());
+        self.scroll = if at_end {
+            self.scroll_max()
+        } else {
+            self.scroll.min(self.scroll_max())
+        };
     }
 
     /// Total stacked row height of a Sections popup (0 otherwise).

@@ -112,6 +112,8 @@ pub(super) fn ws_url_with_token(ticket: &url::Url, token: &str) -> Result<url::U
         .query()
         .unwrap_or_default()
         .split('&')
+        // An absent or empty query splits into one empty component; keep none.
+        .filter(|component| !component.is_empty())
         .filter(|component| {
             let raw_key = component.split_once('=').map_or(*component, |(key, _)| key);
             !url::form_urlencoded::parse(format!("{raw_key}=").as_bytes())
@@ -754,6 +756,7 @@ mod tests {
             // Dropping the listener: every later attempt is refused.
         });
         let url = url::Url::parse(&format!("http://{addr}/health")).expect("url");
+        crate::install_ring_crypto_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()

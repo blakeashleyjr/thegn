@@ -78,7 +78,7 @@ pub fn direct_argv(command: &str, shell: &str) -> Option<Vec<String>> {
     if first.contains('=') {
         return None;
     }
-    if SHELL_WORDS.contains(&first.as_str()) {
+    if DIRECT_SHELL_WORDS.contains(&first.as_str()) {
         return None;
     }
     if argv.iter().any(|word| {
@@ -112,6 +112,17 @@ pub fn direct_argv(command: &str, shell: &str) -> Option<Vec<String>> {
     }
     Some(argv)
 }
+
+/// Builtins and reserved words a direct spawn cannot run as a program. Words
+/// such as `echo` or `printf` also exist on `PATH`, so they stay direct here;
+/// only the `exec` prefix (see [`SHELL_WORDS`]) refuses them.
+const DIRECT_SHELL_WORDS: &[&str] = &[
+    "exit", "cd", ".", "source", "export", "unset", "set", "eval", "exec", "command", "builtin",
+    "alias", "unalias", "trap", "return", "shift", "read", "wait", "ulimit", "umask", "type",
+    "hash", "local", "readonly", "declare", "typeset", "times", "break", "continue", "if", "then",
+    "else", "elif", "fi", "case", "esac", "for", "while", "until", "do", "done", "function",
+    "select", "time", "coproc", "in", "[[", "]]",
+];
 
 /// Builtins and reserved words that cannot follow `exec` (or that a direct
 /// spawn could not find on `PATH`).
@@ -288,11 +299,7 @@ mod tests {
 
     #[test]
     fn exec_argv_keeps_exec_for_simple_commands_with_expansions() {
-        for cmd in [
-            "nvim \"my file\"",
-            "yazi $HOME",
-            "prog > log",
-        ] {
+        for cmd in ["nvim \"my file\"", "yazi $HOME", "prog > log"] {
             assert_eq!(
                 exec_argv("/bin/sh", cmd),
                 ["/bin/sh".to_string(), "-lc".into(), format!("exec {cmd}")],
