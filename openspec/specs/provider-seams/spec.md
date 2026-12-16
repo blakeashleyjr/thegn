@@ -188,9 +188,24 @@ including an unapplied status and an unverified title when both disagree.
 
 ADF plain-text extraction SHALL concatenate inline text runs without adding
 spaces, render hard breaks as newlines, and preserve this behavior when inline
-media nodes appear in a paragraph. Jira issue creation SHALL omit priority when
-the requested priority is unset so the project default applies, and SHALL omit
+media nodes appear in a paragraph. It SHALL render mention and status text,
+emoji short names, and date timestamps from their ADF attributes; numeric date
+timestamps are Unix milliseconds and SHALL render as calendar dates. Jira issue
+creation SHALL use the configured issue type (default `Task`), omit priority
+when the requested priority is unset so the project default applies, and omit
 an empty description rather than sending an invalid empty ADF text node.
+
+Jira SHALL support REST API v3 for Jira Cloud and REST API v2 for Jira
+Server/Data Center, selected by `api_version` (default `"3"`); only `"2"` and
+`"3"` SHALL validate. Version 2 descriptions SHALL be plain strings. Jira
+Cloud SHALL use Basic auth with email and API token. Server/Data Center SHALL
+use Basic auth with username and password when `email` is set, and Bearer auth
+with a personal access token when `email` is empty. Jira Cloud listing and search SHALL use
+`/search/jql` and follow `nextPageToken`/`isLast` without depending on `total`;
+an empty page with a valid nonterminal token SHALL continue to the next page.
+The existing page cap, deduplication and partial-list behavior SHALL remain.
+JQL text literals SHALL escape Lucene reserved characters as well as JQL
+quotes, backslashes and line breaks.
 
 #### Scenario: Jira status already matches without a transition
 
@@ -216,6 +231,43 @@ an empty description rather than sending an invalid empty ADF text node.
 
 - **WHEN** an issue is created with no requested priority
 - **THEN** the request omits the priority field and an empty description
+
+#### Scenario: Jira Cloud search follows token pagination
+
+- **WHEN** a Cloud listing or search returns a `nextPageToken` without a `total`
+- **THEN** the next request uses `/rest/api/3/search/jql` with that token and
+  collection stops when `isLast` is true
+
+#### Scenario: Jira Server/Data Center uses REST v2
+
+- **WHEN** a Jira account configures `api_version = "2"`
+- **THEN** its requests use `/rest/api/2` and created descriptions are plain strings
+
+#### Scenario: Jira Server/Data Center uses a PAT
+
+- **WHEN** a v2 Jira account has an empty `email` and a configured PAT
+- **THEN** its requests send that PAT as a Bearer credential under the configured base path
+
+#### Scenario: Jira Cloud continues after an empty page
+
+- **WHEN** a Cloud search page has no issues, `isLast` is false, and a next-page token is present
+- **THEN** the next request uses that token and rows from later pages are returned
+
+#### Scenario: Jira creation uses a configured issue type
+
+- **WHEN** a Jira account configures `issue_type = "Story"`
+- **THEN** the create request sends that issue type name
+
+#### Scenario: Jira text search escapes Lucene operators
+
+- **WHEN** a text query contains Lucene reserved characters
+- **THEN** each reserved character is escaped inside the JQL string literal
+
+#### Scenario: ADF inline attributes appear in plain text
+
+- **WHEN** an ADF paragraph contains mention, emoji, date and status nodes
+- **THEN** extraction includes their `attrs.text`, `attrs.shortName` and
+  formatted `attrs.timestamp` values in sequence
 
 ### Requirement: Tracker HTTP requests retain their admitted account origin
 

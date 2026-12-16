@@ -2223,6 +2223,33 @@ fn join_key(path: &str, key: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn jira_api_version_is_strict_on_both_config_surfaces_and_defaults_to_v3() {
+        assert!(validate_str("[issues.jira]\napi_version = \"2\"\n").is_empty());
+        assert!(
+            validate_str("[[issues.issue_accounts]]\nprovider = \"jira\"\napi_version = \"3\"\n")
+                .is_empty()
+        );
+        for (body, path) in [
+            (
+                "[issues.jira]\napi_version = \"4\"\n",
+                "issues.jira.api_version",
+            ),
+            (
+                "[[issues.issue_accounts]]\nprovider = \"jira\"\napi_version = \"v3\"\n",
+                "issues.issue_accounts[0].api_version",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors.iter().any(|error| error.contains(path)),
+                "{errors:?}"
+            );
+        }
+        let omitted = toml::from_str::<crate::config::JiraConfig>("").unwrap();
+        assert_eq!(omitted.api_version, crate::config::JiraApiVersion::V3);
+    }
+
     /// `thegn config validate` rejects an out-of-range input-hold cap with a
     /// pointed error naming the field and its bound (THE-3426).
     #[test]
@@ -2748,9 +2775,11 @@ mod tests {
         // union carries HarnessWorktrees and NativePaneCredentialCategory.
         // 120 -> 126 (THE-2834-S1): agent backend effort, headroom, cost,
         // failover trigger, cooldown, and recovery enums.
+        // 126 -> 127 (THE-3447): JiraApiVersion validates the two supported
+        // REST API versions on both legacy and named Jira account surfaces.
         assert_eq!(
             defs.len(),
-            126,
+            127,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
