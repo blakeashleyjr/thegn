@@ -1782,12 +1782,14 @@ mod remote_session_reaper_tests {
     fn decoded_scripts(arguments: &str) -> Vec<String> {
         use base64::Engine as _;
 
-        const PREFIX: &str = "/bin/sh -c 'printf %s ";
-        const SUFFIX: &str = " | { base64 -d 2>/dev/null || base64 -D; })\"'";
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
         arguments
             .lines()
             .filter_map(|line| {
-                let payload = line.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+                let payload = line
+                    .strip_prefix(PREFIX)?
+                    .split_once(" | base64 -d 2>/dev/null)")?
+                    .0;
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(payload)
                     .expect("decode wrapped SSH command");
@@ -1888,13 +1890,17 @@ mod remote_session_reaper_tests {
             "/srv/work/feature",
             "ssh",
         );
+        assert_eq!(command.get_program(), "ssh");
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let scripts = decoded_scripts(&args);
-        assert_eq!(scripts.len(), 1, "{args}");
+            .map(|arg| arg.into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.starts_with(&["-o".into(), "BatchMode=yes".into()]));
+        assert_eq!(args[args.len() - 2], "test-host.invalid");
+        assert!(args.last().unwrap().starts_with("/bin/sh -c 'if decoded=$(printf %s "));
+        let scripts = decoded_scripts(&args.join("\n"));
+        assert_eq!(scripts.len(), 1, "{args:?}");
         let script = &scripts[0];
         assert!(script.contains("worktree_command"), "{script}");
         assert!(script.contains("length(worktree)"), "{script}");

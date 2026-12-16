@@ -327,11 +327,14 @@ mod tests {
     fn decoded_remote_command(command: &str) -> String {
         use base64::Engine as _;
 
-        const PREFIX: &str = "/bin/sh -c 'printf %s ";
-        const SUFFIX: &str = " | { base64 -d 2>/dev/null || base64 -D; })\"'";
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
         let payload = command
             .strip_prefix(PREFIX)
-            .and_then(|command| command.strip_suffix(SUFFIX))
+            .and_then(|command| {
+                command
+                    .split_once(" | base64 -d 2>/dev/null)")
+                    .map(|(payload, _)| payload)
+            })
             .expect("fixed SSH wrapper");
         String::from_utf8(
             base64::engine::general_purpose::STANDARD

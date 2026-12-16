@@ -355,9 +355,18 @@ pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
 /// contents. The wrapper uses only shell syntax stable across common login
 /// shells; `/bin/sh` then interprets the decoded script.
 pub fn ssh_remote_command(script: &str) -> String {
+    let body = ssh_remote_command_body(script);
+    format!("/bin/sh -c '{body}'")
+}
+
+/// The POSIX shell body used by the SSH wrapper. Kept separate so mosh can
+/// pass `/bin/sh`, `-c`, and the body as distinct server arguments.
+pub(crate) fn ssh_remote_command_body(script: &str) -> String {
     let payload = base64_encode(script.as_bytes());
     format!(
-        "/bin/sh -c 'eval \"$(printf %s {payload} | {{ base64 -d 2>/dev/null || base64 -D; }})\"'"
+        "if decoded=$(printf %s {payload} | base64 -d 2>/dev/null); then :; \
+         elif decoded=$(printf %s {payload} | base64 -D 2>/dev/null); then :; \
+         else exit 1; fi; eval \"$decoded\""
     )
 }
 
@@ -1834,6 +1843,25 @@ fn tagged_git_path_read_result(
 mod tests {
     use super::*;
 
+    fn decode_ssh_wrapper(command: &str) -> String {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let payload = command
+            .strip_prefix(PREFIX)
+            .and_then(|body| {
+                body.split_once(" | base64 -d 2>/dev/null)")
+                    .map(|parts| parts.0)
+            })
+            .expect("fixed SSH wrapper");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH script"),
+        )
+        .expect("SSH script is UTF-8")
+    }
+
     use crate::sandbox_backend::HostOs;
 
     fn short_run() -> PathBuf {
@@ -3016,6 +3044,51 @@ mod tests {
         let output = child.wait_with_output().expect("wait for fish wrapper");
         assert!(output.status.success());
         assert_eq!(output.stdout.as_slice(), b"stdin remains available");
+
+        let output = Command::new(&fish)
+            .arg("-c")
+            .arg(ssh_remote_command("exit 23"))
+            .output()
+            .expect("run wrapper that returns a nonzero status");
+        assert_eq!(output.status.code(), Some(23));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_remote_command_rejects_partial_output_from_failed_decoders() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(shell) = util::which_path("sh") else {
+            return;
+        };
+        let temp = tempfile::tempdir().expect("create decoder fixture");
+        let sentinel = temp.path().join("must-not-exist");
+        let fake_decoder = temp.path().join("base64");
+        let partial = format!(":; touch {}", sentinel.display());
+        std::fs::write(
+            &fake_decoder,
+            format!(
+                "#!/bin/sh\nprintf '%s' {}\nexit 1\n",
+                util::sh_quote(&partial)
+            ),
+        )
+            .expect("write failing decoder");
+        let mut permissions = std::fs::metadata(&fake_decoder)
+            .expect("read decoder metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_decoder, permissions).expect("make decoder executable");
+
+        let script = format!("printf 'decoded script ran'; touch {}", sentinel.display());
+        let output = Command::new(shell)
+            .arg("-c")
+            .arg(ssh_remote_command(&script))
+            .env("PATH", temp.path())
+            .output()
+            .expect("run wrapper with failing decoder");
+        assert!(!output.status.success());
+        assert!(!sentinel.exists(), "partial decoder output must not be evaluated");
+        assert!(output.stdout.is_empty());
     }
 
     #[test]
@@ -3120,9 +3193,10 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        let decoded = decode_ssh_wrapper(&last);
         assert!(
-            last.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
-            "{last}"
+            decoded.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
+            "{decoded}"
         );
 
         let local = GitLoc::from_db("/wt/x", None);
