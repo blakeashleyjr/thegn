@@ -171,7 +171,11 @@ fn real_sandbox_backend() -> anyhow::Result<SandboxBackend> {
     }
 }
 
-fn which_program(word: &str) -> Option<PathBuf> {
+pub(super) fn which_program(word: &str) -> Option<PathBuf> {
+    let path = Path::new(word);
+    if path.is_absolute() || word.contains('/') || word.contains('\\') {
+        return path.is_file().then(|| path.to_path_buf());
+    }
     thegn_core::util::which_path(word).map(PathBuf::from)
 }
 
@@ -338,14 +342,8 @@ fn launch_spec_with(
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
-    let program_name = if backend == SandboxBackend::Seatbelt {
-        split_lead_argv(&command).and_then(|argv| argv.into_iter().next())
-    } else {
-        command.split_whitespace().next().map(str::to_owned)
-    };
-    let program = program_name
-        .as_deref()
-        .and_then(|word| (host.agent_program)(word));
+    let program_name = lead_program_arg(&command)?;
+    let program = (host.agent_program)(&program_name);
     let current_exe = (host.current_exe)();
     for (what, path) in [
         ("agent binary", program.clone()),
@@ -698,6 +696,28 @@ fn split_lead_argv(command: &str) -> Option<Vec<String>> {
         argv.push(word);
     }
     (!argv.is_empty()).then_some(argv)
+}
+
+/// Parse the command's first argv word without shell evaluation. A leading
+/// environment assignment would make the actual program differ from argv[0]
+/// and must not bypass the host-side hidden-binary check.
+pub(super) fn lead_program_arg(command: &str) -> anyhow::Result<String> {
+    let argv = split_lead_argv(command).context("the Lead command is not a supported argv")?;
+    let program = argv
+        .first()
+        .context("the Lead command has no program")?;
+    if let Some((name, _)) = program.split_once('=')
+        && !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| {
+                byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+            })
+    {
+        bail!("the Lead command must not start with an environment assignment");
+    }
+    Ok(program.clone())
 }
 
 fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
@@ -1409,6 +1429,11 @@ mod tests {
         );
         assert!(split_lead_argv("claude && touch marker").is_none());
         assert!(split_lead_argv("claude $HOME").is_none());
+        assert_eq!(
+            lead_program_arg("'/opt/My Tools/claude' --flag").unwrap(),
+            "/opt/My Tools/claude"
+        );
+        assert!(lead_program_arg("FOO=1 claude").is_err());
     }
 
     struct Fixture {
@@ -1812,6 +1837,23 @@ mod tests {
         assert!(
             !fx.root.join("notes").exists(),
             "a refused launch creates nothing"
+        );
+    }
+
+    #[test]
+    fn launch_spec_refuses_environment_prefixed_programs() {
+        let mut fx = fixture();
+        fx.cfg.agents = vec![
+            toml::from_str("name = \"lead-agent\"\ncommand = \"FOO=1 claude\"").unwrap(),
+        ];
+
+        let error = run(&fx, true, vec![], vec![]).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("must not start with an environment assignment"),
+            "{error}"
         );
     }
 

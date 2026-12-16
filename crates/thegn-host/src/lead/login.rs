@@ -101,9 +101,9 @@ pub(crate) struct AgentLogin {
     pub tmp: tempfile::TempDir,
 }
 
-/// The configured Lead agent's login: its binary alone (the first word of
-/// its interactive command, no shell and no flags, so none of the Lead's
-/// permission-bypass flags run on the host), with a fresh config dir.
+/// The configured Lead agent's login: its binary alone (the first parsed argv
+/// word, no shell and no flags, so none of the Lead's permission-bypass flags
+/// run on the host), with a fresh config dir.
 pub(crate) fn agent_login(cfg: &Config) -> anyhow::Result<AgentLogin> {
     let lead = cfg
         .lead
@@ -117,11 +117,10 @@ pub(crate) fn agent_login(cfg: &Config) -> anyhow::Result<AgentLogin> {
     let command = eff
         .interactive_command()
         .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?;
-    let word = command
-        .split_whitespace()
-        .next()
-        .context("[lead] agent has an empty command")?;
-    let prog = thegn_core::util::which_path(word)
+    let word = crate::lead::launch::lead_program_arg(&command)
+        .map_err(|e| anyhow::anyhow!("[lead] agent: {e}"))?;
+    let prog = crate::lead::launch::which_program(&word)
+        .map(|path| path.to_string_lossy().into_owned())
         .with_context(|| format!("[lead] agent: {word:?} was not found on PATH"))?;
     let tmp = tempfile::Builder::new()
         .prefix("thegn-lead-login-")
