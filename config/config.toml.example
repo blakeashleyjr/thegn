@@ -4846,10 +4846,9 @@ remote_mode = "route_to_host" # how a REMOTE-host (sprite) worktree lands onto t
                               # drains its OWN clone (fold+gate+advance), then `git push`es the
                               # target to origin — no host reach; origin is the convergence point.
 target_branch = "auto"        # branch to advance; "auto" = repo HEAD/default
-gate_command = ""             # e.g. "just test" / "cargo nextest run --workspace"; "" disables the gate.
-                              # Prefer a LEAN gate: the pre-push hook already ran clippy + full
-                              # test + smoke before enqueue, so "just lint && just test" mostly
-                              # repeats that compile work. "just test" alone is ~3x cheaper.
+gate_command = "just release-gate" # Builds and gates a release candidate on each folded tip.
+                              # "" disables the gate. Includes release-feature clippy,
+                              # shell checks, smoke and first-run smoke.
                               # NOTE: this runs in a BARE checkout of the folded tip — no
                               # node_modules, no virtualenv, no .direnv. A command whose entry
                               # point is a project-local binary (turbo, pytest in a venv, a Go
