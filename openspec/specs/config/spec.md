@@ -31,8 +31,9 @@ own policy.
 Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
 sensitive actions (including remote Git operations, merge queue operations,
 quit, detach, key lock, pane synchronization, deletion, rollback, and port
-sharing), and other repo keybinds MUST include a modifier or leader key. Each
-ignored binding SHALL produce a warning.
+sharing), and other repo keybinds MUST have a modified first stroke or a leader
+first stroke followed by another stroke. Each ignored binding SHALL produce a
+warning.
 
 #### Scenario: Unsafe repo keybinds are ignored
 
@@ -44,6 +45,11 @@ ignored binding SHALL produce a warning.
 
 - **WHEN** a repo overlay binds a non-sensitive action to `Ctrl Alt j`
 - **THEN** the binding is applied in that repo
+
+#### Scenario: A repo keybind's first stroke is safe
+
+- **WHEN** a repo overlay binds a non-sensitive action to `Enter Ctrl j`, `Space`, or `Leader`
+- **THEN** the binding is ignored and the interactive host displays an unsafe-keybind warning
 
 #### Scenario: Numeric-looking optional string override
 
