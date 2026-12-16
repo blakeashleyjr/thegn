@@ -292,9 +292,12 @@ pub(crate) fn board(
                 (Some(parent), Some(&pc))
                     if pc == ci
                         && r.depth > 0
-                        && !(hide_finished && parent.status.is_terminal()) => Edge::Child {
-                    last: last_child.get(&p) == Some(&r.id),
-                },
+                        && !(hide_finished && parent.status.is_terminal()) =>
+                {
+                    Edge::Child {
+                        last: last_child.get(&p) == Some(&r.id),
+                    }
+                }
                 _ => Edge::None,
             },
             None => Edge::None,
@@ -636,6 +639,26 @@ mod tests {
         assert_eq!(b.columns[0].rows.len(), 1);
         assert_eq!(b.columns[0].rows[0].row.id, 2);
         assert_eq!(b.columns[0].rows[0].edge, Edge::None);
+    }
+
+    #[test]
+    fn hidden_cross_stage_parent_keeps_the_inbound_stage_marker() {
+        let stages = [stage("architect", Some("code")), stage("code", None)];
+        let mut parent = d(1, Some("architect"), None, 10);
+        parent.status = AgentDispatchStatus::Done;
+        let rows = fold(&[parent, d(2, Some("code"), Some(1), 20)], &stages, 0);
+        let b = board(&rows, &config(&stages), 200, 0, true);
+
+        assert!(
+            b.columns[0].rows.is_empty(),
+            "the finished parent is hidden"
+        );
+        assert_eq!(b.columns[1].rows.len(), 1);
+        assert_eq!(b.columns[1].rows[0].edge, Edge::Inbound);
+        assert_eq!(
+            b.columns[1].rows[0].inbound_from.as_deref(),
+            Some("architect")
+        );
     }
 
     #[test]

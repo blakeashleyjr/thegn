@@ -981,10 +981,11 @@ mod tests {
 
     #[test]
     fn spawn_pin_preserves_the_spawn_error_and_does_not_register_a_pane() {
-        let mut pin = pin("missing-cwd", PinLocation::Strip);
-        let missing = std::env::temp_dir()
-            .join(format!("thegn-missing-pin-cwd-{}", std::process::id()));
-        pin.cwd = Some(missing.to_string_lossy().into_owned());
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-pin-executable");
+        let mut pin = pin("missing-executable", PinLocation::Strip);
+        pin.command = missing.to_string_lossy().into_owned();
+        pin.args = vec!["positional-secret".into()];
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut panes = crate::panes::Panes::new(tx);
         let mut supervisor = PinSupervisor::new(true, 0.2);
@@ -1001,11 +1002,23 @@ mod tests {
                 rows: 24,
             },
         )
-        .expect_err("a missing cwd must fail to spawn");
+        .expect_err("a missing executable must fail to spawn");
 
+        let rendered = format!("{error:#}");
+        #[cfg(windows)]
         assert!(
-            error.chain().count() > 1,
-            "the spawn context must retain its underlying cause: {error:#}"
+            rendered.contains("The system cannot find the file specified"),
+            "the CreateProcessW failure cause must be retained: {rendered}"
+        );
+        #[cfg(unix)]
+        assert!(
+            rendered.contains("No such file or directory") || rendered.contains("os error 2"),
+            "the executable lookup failure must be retained: {rendered}"
+        );
+        assert_eq!(
+            panes.table.len(),
+            0,
+            "failed spawn must not register a pane"
         );
         assert!(supervisor.instances().is_empty());
     }

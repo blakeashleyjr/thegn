@@ -47,7 +47,39 @@ use crate::run::{
 };
 
 fn pin_respawn_failure_status(name: &str, error: &anyhow::Error) -> String {
-    format!("Pin '{name}' failed to respawn: {error:#}")
+    format!(
+        "Pin '{name}' failed to respawn: {}",
+        crate::panes::spawn_failure_line(error)
+    )
+}
+
+/// Respawn a pin after `on_exit` selected `Respawn`. Shared by strip and
+/// corner exit handling so both paths retain and safely report the spawn cause.
+fn respawn_pin_after_exit(
+    pin: &thegn_core::config::Pin,
+    panes: &mut Panes,
+    supervisor: &mut crate::pins::PinSupervisor,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+    status: &mut String,
+) -> Option<u32> {
+    let argv = crate::pins::PinSupervisor::argv(pin);
+    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(pin)
+        .into_iter()
+        .collect();
+    let cwd = pin_cwd(pin, active_dir);
+    match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, rect) {
+        Ok(fresh) => {
+            supervisor.reattach(&pin.name, fresh);
+            Some(fresh)
+        }
+        Err(error) => {
+            let line = crate::panes::spawn_failure_line(&error);
+            tracing::warn!(pin = %pin.name, error = %line, "pin respawn failed");
+            *status = pin_respawn_failure_status(&pin.name, &error);
+            None
+        }
+    }
 }
 
 /// A pane that exits within this of being spawned is a "fast crash" —
@@ -1312,31 +1344,19 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 let active_dir = active_cwd(ctx.session);
                 let content =
                     crate::pins::inset1(prospective_corner_rect(&pin, ctx.cols, ctx.rows));
-                let argv = crate::pins::PinSupervisor::argv(&pin);
-                let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                    .into_iter()
-                    .collect();
-                let cwd = pin_cwd(&pin, active_dir);
-                match ctx
-                    .panes
-                    .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
-                {
-                    Ok(fresh) => {
-                        ctx.supervisor.reattach(&name, fresh);
-                        *ctx.corner = Some(fresh);
-                        *ctx.corner_name = Some(name);
-                        // Corner panes parse on the loop (kitty relay feeds
-                        // text pieces at exact cursor positions).
-                        ctx.panes.enter_corner_role(fresh);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            pin = %name,
-                            error = %format!("{error:#}"),
-                            "pin respawn failed"
-                        );
-                        ctx.model.status = pin_respawn_failure_status(&name, &error);
-                    }
+                if let Some(fresh) = respawn_pin_after_exit(
+                    &pin,
+                    ctx.panes,
+                    ctx.supervisor,
+                    active_dir,
+                    content,
+                    &mut ctx.model.status,
+                ) {
+                    *ctx.corner = Some(fresh);
+                    *ctx.corner_name = Some(name);
+                    // Corner panes parse on the loop (kitty relay feeds
+                    // text pieces at exact cursor positions).
+                    ctx.panes.enter_corner_role(fresh);
                 }
             }
         }
@@ -1361,25 +1381,14 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .find(|p| p.name == name)
                     .cloned();
                 if let Some(pin) = pin {
-                    let argv = crate::pins::PinSupervisor::argv(&pin);
-                    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                        .into_iter()
-                        .collect();
-                    let cwd = pin_cwd(&pin, active_dir);
-                    match ctx
-                        .panes
-                        .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
-                    {
-                        Ok(fresh) => ctx.supervisor.reattach(&name, fresh),
-                        Err(error) => {
-                            tracing::warn!(
-                                pin = %name,
-                                error = %format!("{error:#}"),
-                                "pin respawn failed"
-                            );
-                            ctx.model.status = pin_respawn_failure_status(&name, &error);
-                        }
-                    }
+                    respawn_pin_after_exit(
+                        &pin,
+                        ctx.panes,
+                        ctx.supervisor,
+                        active_dir,
+                        ctx.chrome_center,
+                        &mut ctx.model.status,
+                    );
                 }
             }
             crate::pins::RestartDecision::Leave => {}
@@ -2159,12 +2168,80 @@ mod tests {
     use thegn_core::store::NotificationStore;
 
     #[test]
-    fn pin_respawn_failure_status_names_the_pin_and_keeps_the_cause() {
-        let error = anyhow::anyhow!("working directory no longer exists");
-        assert_eq!(
-            pin_respawn_failure_status("watcher", &error),
-            "Pin 'watcher' failed to respawn: working directory no longer exists"
-        );
+    fn strip_and_corner_pin_respawn_failures_report_cause_and_stay_unregistered() {
+        for location in [
+            thegn_core::config::PinLocation::Strip,
+            thegn_core::config::PinLocation::Corner,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let pin = thegn_core::config::Pin {
+                name: "watcher".into(),
+                command: temp
+                    .path()
+                    .join("missing-pin-executable")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec!["positional-secret".into()],
+                cwd: None,
+                location,
+                scope: thegn_core::config::PinScope::Global,
+                workspace: None,
+                start: thegn_core::config::PinStart::Lazy,
+                restart: thegn_core::config::PinRestart::Always,
+                singleton: true,
+                env: Default::default(),
+                label: None,
+                ratio: None,
+                corner: thegn_core::config::PinCorner::BottomRight,
+                corner_width: None,
+                corner_height: None,
+            };
+            let cfg = thegn_core::config::Config {
+                pins: vec![pin.clone()],
+                ..Default::default()
+            };
+            let (tx, _rx) = tokio_mpsc::channel(1);
+            let mut panes = Panes::new(tx);
+            let mut supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+            supervisor.attach(&pin, 1);
+            assert_eq!(
+                supervisor.on_exit(1, false),
+                crate::pins::RestartDecision::Respawn
+            );
+            let mut status = String::new();
+
+            assert_eq!(
+                respawn_pin_after_exit(
+                    &pin,
+                    &mut panes,
+                    &mut supervisor,
+                    None,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        cols: 80,
+                        rows: 24,
+                    },
+                    &mut status,
+                ),
+                None
+            );
+
+            assert!(status.contains("Pin 'watcher' failed to respawn"));
+            assert!(
+                status.contains("No such file or directory")
+                    || status.contains("os error 2")
+                    || status.contains("The system cannot find the file specified"),
+                "status must retain the OS cause: {status}"
+            );
+            assert!(!status.contains("positional-secret"));
+            assert_eq!(
+                panes.table.len(),
+                0,
+                "failed respawn must not register a pane"
+            );
+            assert_eq!(supervisor.chips(&cfg, None)[0].glyph, '✖');
+        }
     }
 
     #[test]
