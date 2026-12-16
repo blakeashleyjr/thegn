@@ -191,7 +191,8 @@ impl SelectedCancel {
 /// may already have started work when it returns `Err`, so every error it
 /// returns is read back as unproven, except [`RunnerRefusal::NotStarted`],
 /// which asserts nothing was dispatched. A cancel before or
-/// during dispatch must come back as `Ok` with [`SelectedCompletion::Cancelled`].
+/// during dispatch must come back as `Ok` with a cancelled completion, or with
+/// an indeterminate receipt when remote cancellation cannot be proven.
 pub trait SelectedRunner: Send + Sync {
     fn submit(
         &self,

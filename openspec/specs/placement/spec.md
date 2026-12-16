@@ -817,6 +817,8 @@ When launch, poll, or stop acknowledgement is lost, the receipt SHALL carry
 that attempt ID and the attempt SHALL remain pending with its remote status
 files retained. The runner SHALL finalize a known exit, cancellation, timeout,
 or refusal durably before retryable cleanup.
+While terminal proof is unavailable, the attempt SHALL remain pending and its
+remote status files SHALL be retained for recovery.
 
 #### Scenario: Builder is below or cannot report an enabled floor
 

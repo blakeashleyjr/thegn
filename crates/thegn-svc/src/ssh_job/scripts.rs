@@ -205,10 +205,10 @@ exit 0
     )
 }
 
-/// Stop the job's process group: TERM, ten seconds of grace, then KILL. It
-/// signals the recorded group only when that pid still leads its own group, so
-/// a reused pid is never hit. Exit 0: the group is gone; 3: it survived KILL;
-/// 4: there is no usable pid or the pid is not the recorded group leader.
+/// Stop the job's process group: TERM, ten seconds of grace, then KILL. The
+/// detached process group also has its own session id, which lets us recognize
+/// surviving children after the original leader exits. Exit 0: group is gone;
+/// 3: it survived KILL; 4: identity or liveness could not be established.
 /// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
@@ -217,21 +217,31 @@ repo="$base/repos/$1.git"
 read -r pid <"$run/pid" 2>/dev/null
 case $pid in '' | *[!0-9]*) exit 4 ;; esac
 [ "$pid" -gt 1 ] || exit 4
-pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
-if [ "$pg" = "$pid" ]; then
+members() {
+    ps_output=$(ps -eo pid=,pgid=,sid= 2>/dev/null) || return 1
+    printf '%s\n' "$ps_output" | awk -v id="$pid" '$2 == id && $3 == id { print $1 }'
+}
+current=$(ps -o pgid=,sid= -p "$pid" 2>/dev/null | awk 'NF { print $1 " " $2 }')
+if [ -n "$current" ]; then
+    current_pgid=${current%% *}
+    current_sid=${current#* }
+    [ "$current_pgid" = "$pid" ] && [ "$current_sid" = "$pid" ] || exit 4
+fi
+group=$(members) || exit 4
+if [ -n "$group" ]; then
     kill -TERM "-$pid" 2>/dev/null
     n=0
-    while [ "$n" -lt 10 ] && kill -0 "-$pid" 2>/dev/null; do
+    while [ "$n" -lt 10 ] && [ -n "$(members)" ]; do
         sleep 1
         n=$((n + 1))
     done
-    if kill -0 "-$pid" 2>/dev/null; then
+    if [ -n "$(members)" ]; then
         kill -KILL "-$pid" 2>/dev/null
         sleep 1
     fi
 fi
-if [ "$pg" = "$pid" ] && kill -0 "-$pid" 2>/dev/null; then exit 3; fi
-if [ "$pg" != "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 4; fi
+group=$(members) || exit 4
+[ -z "$group" ] || exit 3
 rm -f "$base/queue/$2" "$run/running"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
 : >"$run/cancelled"
@@ -253,7 +263,11 @@ pub fn clean() -> String {
         r#"{PRELUDE}repo="$base/repos/$1.git"
 rm -f "$base/queue/$2"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
-find "$base/runs/$1" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {{}} + 2>/dev/null
+for run in "$base/runs/$1"/*; do
+    [ -d "$run" ] || continue
+    [ -e "$run/exit" ] || [ -e "$run/cancelled" ] || continue
+    find "$run" -maxdepth 0 -type d -mtime +3 -exec rm -rf {{}} + 2>/dev/null
+done
 echo cleaned
 exit 0
 "#

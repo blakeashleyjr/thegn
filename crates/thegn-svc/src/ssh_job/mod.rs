@@ -501,7 +501,16 @@ impl SshSelectedRunner {
     }
 
     fn save_attempt(&self, attempt: &SshAttempt) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.attempt_dir)?;
         thegn_core::fsperm::ensure_private_dir(&self.attempt_dir)?;
+        let mut directory = self.attempt_dir.as_path();
+        loop {
+            thegn_core::fsperm::sync_parent_dir(directory)?;
+            match directory.parent() {
+                Some(parent) if parent != directory => directory = parent,
+                _ => break,
+            }
+        }
         let bytes = serde_json::to_vec_pretty(attempt)?;
         thegn_core::fsperm::write_owner_only_atomic(&attempt.path(&self.attempt_dir), &bytes)?;
         Ok(())
@@ -718,10 +727,13 @@ impl SshSelectedRunner {
                 if let Some(polled) = polled.as_ref()
                     && polled.state == RunState::Exited
                 {
+                    if let Some(code) = polled.exit {
+                        return finish(SelectedCompletion::Exited(code), Some(polled), "");
+                    }
                     return finish(
-                        SelectedCompletion::Exited(polled.exit.unwrap_or(1)),
+                        SelectedCompletion::Indeterminate,
                         Some(polled),
-                        "",
+                        "thegn: exit status is unproven; recovery is pending",
                     );
                 }
                 if stopped
@@ -743,10 +755,13 @@ impl SshSelectedRunner {
                 if let Some(polled) = polled.as_ref()
                     && polled.state == RunState::Exited
                 {
+                    if let Some(code) = polled.exit {
+                        return finish(SelectedCompletion::Exited(code), Some(polled), "");
+                    }
                     return finish(
-                        SelectedCompletion::Exited(polled.exit.unwrap_or(1)),
+                        SelectedCompletion::Indeterminate,
                         Some(polled),
-                        "",
+                        "thegn: exit status is unproven; recovery is pending",
                     );
                 }
                 if stopped
@@ -780,8 +795,18 @@ impl SshSelectedRunner {
                     failing_since = None;
                     match polled.state {
                         RunState::Exited => {
-                            let code = polled.exit.unwrap_or(1);
-                            return finish(SelectedCompletion::Exited(code), Some(&polled), "");
+                            if let Some(code) = polled.exit {
+                                return finish(
+                                    SelectedCompletion::Exited(code),
+                                    Some(&polled),
+                                    "",
+                                );
+                            }
+                            return finish(
+                                SelectedCompletion::Indeterminate,
+                                Some(&polled),
+                                "thegn: exit status is unproven; recovery is pending",
+                            );
                         }
                         RunState::Dead => {
                             return finish(
@@ -940,7 +965,11 @@ impl Polled {
                 _ => {}
             }
         }
-        saw_state.then_some(polled)
+        if !saw_state || (polled.state == RunState::Exited && polled.exit.is_none()) {
+            None
+        } else {
+            Some(polled)
+        }
     }
 }
 
@@ -1080,9 +1109,19 @@ impl SelectedRunner for SshSelectedRunner {
         match launch_outcome(launched.ok(), launched.timed_out, &text) {
             LaunchOutcome::Started => {}
             LaunchOutcome::Refused(why) => {
-                self.mark_attempt(&job, "refused").map_err(|error| {
-                    not_started(format!("cannot persist SSH refusal: {error:#}"))
-                })?;
+                if let Err(error) = self.mark_attempt(&job, "refused") {
+                    pending.armed = false;
+                    return Ok(self.attempt_receipt(
+                        &job,
+                        recipe,
+                        source,
+                        SelectedCompletion::Indeterminate,
+                        format!(
+                            "thegn: refusal could not be persisted ({error:#}); recovery is pending\n"
+                        ),
+                        false,
+                    ));
+                }
                 return Err(not_started(format!(
                     "the builder could not start the job: {why}"
                 )));

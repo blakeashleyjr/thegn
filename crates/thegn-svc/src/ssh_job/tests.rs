@@ -22,6 +22,7 @@ struct Rig {
     ssh_log: PathBuf,
     ssh: PathBuf,
     stage: PathBuf,
+    attempts: PathBuf,
 }
 
 fn write_exec(path: &Path, body: &str) {
@@ -42,6 +43,7 @@ impl Rig {
         let work = dir.path().join("work");
         let ssh_log = dir.path().join("ssh.log");
         let ssh = dir.path().join("bin").join("ssh");
+        let attempts = dir.path().join("attempts");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(work.join("src")).unwrap();
         std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
@@ -64,6 +66,7 @@ impl Rig {
             work,
             ssh_log,
             ssh,
+            attempts,
         }
     }
 
@@ -84,11 +87,28 @@ impl Rig {
         .unwrap()
         .with_programs(self.ssh.display().to_string(), "git")
         .with_stage_dir(self.stage.clone())
+        .with_attempt_dir(self.attempts.clone())
         .with_timing(fast())
     }
 
     fn runner(&self) -> SshSelectedRunner {
         self.runner_with(1, None)
+    }
+
+    fn verify_attempt_persistence_at_rpc_boundaries(&self) {
+        let real = self.ssh.with_file_name("ssh-real");
+        std::fs::rename(&self.ssh, &real).unwrap();
+        write_exec(
+            &self.ssh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in \\
+                 *'STARTED '*) found=0; for f in '{attempts}'/*.json; do [ -f \"$f\" ] && found=1; done; [ \"$found\" = 1 ] || exit 97;; \\
+                 *'echo cleaned'*) found=0; for f in '{attempts}'/*.json; do grep -q '\"outcome\": \"exited:0\"' \"$f\" && found=1; done; [ \"$found\" = 1 ] || exit 98;; esac\n\\
+                 exec '{real}' \"$@\"\n",
+                attempts = self.attempts.display(),
+                real = real.display(),
+            ),
+        );
     }
 
     fn digest(&self) -> Digest {
@@ -111,8 +131,55 @@ impl Rig {
         self.drop_reply("STATE", "drop-poll", true);
     }
 
+    fn return_malformed_exit_polls(&self) {
+        let real = self.ssh.with_file_name("ssh-real");
+        std::fs::rename(&self.ssh, &real).unwrap();
+        write_exec(
+            &self.ssh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'STATE '*) \\
+                 printf 'STATE exited\\nEXIT invalid\\n---\\n'; exit 0;; esac\n\\
+                 exec '{real}' \"$@\"\n",
+                real = real.display(),
+            ),
+        );
+    }
+
     fn drop_stop_reply(&self) {
         self.drop_reply("kill -TERM", "drop-stop", false);
+    }
+
+    fn drop_stop_and_poll_replies(&self) {
+        let real = self.ssh.with_file_name("ssh-real");
+        std::fs::rename(&self.ssh, &real).unwrap();
+        write_exec(
+            &self.ssh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'kill -TERM'*|*'STATE '*) matched=1 ;; esac\n\\
+                 if [ \"$matched\" != 1 ]; then exec '{real}' \"$@\"; fi\n\\
+                 output=$('{real}' \"$@\"); code=$?\n\\
+                 case \"$*\" in *'kill -TERM'*) exit 255;; *'STATE '*) exit 255;; esac\n\\
+                 printf '%s\\n' \"$output\"; exit \"$code\"\n",
+                real = real.display(),
+            ),
+        );
+    }
+
+    fn fail_refusal_persistence_after_launch_refusal(&self) {
+        let real = self.ssh.with_file_name("ssh-real");
+        std::fs::rename(&self.ssh, &real).unwrap();
+        write_exec(
+            &self.ssh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'STARTED '*) \\
+                 for attempt in '{attempts}'/*.json; do [ -f \"$attempt\" ] || continue; \\
+                 mv \"$attempt\" \"$attempt.saved\" || exit 91; mkdir \"$attempt\" || exit 92; \\
+                 printf 'launch-failed: injected\\n'; exit 125; done;; esac\n\\
+                 exec '{real}' \"$@\"\n",
+                attempts = self.attempts.display(),
+                real = real.display(),
+            ),
+        );
     }
 
     fn drop_reply(&self, trigger: &str, marker: &str, persistent: bool) {
@@ -129,6 +196,7 @@ impl Rig {
             &self.ssh,
             &format!(
                 "#!/bin/sh\ncase \"$*\" in *'{trigger}'*) matched=1 ;; esac\n\
+                 if [ \"$matched\" != 1 ]; then exec '{real}' \"$@\"; fi\n\
                  output=$('{real}' \"$@\")\ncode=$?\n\
                  if [ \"$matched\" = 1 ] && [ -e '{marker_path}' ]; then {remove}exit 255; fi\n\
                  printf '%s\\n' \"$output\"\nexit \"$code\"\n",
@@ -282,6 +350,8 @@ fn a_poll_reply_parses_with_its_log_tail() {
     assert_eq!(polled.size, 12);
     assert_eq!(polled.tail, b"hello\nworld\n");
     assert!(Polled::parse(b"garbage").is_none());
+    assert!(Polled::parse(b"STATE exited\n").is_none());
+    assert!(Polled::parse(b"STATE exited\nEXIT nope\n").is_none());
     let missing = Polled::parse(b"STATE missing\n").unwrap();
     assert_eq!(missing.state, RunState::Missing);
     let cancelled = Polled::parse(b"STATE cancelled\n").unwrap();
@@ -323,6 +393,7 @@ fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
         return; // the fake builder is a POSIX sh script
     }
     let rig = Rig::new(QUICK_CARGO);
+    rig.verify_attempt_persistence_at_rpc_boundaries();
     let attempts = rig._dir.path().join("attempts");
     let runner = rig.runner().with_attempt_dir(attempts.clone());
     let result = submit(
@@ -511,6 +582,27 @@ fn a_lost_launch_reply_keeps_the_attempt_and_remote_status_files() {
 }
 
 #[test]
+fn a_refusal_write_failure_keeps_attempt_identity_and_skips_cleanup() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    rig.fail_refusal_persistence_after_launch_refusal();
+    let runner = rig.runner();
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("unpersisted refusal keeps attempt id");
+    assert!(rig.attempts.join(format!("{id}.json.saved")).is_file());
+    assert!(rig.base().join("queue").join(&id).is_file());
+}
+
+#[test]
 fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -535,7 +627,77 @@ fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
     let id = result
         .attempt_id
         .expect("pending receipt carries attempt id");
-    let record = runner.load_attempt(&id).unwrap();
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    let record = fresh_runner.load_attempt(&id).unwrap();
+    assert_eq!(record.remote_id, id);
+    assert!(record.outcome.is_none());
+    let remote = rig.base().join("runs/demo").join(id);
+    assert!(remote.join("pid").is_file());
+    assert!(remote.join("log").is_file());
+}
+
+#[test]
+fn malformed_exit_polls_leave_the_attempt_recoverable() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    rig.return_malformed_exit_polls();
+    let attempts = rig.attempts.clone();
+    let mut timing = fast();
+    timing.lost_contact = Duration::from_millis(200);
+    let runner = rig.runner().with_timing(timing);
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("unproven exit retains attempt id");
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    let record = fresh_runner.load_attempt(&id).unwrap();
+    assert!(record.outcome.is_none());
+    let remote = rig.base().join("runs/demo").join(id);
+    assert!(remote.join("exit").is_file());
+    assert!(remote.join("log").is_file());
+}
+
+#[test]
+fn an_unproven_stop_remains_pending_after_reopening_the_store() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    rig.drop_stop_and_poll_replies();
+    let attempts = rig._dir.path().join("attempts");
+    let runner = rig.runner().with_attempt_dir(attempts.clone());
+    let cancel = SelectedCancel::new();
+    let trigger = cancel.clone();
+    let runs = rig.base().join("runs/demo");
+    let canceller = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            if std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|job| job.path().join("pid").is_file())
+            {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        trigger.cancel();
+    });
+    let result = submit(&runner, &rig, Duration::from_secs(60), &cancel).unwrap();
+    canceller.join().unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("unproven receipt carries attempt id");
+    let fresh_runner = rig.runner().with_attempt_dir(attempts);
+    let record = fresh_runner.load_attempt(&id).unwrap();
     assert_eq!(record.remote_id, id);
     assert!(record.outcome.is_none());
     let remote = rig.base().join("runs/demo").join(id);
@@ -641,6 +803,39 @@ fn the_log_is_capped_and_marked_truncated() {
     assert!(result.log_tail.len() <= 2000, "{}", result.log_tail.len());
     assert!(result.log_tail.contains("THE-END"));
     assert!(!result.log_tail.contains("line-0-"));
+}
+
+#[test]
+fn cleanup_preserves_aged_pending_runs_while_removing_completed_runs() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let runs = rig.base().join("runs/demo");
+    let pending = runs.join("aged-pending");
+    let completed = runs.join("aged-completed");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::create_dir_all(&completed).unwrap();
+    std::fs::write(pending.join("pid"), "123\n").unwrap();
+    std::fs::write(pending.join("log"), "still running\n").unwrap();
+    std::fs::write(completed.join("exit"), "0\n").unwrap();
+    for path in [&pending, &completed] {
+        let aged = std::process::Command::new("touch")
+            .args(["-d", "4 days ago"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(aged.success());
+    }
+    let runner = rig.runner();
+    let args = ["demo".to_owned(), "cleanup-trigger".to_owned()];
+    let cleaned = runner
+        .exec(&scripts::clean(), &args, fast().exec_timeout)
+        .unwrap();
+    assert!(cleaned.ok(), "{}", cleaned.failure());
+    assert!(pending.join("pid").is_file());
+    assert!(pending.join("log").is_file());
+    assert!(!completed.exists());
 }
 
 #[test]
