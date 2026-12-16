@@ -208,12 +208,13 @@ pub(crate) fn reconcile_drawer_runtime(
     center: Rect,
 ) {
     if let Some(dir) = active_cwd(session) {
+        let identity = session
+            .active_group()
+            .and_then(|group| group.git_identity.as_ref());
         drawer_runtime.reconcile_with_identity(
             cfg,
             &dir,
-            session
-                .active_group()
-                .and_then(|group| group.git_identity.as_ref()),
+            identity,
             panes,
             center,
         );
@@ -997,6 +998,8 @@ pub async fn main(
     // order is behavior-neutral: `refresh_rx` still moves into `event_loop` and
     // the ticker still receives its clone at its spawn site below.
     let (refresh_tx, refresh_rx) = tokio_mpsc::unbounded_channel::<RefreshKind>();
+    let (group_identity_tx, group_identity_rx) =
+        tokio_mpsc::unbounded_channel::<Vec<crate::session::WorktreeGroup>>();
     crate::update_notice::spawn(
         cfg.update
             .check_enabled(crate::channel_state::current() == thegn_core::channel::Channel::Dev),
@@ -1462,6 +1465,8 @@ pub async fn main(
         schedule,
         refresh_tx,
         refresh_rx,
+        group_identity_tx,
+        group_identity_rx,
         fold_tx,
         fold_rx,
         drive_tx,
@@ -7776,6 +7781,8 @@ async fn event_loop<T: Terminal>(
     mut schedule: ScheduleOwner,
     refresh_tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     mut refresh_rx: tokio_mpsc::UnboundedReceiver<RefreshKind>,
+    group_identity_tx: tokio_mpsc::UnboundedSender<Vec<crate::session::WorktreeGroup>>,
+    mut group_identity_rx: tokio_mpsc::UnboundedReceiver<Vec<crate::session::WorktreeGroup>>,
     fold_tx: tokio_mpsc::UnboundedSender<anyhow::Result<crate::integrate::FoldReport>>,
     mut fold_rx: tokio_mpsc::UnboundedReceiver<anyhow::Result<crate::integrate::FoldReport>>,
     drive_tx: crate::handlers::merge_queue::DriveTx,
@@ -10501,6 +10508,22 @@ async fn event_loop<T: Terminal>(
     // carried across iterations so sustained readiness cannot pin one source.
     let mut ingress_rotation: usize = 0;
     let mut pending_wake_source: Option<crate::perf::WakeSource> = None;
+    let mut startup_identity_groups: Option<Vec<_>> = Some(
+        session
+            .worktrees
+            .iter()
+            .map(|group| crate::session::WorktreeGroup {
+                name: group.name.clone(),
+                kind: group.kind,
+                path: group.path.clone(),
+                git_identity: None,
+                tabs: Vec::new(),
+                active_tab: 0,
+                epoch: group.epoch,
+            })
+            .collect(),
+    );
+    let mut adopted_snapshot_seq = std::collections::HashMap::<String, u64>::new();
     loop {
         recorder_workers.reap();
         if help_registry.page("index").is_none()
@@ -10701,6 +10724,26 @@ async fn event_loop<T: Terminal>(
                 std::sync::Arc::clone(&heal_gate),
                 startup_heal_workspaces_dir.clone(),
             );
+            // Group identity capture reads the DB registry and probes Git.
+            // Start it only after the successful first frame and publish the
+            // result back to the loop, where group epochs reject stale rows.
+            let identity_groups = startup_identity_groups.take().unwrap_or_default();
+            let identity_cfg = current_config.clone();
+            let identity_tx = group_identity_tx.clone();
+            let identity_waker = waker.clone();
+            tokio::task::spawn_blocking(move || {
+                let Ok(db) = thegn_core::db::Db::open() else {
+                    return;
+                };
+                let mut groups = identity_groups;
+                crate::drawer_state::capture_group_identities(&db, &identity_cfg, &mut groups);
+                if let Err(error) = identity_tx.send(groups) {
+                    tracing::debug!(target: "thegn::startup", %error, "group identity result receiver is gone");
+                }
+                if let Err(error) = identity_waker.wake() {
+                    tracing::debug!(target: "thegn::startup", %error, "group identity result wake failed");
+                }
+            });
             // Startup discovery and maintenance scans are admitted only after
             // the writer confirms a successful composed-frame write.
             // Startup sweep of merged worktrees past their grace period
@@ -12388,7 +12431,12 @@ async fn event_loop<T: Terminal>(
                 land_on,
             } = &result
             {
-                if session.id == *session_id {
+                let newest = crate::workspace_switch_prep::adopted_snapshot_is_newest(
+                    session_id,
+                    *seq,
+                    &mut adopted_snapshot_seq,
+                );
+                if session.id == *session_id && newest {
                     if crate::workspace_switch_prep::adopted_snapshot_may_replace(
                         sb.optimistic_db_edit_at,
                     ) {
@@ -12587,6 +12635,50 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 pending_switch.clear(seq);
+                dirty = true;
+            }
+        }
+        while let Ok(captured_groups) = group_identity_rx.try_recv() {
+            loop_perf.tick(crate::perf::WakeSource::Other);
+            let active_capture_landed = session.active_group().is_some_and(|active| {
+                captured_groups.iter().any(|captured| {
+                    crate::workspace_pool::identity_capture_matches(active, captured)
+                        && captured.git_identity.is_some()
+                })
+            });
+            for captured in &captured_groups {
+                if let Some(group) = session.worktrees.iter_mut().find(|group| {
+                    crate::workspace_pool::identity_capture_matches(group, captured)
+                }) {
+                    group.git_identity.clone_from(&captured.git_identity);
+                }
+            }
+            workspace_pool.apply_group_identities(&captured_groups);
+            if active_capture_landed {
+                reconcile_drawer_runtime(
+                    &session,
+                    &mut panes,
+                    &mut drawer,
+                    &mut drawer_runtime,
+                    &mut drawer_home,
+                    keymap.config(),
+                    chrome.center,
+                );
+                if keymap.config().drawer.prewarm
+                    && let Some(dir) = active_cwd(&session)
+                    && let Some(identity) = session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref())
+                {
+                    drawer_runtime.prewarm_files_with_identity(
+                        keymap.config(),
+                        &dir,
+                        Some(identity),
+                        &mut panes,
+                        chrome.center,
+                    );
+                }
+                need_relayout = true;
                 dirty = true;
             }
         }
@@ -34499,6 +34591,7 @@ mod startup_deferred_work_tests {
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host(",
             "drawer_runtime.prewarm_files_with_identity(",
+            "crate::drawer_state::capture_group_identities(",
         ] {
             assert!(
                 gated.contains(work),
@@ -34528,6 +34621,7 @@ mod startup_deferred_work_tests {
             "startup_gc_wanted(&current_config)",
             "request_preview_scan(",
             "thegn-crashscan",
+            "crate::drawer_state::capture_group_identities(",
         ] {
             assert!(
                 !before_gate.contains(work),
@@ -34535,6 +34629,28 @@ mod startup_deferred_work_tests {
             );
         }
         assert!(startup_heal > frame_gate);
+    }
+
+    #[test]
+    fn startup_group_identity_capture_is_deferred_until_after_first_frame() {
+        let source = include_str!("run.rs");
+        let frame_gate = source
+            .find("if let Some(first_written_at) = writer.take_first_successful_frame(")
+            .expect("successful terminal write gate");
+        let capture = source
+            .find("crate::drawer_state::capture_group_identities(")
+            .expect("startup group identity capture");
+        assert!(capture > frame_gate);
+        assert!(source[frame_gate..capture].contains("tokio::task::spawn_blocking(move ||"));
+        let session = include_str!("session.rs");
+        let resurrect = session
+            .find("pub fn resurrect_with_cfg(")
+            .expect("configured session resurrection");
+        let body = &session[resurrect..];
+        let body = &body[..body.find("\n    pub ").unwrap_or(body.len())];
+        assert!(!body.contains("capture_group_identities("));
+        assert!(source.contains("tabs: Vec::new(),"));
+        assert!(!source.contains("let startup_identity_groups = session.worktrees.clone();"));
     }
 }
 

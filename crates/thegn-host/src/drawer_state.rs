@@ -73,14 +73,21 @@ pub(crate) fn capture_registered_identity(
     (identity.common_dir() == &expected_common).then_some(identity)
 }
 
-pub(crate) fn capture_group_identities(
+#[derive(Default)]
+pub(crate) struct GroupIdentityCapturePlan {
+    by_root: HashMap<String, Vec<usize>>,
+}
+
+pub(crate) fn prepare_group_identity_capture(
     db: &thegn_core::db::Db,
     cfg: &thegn_core::config::Config,
     groups: &mut [crate::session::WorktreeGroup],
-) {
+) -> GroupIdentityCapturePlan {
     use thegn_core::store::WorkspaceStore;
 
-    let Ok(rows) = db.worktrees() else { return };
+    let Ok(rows) = db.worktrees() else {
+        return GroupIdentityCapturePlan::default();
+    };
     let mut rows_by_key = HashMap::new();
     for row in &rows {
         rows_by_key
@@ -127,7 +134,14 @@ pub(crate) fn capture_group_identities(
             .or_default()
             .push(index);
     }
-    for (root, indexes) in by_root {
+    GroupIdentityCapturePlan { by_root }
+}
+
+pub(crate) fn run_group_identity_capture(
+    groups: &mut [crate::session::WorktreeGroup],
+    plan: GroupIdentityCapturePlan,
+) {
+    for (root, indexes) in plan.by_root {
         let paths: Vec<&Path> = indexes
             .iter()
             .map(|&index| Path::new(groups[index].path.as_str()))
@@ -142,6 +156,15 @@ pub(crate) fn capture_group_identities(
             groups[index].git_identity = identity.ok();
         }
     }
+}
+
+pub(crate) fn capture_group_identities(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    groups: &mut [crate::session::WorktreeGroup],
+) {
+    let plan = prepare_group_identity_capture(db, cfg, groups);
+    run_group_identity_capture(groups, plan);
 }
 
 pub(crate) fn capture_renamed_identity(
@@ -1093,6 +1116,16 @@ impl DrawerRuntime {
         _rect: Rect,
     ) {
         let wanted = Self::target(cfg, dir);
+        if git_identity.is_none()
+            && wanted
+                .as_ref()
+                .is_some_and(|(scope, _, _)| *scope == DrawerScope::Worktree)
+        {
+            if self.visible.is_some() {
+                self.stash_visible(cfg, panes);
+            }
+            return;
+        }
         if let Some((scope, key, id)) = wanted {
             if self
                 .visible
@@ -1133,6 +1166,9 @@ impl DrawerRuntime {
         _panes: &mut Panes,
         _rect: Rect,
     ) {
+        if git_identity.is_none() {
+            return;
+        }
         let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
         if self.visible.is_none() && !self.pool.contains_key(&key) && cfg.drawer.pool_limit > 0 {
             self.prewarming.insert(key);
@@ -2476,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn files_prewarm_is_tracked_by_the_runtime_pool() {
+    fn files_prewarm_waits_for_a_verified_worktree_identity() {
         let (tx, _rx) = tokio_mpsc::channel(TEST_PANE_EVENT_CHANNEL_CAPACITY);
         let mut panes = Panes::new(tx);
         let mut runtime = DrawerRuntime::default();
@@ -2492,12 +2528,36 @@ mod tests {
                 rows: 10,
             },
         );
-        assert!(
-            runtime
-                .prewarming
-                .contains(&DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID))
-        );
+        assert!(runtime.prewarming.is_empty());
         assert!(runtime.pool.hidden.is_empty());
+    }
+
+    #[test]
+    fn open_worktree_drawer_selection_survives_pending_identity_capture() {
+        let (tx, _rx) = tokio_mpsc::channel(TEST_PANE_EVENT_CHANNEL_CAPACITY);
+        let mut panes = Panes::new(tx);
+        let mut runtime = DrawerRuntime::default();
+        let cfg = thegn_core::config::Config::default();
+        let dir = Path::new("/tmp/drawer-open-identity-pending");
+        set_desired_occupant(DrawerScope::Worktree, dir, Some(FILES_OCCUPANT_ID));
+        runtime.reconcile_with_identity(
+            &cfg,
+            dir,
+            None,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 10,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, dir).as_deref(),
+            Some(FILES_OCCUPANT_ID)
+        );
+        assert!(runtime.visible.is_none());
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
     }
 
     #[test]

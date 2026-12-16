@@ -2946,6 +2946,7 @@ fn palette_worktree_switch_persists_active_tab_for_target_workspace() {
         "/tmp/repo-b",
         &db,
         &thegn_core::config::Config::default(),
+        false,
     )
     .unwrap();
     session.apply_workspace_switch(

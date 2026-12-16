@@ -430,8 +430,9 @@ pub struct WorktreeGroup {
     pub kind: GroupKind,
     /// Worktree dir on disk.
     pub path: String,
-    /// Exact Git registration captured during off-loop session hydration.
-    /// `None` means this group is not a verified local Git worktree.
+    /// Exact Git registration captured by a background worker after hydration.
+    /// `None` means capture is pending or this is not a verified local Git
+    /// worktree.
     pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -843,8 +844,6 @@ impl Session {
                 }
             }
         });
-
-        crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
 
         let active = db
             .active_tab(session)?
@@ -1267,11 +1266,10 @@ impl Session {
             registry_rows.as_deref(),
             &mut worktrees,
         );
-        // Only the adopted groups leave this function; re-capturing the live
-        // ones would cost a git inspection per existing worktree on the writer.
-        let mut adopted = worktrees.split_off(before);
-        crate::drawer_state::capture_group_identities(db, cfg, &mut adopted);
-        adopted
+        // Only adopted groups leave this function; the caller prepares their
+        // identity capture from these DB rows and runs Git after releasing the
+        // writer.
+        worktrees.split_off(before)
     }
 
     /// Install prepared registry rows without changing the active index.
@@ -1338,7 +1336,8 @@ impl Session {
         if !crate::db_task::flush(std::time::Duration::from_millis(300)) {
             tracing::debug!(target: "thegn::workspace_switch", "workspace switch layout barrier timed out");
         }
-        let prepared = Self::prepare_workspace_switch(repo_path, db, cfg)?;
+        let is_git_repo = thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some();
+        let prepared = Self::prepare_workspace_switch(repo_path, db, cfg, is_git_repo)?;
         self.apply_workspace_switch(repo_path, prepared, cfg);
         Ok(())
     }
@@ -1349,6 +1348,7 @@ impl Session {
         repo_path: &str,
         db: &thegn_core::db::Db,
         cfg: &thegn_core::config::Config,
+        is_git_repo: bool,
     ) -> Result<PreparedWorkspaceSwitch> {
         // Switching to a workspace is explicit intent to keep it, so remove a
         // prior removal tombstone and let the workspace reappear in the tree.
@@ -1375,11 +1375,9 @@ impl Session {
                 GroupKind::Home,
                 repo_path,
             ));
-            crate::drawer_state::capture_group_identities(db, cfg, &mut worktrees);
             // A path that resolves to a git main-worktree is a "repo"
             // workspace; anything else is a plain "dir" workspace.
-            let kind = if thegn_core::repo::main_worktree(std::path::Path::new(repo_path)).is_some()
-            {
+            let kind = if is_git_repo {
                 "repo"
             } else {
                 "dir"
@@ -3315,17 +3313,15 @@ mod tests {
         second.persist(&db, &repo, 11).unwrap();
 
         let mut split = first;
-        let prepared = Session::prepare_workspace_switch(
-            &repo,
-            &db,
-            &thegn_core::config::Config::default(),
-        )
-        .unwrap();
-        split.apply_workspace_switch(
-            &repo,
-            prepared,
-            &thegn_core::config::Config::default(),
-        );
+        let prepared =
+            Session::prepare_workspace_switch(
+                &repo,
+                &db,
+                &thegn_core::config::Config::default(),
+                thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
+            )
+            .unwrap();
+        split.apply_workspace_switch(&repo, prepared, &thegn_core::config::Config::default());
         let expected =
             Session::resurrect_with_cfg(&db, &repo, &thegn_core::config::Config::default())
                 .unwrap();
@@ -3342,12 +3338,14 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
         let slug = thegn_core::repo::repo_slug_with(&db, std::path::Path::new(&repo));
-        let prepared = Session::prepare_workspace_switch(
-            &repo,
-            &db,
-            &thegn_core::config::Config::default(),
-        )
-        .unwrap();
+        let prepared =
+            Session::prepare_workspace_switch(
+                &repo,
+                &db,
+                &thegn_core::config::Config::default(),
+                thegn_core::repo::main_worktree(std::path::Path::new(&repo)).is_some(),
+            )
+            .unwrap();
         assert_eq!(
             prepared.worktrees[0].name,
             thegn_core::repo::home_tab(&slug)
@@ -3544,6 +3542,7 @@ mod tests {
                 "/home/me/code/same-name",
                 &ro,
                 &thegn_core::config::Config::default(),
+                false,
             )
             .is_err()
         );

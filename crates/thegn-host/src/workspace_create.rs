@@ -1809,7 +1809,7 @@ pub(crate) fn seed_workspace_create(
     let root_s = root.to_string_lossy().into_owned();
     db.put_workspace(&root_s, name, "repo")?;
     db.touch_repo(&root_s, name)?;
-    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg)?;
+    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg, true)?;
     // Read the name back after preparing: preparing can rewrite the stored row,
     // and the entry must be exactly what hydration will show a moment later.
     let stored = match db.workspaces() {
