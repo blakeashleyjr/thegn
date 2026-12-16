@@ -109,6 +109,16 @@ navigates.
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Telemetry marks unavailable CPU readings
+
+The Telemetry section SHALL render an unavailable CPU percentage as `—` in
+Half and Full views, rather than presenting it as a measured zero.
+
+#### Scenario: Memory arrives before CPU
+
+- **WHEN** memory statistics are present and the CPU percentage is unavailable
+- **THEN** Half and Full telemetry views show `—` for CPU
+
 ### Requirement: Panel summaries and list windows preserve actionable state
 
 Change summaries SHALL identify binary-only changes as `bin` instead of
