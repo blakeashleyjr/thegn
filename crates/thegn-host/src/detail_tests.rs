@@ -1719,6 +1719,49 @@ fn sections_cursor_on_its_last_row_scrolls_to_trailing_sections() {
 }
 
 #[test]
+fn sections_click_uses_the_scrolled_cursor_table_row() {
+    let screen = Rect::full(40, 8);
+    let rows = (0..6)
+        .map(|i| RowActs {
+            id: format!("worktree-{i}"),
+            enter: Some(DetailAction::FocusWorktree(format!("/wt/{i}"))),
+            keys: Vec::new(),
+        })
+        .collect();
+    let table = Section::Table(TableSection {
+        header: vec!["worktree".into()],
+        rows: (0..6)
+            .map(|i| vec![Cell::Text(format!("wt-{i}"), Tok::Slot(S::Text))])
+            .collect(),
+        sel: Some(2),
+    });
+    let mut overlay = sections_detail(
+        "Attribution",
+        30,
+        SectionsDetail {
+            sections: vec![
+                Section::Heading {
+                    label: "by workspace".into(),
+                    note: None,
+                },
+                table,
+            ],
+            cursor: Some(SectionsCursor { table: 1, rows }),
+        },
+        Placement::Center,
+        screen,
+    );
+    overlay.sel = 2;
+    overlay.scroll = 3;
+    let inner = overlay.inner_rect(screen).expect("popup interior");
+
+    assert_eq!(
+        overlay.handle_click(inner.x + 1, inner.y + 1, screen),
+        DetailOutcome::Act(DetailAction::FocusWorktree("/wt/2".into()))
+    );
+}
+
+#[test]
 fn sections_cursor_enter_and_keys_fire_the_selected_row() {
     let mut ov = sections_detail(
         "Rows",
