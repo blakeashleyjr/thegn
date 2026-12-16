@@ -125,12 +125,16 @@ target — and nothing else — regardless of `THEGN_LOG`. This layer MUST
 perform no file or terminal I/O until a crash report or debug bundle is
 requested, MUST add no polling or wake source, and sub-WARN callsites MUST
 impose only a cached-interest check. File and stderr log sinks SHALL remain
-opt-in exactly as today (`THEGN_LOG` / `[log]`): unset means no sink is
-installed and no log file is written.
+opt-in exactly as today (`THEGN_LOG` / `[log]`): unset means no tracing sink is
+installed and no tracing log file is written. The unclassified startup-error
+record below is separate from tracing and applies only to configured
+startup/compositor failures; read-only state commands and stdio bridges MUST
+NOT create that record.
 
 #### Scenario: No sink and no I/O when logging is off
 
-- **WHEN** thegn runs with `THEGN_LOG` unset
+- **WHEN** thegn runs with `THEGN_LOG` unset and no unclassified configured
+  startup/compositor failure occurs
 - **THEN** no log file is created and the diagnostics layer performs no I/O,
   while WARN and ERROR events accumulate in the in-memory ring
 
@@ -139,6 +143,31 @@ installed and no log file is written.
 - **WHEN** warnings were emitted before a panic in a session with no log
   sink
 - **THEN** the crash report contains those warnings from the ring tail
+
+### Requirement: Unclassified startup failures leave a redacted diagnostic
+
+When startup returns an unclassified error, thegn SHALL append its full error
+chain to `thegn-stderr.log` in the state log directory, even when tracing
+logs are disabled. The chain MUST pass through the standard text redactor
+before persistence. The generic terminal message SHALL continue to hide the
+internal error details and SHALL name the log path only after a complete
+append succeeds; when the destination is unavailable, stderr SHALL say the
+diagnostic could not be saved. This applies to configured startup/compositor
+failures, not read-only state commands or stdio bridges. When `THEGN_LOG` is
+set for a reportable failure, the same redacted chain SHALL be printed
+directly to restored stderr.
+
+#### Scenario: Startup fails before the compositor opens stderr capture
+
+- **WHEN** startup fails with an unclassified error before the compositor
+  redirects stderr and `THEGN_LOG` is unset
+- **THEN** the full redacted error chain is appended to `thegn-stderr.log` and
+  the terminal shows the generic message with the log path
+
+#### Scenario: THEGN_LOG exposes an unclassified startup failure
+
+- **WHEN** startup fails with an unclassified error and `THEGN_LOG` is set
+- **THEN** the redacted error chain is written to the log file and stderr
 
 ### Requirement: Log lines carry process and run identity
 
@@ -192,7 +221,9 @@ keys as the host rather than pinned defaults. The compositor SHALL apply the
 `[log]` config section after config load for settings the environment
 overlay did not set (environment wins), without losing startup-waterfall
 capture. The stderr capture file and the audit log SHALL be size-bounded:
-when over their cap at process start they are rotated before use.
+when over their cap at process start they are rotated before use. An early
+unclassified startup diagnostic SHALL apply the same stderr cap before its
+first append, even when compositor startup rotation has not run.
 
 #### Scenario: Concurrent processes cannot race rotation
 

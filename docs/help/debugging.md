@@ -193,6 +193,11 @@ capture: while the compositor owns the alternate screen, stray writes to
 stderr are redirected to `thegn-stderr.log`, with the configured size cap.
 The bundle treats those as separate log sinks.
 
+An unclassified startup failure is also appended to `thegn-stderr.log` in the
+state log directory, even when tracing is disabled. The terminal keeps
+the generic error message and points to that file. Set `THEGN_LOG` to print the
+redacted error chain to stderr as well.
+
 The stdio bridge verbs keep stdout and stderr byte-for-byte clean. To capture
 their traces, set `THEGN_TRACE_FILE` to an absolute path and request a level
 with `THEGN_LOG` or `THEGN_LOG_LEVEL`; the file is append-only, owner-only,
