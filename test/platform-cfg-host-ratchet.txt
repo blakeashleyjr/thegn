@@ -233,3 +233,13 @@ cmd/doctor_exposure.rs
 cmd/env_sync_retry.rs
 cmd/job_shim_tests.rs
 cmd/map.rs
+
+# TEST-ONLY cfgs (fint-6 lane merges): worktree_delete.rs unix openpty lead
+# refusal test (THE-3615), hydrate_tests.rs linux ls-files supervisor test
+# (THE-3620), merge_ops.rs unix symlink-alias enqueue test (THE-230-S1),
+# pane_pty.rs unix child-exit tests (THE-3622); production code in these files
+# stays platform-free. Move behind platform:: helpers when touched next.
+handlers/worktree_delete.rs
+hydrate_tests.rs
+merge_ops.rs
+pane_pty.rs

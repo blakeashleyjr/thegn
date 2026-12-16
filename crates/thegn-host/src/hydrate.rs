@@ -4962,35 +4962,20 @@ fn count_error_lines(bytes: &[u8]) -> usize {
         .count()
 }
 
+/// Device and inode (or the Windows file index) of the scanned log, so a
+/// replaced log restarts the scan even when it is not shorter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LogFileIdentity {
-    #[cfg(unix)]
-    Unix { device: u64, inode: u64 },
-    #[cfg(not(unix))]
-    Fallback {
-        length: u64,
-        modified: Option<std::time::SystemTime>,
-    },
+struct LogFileIdentity {
+    device: u64,
+    inode: u64,
 }
 
 fn log_file_identity(file: &mut std::fs::File) -> std::io::Result<LogFileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        Ok(LogFileIdentity::Unix {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let metadata = file.metadata()?;
-        Ok(LogFileIdentity::Fallback {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
+    let identity = crate::platform::cleanup_file_identity(file)?;
+    Ok(LogFileIdentity {
+        device: identity.device,
+        inode: identity.inode,
+    })
 }
 
 fn commit_log_scan(

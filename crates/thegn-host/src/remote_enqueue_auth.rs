@@ -2254,7 +2254,10 @@ mod tests {
         command
             .arg("-c")
             .arg(ssh_install_script("/host/worktree-a"));
-        command.env("HOME", temp.path());
+        command.envs(thegn_core::testenv::state_env_for(
+            thegn_core::sandbox_backend::host_os(),
+            temp.path(),
+        ));
 
         stream_credential_within(command, &credential, Duration::from_secs(5))
             .expect("install succeeds after consuming stdin through EOF");

@@ -70,10 +70,7 @@ fn resolve_codex_on_path() -> Option<std::path::PathBuf> {
         if !directory.is_absolute() {
             continue;
         }
-        #[cfg(windows)]
-        let candidate = directory.join("codex.exe");
-        #[cfg(not(windows))]
-        let candidate = directory.join("codex");
+        let candidate = directory.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
         if candidate.is_file()
             && let Ok(absolute) = candidate.canonicalize()
         {
