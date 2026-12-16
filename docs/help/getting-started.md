@@ -90,6 +90,10 @@ explains how settings are layered.
 On Unix, an empty or relative `XDG_CONFIG_HOME` or `XDG_STATE_HOME` is ignored
 and the corresponding default under `$HOME` is used.
 
+Repo overlays are untrusted. Their keybinds cannot bind remote or destructive
+actions. Other bindings need a modified first stroke or a leader first stroke
+followed by another stroke; ignored bindings produce a warning in the host.
+
 By default, worktree panes run in a sandbox. The `standard` profile makes files
 outside the worktree read-only, while your home directory and its credentials
 remain readable, as do `~/.ssh`, cloud credentials and the network, so

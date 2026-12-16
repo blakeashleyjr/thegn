@@ -1166,6 +1166,9 @@ pub async fn main(
     {
         model.status = note;
     }
+    if let Some(summary) = keymap.repo_keybind_warning_summary() {
+        model.status = summary;
+    }
     model.bars = cfg.bars.clone();
     model.stats_icons = cfg.stats.clone();
     model.usage_cfg = cfg.usage.clone();
@@ -10995,6 +10998,9 @@ async fn event_loop<T: Terminal>(
             keymap = rebuild_keymap(&current_config, &session);
             keymap.reset();
             keymap_workspace = session.id.clone();
+            if let Some(summary) = keymap.repo_keybind_warning_summary() {
+                model.status = summary;
+            }
         }
         // Leaving the panel drops back to section mode (row walk + change
         // selection cleared — open section and cursor kept). Central, so
@@ -16437,9 +16443,11 @@ async fn event_loop<T: Terminal>(
                             chrome = recompute_chrome!();
                         }
                     }
-                    // What applied live and what waits for a restart; a keymap
-                    // conflict still wins the status line.
-                    model.status = keybind_conflict_summary(&keymap.effective_registry())
+                    // What applied live and what waits for a restart; rejected
+                    // repo keybinds and keymap conflicts take status-line priority.
+                    model.status = keymap
+                        .repo_keybind_warning_summary()
+                        .or_else(|| keybind_conflict_summary(&keymap.effective_registry()))
                         .or_else(|| reload_class::summary(&plan))
                         .unwrap_or_else(|| "Config reloaded".into());
                     // Live theme reload: colors apply on the next repaint.
