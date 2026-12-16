@@ -161,7 +161,6 @@ fn failed_seed_destroys_the_sandbox_created_for_provisioning() {
 }
 
 #[test]
-#[expect(clippy::disallowed_methods, reason = "test fixture git commands")]
 fn provision_failure_rollback_destroys_the_new_sandbox_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_destroy = Arc::clone(&calls);
@@ -176,75 +175,14 @@ fn provision_failure_rollback_destroys_the_new_sandbox_once() {
     )
     .expect("the sandbox was created by this attempt");
 
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    std::fs::create_dir_all(&source).unwrap();
-    for args in [
-        &["-c", "commit.gpgsign=false", "init", "-q", "-b", "lane"][..],
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "config",
-            "user.name",
-            "Seed Test",
-        ],
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "config",
-            "user.email",
-            "seed@example.invalid",
-        ],
-    ] {
-        let mut git = thegn_core::util::git_cmd(&source);
-        git.args(args);
-        assert!(git.status().unwrap().success());
-    }
-    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
-    for args in [
-        &["add", "seed.txt"][..],
-        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"],
-    ] {
-        let mut git = thegn_core::util::git_cmd(&source);
-        git.args(args);
-        assert!(git.status().unwrap().success());
-    }
-    struct FailedUpload;
-    impl crate::provider_git::SeedTransport for FailedUpload {
-        fn sh(&self, _: &str) -> anyhow::Result<(i32, String)> {
-            Ok((0, String::new()))
-        }
-        fn write(&self, _: &str, _: &[u8]) -> anyhow::Result<()> {
-            anyhow::bail!("HTTP 504 credential=secret-value")
-        }
-        fn label(&self) -> String {
-            "rollback upload test".to_string()
-        }
-    }
-    let seed_error = crate::provider_git::seed_from_bundle_with_history(
-        &FailedUpload,
-        source.to_str().unwrap(),
-        "/workspace",
-        "lane",
-        false,
-    )
-    .expect_err("the fake provider upload must fail");
-    let Err(error) = finish_provisioning_with_rollback(Err(seed_error), Some(guard)) else {
+    let Err(error) =
+        finish_provisioning_with_rollback(Err(anyhow::anyhow!("Install Nix failed")), Some(guard))
+    else {
         panic!("failed provisioning remains an error");
     };
 
     assert!(format!("{error:#}").contains("was destroyed"));
-    assert!(format!("{error:#}").contains("provider upload failed with status 504"));
-    assert!(
-        error
-            .chain()
-            .any(|cause| cause.is::<crate::provider_git::SeedFailure>())
-    );
-    let seed_failure = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::provider_git::SeedFailure>())
-        .expect("rollback preserves typed seed failure");
-    assert!(!seed_failure.to_string().contains("secret-value"));
+    assert!(format!("{error:#}").contains("Install Nix failed"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 

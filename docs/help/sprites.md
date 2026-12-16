@@ -50,10 +50,6 @@ worktree a distinct sprite name. The filesystem persists while the sprite is
 asleep; opening it wakes it. `thegn env down --worktree PATH` pulls Git commits
 back before attempting destruction. Sprites suspend themselves while idle.
 
-Provider seeding transfers a shallow branch tip by default to keep large
-repository uploads manageable. Set `seed_full_history = true` in
-`[env.<name>.provider]` when an environment needs the complete branch history.
-
 ## Keep data in the sprite or sync it
 
 Provider environments default to `data = "in_env"`: work happens in the

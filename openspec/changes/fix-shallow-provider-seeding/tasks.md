@@ -1,9 +1,5 @@
 - [x] Detect shallow source repositories and stage a boundary-aware pack.
 - [x] Add a remote seed script that imports the pack and preserves its shallow boundary.
-- [x] Refuse shallow seeding over an existing sandbox checkout unless it already contains the incoming tip.
-- [x] Seed provider sandboxes shallowly by default, retaining the source boundary and supporting full history for full sources.
-- [x] Upload provider seed artifacts in retried chunks while keeping SSH uploads on their existing single-write path.
-- [x] Preserve typed seed failures through fresh-sandbox rollback and expose bounded transport diagnostics.
-- [x] Add regressions for linked worktrees, depth-two shallow sources, existing sandbox commits, upload retry cleanup, and redacted CLI diagnostics.
-- [ ] Verify live Sprites provisioning and a successful agent run.
-- [ ] Run the targeted crate lint and tests on the project runner.
+- [x] Destroy a newly created provider sandbox when required provisioning fails.
+- [x] Add depth-one seed and forced-seed-failure cleanup tests.
+- [ ] Run the targeted crate lint and tests.

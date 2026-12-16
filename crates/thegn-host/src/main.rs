@@ -1289,12 +1289,6 @@ fn user_error_message(error: &anyhow::Error) -> String {
     {
         return format!("SSH setup failed: {diagnostic}");
     }
-    if let Some(failure) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::provider_git::SeedFailure>())
-    {
-        return format!("Provider repository seeding failed: {failure}");
-    }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
         .iter()
@@ -1552,21 +1546,6 @@ mod user_error_tests {
         assert!(!message.contains("rusqlite"));
         assert!(!message.contains("SENTINEL_TOKEN"));
         assert!(!message.contains("/home/foreign-user"));
-    }
-
-    #[test]
-    fn provider_seed_transport_cause_reaches_cli_error_message() {
-        let error = anyhow::Error::new(crate::provider_git::SeedFailure::from_error(
-            anyhow::anyhow!("upload pack failed: HTTP 413 token=credential-secret"),
-        ));
-
-        let message = user_error_message(&error);
-        assert!(message.contains("status 413"), "{message}");
-        assert!(!message.contains("credential-secret"), "{message}");
-        assert!(
-            message.contains("Provider repository seeding failed"),
-            "{message}"
-        );
     }
 
     #[test]

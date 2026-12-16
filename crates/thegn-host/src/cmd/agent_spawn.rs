@@ -558,25 +558,15 @@ fn emit_wait_failure(json: bool, error: &anyhow::Error) -> Result<i32> {
         crate::cmd::emit_json(&wait_failure_json(error))?;
         Ok(crate::cmd::EXIT_ERROR)
     } else {
-        Err(anyhow::anyhow!("{}", wait_failure_message(error)))
+        Err(anyhow::anyhow!("{}", sanitize(&format!("{error:#}"))))
     }
 }
 
 fn wait_failure_json(error: &anyhow::Error) -> serde_json::Value {
     serde_json::json!({
         "error": "agent_run_failed",
-        "message": wait_failure_message(error),
+        "message": sanitize(&format!("{error:#}")),
     })
-}
-
-fn wait_failure_message(error: &anyhow::Error) -> String {
-    if let Some(failure) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::provider_git::SeedFailure>())
-    {
-        return sanitize(&format!("Provider repository seeding failed: {failure}"));
-    }
-    sanitize(&format!("{error:#}"))
 }
 
 fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
@@ -945,21 +935,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 if json {
                     crate::cmd::emit_json(&serde_json::json!({
                         "error": "environment_unavailable",
-                        "message": error
-                            .chain()
-                            .find_map(|cause| {
-                                cause
-                                    .downcast_ref::<crate::provider_git::SeedFailure>()
-                            })
-                            .map(|failure| {
-                                format!(
-                                    "The environment could not start; check its configuration and retry. Cause: {failure}"
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                "The environment could not start; check its configuration and retry."
-                                    .to_string()
-                            }),
+                        "message": "The environment could not start; check its configuration and retry.",
                         "fallback": null,
                     }))?;
                 }
@@ -2667,21 +2643,6 @@ mod tests {
         assert_eq!(
             emit_wait_failure(false, &error).unwrap_err().to_string(),
             "attach stream failed"
-        );
-    }
-
-    #[test]
-    fn provider_seed_cause_is_safe_and_visible_in_json_failure() {
-        let error = anyhow::Error::new(crate::provider_git::SeedFailure::from_error(
-            anyhow::anyhow!("upload failed: HTTP 413 token=credential-shaped-secret"),
-        ));
-        let value = wait_failure_json(&error);
-        assert!(value["message"].as_str().unwrap().contains("status 413"));
-        assert!(
-            !value["message"]
-                .as_str()
-                .unwrap()
-                .contains("credential-shaped-secret")
         );
     }
 

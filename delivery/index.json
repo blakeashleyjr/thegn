@@ -2148,13 +2148,9 @@
         {
           "issue": "THE-2801",
           "project": "Sandbox & Remote 01: Truth and fixes"
-        },
-        {
-          "issue": "THE-3099",
-          "project": "Sandbox & Remote 01: Truth and fixes"
         }
       ],
-      "summary": "Seed provider sandboxes with chunked uploads, preserve shallow boundaries and existing commits, report safe transport causes, and destroy newly created sandboxes when provisioning fails."
+      "summary": "Seed provider sandboxes from shallow clones with their shallow boundary and destroy newly created sandboxes when provisioning fails."
     },
     {
       "change": "fix-static-cli-startup",
