@@ -235,6 +235,65 @@ pub(crate) fn open_dir_beneath(root: &Path, rel: &Path) -> io::Result<DirBeneath
 }
 
 impl DirBeneath {
+    /// Open or create a private regular file for append, relative to this
+    /// pinned directory. Unix rejects symlinks and non-regular files without
+    /// blocking; permissions are applied to the opened handle before return.
+    pub(crate) fn open_append_private(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            let file = openat_unix(
+                &self.dir,
+                name,
+                libc::O_WRONLY
+                    | libc::O_APPEND
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600,
+            )?;
+            let metadata = file.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            let effective_uid = libc::geteuid();
+            if !metadata.is_file() || metadata.uid() != effective_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+            // SAFETY: fd is borrowed from the live file descriptor above.
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).append(true).create(true);
+            // FILE_FLAG_OPEN_REPARSE_POINT: inspect the entry itself instead
+            // of following a reparse point at the final component.
+            options.custom_flags(0x0020_0000);
+            let file = options.open(self.path.join(name))?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("secure append unavailable for {}", name.to_string_lossy()),
+            ))
+        }
+    }
+
     /// Read the regular file `name` in this directory without following a
     /// final-component symlink. Returns its bytes and permissions, both taken
     /// from the one opened descriptor.

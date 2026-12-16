@@ -1285,12 +1285,37 @@ fn user_error_message(error: &anyhow::Error) -> String {
     {
         return error.to_string();
     }
-    "The command could not complete. Check the command options and current daemon state, then retry."
-        .to_string()
+    GENERIC_USER_ERROR.to_string()
 }
 
-const GENERIC_USER_ERROR: &str =
-    "The command could not complete. Check the command options and current daemon state, then retry.";
+const GENERIC_USER_ERROR: &str = "The command could not complete. Check the command options and current daemon state, then retry.";
+
+fn open_startup_log_dir(
+    parent: &std::path::Path,
+) -> std::io::Result<crate::platform::open_beneath::DirBeneath> {
+    #[cfg(unix)]
+    {
+        let relative = match parent.strip_prefix(std::path::Path::new("/")) {
+            Ok(relative) => relative,
+            Err(error) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error));
+            }
+        };
+        crate::platform::open_beneath::open_dir_beneath(std::path::Path::new("/"), relative)
+    }
+    #[cfg(not(unix))]
+    {
+        crate::platform::open_beneath::open_dir_beneath(parent, std::path::Path::new(""))
+    }
+}
+
+fn redacted_error_chain(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(|cause| thegn_core::log_redact::redact_text(&cause.to_string()))
+        .collect::<Vec<_>>()
+        .join(": ")
+}
 
 fn write_startup_error_log(error: &anyhow::Error, path: &std::path::Path) -> bool {
     let Some(parent) = path.parent() else {
@@ -1299,18 +1324,86 @@ fn write_startup_error_log(error: &anyhow::Error, path: &std::path::Path) -> boo
     if std::fs::create_dir_all(parent).is_err() {
         return false;
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+    let cap =
+        thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv).stderr_cap_mb;
+    thegn_core::log_trace::rotate_if_over(path, cap);
+    if thegn_core::log_trace::over_cap(
+        std::fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+        cap,
+    ) {
+        return false;
+    }
+    let Some(name) = path.file_name() else {
         return false;
     };
-    crate::platform::restrict_file_owner_only(path);
-    let chain = thegn_core::log_redact::redact_text(&format!("{error:#}"));
-    std::io::Write::write_all(&mut file, format!("startup error:\n{chain}\n").as_bytes())
+    let Ok(dir) = open_startup_log_dir(parent) else {
+        return false;
+    };
+    let Ok(mut file) = dir.open_append_private(name) else {
+        return false;
+    };
+    use std::io::Write;
+    file.write_all(format!("startup error:\n{}\n", redacted_error_chain(error)).as_bytes())
         .is_ok()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StartupErrorPolicy {
+    record: bool,
+    allow_chain_stderr: bool,
+    stdio_bridge: bool,
+}
+
+fn startup_error_policy(
+    is_stdio_bridge: bool,
+    read_only_state_command: bool,
+) -> StartupErrorPolicy {
+    let reportable = !is_stdio_bridge && !read_only_state_command;
+    StartupErrorPolicy {
+        record: reportable,
+        allow_chain_stderr: reportable,
+        stdio_bridge: is_stdio_bridge,
+    }
+}
+
+fn report_startup_error<W, F>(
+    error: &anyhow::Error,
+    path: &std::path::Path,
+    policy: StartupErrorPolicy,
+    tracing_enabled: bool,
+    stderr: &mut W,
+    write_log: F,
+) where
+    W: std::io::Write + ?Sized,
+    F: FnOnce() -> bool,
+{
+    let message = GENERIC_USER_ERROR.to_string();
+    if policy.allow_chain_stderr && tracing_enabled {
+        let chain = redacted_error_chain(error);
+        let detail =
+            thegn_core::msg::terminal_safe(&format!("thegn startup error details:\n{chain}"))
+                .into_owned();
+        let _ = thegn_core::msg::write_line_to(stderr, &detail);
+    }
+    let notice = if write_log() {
+        format!("{message} Diagnostic details: {:?}", path)
+    } else {
+        format!("{message} Diagnostic details could not be saved.")
+    };
+    let safe = thegn_core::msg::terminal_safe(&notice);
+    let _ = thegn_core::msg::write_line_to(stderr, &safe);
 }
 
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
-    match run_main() {
+    let mut error_policy = StartupErrorPolicy {
+        record: true,
+        allow_chain_stderr: true,
+        stdio_bridge: false,
+    };
+    match run_main(&mut error_policy) {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
         Err(error) => {
             let code = if error.downcast_ref::<cmd::NotFound>().is_some() {
@@ -1334,19 +1427,23 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::from(cmd::EXIT_OK as u8);
             }
             let message = user_error_message(&error);
-            if message == GENERIC_USER_ERROR {
-                let log_path = thegn_core::util::xdg_state_home()
-                    .join("thegn/logs/thegn-stderr.log");
-                let chain = thegn_core::log_redact::redact_text(&format!("{error:#}"));
-                if std::env::var_os("THEGN_LOG").is_some() {
-                    thegn_core::msg::write_stderr_line(&thegn_core::msg::terminal_safe(
-                        &format!("thegn startup error details:\n{chain}"),
-                    ));
+            if message == GENERIC_USER_ERROR && error_policy.record {
+                let log_path =
+                    thegn_core::util::xdg_state_home().join("thegn/logs/thegn-stderr.log");
+                let mut stderr = std::io::stderr().lock();
+                report_startup_error(
+                    &error,
+                    &log_path,
+                    error_policy,
+                    std::env::var_os("THEGN_LOG").is_some(),
+                    &mut stderr,
+                    || write_startup_error_log(&error, &log_path),
+                );
+            } else if message == GENERIC_USER_ERROR {
+                if !error_policy.stdio_bridge {
+                    thegn_core::msg::write_stderr_line(&thegn_core::msg::terminal_safe(&message));
                 }
-                let path_hint = format!(" Diagnostic details: {:?}", log_path);
-                thegn_core::msg::error(&format!("{message}{path_hint}"));
-                write_startup_error_log(&error, &log_path);
-            } else {
+            } else if !error_policy.stdio_bridge {
                 thegn_core::msg::error(&message);
             }
             std::process::ExitCode::from(code as u8)
@@ -1384,6 +1481,141 @@ mod user_error_tests {
         assert!(contents.contains("request failed"));
         assert!(contents.contains("disk is full"));
         assert!(!contents.contains("live-secret"));
+    }
+
+    #[test]
+    fn multiline_private_key_inner_cause_is_redacted_before_chain_formatting() {
+        let error = anyhow::anyhow!(
+            "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----\n"
+        )
+        .context("outer startup context");
+        let chain = super::redacted_error_chain(&error);
+        assert!(chain.contains("outer startup context"));
+        assert!(chain.contains("***redacted***"));
+        assert!(!chain.contains("private-material"));
+    }
+
+    #[test]
+    fn startup_error_writer_rejects_symlink_without_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.log");
+        let link = dir.path().join("thegn-stderr.log");
+        std::fs::write(&target, "preserve me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        return;
+        let error = anyhow::anyhow!("symlink should be rejected");
+        assert!(!super::write_startup_error_log(&error, &link));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve me");
+    }
+
+    #[test]
+    fn startup_error_report_hides_default_chain_and_reports_successful_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        std::fs::write(&path, "prior entry\n").unwrap();
+        let error = anyhow::anyhow!("inner cause: TOKEN=secret-value").context("outer cause");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            false,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("Diagnostic details:"));
+        assert!(!stderr.contains("inner cause"));
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(contents.contains("prior entry"));
+        assert!(contents.contains("outer cause"));
+        assert!(contents.contains("inner cause"));
+        assert!(!contents.contains("secret-value"));
+    }
+
+    #[test]
+    fn startup_error_report_exposes_redacted_chain_when_logging_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let error =
+            anyhow::anyhow!("-----BEGIN PRIVATE KEY-----\nsecret-key\n-----END PRIVATE KEY-----")
+                .context("outer context");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("outer context"));
+        assert!(stderr.contains("***redacted***"));
+        assert!(!stderr.contains("secret-key"));
+    }
+
+    #[test]
+    fn startup_error_report_notices_when_destination_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "blocked").unwrap();
+        let unavailable = parent.join("thegn-stderr.log");
+        let error = anyhow::anyhow!("cause remains available to opt-in output");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &unavailable,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &unavailable),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("could not be saved"));
+        assert!(stderr.contains("cause remains available"));
+    }
+
+    #[test]
+    fn read_only_startup_policy_disables_diagnostic_logging() {
+        let policy = super::startup_error_policy(false, true);
+        assert!(!policy.record);
+        assert!(!policy.allow_chain_stderr);
+        assert!(!policy.stdio_bridge);
+    }
+
+    #[test]
+    fn stdio_bridge_startup_policy_disables_diagnostic_stderr() {
+        let policy = super::startup_error_policy(true, false);
+        assert!(!policy.record);
+        assert!(!policy.allow_chain_stderr);
+        assert!(policy.stdio_bridge);
+    }
+
+    #[test]
+    fn early_startup_error_rotates_an_oversized_stderr_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(6 * 1024 * 1024).unwrap();
+        let error = anyhow::anyhow!("early failure");
+        assert!(super::write_startup_error_log(&error, &path));
+        assert!(dir.path().join("thegn-stderr.log.1").exists());
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024);
     }
 
     #[test]
@@ -1555,7 +1787,7 @@ mod user_error_tests {
     }
 }
 
-fn run_main() -> anyhow::Result<()> {
+fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     run::mark_process_start();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
@@ -1681,6 +1913,7 @@ fn run_main() -> anyhow::Result<()> {
         Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
+    *error_policy = startup_error_policy(is_stdio_bridge, read_only_state_command);
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
