@@ -527,16 +527,12 @@ pub struct SidebarStatus {
     /// Hydrated off-loop alongside the worktree registry.
     pub delete_placements: std::collections::BTreeMap<String, RemoteDeletePlacement>,
     pub branch_meta: std::collections::BTreeMap<String, BranchMeta>,
-    /// The branch displayed for a worktree row, keyed by path. The row's
-    /// `{slug}/{branch}` tab name is only a creation-time identity (it never
-    /// moves when you `git checkout` inside the worktree), so a live or
-    /// last-known branch observation is preferred. This map may include
-    /// creation-time display fallbacks when the observation is unavailable.
+    /// The worktree's LIVE `HEAD` branch, keyed by path — read by the same git
+    /// scan that produces `git`. The row's `{slug}/{branch}` tab name is only a
+    /// creation-time identity (it never moves when you `git checkout` inside the
+    /// worktree), so the displayed branch must come from here or it goes stale
+    /// forever. Absent for a detached HEAD or a worktree never scanned.
     pub branches: std::collections::BTreeMap<String, String>,
-    /// Branch keys verified by a Git scan or branch observation. Unlike
-    /// `branches`, this omits display-only creation-time fallbacks and detached
-    /// HEAD markers; plugin row-field projection and scan invalidation use it.
-    pub verified_branches: std::collections::BTreeMap<String, String>,
     /// Read-only devcontainer variant/provider status, keyed by worktree path.
     pub devcontainer_status: std::collections::BTreeMap<String, String>,
     pub agent: std::collections::BTreeMap<String, String>,
@@ -945,10 +941,13 @@ pub(crate) fn terminal_host(conn: &str, kind: &str) -> (String, String, bool) {
     if c.is_empty() || c == "local" || c == "shell" || kind == "local" {
         return ("local".into(), "local".into(), true);
     }
-    let target = crate::terminal_wizard::connection_target(c)
-        .unwrap_or_else(|| c.to_string());
+    let target = crate::terminal_wizard::connection_target(c).unwrap_or_else(|| c.to_string());
     let host = target.rsplit('@').next().unwrap_or(&target).trim();
-    let host = if host.is_empty() { target.as_str() } else { host };
+    let host = if host.is_empty() {
+        target.as_str()
+    } else {
+        host
+    };
     (host.to_lowercase(), host.to_string(), false)
 }
 
@@ -1526,9 +1525,7 @@ pub fn build_rows(
         for folder in workspace_folders {
             let folder_key = format!("{repo_slug}/folder:{}", folder.folder_id);
             let folder_collapsed = view.collapsed.contains(&folder_key);
-            let child_count = filed_in_folders
-                .get(&folder.folder_id)
-                .map_or(0, Vec::len);
+            let child_count = filed_in_folders.get(&folder.folder_id).map_or(0, Vec::len);
             rows.push(SidebarRow {
                 folder_gone: false,
                 pin_key: folder_key.clone(),
@@ -4734,8 +4731,7 @@ mod tests {
                 .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod")
         );
         assert!(
-            rows
-                .iter()
+            rows.iter()
                 .any(|r| r.kind == RowKind::Terminal && r.label == "t1" && !r.visible)
         );
         // The local group is still expanded.
@@ -4750,15 +4746,18 @@ mod tests {
             ..Default::default()
         };
         let rows = build_rows(&s, &ws, &filtered, &no_activity(), &[], &[], &terms);
-        assert!(rows.iter().any(|r| {
-            r.kind == RowKind::Terminal && r.label == "t1" && r.visible
-        }));
-        assert!(rows
-            .iter()
-            .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod" && r.visible));
-        assert!(rows
-            .iter()
-            .any(|r| r.kind == RowKind::SectionHeading && r.label == "TERMINALS" && r.visible));
+        assert!(
+            rows.iter()
+                .any(|r| { r.kind == RowKind::Terminal && r.label == "t1" && r.visible })
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod" && r.visible)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::SectionHeading && r.label == "TERMINALS" && r.visible)
+        );
     }
 
     #[test]
@@ -4974,14 +4973,19 @@ mod tests {
         );
         // The folder header belongs to web, not app…
         assert!(
-            !rows.iter().any(|r| r.kind == RowKind::Folder && r.workspace_slug == "app"),
+            !rows
+                .iter()
+                .any(|r| r.kind == RowKind::Folder && r.workspace_slug == "app"),
             "a folder owned by web must not render under app"
         );
         let web_folder = rows
             .iter()
             .find(|r| r.kind == RowKind::Folder && r.workspace_slug == "web")
             .expect("the owning workspace renders its folder");
-        assert_eq!(web_folder.child_count, 0, "foreign worktree is not its child");
+        assert_eq!(
+            web_folder.child_count, 0,
+            "foreign worktree is not its child"
+        );
         // …but the filed worktree is still visible, as a loose (depth 1) row.
         let feat = rows
             .iter()

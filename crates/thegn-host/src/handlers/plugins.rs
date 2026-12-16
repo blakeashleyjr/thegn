@@ -739,11 +739,7 @@ fn changed_scans<'a>(old: &FrameModel, new: &'a FrameModel) -> Vec<ScannedWorktr
     changed_scan_paths(&old.sidebar_status.git, &new.sidebar_status.git)
         .into_iter()
         .map(|path| {
-            let branch = new
-                .sidebar_status
-                .verified_branches
-                .get(path)
-                .map(String::as_str);
+            let branch = new.sidebar_status.branches.get(path).map(String::as_str);
             (path, branch)
         })
         .collect()
@@ -2665,19 +2661,16 @@ async fn dispatch_one(
     let client = crate::cmd::session::connect(cfg)
         .await
         .map_err(|e| RpcError::new(RpcErrorCode::Other, e.to_string()))?;
-    client
-        .call_raw(method, &path, body)
-        .await
-        .map_err(|e| {
-            let code = e
-                .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
-                .and_then(|request| request.code())
-                .map_or(RpcErrorCode::Other, |code| match code {
-                    thegn_svc::control::ControlErrorCode::BadRequest => RpcErrorCode::Invalid,
-                    _ => RpcErrorCode::Other,
-                });
-            RpcError::new(code, e.to_string())
-        })
+    client.call_raw(method, &path, body).await.map_err(|e| {
+        let code = e
+            .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+            .and_then(|request| request.code())
+            .map_or(RpcErrorCode::Other, |code| match code {
+                thegn_svc::control::ControlErrorCode::BadRequest => RpcErrorCode::Invalid,
+                _ => RpcErrorCode::Other,
+            });
+        RpcError::new(code, e.to_string())
+    })
 }
 
 #[cfg(test)]

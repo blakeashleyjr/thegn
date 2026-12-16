@@ -16,28 +16,6 @@ fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
 }
 
 #[test]
-
-fn verified_plugin_branches_exclude_detached_and_creation_time_fallbacks() {
-    let mut status = crate::sidebar::SidebarStatus::default();
-    status
-        .branches
-        .insert("/wt/detached".into(), "HEAD".into());
-    status
-        .branches
-        .insert("/wt/unavailable".into(), "feat/old".into());
-
-    record_verified_branch(&mut status, "/wt/detached", Some("HEAD"));
-    record_verified_branch(&mut status, "/wt/unavailable", None);
-    record_verified_branch(&mut status, "/wt/checked-out", Some("feat/new"));
-
-    assert_eq!(status.branches["/wt/unavailable"], "feat/old");
-    assert_eq!(
-        status.verified_branches,
-        std::collections::BTreeMap::from([("/wt/checked-out".into(), "feat/new".into())])
-    );
-}
-
-#[test]
 fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let ancestor_repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();
@@ -70,7 +48,12 @@ fn local_repo_presence_cache_prunes_expired_working_directories_on_insert() {
     ]);
 
     let inserted = std::path::PathBuf::from("/tmp/inserted");
-    assert!(local_repo_presence_cached(&inserted, now, &mut cache, || true));
+    assert!(local_repo_presence_cached(
+        &inserted,
+        now,
+        &mut cache,
+        || true
+    ));
 
     assert!(!cache.contains_key(std::path::Path::new("/tmp/expired")));
     assert_eq!(
@@ -1289,22 +1272,21 @@ fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() 
     // The profile-switch child uses this exact scrubber before it starts. A
     // source session selector must be treated like the other source-profile
     // selectors so target startup can consult its own DB pointer.
-    let clear = thegn_core::profile::switch_env_vars_to_clear(
-        ["THEGN_SESSION".to_string()],
-    );
+    let clear = thegn_core::profile::switch_env_vars_to_clear(["THEGN_SESSION".to_string()]);
     assert!(clear.iter().any(|name| name == "THEGN_SESSION"));
     let mut child = std::process::Command::new("thegn");
     child.env("THEGN_SESSION", &source_path);
     for name in clear {
         child.env_remove(name);
     }
-    assert!(child.get_envs().any(|(name, value)| {
-        name == std::ffi::OsStr::new("THEGN_SESSION") && value.is_none()
-    }));
+    assert!(
+        child.get_envs().any(|(name, value)| {
+            name == std::ffi::OsStr::new("THEGN_SESSION") && value.is_none()
+        })
+    );
 
     std::fs::create_dir_all(state_home.path().join("thegn")).unwrap();
-    let target_db =
-        thegn_core::db::Db::open_at(&state_home.path().join("thegn/thegn.db")).unwrap();
+    let target_db = thegn_core::db::Db::open_at(&state_home.path().join("thegn/thegn.db")).unwrap();
     target_db.set_active_workspace(&target_path).unwrap();
     drop(target_db);
 
@@ -1667,7 +1649,10 @@ fn plan_log_scan_covers_rotation_append_and_idle() {
     // Unchanged length: nothing new — reuse the running total (no re-read).
     assert_eq!(plan_log_scan(500, 500, false), LogScanPlan::Unchanged);
     // Grew: scan ONLY the appended suffix, not the whole file (the fix).
-    assert_eq!(plan_log_scan(500, 900, false), LogScanPlan::Append { offset: 500 });
+    assert_eq!(
+        plan_log_scan(500, 900, false),
+        LogScanPlan::Append { offset: 500 }
+    );
     // Shrank (log rotated/truncated): reset and re-scan from the start.
     assert_eq!(plan_log_scan(900, 100, false), LogScanPlan::FromStart);
     // A replacement can be larger than the old file before the next pass.
@@ -1733,10 +1718,7 @@ fn log_scan_resets_when_replacement_file_is_larger_than_previous_file() {
     );
     let old_path = dir.path().join("thegn.log.old");
     std::fs::write(&path, previous.as_bytes()).unwrap();
-    assert_eq!(
-        update_log_error_total_in(&state, &path),
-        0
-    );
+    assert_eq!(update_log_error_total_in(&state, &path), 0);
 
     let replacement = format!(
         "{shared}2026-06-06T12:00:01  ERROR thegn::b  first\n\
@@ -1778,10 +1760,7 @@ fn log_scan_retains_partial_error_record_until_newline() {
     let state = std::sync::Mutex::new((0, 0, None));
     let first = "2026-06-05T12:00:01  ERROR thegn::a  one\n2026-06-05T12:00:02  ERR";
     std::fs::write(&path, first).unwrap();
-    assert_eq!(
-        update_log_error_total_in(&state, &path),
-        1
-    );
+    assert_eq!(update_log_error_total_in(&state, &path), 1);
     assert_eq!(
         state.lock().unwrap().0,
         "2026-06-05T12:00:01  ERROR thegn::a  one\n".len() as u64
@@ -1789,21 +1768,14 @@ fn log_scan_retains_partial_error_record_until_newline() {
 
     let full = format!("{first}OR thegn::a  two\n");
     std::fs::write(&path, &full).unwrap();
-    assert_eq!(
-        update_log_error_total_in(&state, &path),
-        2
-    );
+    assert_eq!(update_log_error_total_in(&state, &path), 2);
 }
 
 #[test]
 fn log_scan_commit_rejects_a_stale_snapshot() {
     let state = std::sync::Mutex::new((10, 2, None));
     *state.lock().unwrap() = (20, 3, None);
-    assert!(!commit_log_scan(
-        &state,
-        (10, 2, None),
-        (30, 4, None)
-    ));
+    assert!(!commit_log_scan(&state, (10, 2, None), (30, 4, None)));
     assert_eq!(*state.lock().unwrap(), (20, 3, None));
 }
 
@@ -4323,8 +4295,16 @@ fn forget_requires_confirmed_absence_and_accepts_git_listed_remnants() {
     let missing = root.path().join("missing");
     let missing = missing.to_str().expect("utf8 path");
     let repo = root.path().to_str().expect("utf8 root");
-    assert!(crate::hydrate::confirmed_gone_forget(missing, repo, Some(false)));
-    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, Some(true)));
+    assert!(crate::hydrate::confirmed_gone_forget(
+        missing,
+        repo,
+        Some(false)
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        missing,
+        repo,
+        Some(true)
+    ));
     assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, None));
     assert!(!crate::hydrate::confirmed_gone_forget(
         "/bad\0path",

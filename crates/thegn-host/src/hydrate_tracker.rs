@@ -328,7 +328,7 @@ pub(crate) enum RefreshSite {
     Daemon,
 }
 
-/// What one `refresh_repo` pass did.
+/// What one [`refresh_repo`] pass did.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -404,7 +404,7 @@ pub(crate) struct ProviderListResult {
 }
 
 /// Per-tick memo of list results, keyed by account name + provider + a digest
-/// of the account's config entry + the filter (see `list_memo_key`). The
+/// of the account's config entry + the filter (see [`list_memo_key`]). The
 /// daemon tick shares one across every repo it refreshes, so N repos sharing a
 /// tracker account make one list call per tick instead of N. Errors are
 /// memoized too: one failing account is not retried once per repo.
@@ -524,7 +524,7 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
 /// loop so the hydration pass re-reads the cache (`populate_tracker`), and
-/// returns `RefreshSummary::YIELDED`.
+/// returns [`RefreshSummary::YIELDED`].
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -538,7 +538,7 @@ pub(crate) fn refresh_repo(
     refresh_repo_inner(cwd, app_cfg, waker, site, None, &ListMemo::default())
 }
 
-/// `refresh_repo` sharing a caller-owned `ListMemo`: the daemon tick
+/// [`refresh_repo`] sharing a caller-owned [`ListMemo`]: the daemon tick
 /// passes one memo for every repo it refreshes, so an account shared by N
 /// repos is listed once per tick. The cache diff and emit stay per repo.
 pub(crate) fn refresh_repo_memo(
@@ -559,6 +559,7 @@ fn refresh_repo_inner(
     memo: &ListMemo,
 ) -> RefreshSummary {
     use thegn_core::issue::IssueFilter;
+    use thegn_svc::issue::IssueRouter;
 
     // Reports and toasts belong to the interactive process only.
     let report = match site {
@@ -584,11 +585,11 @@ fn refresh_repo_inner(
     let yield_to_daemon = site == RefreshSite::Ui
         && report.is_none()
         && crate::producer_yield::daemon_owns(thegn_core::producer_lease::ProducerKind::Tracker);
-    let cfg = app_cfg.repo_issues(Some(&repo_root));
-    // Only plugins this repo's account scope admits count as live providers;
-    // an excluded one must not block the daemon yield or the fresh-cache
-    // early return (THE-3496).
-    let plugin_accounts = crate::plugin_providers::scoped_issue_accounts(&cfg);
+    let plugin_accounts: std::collections::HashSet<String> =
+        crate::plugin_providers::issue_backends()
+            .into_iter()
+            .map(|(account, _)| account)
+            .collect();
     if site == RefreshSite::Ui {
         // The daemon refreshes each repo's main checkout, so it only keeps
         // THIS cache key warm when the UI is on that checkout; a linked
@@ -603,6 +604,7 @@ fn refresh_repo_inner(
             return RefreshSummary::YIELDED;
         }
     }
+    let cfg = app_cfg.repo_issues(Some(&repo_root));
     let accounts = cfg.active_accounts();
     if accounts.is_empty() && plugin_accounts.is_empty() {
         if let Some(report) = report {
@@ -647,7 +649,13 @@ fn refresh_repo_inner(
         })
         .collect();
     let mut fetch_misses = |misses: Vec<thegn_core::config::IssueAccount>| {
-        let router = refresh_issue_router(&cfg, &cwd, misses);
+        let mut scoped = cfg.clone();
+        scoped.issue_accounts = misses;
+        // An empty miss list must mean no accounts, not the legacy synthesis.
+        scoped.accounts_restricted = true;
+        let mut router = IssueRouter::from_config_at(&scoped, Some(&cwd));
+        // Provider-as-plugin: append live plugin issue providers.
+        crate::plugin_providers::extend_issue_router(&mut router);
         if !router.is_configured() {
             return Some(Vec::new());
         }
@@ -842,24 +850,6 @@ fn refresh_repo_inner(
         send_refresh_report(report, &failures, None, any_success);
     }
     summary
-}
-
-/// Build the refresh router from the built-in cache misses while applying
-/// plugin enrollment against the original repo scope. The miss-only config
-/// cannot be used for plugin scope because it deliberately contains only the
-/// built-in accounts that need fetching.
-fn refresh_issue_router(
-    repo_cfg: &thegn_core::config::IssuesConfig,
-    cwd: &std::path::Path,
-    misses: Vec<thegn_core::config::IssueAccount>,
-) -> thegn_svc::issue::IssueRouter {
-    let mut scoped = repo_cfg.clone();
-    scoped.issue_accounts = misses;
-    // An empty miss list must mean no accounts, not the legacy synthesis.
-    scoped.accounts_restricted = true;
-    let mut router = thegn_svc::issue::IssueRouter::from_config_at(&scoped, Some(cwd));
-    crate::plugin_providers::extend_issue_router_scoped(&mut router, Some(repo_cfg));
-    router
 }
 
 fn issue_caches_are_fresh(
@@ -1209,40 +1199,6 @@ mod tests {
         );
         assert!(panel.issues_configured);
         crate::plugin_providers::test_support::clear_registry();
-    }
-
-    #[test]
-
-    fn excluded_plugin_is_not_enrolled_during_builtin_miss_refresh() {
-        use thegn_core::config::{IssueAccount, IssueProviderKind};
-
-        let _registry_guard = crate::plugin_providers::tests::registry_lock();
-        let bridge = crate::plugin_providers::tests::install_test_provider(
-            "demo",
-            "Excluded plugin account",
-        );
-        let repo_cfg = thegn_core::config::IssuesConfig {
-            accounts_restricted: true,
-            issue_accounts: vec![IssueAccount {
-                name: "work".into(),
-                provider: IssueProviderKind::Linear,
-                ..IssueAccount::default()
-            }],
-            ..Default::default()
-        };
-        let miss = repo_cfg.active_accounts();
-        let cwd = tempfile::tempdir().unwrap();
-
-        // This is the same router construction the fetch-miss closure uses.
-        // A built-in cache miss keeps the refresh fetch active, while the
-        // original repo scope still excludes the live plugin.
-        let router = super::refresh_issue_router(&repo_cfg, cwd.path(), miss);
-        assert!(router.provider_ids().contains(&"linear"));
-        assert!(!router.provider_ids().contains(&"plugin:demo"));
-        // The fetch router includes the built-in miss but has no plugin route,
-        // so the plugin bridge receives no list_issues call.
-        assert_eq!(bridge.stats().calls, 0);
-        crate::plugin_providers::set_issue_providers(Vec::new());
     }
 
     #[test]
