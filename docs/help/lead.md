@@ -94,9 +94,8 @@ true` (see [[automations]]).
 ## Log in
 
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
-host network, from a fresh temporary directory. It copies back the credentials
-file and seeds `.claude.json` in the Lead's private home only when that file is
-absent. `thegn lead login --mcp
+host network, from a fresh temporary directory. It copies back only the
+credentials file into the Lead's private home. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused

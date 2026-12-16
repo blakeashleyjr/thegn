@@ -44,40 +44,6 @@ NOT fall back to a host shell.
 - **WHEN** the Lead's shell tries to connect to the daemon socket
 - **THEN** the path is not present inside the sandbox
 
-#### Scenario: Quoted agent executable is checked against masks
-
-- **WHEN** the configured Lead command quotes an executable path containing spaces
-- **AND** that executable is beneath a path the sandbox masks
-- **THEN** the launch is refused before starting the agent
-
-#### Scenario: Agent preflight resolves only the quoted executable word
-
-- **WHEN** the configured Lead command quotes an executable path containing
-  spaces and later arguments contain shell expansion syntax
-- **THEN** bwrap preflight resolves the executable word and checks it against
-  masked paths
-- **AND** macOS Seatbelt still refuses the command unless its full argv is a
-  supported shell-free parse
-
-#### Scenario: Leading environment assignment is refused
-
-- **WHEN** the configured Lead command starts with a `NAME=value` assignment,
-  including a quoted value containing shell expansion syntax
-- **THEN** login and launch refuse it before running the agent
-
-#### Scenario: Login selects the harness from a quoted executable path
-
-- **WHEN** the Lead agent command contains a quoted Claude executable path
-  with spaces and has no explicit harness or provider
-- **THEN** login infers Claude from that executable path and runs the resolved
-  binary without its configured arguments
-
-#### Scenario: Failed MCP publication revokes only its own pairing
-
-- **WHEN** publishing one Lead MCP config fails after its token is minted
-- **THEN** that token's pairing id is revoked
-- **AND** a newer pairing for the same Lead label remains live
-
 ### Requirement: The admitted Lead cannot reach host-local services
 
 On Linux the Lead SHALL run in an isolated network namespace. On macOS Seatbelt

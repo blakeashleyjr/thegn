@@ -350,7 +350,7 @@ fn mint_lead_token(
     now: i64,
     label: &str,
     ttl_secs: u64,
-) -> Result<MintedLeadToken> {
+) -> Result<String> {
     revoke_lead_pairings(store, now, label)?;
     let minted = thegn_svc::control::auth::mint(
         thegn_core::control::TokenKind::Control,
@@ -361,15 +361,7 @@ fn mint_lead_token(
         now,
     );
     store.put_pairing(&minted.row)?;
-    Ok(MintedLeadToken {
-        token: minted.token,
-        pairing_id: minted.row.pairing_id,
-    })
-}
-
-struct MintedLeadToken {
-    token: String,
-    pairing_id: String,
+    Ok(minted.token)
 }
 
 /// `now + ttl` in unix ms, or `None` for a zero TTL.
@@ -417,17 +409,12 @@ pub(crate) fn prepare(cfg: &Config, notes_dir: &Path, caller: &str) -> Result<Le
             let db = thegn_core::db::Db::open()?;
             mint_lead_token(&db, scopes, now_ms(), label, ttl)
         },
-        &|pairing_id| {
-            let db = thegn_core::db::Db::open()?;
-            db.revoke_pairing(pairing_id, now_ms())
-        },
     )
 }
 
 /// Mints the Lead token for the clamped scopes (the DB is opened only after
 /// every refusal has passed).
-type Mint<'a> = &'a dyn Fn(ScopeSet, &str) -> Result<MintedLeadToken>;
-type Revoke<'a> = &'a dyn Fn(&str) -> Result<()>;
+type Mint<'a> = &'a dyn Fn(ScopeSet, &str) -> Result<String>;
 
 fn prepare_in(
     cfg: &Config,
@@ -435,7 +422,6 @@ fn prepare_in(
     caller: &str,
     state_home: &Path,
     mint: Mint<'_>,
-    revoke: Revoke<'_>,
 ) -> Result<LeadMcpPlan> {
     let lead = cfg
         .lead
@@ -460,42 +446,31 @@ fn prepare_in(
     let addr = read_control_addr(&dir)?;
 
     let scopes = lead_scopes(cfg, lead);
+    let token = mint(scopes, caller)?;
+    let hub_profile = cfg
+        .mcp_proxy
+        .profiles
+        .get(&lead.mcp_profile)
+        .is_some_and(|servers| !servers.is_empty())
+        .then_some(lead.mcp_profile.as_str());
     let exe = std::env::current_exe().context("resolve the thegn executable")?;
-    let minted = mint(scopes, caller)?;
-    let prepared = (|| {
-        let hub_profile = cfg
-            .mcp_proxy
-            .profiles
-            .get(&lead.mcp_profile)
-            .is_some_and(|servers| !servers.is_empty())
-            .then_some(lead.mcp_profile.as_str());
-        let exe = exe.to_string_lossy();
-        let csv = scopes.to_csv();
-        let control_addr = addr.to_string();
-        let doc = thegn_core::mcp::wire::lead_entries(&thegn_core::mcp::wire::LeadEntries {
-            command: &exe,
-            scopes_csv: &csv,
-            control_addr: &control_addr,
-            control_token: &minted.token,
-            caller,
-            hub_profile,
-        });
-        let bytes = serde_json::to_vec_pretty(&doc).context("serialize the Lead mcp.json")?;
-        let file = mcp_file_name(caller);
-        dir.write_owner_only_atomic(&file, &bytes)
-            .with_context(|| format!("write {}", dir.path().join(&file).display()))
-    })();
-    let path = match prepared {
-        Ok(path) => path,
-        Err(error) => {
-            if let Err(revoke_error) = revoke(&minted.pairing_id) {
-                return Err(error).context(format!(
-                    "also failed to revoke the minted Lead token: {revoke_error:#}"
-                ));
-            }
-            return Err(error);
-        }
-    };
+    let exe = exe.to_string_lossy();
+    let csv = scopes.to_csv();
+    let control_addr = addr;
+    let addr = addr.to_string();
+    let doc = thegn_core::mcp::wire::lead_entries(&thegn_core::mcp::wire::LeadEntries {
+        command: &exe,
+        scopes_csv: &csv,
+        control_addr: &addr,
+        control_token: &token,
+        caller,
+        hub_profile,
+    });
+    let bytes = serde_json::to_vec_pretty(&doc).context("serialize the Lead mcp.json")?;
+    let file = mcp_file_name(caller);
+    let path = dir
+        .write_owner_only_atomic(&file, &bytes)
+        .with_context(|| format!("write {}", dir.path().join(&file).display()))?;
     Ok(LeadMcpPlan {
         agent_args: vec![
             "--mcp-config".into(),
@@ -504,7 +479,7 @@ fn prepare_in(
         ],
         env: Vec::new(),
         readable: vec![dir.path().to_path_buf()],
-        control_addr: Some(addr),
+        control_addr: Some(control_addr),
     })
 }
 
@@ -567,12 +542,8 @@ mod tests {
         cfg
     }
 
-    fn no_store(_: ScopeSet, _: &str) -> Result<MintedLeadToken> {
+    fn no_store(_: ScopeSet, _: &str) -> Result<String> {
         panic!("no token may be minted before the refusal")
-    }
-
-    fn no_revoke(_: &str) -> Result<()> {
-        panic!("no token may be revoked before the refusal")
     }
 
     #[test]
@@ -585,7 +556,6 @@ mod tests {
             "lead",
             state.path(),
             &no_store,
-            &no_revoke,
         )
         .unwrap_err();
         assert_eq!(err.to_string(), NO_LISTENER);
@@ -612,14 +582,11 @@ mod tests {
         let notes = tempfile::tempdir().unwrap();
         let mut cfg = lead_cfg("claude");
         cfg.lead = None;
-        assert!(
-            prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store, &no_revoke).is_err()
-        );
+        assert!(prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store).is_err());
 
         let mut cfg = lead_cfg("claude");
         cfg.daemon.enabled = false;
-        let err = prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store, &no_revoke)
-            .unwrap_err();
+        let err = prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store).unwrap_err();
         assert_eq!(err.to_string(), DAEMON_DISABLED);
         assert!(
             err.to_string().contains("then `thegn daemon stop`"),
@@ -632,7 +599,6 @@ mod tests {
             "lead",
             state.path(),
             &no_store,
-            &no_revoke,
         )
         .unwrap_err();
         assert!(
@@ -647,15 +613,8 @@ mod tests {
     fn prepare_refuses_a_notes_dir_overlapping_the_control_dir() {
         let state = tempfile::tempdir().unwrap();
         let notes = state.path().join("thegn");
-        let err = prepare_in(
-            &lead_cfg("claude"),
-            &notes,
-            "lead",
-            state.path(),
-            &no_store,
-            &no_revoke,
-        )
-        .unwrap_err();
+        let err =
+            prepare_in(&lead_cfg("claude"), &notes, "lead", state.path(), &no_store).unwrap_err();
         assert!(
             err.to_string().contains("overlaps the Lead control dir"),
             "{err}"
@@ -676,12 +635,11 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         // An older Lead token, which the new mint must revoke.
         let old = mint_lead_token(&db, ScopeSet::of(&[Scope::Read]), 1, "lead", 0).unwrap();
-        assert!(!old.token.is_empty());
+        assert!(!old.is_empty());
         let ttl = cfg.lead.as_ref().unwrap().token_ttl_secs;
         let mint =
             |scopes: ScopeSet, label: &str| mint_lead_token(&db, scopes, now_ms(), label, ttl);
-        let revoke = |pairing_id: &str| db.revoke_pairing(pairing_id, now_ms());
-        let plan = prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke).unwrap();
+        let plan = prepare_in(&cfg, notes.path(), "lead", state.path(), &mint).unwrap();
 
         let dir = state.path().join(CONTROL_DIR_REL);
         let path = dir.join(mcp_file_name("lead"));
@@ -721,60 +679,6 @@ mod tests {
             "expires at mint + ttl"
         );
         assert_eq!(rows.len(), 2);
-    }
-
-    #[test]
-    fn prepare_revokes_the_new_token_when_mcp_config_write_fails() {
-        let state = tempfile::tempdir().unwrap();
-        let notes = tempfile::tempdir().unwrap();
-        write_control_addr(state.path(), "127.0.0.1:4242".parse().unwrap()).unwrap();
-        let cfg = lead_cfg("claude");
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let ttl = cfg.lead.as_ref().unwrap().token_ttl_secs;
-        let mint = |scopes: ScopeSet, label: &str| {
-            mint_lead_token(&db, scopes, now_ms(), label, ttl)
-        };
-        let revoke = |pairing_id: &str| db.revoke_pairing(pairing_id, now_ms());
-        let path = state
-            .path()
-            .join(CONTROL_DIR_REL)
-            .join(mcp_file_name("lead"));
-        std::fs::create_dir(&path).unwrap();
-
-        assert!(prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke).is_err());
-        let rows = db.pairings().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].revoked_at.is_some());
-    }
-
-    #[test]
-    fn prepare_write_failure_revokes_only_its_pairing() {
-        let state = tempfile::tempdir().unwrap();
-        let notes = tempfile::tempdir().unwrap();
-        write_control_addr(state.path(), "127.0.0.1:4242".parse().unwrap()).unwrap();
-        let cfg = lead_cfg("claude");
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let ttl = cfg.lead.as_ref().unwrap().token_ttl_secs;
-        let mint = |scopes: ScopeSet, label: &str| {
-            let failed_call = mint_lead_token(&db, scopes, now_ms(), label, ttl)?;
-            let _newer_call = mint_lead_token(&db, scopes, now_ms(), label, ttl)?;
-            Ok(failed_call)
-        };
-        let revoke = |pairing_id: &str| db.revoke_pairing(pairing_id, now_ms());
-        let path = state
-            .path()
-            .join(CONTROL_DIR_REL)
-            .join(mcp_file_name("lead"));
-        std::fs::create_dir(&path).unwrap();
-
-        assert!(prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke).is_err());
-        let rows = db.pairings().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(
-            rows.iter().filter(|row| row.revoked_at.is_none()).count(),
-            1,
-            "the newer pairing stays live after the older publication fails"
-        );
     }
 
     #[test]

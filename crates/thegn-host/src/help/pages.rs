@@ -281,20 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn lead_login_help_covers_seeding_a_missing_claude_json() {
-        let lead = SOURCES
-            .iter()
-            .find(|page| page.contains("`thegn lead login`"))
-            .expect("Lead help page is registered");
-        let conditional_seed =
-            "seeds `.claude.json` in the Lead's private home only when that file is absent";
-        assert!(
-            lead.contains(conditional_seed),
-            "Lead login help must describe its conditional .claude.json copyback"
-        );
-    }
-
-    #[test]
     fn authored_tables_survive_the_formatter() {
         use thegn_core::help::markdown::Block;
         let (reg, _) = build_registry(&thegn_core::config::Config::default());
