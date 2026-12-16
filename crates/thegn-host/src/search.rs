@@ -40,7 +40,8 @@ use termwiz::surface::Surface;
 use termwiz::terminal::TerminalWaker;
 
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchCommand, SearchEngine, SearchFilter, SearchMatch, SearchScope,
+    SearchSource,
 };
 
 use crate::terminal_search_worker::{
@@ -125,6 +126,8 @@ pub struct SearchOverlay {
     /// An outcome produced while draining (a deferred Enter), for the loop to act on.
     ready: Option<SearchOutcome>,
     agent_panes: Vec<u32>,
+    commands: Vec<SearchCommand>,
+    commands_available: bool,
 }
 
 /// Where an edit is scored.
@@ -162,6 +165,8 @@ impl SearchOverlay {
             pending_jump: false,
             ready: None,
             agent_panes: Vec::new(),
+            commands: Vec::new(),
+            commands_available: false,
         }
     }
 
@@ -181,6 +186,18 @@ impl SearchOverlay {
             self.agent_panes.extend_from_slice(panes);
             if self.engine.filter() == SearchFilter::Agents {
                 self.engine.queue_filter(SearchFilter::Agents, panes);
+                self.expect_scan();
+            }
+        }
+    }
+
+    /// Refresh captured command runs and whether this scope has prompt marks.
+    pub fn set_commands(&mut self, commands: &[SearchCommand], available: bool) {
+        if self.commands.as_slice() != commands || self.commands_available != available {
+            self.commands = commands.to_vec();
+            self.commands_available = available;
+            if self.engine.filter() == SearchFilter::Commands {
+                self.engine.queue_commands(commands);
                 self.expect_scan();
             }
         }
@@ -323,6 +340,17 @@ impl SearchOverlay {
                 self.change_filter(scoring, next, sources);
             }
 
+            KeyCode::Char('d') | KeyCode::Char('D') if mods == Modifiers::ALT => {
+                if self.commands_available {
+                    let next = if self.engine.filter() == SearchFilter::Commands {
+                        SearchFilter::All
+                    } else {
+                        SearchFilter::Commands
+                    };
+                    self.change_filter(scoring, next, sources);
+                }
+            }
+
             KeyCode::Char('r') | KeyCode::Char('R') if mods == Modifiers::ALT => {
                 let next = match self.engine.mode() {
                     MatchMode::Literal | MatchMode::Fuzzy => MatchMode::Regex,
@@ -408,6 +436,7 @@ impl SearchOverlay {
             options: self.engine.options(),
             filter: self.engine.filter(),
             agent_panes: self.agent_panes.clone(),
+            commands: self.commands.clone(),
             sources: self.snapshot.clone(),
         };
         if let Some(worker) = self.worker.as_mut() {
@@ -422,6 +451,7 @@ impl SearchOverlay {
         self.searching = false;
         self.worker_stopped = false;
         self.snapshot.clear();
+        self.engine.queue_commands(&self.commands);
         self.engine.rescore(sources);
         self.refresh_preview(sources);
         self.settle_pending_jump();
@@ -585,8 +615,14 @@ impl SearchOverlay {
     ) {
         self.pending_jump = false;
         match scoring {
-            Scoring::Now => self.engine.set_filter(filter, &self.agent_panes, sources),
-            Scoring::Deferred => self.engine.queue_filter(filter, &self.agent_panes),
+            Scoring::Now => {
+                self.engine.set_filter(filter, &self.agent_panes, sources);
+                self.engine.set_commands(&self.commands, sources);
+            }
+            Scoring::Deferred => {
+                self.engine.queue_filter(filter, &self.agent_panes);
+                self.engine.queue_commands(&self.commands);
+            }
         }
         self.expect_scan();
         if scoring == Scoring::Now {
@@ -654,10 +690,15 @@ impl SearchOverlay {
         if options.whole_word {
             scope_pill.push_str(" ab");
         }
-        scope_pill.push_str(match engine.filter() {
-            SearchFilter::All => "  [all]  errors  agents  commands unavailable: OSC 133",
-            SearchFilter::Errors => "  all  [errors]  agents  commands unavailable: OSC 133",
-            SearchFilter::Agents => "  all  errors  [agents]  commands unavailable: OSC 133",
+        scope_pill.push_str(match (engine.filter(), self.commands_available) {
+            (SearchFilter::All, true) => "  [all]  errors  agents  commands (Alt+d)",
+            (SearchFilter::Errors, true) => "  all  [errors]  agents  commands (Alt+d)",
+            (SearchFilter::Agents, true) => "  all  errors  [agents]  commands (Alt+d)",
+            (SearchFilter::Commands, true) => "  all  errors  agents  [commands]",
+            (SearchFilter::All, false) => "  [all]  errors  agents  commands unavailable: OSC 133",
+            (SearchFilter::Errors, false) => "  all  [errors]  agents  commands unavailable: OSC 133",
+            (SearchFilter::Agents, false) => "  all  errors  [agents]  commands unavailable: OSC 133",
+            (SearchFilter::Commands, false) => "  all  errors  agents  commands unavailable: OSC 133",
         });
         match engine.mode() {
             MatchMode::Regex => scope_pill.push_str(" .*"),
@@ -1773,6 +1814,15 @@ mod tests {
         let rendered = draw(&ov, 120, 30);
         assert!(rendered.contains("commands unavailable: OSC 133"));
         assert!(rendered.contains("[all]"));
+    }
+
+    #[test]
+    fn command_filter_is_enabled_when_scope_has_prompt_marks() {
+        let mut ov = overlay(1);
+        ov.set_commands(&[], true);
+        let rendered = draw(&ov, 120, 30);
+        assert!(rendered.contains("commands (Alt+d)"));
+        assert!(!rendered.contains("commands unavailable: OSC 133"));
     }
 
     #[test]

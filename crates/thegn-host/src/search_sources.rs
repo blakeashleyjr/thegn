@@ -1,7 +1,7 @@
 //! Search source construction and exact jumps into live terminal scrollback.
 
 use thegn_core::history::{HistoryBuffer, UNKNOWN_CAPTURE};
-use thegn_core::search::SearchScope;
+use thegn_core::search::{SearchCommand, SearchScope};
 
 use crate::panes::Panes;
 
@@ -154,6 +154,116 @@ pub(crate) fn build_search_sources(
         SearchScope::Past => {}
     }
     out
+}
+
+/// Build captured command sources from panes included by the live search scope.
+pub(crate) fn build_command_sources(
+    scope: SearchScope,
+    session: &crate::session::Session,
+    panes: &Panes,
+) -> Vec<SearchCommand> {
+    let pane_ids: Vec<u32> = match scope {
+        SearchScope::Pane(id) => vec![id],
+        SearchScope::Tab => session
+            .active_tab()
+            .map(|tab| tab.center.pane_ids().to_vec())
+            .unwrap_or_default(),
+        SearchScope::Worktree => session
+            .active_group()
+            .map(|group| {
+                group
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.center.pane_ids().iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        SearchScope::Workspace => session
+            .worktrees
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .flat_map(|tab| tab.center.pane_ids().iter().copied())
+            .collect(),
+        SearchScope::Past => Vec::new(),
+    };
+    let mut commands = Vec::new();
+    for pane_id in pane_ids {
+        let Some(pane) = panes.table.get(&pane_id) else {
+            continue;
+        };
+        let history = &pane.history;
+        let oldest = history.oldest_line_position();
+        let len = history.len();
+        if !pane.command_capture_available() || len == 0 {
+            continue;
+        }
+        let label = owner(session, pane_id)
+            .map(|(group, tab)| {
+                let name = pane_display_name(pane.emulator().title(), pane.program());
+                source_label(Some(&group.name), &tab.title, &name)
+            })
+            .unwrap_or_else(|| pane_display_name(pane.emulator().title(), pane.program()));
+        for record in pane.command_history() {
+            let Some(position) = record.history_position.checked_sub(oldest) else {
+                continue;
+            };
+            let Ok(line_idx) = usize::try_from(position) else {
+                continue;
+            };
+            if line_idx >= len {
+                continue;
+            }
+            commands.push(SearchCommand {
+                pane_id,
+                run_id: record.history_position,
+                line_idx,
+                from_tail: len - 1 - line_idx,
+                command: record.command.clone(),
+                pane_label: label.clone(),
+                captured_at: history
+                    .captured_at(line_idx)
+                    .unwrap_or_else(std::time::SystemTime::now),
+            });
+        }
+    }
+    commands
+}
+
+pub(crate) fn command_capture_available(
+    scope: SearchScope,
+    session: &crate::session::Session,
+    panes: &Panes,
+) -> bool {
+    let pane_ids: Vec<u32> = match scope {
+        SearchScope::Pane(id) => vec![id],
+        SearchScope::Tab => session
+            .active_tab()
+            .map(|tab| tab.center.pane_ids().to_vec())
+            .unwrap_or_default(),
+        SearchScope::Worktree => session
+            .active_group()
+            .map(|group| {
+                group
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.center.pane_ids().iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        SearchScope::Workspace => session
+            .worktrees
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .flat_map(|tab| tab.center.pane_ids().iter().copied())
+            .collect(),
+        SearchScope::Past => Vec::new(),
+    };
+    pane_ids.iter().any(|id| {
+        panes
+            .table
+            .get(id)
+            .is_some_and(|pane| pane.command_capture_available())
+    })
 }
 
 /// Pane ids classified as agent CLI panes for the search overlay. This uses
@@ -481,5 +591,28 @@ mod tests {
     fn numeric_tab_title_reads_tab_n() {
         assert_eq!(source_label(None, "7", "zsh"), "tab 7 · zsh");
         assert_eq!(source_label(None, "main", "zsh"), "main · zsh");
+    }
+
+    #[test]
+    fn captured_commands_include_each_run_and_ignore_matching_output() {
+        let (session, mut panes) = fixture();
+        let pane = panes.table.get_mut(&1).expect("fixture pane exists");
+        pane.feed(b"cargo test printed by a tool\r\n");
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        pane.feed(b"\x1b]133;A\x07\x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+
+        let commands = build_command_sources(SearchScope::Pane(1), &session, &panes);
+        assert!(command_capture_available(SearchScope::Pane(1), &session, &panes));
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().all(|command| command.command == "cargo test"));
+        assert_eq!(commands.iter().map(|command| command.pane_id).collect::<Vec<_>>(), [1, 1]);
+        assert_ne!(commands[0].run_id, commands[1].run_id);
+    }
+
+    #[test]
+    fn commands_report_missing_integration_for_the_scope() {
+        let (session, panes) = fixture();
+        assert!(!command_capture_available(SearchScope::Pane(1), &session, &panes));
+        assert!(build_command_sources(SearchScope::Pane(1), &session, &panes).is_empty());
     }
 }

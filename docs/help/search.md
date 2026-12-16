@@ -74,6 +74,13 @@ Recent queries are kept in memory only, so they are gone after a restart.
 The active controls show as `Aa`, `ab`, `.*` and `~` chips beside the scope
 in the overlay header.
 
+`Alt+e` filters to common error lines, including compiler errors, and `Alt+a`
+filters to panes running configured agent CLIs. `Alt+d` searches captured
+commands once per run, so output that mentions the command is not included.
+Commands are available only when a pane in the current scope has reported
+OSC 133 prompt marks; otherwise the header explains that the integration is
+unavailable.
+
 `Ctrl-/` starts at the active worktree. `Tab` widens the scope and `Shift-Tab`
 narrows it, through pane, tab, worktree and workspace. Workspace covers every
 worktree in the active workspace; there is no wider scope. These scopes are the

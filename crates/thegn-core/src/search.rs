@@ -21,7 +21,7 @@ use crate::history::HistoryBuffer;
 
 /// One flattened source line plus the metadata ranking and rows need:
 /// `(pane_id, idx, line, label, from_tail, captured_at)`.
-type FlatLine<'a> = (u32, usize, &'a str, &'a str, usize, SystemTime);
+type FlatLine<'a> = (u32, usize, &'a str, &'a str, usize, SystemTime, Option<u64>);
 
 /// Lines between cancellation polls inside a scan. Small enough that a stale
 /// search stops within a frame, large enough that the atomic load disappears
@@ -110,6 +110,27 @@ pub struct SearchMatch {
     pub captured_at: SystemTime,
     /// Number of identical lines grouped into this result (1 = single line).
     pub repeat: u32,
+    /// OSC 133 command run position when this is a captured command result.
+    pub command_run: Option<u64>,
+}
+
+/// A captured command supplied by the host search source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCommand {
+    /// Pane that owns this run.
+    pub pane_id: u32,
+    /// Stable history position that identifies this run within its pane.
+    pub run_id: u64,
+    /// History line at which the run began, used for a jump.
+    pub line_idx: usize,
+    /// Lines between the run's start and the newest retained line.
+    pub from_tail: usize,
+    /// Captured command text.
+    pub command: String,
+    /// Display label for the originating pane.
+    pub pane_label: String,
+    /// Capture time of the history line at the run's start.
+    pub captured_at: SystemTime,
 }
 
 /// How the query is matched against lines.
@@ -210,6 +231,7 @@ pub struct SearchEngine {
     options: MatchOptions,
     filter: SearchFilter,
     agent_panes: Vec<u32>,
+    commands: Vec<SearchCommand>,
     total: usize,
     error: Option<String>,
     refine: Option<RefineCache>,
@@ -228,6 +250,8 @@ pub enum SearchFilter {
     Errors,
     /// Search only panes listed in the agent pane set.
     Agents,
+    /// Search one captured command per OSC 133 command run.
+    Commands,
 }
 
 impl SearchFilter {
@@ -236,6 +260,7 @@ impl SearchFilter {
             Self::All => true,
             Self::Agents => agent_panes.contains(&pane_id),
             Self::Errors => is_error_line(line),
+            Self::Commands => false,
         }
     }
 }
@@ -262,6 +287,7 @@ impl SearchEngine {
             options: MatchOptions::default(),
             filter: SearchFilter::All,
             agent_panes: Vec::new(),
+            commands: Vec::new(),
             total: 0,
             error: None,
             refine: None,
@@ -308,6 +334,32 @@ impl SearchEngine {
         self.filter = filter;
         self.agent_panes.clear();
         self.agent_panes.extend_from_slice(agent_panes);
+        self.refine = None;
+        self.selected = 0;
+        self.matches.clear();
+        self.total = 0;
+        self.error = None;
+    }
+
+    /// Replace captured command runs and synchronously rescore.
+    pub fn set_commands(&mut self, commands: &[SearchCommand], sources: &[SearchSource<'_>]) {
+        if self.commands.as_slice() == commands {
+            return;
+        }
+        self.commands.clear();
+        self.commands.extend_from_slice(commands);
+        self.refine = None;
+        self.selected = 0;
+        self.recompute(sources, &|| false);
+    }
+
+    /// Replace captured command runs without scoring; a worker scans next.
+    pub fn queue_commands(&mut self, commands: &[SearchCommand]) {
+        if self.commands.as_slice() == commands {
+            return;
+        }
+        self.commands.clear();
+        self.commands.extend_from_slice(commands);
         self.refine = None;
         self.selected = 0;
         self.matches.clear();
@@ -509,7 +561,7 @@ impl SearchEngine {
         // Flatten every source line, keeping back-references.
         let filter = self.filter;
         let agent_panes = &self.agent_panes;
-        let flat: Vec<FlatLine<'_>> = sources
+        let mut flat: Vec<FlatLine<'_>> = sources
             .iter()
             .flat_map(|&(pane_id, label, buf)| {
                 let n = buf.len();
@@ -522,10 +574,27 @@ impl SearchEngine {
                     // to `now` rather than skipping keeps a real line from
                     // vanishing out of the results.
                     let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at))
+                    Some((pane_id, idx, line, label, n - 1 - idx, captured_at, None))
                 })
             })
             .collect();
+        if filter == SearchFilter::Commands {
+            flat = self
+                .commands
+                .iter()
+                .map(|command| {
+                    (
+                        command.pane_id,
+                        command.line_idx,
+                        command.command.as_str(),
+                        command.pane_label.as_str(),
+                        command.from_tail,
+                        command.captured_at,
+                        Some(command.run_id),
+                    )
+                })
+                .collect();
+        }
 
         let mk = |f: &FlatLine<'_>, score: u32, span, repeat| SearchMatch {
             pane_id: f.0,
@@ -537,6 +606,7 @@ impl SearchEngine {
             from_tail: f.4,
             captured_at: f.5,
             repeat,
+            command_run: f.6,
         };
 
         let mut hits: Vec<RankedSearchHit> = Vec::new();
@@ -689,10 +759,11 @@ impl SearchEngine {
                 }
             }
         }
-        let mut groups: HashMap<(u32, &str), usize> = HashMap::with_capacity(hits.len());
+        let mut groups: HashMap<(u32, &str, Option<u64>), usize> =
+            HashMap::with_capacity(hits.len());
         let mut grouped: Vec<GroupedSearchHit> = Vec::with_capacity(hits.len());
         for (i, score, span) in hits {
-            let key = (flat[i].0, flat[i].2);
+            let key = (flat[i].0, flat[i].2, flat[i].6);
             if let Some(&group_idx) = groups.get(&key) {
                 grouped[group_idx].3 += 1;
                 if flat[i].4 < flat[grouped[group_idx].0].4 {
@@ -780,6 +851,48 @@ mod tests {
         assert!(search.matches().iter().all(|m| m.pane_id == 2));
     }
 
+    #[test]
+    fn command_filter_returns_one_identity_per_captured_run() {
+        let history = buf_from(&[
+            "cargo test",
+            "test output mentions cargo test",
+            "cargo test",
+        ]);
+        let sources = [(7, "shell", &history)];
+        let commands = [
+            SearchCommand {
+                pane_id: 7,
+                run_id: 1,
+                line_idx: 0,
+                from_tail: 2,
+                command: "cargo test".into(),
+                pane_label: "worktree · tab · shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+            SearchCommand {
+                pane_id: 7,
+                run_id: 3,
+                line_idx: 2,
+                from_tail: 0,
+                command: "cargo test".into(),
+                pane_label: "worktree · tab · shell".into(),
+                captured_at: std::time::UNIX_EPOCH,
+            },
+        ];
+
+        let mut search = engine(SearchScope::Pane(7));
+        search.queue_commands(&commands);
+        search.set_filter(SearchFilter::Commands, &[], &sources);
+        search.set_query("cargo test", &sources);
+
+        assert_eq!(search.matches().len(), 2);
+        assert!(search.matches().iter().all(|hit| hit.line == "cargo test"));
+        assert!(search.matches().iter().all(|hit| hit.pane_id == 7));
+        let run_ids: std::collections::HashSet<_> =
+            search.matches().iter().map(|hit| hit.command_run).collect();
+        assert_eq!(run_ids, [Some(1), Some(3)].into_iter().collect());
+    }
+
     fn reference_matches(
         query: &str,
         mode: MatchMode,
@@ -794,7 +907,7 @@ mod tests {
                 let n = buf.len();
                 buf.iter().enumerate().map(move |(idx, line)| {
                     let captured_at = buf.captured_at(idx).unwrap_or_else(SystemTime::now);
-                    (pane_id, idx, line, label, n - 1 - idx, captured_at)
+                    (pane_id, idx, line, label, n - 1 - idx, captured_at, None)
                 })
             })
             .collect();
@@ -808,6 +921,7 @@ mod tests {
             from_tail: f.4,
             captured_at: f.5,
             repeat,
+            command_run: f.6,
         };
 
         let mut hits: Vec<RankedSearchHit> = Vec::new();
