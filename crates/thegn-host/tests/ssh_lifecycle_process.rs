@@ -424,7 +424,6 @@ fn git(repo: &Path, args: &[&str]) -> Output {
         .env("HOME", repo.parent().unwrap_or(repo))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG", "/dev/null")
         .env("GIT_CONFIG_COUNT", "0")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .output()

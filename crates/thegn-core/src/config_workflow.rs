@@ -785,7 +785,9 @@ mod tests {
                 };
                 let is_config = in_multiline
                     || is_header
-                    || candidate.starts_with('{')
+                    // Inline-table rows carry `=`; prose such as
+                    // `{issue_number} {branch}` placeholders does not.
+                    || (candidate.starts_with('{') && candidate.contains('='))
                     || candidate.starts_with('}')
                     || candidate.starts_with(']')
                     || candidate.starts_with(',')
@@ -1424,9 +1426,11 @@ goto = "review"
             "#,
         )
         .unwrap();
-        assert!(validate_workflows(&rejected)
-            .iter()
-            .any(|error| error.contains("unknown test class \"future-class\"")));
+        assert!(
+            validate_workflows(&rejected)
+                .iter()
+                .any(|error| error.contains("unknown test class \"future-class\""))
+        );
     }
 
     #[test]
@@ -1508,11 +1512,11 @@ goto = "review"
                     block.push('\n');
                 }
             }
-            let chart =
-                chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
-            let mut config: crate::config::Config = toml::from_str(&chart).unwrap_or_else(|error| {
-                panic!("invalid legacy chart in {}: {error}", path.display())
-            });
+            let chart = chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
+            let mut config: crate::config::Config =
+                toml::from_str(&chart).unwrap_or_else(|error| {
+                    panic!("invalid legacy chart in {}: {error}", path.display())
+                });
             install_pipeline_workflow(&mut config);
             assert!(config.workflows["pipeline"].reserved, "{}", path.display());
             assert!(

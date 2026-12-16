@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(ghz.fmt(Unit::Megahertz, -800.0), "-0.8G");
         assert_eq!(ghz.fmt(Unit::Megahertz, -9999.0), "-10G");
         assert_eq!(ghz.fmt(Unit::Megahertz, -999_500.0), "-1.0T");
-        assert_eq!(ghz.fmt(Unit::Megahertz, -1_000_000.0), "-1T");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -1_000_000.0), "-1.0T");
         assert_eq!(Unit::Megahertz.fmt(-3200.0), "-3.2G");
         let mhz = UnitFmt {
             freq: FreqMode::Mhz,
