@@ -1578,12 +1578,6 @@
       ]
     },
     {
-      "issue": "THE-2822",
-      "project": "Client API & Remote Access",
-      "changes": [],
-      "no_spec_rationale": "Split delivery issue only: its six bounded lanes update existing OpenSpecs directly, while THE-2820 and THE-2821 own adjacent scope and host-identity changes."
-    },
-    {
       "issue": "THE-2833",
       "project": "Agent & Workflow Platform",
       "changes": [

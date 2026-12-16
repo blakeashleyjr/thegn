@@ -909,7 +909,6 @@ coverage-html:
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
     bash test/blocking-handler-ratchet.sh
-    bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
     python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS

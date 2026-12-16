@@ -11,8 +11,8 @@ use thegn_metrics::collect::{
     frame::{FramePool, MonitorFrame, Parts},
     health::Health,
     registry::Registry,
+    schedule::Mode,
 };
-pub(crate) use thegn_metrics::collect::schedule::Mode;
 
 const THREAD_NAME: &str = "thegn-monitor";
 
@@ -147,7 +147,6 @@ type Spawn = Arc<
     dyn Fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> + Send + Sync,
 >;
 
-#[derive(Clone)]
 struct SpawnInputs {
     factory: Factory,
     clock: Arc<dyn Clock>,
@@ -273,7 +272,6 @@ impl MonitorSampler {
 
     fn reap_finished(&mut self) {
         if matches!(self.shared.lock().phase, Phase::Stopped | Phase::Failed)
-            && self.handle.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(handle) = self.handle.take()
         {
             if let Err(error) = handle.join() {
@@ -284,12 +282,6 @@ impl MonitorSampler {
                 self.failed = true;
             }
         }
-    }
-
-    pub(crate) fn reap_retired(&mut self) -> bool {
-        self.request_stop();
-        self.reap_finished();
-        self.handle.is_none()
     }
 
     fn start_worker(&mut self, mode: Mode, demand: Demand) {
@@ -552,7 +544,7 @@ fn publish(shared: &Shared, frame: &MonitorFrame, generation: u64, wake: &Wake) 
 fn publish_box(shared: &Shared, frame: Box<MonitorFrame>, wake: &Wake) {
     let (replaced, needs_wake) = {
         let mut state = shared.lock();
-        if state.stop || state.mode != Mode::Open || frame.demand_gen != state.generation {
+        if state.stop {
             state.pool.recycle(frame);
             return;
         }
