@@ -2677,21 +2677,21 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 anyhow::bail!("--fix cannot be combined with a doctor subcommand");
             }
             match action {
-            Some(DoctorAction::Bundle { args }) => {
-                cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
+                Some(DoctorAction::Bundle { args }) => {
+                    cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
+                }
+                None => cmd::doctor::run(
+                    &cfg,
+                    json,
+                    strict,
+                    fix,
+                    full,
+                    config_path,
+                    repo_context,
+                    &cli.overrides,
+                ),
             }
-            None => cmd::doctor::run(
-                &cfg,
-                json,
-                strict,
-                fix,
-                full,
-                config_path,
-                repo_context,
-                &cli.overrides,
-            ),
-            }
-        },
+        }
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
         Command::Setup => Ok(()),

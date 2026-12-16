@@ -933,10 +933,10 @@ fn landing_for_slug(session: &crate::session::Session, slug: Option<&str>) -> Op
 mod tests {
     use super::{
         DeleteCtx, TargetState, close_failure_notice, close_groups_durably, delete_paths_verified,
-        group_names_for,
-        hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice, landing_for_slug,
-        lead_terminal_close_refusal, next_or_prev, pending_delete_refusal, pending_target_refusal,
-        remote_delete_description, request_group_delete, resolve_group_indices, target_state,
+        group_names_for, hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice,
+        landing_for_slug, lead_terminal_close_refusal, next_or_prev, pending_delete_refusal,
+        pending_target_refusal, remote_delete_description, request_group_delete,
+        resolve_group_indices, target_state,
     };
     use crate::session::{GroupKind, Session, WorktreeGroup};
     use std::collections::HashSet;

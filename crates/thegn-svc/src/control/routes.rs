@@ -453,7 +453,9 @@ pub fn build_call(
                 return Err(format!("unknown issues.list filter `{key}`"));
             }
         }
-        for key in ["status", "project", "query", "cursor", "repo", "team", "label"] {
+        for key in [
+            "status", "project", "query", "cursor", "repo", "team", "label",
+        ] {
             if params.get(key).is_some_and(|value| !value.is_string()) {
                 return Err(format!("issues.list filter `{key}` must be a string"));
             }

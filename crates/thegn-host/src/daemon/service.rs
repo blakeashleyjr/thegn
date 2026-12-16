@@ -8857,7 +8857,11 @@ mod tests {
         assert!(!listing.complete);
         assert_eq!(listing.incomplete.len(), 1);
         assert_eq!(listing.incomplete[0].account, "aggregate");
-        assert!(listing.incomplete[0].reason.contains("truncated to 150 rows"));
+        assert!(
+            listing.incomplete[0]
+                .reason
+                .contains("truncated to 150 rows")
+        );
     }
 
     #[tokio::test]

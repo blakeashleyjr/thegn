@@ -211,13 +211,7 @@ pub(crate) fn reconcile_drawer_runtime(
         let identity = session
             .active_group()
             .and_then(|group| group.git_identity.as_ref());
-        drawer_runtime.reconcile_with_identity(
-            cfg,
-            &dir,
-            identity,
-            panes,
-            center,
-        );
+        drawer_runtime.reconcile_with_identity(cfg, &dir, identity, panes, center);
     }
     sync_drawer_runtime_mirror(drawer_runtime, drawer, drawer_home);
 }
@@ -732,10 +726,7 @@ pub async fn main(
     // Use the admitted layered log settings. `THEGN_LOG` remains an explicit
     // request for file output because `Role::Host` has no stderr layer.
     {
-        install_host_logger(
-            admitted.as_ref(),
-            std::env::var_os("THEGN_LOG").is_some(),
-        );
+        install_host_logger(admitted.as_ref(), std::env::var_os("THEGN_LOG").is_some());
     }
 
     // Perf self-profiler master switch: on when `THEGN_PERF=1` or
@@ -12660,9 +12651,11 @@ async fn event_loop<T: Terminal>(
                 })
             });
             for captured in &captured_groups {
-                if let Some(group) = session.worktrees.iter_mut().find(|group| {
-                    crate::workspace_pool::identity_capture_matches(group, captured)
-                }) {
+                if let Some(group) = session
+                    .worktrees
+                    .iter_mut()
+                    .find(|group| crate::workspace_pool::identity_capture_matches(group, captured))
+                {
                     group.git_identity.clone_from(&captured.git_identity);
                 }
             }

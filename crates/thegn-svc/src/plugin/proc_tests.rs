@@ -391,13 +391,7 @@ fn missing_executable_is_classified_before_spawn() {
 #[test]
 fn missing_path_program_is_classified_from_spawn_enoent() {
     let program = format!("thegn-missing-plugin-{}", std::process::id());
-    let err = spawn_ndjson(
-        &[program],
-        &BTreeMap::new(),
-        None,
-        Duration::from_secs(1),
-    )
-    .unwrap_err();
+    let err = spawn_ndjson(&[program], &BTreeMap::new(), None, Duration::from_secs(1)).unwrap_err();
     assert!(matches!(
         err,
         PluginError::Spawn(message) if message.starts_with(MISSING_EXECUTABLE_PREFIX)

@@ -226,8 +226,9 @@ fn main_worktree_from_git(dir: &Path) -> (Option<PathBuf>, bool) {
         | crate::git_run::GitOutcome::Timeout
         | crate::git_run::GitOutcome::Cancelled
         | crate::git_run::GitOutcome::OutputLimit(_) => return (None, false),
-        crate::git_run::GitOutcome::Exit { .. }
-        | crate::git_run::GitOutcome::EmptyRefused => return (None, true),
+        crate::git_run::GitOutcome::Exit { .. } | crate::git_run::GitOutcome::EmptyRefused => {
+            return (None, true);
+        }
     };
     let Some(common) = git_path_line(&bytes) else {
         return (None, true);
@@ -1242,7 +1243,11 @@ mod tests {
         git_ok(&bare, &["init", "-q", "--bare"]);
         for dir in [&sub, &bare] {
             assert_eq!(main_worktree_from_files(dir), None);
-            assert!(main_worktree(dir).is_some(), "git fallback for {}", dir.display());
+            assert!(
+                main_worktree(dir).is_some(),
+                "git fallback for {}",
+                dir.display()
+            );
         }
         // A `.git` directory git would not accept is not guessed at.
         let fake = base.join("fake");

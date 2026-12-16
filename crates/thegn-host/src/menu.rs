@@ -2374,15 +2374,17 @@ mod tests {
     fn unverified_dormant_worktree_menu_has_no_destructive_choice() {
         let menu = close_or_delete_unverified_menu(1, "app/dormant");
         assert_eq!(menu.items()[0].choice, MenuChoice::ConfirmCloseWorktrees);
-        assert!(menu
-            .items()
-            .iter()
-            .all(|item| !matches!(&item.choice, MenuChoice::ConfirmDeleteWorktrees { .. })));
+        assert!(
+            menu.items()
+                .iter()
+                .all(|item| !matches!(&item.choice, MenuChoice::ConfirmDeleteWorktrees { .. }))
+        );
         assert_eq!(menu.items()[1].choice, MenuChoice::Dismiss);
-        assert!(menu
-            .body()
-            .unwrap()
-            .contains("refresh placement and pull-back status"));
+        assert!(
+            menu.body()
+                .unwrap()
+                .contains("refresh placement and pull-back status")
+        );
     }
 
     #[test]

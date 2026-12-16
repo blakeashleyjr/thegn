@@ -819,12 +819,20 @@ mod tests {
         );
         assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1);
 
-        assert!(db
-            .tenancy_force(
-                &ten("forced-too-large", &host, "", TenancyMode::Pinned, 1, u64::MAX),
+        assert!(
+            db.tenancy_force(
+                &ten(
+                    "forced-too-large",
+                    &host,
+                    "",
+                    TenancyMode::Pinned,
+                    1,
+                    u64::MAX
+                ),
                 3
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(db.reserved_totals(&host).unwrap().mem_mb, 1);
     }
 
@@ -836,7 +844,11 @@ mod tests {
         reserved.req.mem_ceiling_mb = Some(u64::MAX);
         db.tenancy_reserve(&reserved, (10, 10), 1).unwrap();
         assert_eq!(
-            db.tenancy_for("limited").unwrap().unwrap().req.mem_ceiling_mb,
+            db.tenancy_for("limited")
+                .unwrap()
+                .unwrap()
+                .req
+                .mem_ceiling_mb,
             Some(u64::MAX)
         );
 
@@ -844,7 +856,11 @@ mod tests {
         forced.req.mem_ceiling_mb = Some(u64::MAX);
         db.tenancy_force(&forced, 2).unwrap();
         assert_eq!(
-            db.tenancy_for("pinned").unwrap().unwrap().req.mem_ceiling_mb,
+            db.tenancy_for("pinned")
+                .unwrap()
+                .unwrap()
+                .req
+                .mem_ceiling_mb,
             Some(u64::MAX)
         );
     }

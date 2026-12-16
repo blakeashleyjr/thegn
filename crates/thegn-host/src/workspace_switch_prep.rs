@@ -371,11 +371,10 @@ pub(crate) fn request_workspace_switch(
     let runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
         let target = std::path::PathBuf::from(&job_request.target);
-        let is_git_repo = tokio::task::spawn_blocking(move || {
-            thegn_core::repo::main_worktree(&target).is_some()
-        })
-        .await
-        .unwrap_or(false);
+        let is_git_repo =
+            tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&target).is_some())
+                .await
+                .unwrap_or(false);
         crate::db_task::persist_critical(move |db| {
             let mut result =
                 Session::prepare_workspace_switch(&job_request.target, db, &cfg, is_git_repo);
@@ -432,8 +431,7 @@ pub(crate) fn request_registered_adoption(
     let runtime = tokio::runtime::Handle::current();
     crate::db_task::persist_critical(move |db| {
         let mut rows = Session::prepare_registered_adoption(&session_id, &existing, db, &cfg);
-        let capture_plan =
-            crate::drawer_state::prepare_group_identity_capture(db, &cfg, &mut rows);
+        let capture_plan = crate::drawer_state::prepare_group_identity_capture(db, &cfg, &mut rows);
         let (registry, _observations) = crate::hydrate::db_worktree_list_with_snapshot(db, &cfg);
         // Read AFTER the registry pass: it deletes dead rows, and the raw rows
         // keep THE-516 quarantined tabs that the registry list drops on purpose.
@@ -535,7 +533,9 @@ pub(crate) fn adopted_snapshot_is_newest(
     seq: u64,
     newest_by_session: &mut std::collections::HashMap<String, u64>,
 ) -> bool {
-    let newest = newest_by_session.entry(session_id.to_owned()).or_insert(seq);
+    let newest = newest_by_session
+        .entry(session_id.to_owned())
+        .or_insert(seq);
     if seq < *newest {
         return false;
     }
@@ -577,7 +577,13 @@ pub(crate) fn request_connect_root(
             Ok(result) => result,
             Err(error) => {
                 tracing::debug!(target: "thegn::workspace_switch", %error, "connect-root root lookup worker failed");
-                (None, fallback_group_paths.into_iter().map(|p| (p.clone(), p)).collect())
+                (
+                    None,
+                    fallback_group_paths
+                        .into_iter()
+                        .map(|p| (p.clone(), p))
+                        .collect(),
+                )
             }
         };
         crate::db_task::persist_critical(move |db| {
@@ -621,7 +627,12 @@ fn read_connect_registry(db: &thegn_core::db::Db) -> anyhow::Result<ConnectRegis
     let workspaces = db
         .workspaces()?
         .into_iter()
-        .map(|row| (crate::nav::canonicalize_registered_path(&row.repo_path), row.repo_path))
+        .map(|row| {
+            (
+                crate::nav::canonicalize_registered_path(&row.repo_path),
+                row.repo_path,
+            )
+        })
         .collect();
     Ok((worktrees, workspaces))
 }
@@ -1226,7 +1237,8 @@ mod tests {
     fn created_repo_carries_its_sidebar_entry_into_the_cold_apply() {
         let mut pending = PendingSwitch::default();
         let mut spec = workspace_create_spec("~/typed");
-        spec.after.landed_notice = Some("submodules were not initialized: approval required".into());
+        spec.after.landed_notice =
+            Some("submodules were not initialized: approval required".into());
         let request = pending.begin(spec);
         let prepared = PreparedWorkspaceSwitch {
             worktrees: vec![crate::session::WorktreeGroup::new(
@@ -1668,7 +1680,10 @@ mod tests {
 
     #[test]
     fn connect_root_tab_is_resolved_against_the_current_session_paths() {
-        let requested = vec![("/a".to_string(), "/a".to_string()), ("/b".to_string(), "/b".to_string())];
+        let requested = vec![
+            ("/a".to_string(), "/a".to_string()),
+            ("/b".to_string(), "/b".to_string()),
+        ];
         let current = vec!["/b".to_string(), "/a".to_string()];
         assert_eq!(
             resolve_connect_tab_index(true, 1, &requested, &current),

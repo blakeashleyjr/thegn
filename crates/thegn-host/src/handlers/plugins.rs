@@ -1237,7 +1237,9 @@ fn drain_with_responder(
                     tracing::warn!(target: "thegn::plugin", plugin = %plugin, error = %e, "one-shot run failed");
                     let permanently_missing = one_shot_executable_missing(&e);
                     let text = if permanently_missing {
-                        format!("plugin {plugin}: executable missing — disabled until config reload")
+                        format!(
+                            "plugin {plugin}: executable missing — disabled until config reload"
+                        )
                     } else {
                         one_shot_failure_status(&plugin, &e)
                     };
@@ -1384,9 +1386,12 @@ fn one_shot_failure_status(plugin: &str, error: &thegn_svc::plugin::PluginError)
 
 fn one_shot_executable_missing(error: &thegn_svc::plugin::PluginError) -> bool {
     match error {
-        thegn_svc::plugin::PluginError::Exit { code: Some(127), .. } => true,
-        thegn_svc::plugin::PluginError::Spawn(message) => message
-            .starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX),
+        thegn_svc::plugin::PluginError::Exit {
+            code: Some(127), ..
+        } => true,
+        thegn_svc::plugin::PluginError::Spawn(message) => {
+            message.starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX)
+        }
         _ => false,
     }
 }
@@ -6525,10 +6530,8 @@ mod tests {
         )
         .unwrap();
 
-        let admitted = thegn_svc::plugin::loader::admit(
-            &thegn_core::config::Config::default(),
-            tmp.path(),
-        );
+        let admitted =
+            thegn_svc::plugin::loader::admit(&thegn_core::config::Config::default(), tmp.path());
         let problems = admitted.startable().unwrap_err();
         assert!(problems[0].problem.contains(marker));
 

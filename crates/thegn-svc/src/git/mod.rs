@@ -79,10 +79,7 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
 /// F18 audit: UI Git reads must not invoke repository-configured hooks. Local
 /// commands get the shared fsmonitor override from `util::git_cmd`; remote
 /// commands preserve this runner's existing argv contract.
-const READ_ONLY_CONFIG: &[&str] = &[
-    "-c",
-    "core.hooksPath=/dev/null",
-];
+const READ_ONLY_CONFIG: &[&str] = &["-c", "core.hooksPath=/dev/null"];
 
 fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Remote and provider locations run git on the remote host through their

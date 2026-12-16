@@ -138,10 +138,7 @@ impl WorkspacePool {
         self.parked.iter().flat_map(|(_, rw)| rw.worktrees.iter())
     }
 
-    pub(crate) fn apply_group_identities(
-        &mut self,
-        captures: &[crate::session::WorktreeGroup],
-    ) {
+    pub(crate) fn apply_group_identities(&mut self, captures: &[crate::session::WorktreeGroup]) {
         for group in self
             .parked
             .iter_mut()

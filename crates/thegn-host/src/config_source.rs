@@ -203,7 +203,10 @@ mod tests {
             crate::config_startup::ReloadOutcome::Published(first),
         )
         .expect("healthy current snapshot");
-        assert_eq!(current.config().branch_prefix, second.config().branch_prefix);
+        assert_eq!(
+            current.config().branch_prefix,
+            second.config().branch_prefix
+        );
         assert_eq!(current.revision().generation, 2);
     }
 }

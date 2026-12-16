@@ -63,8 +63,8 @@ type SidebarEnvironmentStatus = (
     Option<String>,
 );
 
-fn sidebar_environment_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>> {
+fn sidebar_environment_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>>,
     > = std::sync::OnceLock::new();
@@ -2030,7 +2030,9 @@ fn collect_sidebar_status(
     let locations = thegn_core::remote::WorktreeLocations::from_rows(&db_worktrees);
     let active_worktree = session.active_group().map(|group| group.path.clone());
     let live_agent_worktrees: std::collections::HashSet<String> =
-        crate::agent_output::snapshot_live_agents().into_iter().collect();
+        crate::agent_output::snapshot_live_agents()
+            .into_iter()
+            .collect();
     let mut environment_cache = sidebar_environment_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -2153,10 +2155,8 @@ fn collect_sidebar_status(
         );
     }
     if db_worktrees_ok {
-        let registered_worktrees: std::collections::HashSet<&str> = db_worktrees
-            .iter()
-            .map(|wt| wt.worktree.as_str())
-            .collect();
+        let registered_worktrees: std::collections::HashSet<&str> =
+            db_worktrees.iter().map(|wt| wt.worktree.as_str()).collect();
         environment_cache.retain(|worktree, _| registered_worktrees.contains(worktree.as_str()));
         *sidebar_environment_cache()
             .lock()
@@ -3472,7 +3472,9 @@ pub(crate) fn build_model(
     let mut sidebar_workspaces = workspace_list(session, Some(db));
     let active_sidebar_worktree = session.active_group().map(|group| group.path.clone());
     let live_sidebar_agents: std::collections::HashSet<String> =
-        crate::agent_output::snapshot_live_agents().into_iter().collect();
+        crate::agent_output::snapshot_live_agents()
+            .into_iter()
+            .collect();
     let (sidebar_db_worktrees, branch_observations) = db_worktree_list_with_snapshot_scoped(
         db,
         &app_cfg,

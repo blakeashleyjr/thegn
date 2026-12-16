@@ -922,37 +922,31 @@ impl FileSink {
         let file = dir_handle.open_or_create_regular_nofollow_append(name)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let marker_id = NEXT_FILE_SINK_MARKER.fetch_add(1, Ordering::Relaxed);
-        let marker_name = format!(
-            "{name}.writer-start.{}.{}",
-            std::process::id(),
-            marker_id
-        );
+        let marker_name = format!("{name}.writer-start.{}.{}", std::process::id(), marker_id);
         let writer_marker = match dir_handle.open_or_create_regular_nofollow_append(&marker_name) {
-            Ok(mut marker) => {
-                match marker.try_lock() {
-                    Ok(()) => {
-                        if let Err(error) = marker
-                            .set_len(0)
-                            .and_then(|()| writeln!(marker, "{}", std::process::id()))
-                        {
-                            eprintln!(
-                                "thegn could not record the writer start for {}: {error}",
-                                path.display()
-                            );
-                            None
-                        } else {
-                            Some(marker)
-                        }
-                    }
-                    Err(error) => {
+            Ok(mut marker) => match marker.try_lock() {
+                Ok(()) => {
+                    if let Err(error) = marker
+                        .set_len(0)
+                        .and_then(|()| writeln!(marker, "{}", std::process::id()))
+                    {
                         eprintln!(
-                            "thegn could not lock the writer-start marker for {}: {error}",
+                            "thegn could not record the writer start for {}: {error}",
                             path.display()
                         );
                         None
+                    } else {
+                        Some(marker)
                     }
                 }
-            }
+                Err(error) => {
+                    eprintln!(
+                        "thegn could not lock the writer-start marker for {}: {error}",
+                        path.display()
+                    );
+                    None
+                }
+            },
             Err(error) => {
                 eprintln!(
                     "thegn could not record the writer start for {}: {error}",

@@ -817,7 +817,9 @@ fn build_list_page_query(
             .map(|label| format!("\"{}\"", escape_graphql_str(label)))
             .collect::<Vec<_>>()
             .join(", ");
-        conditions.push(format!("labels: {{ some: {{ name: {{ in: [{labels}] }} }} }}"));
+        conditions.push(format!(
+            "labels: {{ some: {{ name: {{ in: [{labels}] }} }} }}"
+        ));
     }
 
     if let Some(team_id) = filter.team.as_deref().or(team_id) {
@@ -1873,12 +1875,9 @@ impl IssueBackend for LinearBackend {
             }}"#
             );
             let data: IssueUpdateData = Self::gql_for_update(&mut op, &query, Vars {}).await?;
-            let mut updated = data
-                .issue_update
-                .issue
-                .ok_or_else(|| {
-                    IssueError::Api("Linear update failed: update returned no issue".into())
-                })?;
+            let mut updated = data.issue_update.issue.ok_or_else(|| {
+                IssueError::Api("Linear update failed: update returned no issue".into())
+            })?;
             let mut applied = Vec::new();
             let mut unverified = Vec::new();
             if let Some(want) = wanted_state_type {
@@ -2877,9 +2876,10 @@ mod tests {
             for query in queries.iter() {
                 assert!(query.contains(r#"state: { type: { in: ["unstarted"] } }"#));
                 assert!(query.contains(r#"project: { name: { eq: "runtime" } }"#));
-                assert!(query.contains(
-                    r#"labels: { some: { name: { in: ["Dogfood", "priority"] } } }"#
-                ));
+                assert!(
+                    query
+                        .contains(r#"labels: { some: { name: { in: ["Dogfood", "priority"] } } }"#)
+                );
                 assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
                 assert!(query.contains(r#"team: { key: { eq: "THE" } }"#));
             }

@@ -396,7 +396,10 @@ fn run_fetch_with_timeout(
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
         use std::io::Read;
         let mut bytes = Vec::new();
-        stderr.take(1024 * 1024).read_to_end(&mut bytes).map(|_| bytes)
+        stderr
+            .take(1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -418,9 +421,9 @@ fn run_fetch_with_timeout(
             }
             Err(error) => {
                 group.kill();
-                child.wait().map_err(|wait_error| {
-                    format!("{error}; child reap failed: {wait_error}")
-                })?;
+                child
+                    .wait()
+                    .map_err(|wait_error| format!("{error}; child reap failed: {wait_error}"))?;
                 stderr_reader
                     .join()
                     .map_err(|_| "git fetch stderr reader panicked".to_string())?
@@ -571,9 +574,10 @@ fn match_session_checkouts(
         .filter_map(|(path, branch)| {
             // Resolve the off-host checkout identity first. Its reported path
             // may also be a real host path belonging to an unrelated row.
-            if loc_path.as_deref().is_some_and(|loc| {
-                std::path::Path::new(path.trim_end_matches('/')) == loc
-            }) {
+            if loc_path
+                .as_deref()
+                .is_some_and(|loc| std::path::Path::new(path.trim_end_matches('/')) == loc)
+            {
                 origin_found = true;
                 return seen
                     .insert(host_worktree.to_string())
@@ -1527,11 +1531,8 @@ mod tests {
             route: Some(vec!["inbox".into(), "toast".into()]),
             ..Default::default()
         });
-        let notify = crate::notify::NotifyState::new(
-            notification_config,
-            String::new(),
-            waker.clone(),
-        );
+        let notify =
+            crate::notify::NotifyState::new(notification_config, String::new(), waker.clone());
         notify.set_toast_tx(toast_tx.clone());
         let wt = format!("/test/notify-behind-{}", std::process::id());
         let checkouts = vec![(wt.clone(), Some("main".to_string()))];
@@ -1570,7 +1571,10 @@ mod tests {
             None,
             "an inbox INSERT failure must stay pending"
         );
-        assert!(toast_rx.try_recv().is_err(), "failed persistence cannot emit a toast");
+        assert!(
+            toast_rx.try_recv().is_err(),
+            "failed persistence cannot emit a toast"
+        );
         assert!(db.get_all_notifications(10).unwrap().is_empty());
 
         rusqlite::Connection::open(&db_path)
@@ -1586,7 +1590,10 @@ mod tests {
         ));
         notify_behind(&checkouts, &branches, &notify);
         assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
-        assert!(toast_rx.try_recv().is_err(), "same behind count is emitted once");
+        assert!(
+            toast_rx.try_recv().is_err(),
+            "same behind count is emitted once"
+        );
 
         let mut transient_config = thegn_core::config::Config::default().notifications;
         transient_config.rules.push(NotificationRule {
@@ -1594,11 +1601,7 @@ mod tests {
             route: Some(vec!["toast".into()]),
             ..Default::default()
         });
-        let transient = crate::notify::NotifyState::new(
-            transient_config,
-            String::new(),
-            waker,
-        );
+        let transient = crate::notify::NotifyState::new(transient_config, String::new(), waker);
         transient.set_toast_tx(toast_tx);
         let (decision, id) = crate::notify::record_inbox_required(
             &db,
@@ -1668,7 +1671,6 @@ mod tests {
         assert!(claim(&repo, 1_500, 60));
         release(&repo, 1_500, true, 300);
     }
-
 }
 
 #[cfg(test)]

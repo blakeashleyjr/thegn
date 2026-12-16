@@ -2109,10 +2109,12 @@ mod issue_status_filter_tests {
             }))
             .is_err()
         );
-        assert!(serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
-            "team": "THE"
-        }))
-        .is_ok());
+        assert!(
+            serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+                "team": "THE"
+            }))
+            .is_ok()
+        );
     }
 }
 

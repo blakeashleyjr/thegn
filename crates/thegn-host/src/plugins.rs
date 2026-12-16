@@ -1355,7 +1355,9 @@ fn start_poll_worker(
 
 fn permanent_missing_executable(error: &thegn_svc::plugin::PluginError) -> bool {
     match error {
-        thegn_svc::plugin::PluginError::Exit { code: Some(127), .. } => true,
+        thegn_svc::plugin::PluginError::Exit {
+            code: Some(127), ..
+        } => true,
         thegn_svc::plugin::PluginError::Spawn(message) => {
             message.starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX)
         }
@@ -2315,10 +2317,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
-                fired_tx.send((id.to_string(), payload)).unwrap();
-                None
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
             done_tx.send(()).unwrap();
         });
 
@@ -2349,10 +2356,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
-                fired_tx.send((id.to_string(), payload)).unwrap();
-                None
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
         });
 
         assert_eq!(
@@ -2389,10 +2401,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, |_| true, move |id, payload| {
-                fired_tx.send((id.to_string(), payload)).unwrap();
-                None
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
         });
 
         assert_eq!(
@@ -2410,9 +2427,7 @@ mod tests {
         let timers = Arc::new(RespawnTimers::<u32>::default());
         {
             let mut state = lock(&timers.state);
-            state
-                .queue
-                .schedule("plugin".into(), Instant::now(), 1);
+            state.queue.schedule("plugin".into(), Instant::now(), 1);
         }
         let stop = Arc::new(StopSignal::default());
         let disabled: Disabled = Arc::new(Mutex::new(Default::default()));

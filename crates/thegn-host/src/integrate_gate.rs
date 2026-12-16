@@ -832,11 +832,7 @@ impl Workspace {
         );
         let resolved = String::from_utf8(probe(
             repo.path(),
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{oid}^{{commit}}"),
-            ],
+            &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
         )?)
         .context("requested gate commit could not be resolved")?;
         ensure!(
@@ -913,28 +909,14 @@ impl Workspace {
                     lock.verify()?;
                 }
                 ensure!(
-                    gate_git_ok(
-                        &wt,
-                        &[
-                            "checkout",
-                            "--detach",
-                            "--force",
-                            oid
-                        ]
-                    ),
+                    gate_git_ok(&wt, &["checkout", "--detach", "--force", oid]),
                     "gate checkout failed; existing path retained without repair"
                 );
                 previous.verify(Some(oid))?;
                 ensure!(
                     gate_git_ok(
                         &wt,
-                        &[
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "clean",
-                            "-ffdx",
-                            "-q"
-                        ]
+                        &["-c", "core.hooksPath=/dev/null", "clean", "-ffdx", "-q"]
                     ),
                     "gate cleanup of untracked files failed; existing path retained"
                 );
@@ -1004,12 +986,7 @@ impl Workspace {
             command
                 .env("GIT_INDEX_FILE", &index.path)
                 .env("GIT_TERMINAL_PROMPT", "0")
-                .args([
-                    "-c",
-                    "core.trustctime=true",
-                    "-c",
-                    "core.checkstat=default",
-                ])
+                .args(["-c", "core.trustctime=true", "-c", "core.checkstat=default"])
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
