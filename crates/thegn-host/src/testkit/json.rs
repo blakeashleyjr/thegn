@@ -80,6 +80,7 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
         loc: Option<TestLocation>,
         state: TestState,
         msg: Option<String>,
+        retire: bool,
     }
     let mut by_id: BTreeMap<i64, Pending> = BTreeMap::new();
 
@@ -102,10 +103,10 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
                     .and_then(Value::as_str)
                     .unwrap_or("<test>")
                     .to_string();
-                // Skip dart's synthetic "loading …" harness tests.
-                if name.starts_with("loading ") {
-                    continue;
-                }
+                // Dart's synthetic "loading …" harness tests are dropped by
+                // their `hidden` testDone flag, not by name: a real test may
+                // be called "loading …", and a suite that fails to load
+                // reports `hidden: false` so its failure must stay visible.
                 let loc = dart_location(t);
                 by_id.insert(
                     id,
@@ -114,6 +115,7 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
                         loc,
                         state: TestState::Unknown,
                         msg: None,
+                        retire: false,
                     },
                 );
             }
@@ -123,12 +125,18 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
                 };
                 if let Some(p) = by_id.get_mut(&id) {
                     let hidden = v.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+                    let result = v.get("result").and_then(Value::as_str).unwrap_or("");
                     if hidden {
-                        by_id.remove(&id);
+                        // A hidden success is Dart's suite-loader harness row.
+                        // Return an Unknown row as a cache-retirement marker:
+                        // merge_results removes a prior visible loader failure
+                        // without displaying this synthetic success.
+                        p.state = TestState::Unknown;
+                        p.msg = None;
+                        p.retire = result == "success";
                         continue;
                     }
                     let skipped = v.get("skipped").and_then(Value::as_bool).unwrap_or(false);
-                    let result = v.get("result").and_then(Value::as_str).unwrap_or("");
                     p.state = if skipped {
                         TestState::Skip
                     } else if result == "success" {
@@ -159,7 +167,7 @@ fn parse_dart(text: &str) -> Vec<TestNode> {
     }
     by_id
         .into_values()
-        .filter(|p| p.state != TestState::Unknown)
+        .filter(|p| p.state != TestState::Unknown || p.retire)
         .map(|p| node(&p.name, p.state, p.loc, p.msg))
         .collect()
 }
@@ -325,6 +333,58 @@ mod tests {
         let fail = nodes.iter().find(|n| n.id == "is broken").unwrap();
         assert_eq!(fail.state, TestState::Fail);
         assert!(fail.message.as_deref().unwrap().contains("Expected"));
+    }
+
+    #[test]
+    fn dart_json_keeps_real_loading_tests_and_failed_suite_loads() {
+        let text = r#"
+{"type":"testStart","test":{"id":1,"name":"loading /x/test/bad_test.dart","url":null}}
+{"type":"error","testID":1,"error":"Failed to load: compile error","stackTrace":""}
+{"type":"testDone","testID":1,"result":"error","hidden":false}
+{"type":"testStart","test":{"id":2,"name":"loading spinner shows","url":"file:///x/test/ui_test.dart","line":3}}
+{"type":"testDone","testID":2,"result":"success","skipped":false,"hidden":false}
+"#;
+        let nodes = parse("dart", text);
+        let spinner = nodes.iter().find(|n| n.id == "loading spinner shows");
+        assert_eq!(spinner.unwrap().state, TestState::Pass);
+        let load = nodes
+            .iter()
+            .find(|n| n.id == "loading /x/test/bad_test.dart")
+            .expect("a failed suite load must surface");
+        assert_eq!(load.state, TestState::Fail);
+    }
+
+    #[test]
+    fn dart_successful_suite_load_retires_a_cached_load_failure() {
+        let failed = r#"
+{"type":"testStart","test":{"id":1,"name":"loading test/calc_test.dart","url":null}}
+{"type":"error","testID":1,"error":"Failed to load: compile error","stackTrace":""}
+{"type":"testDone","testID":1,"result":"failure","hidden":false}
+"#;
+        let loaded = r#"
+{"type":"testStart","test":{"id":1,"name":"loading test/calc_test.dart","url":null}}
+{"type":"testDone","testID":1,"result":"success","hidden":true}
+{"type":"testStart","test":{"id":2,"name":"adds","url":"file:///x/test/calc_test.dart","line":3}}
+{"type":"testDone","testID":2,"result":"success","hidden":false}
+"#;
+        let mut state = crate::panel::TestPanelState::default();
+        state.merge_results(&parse("dart", failed));
+        assert_eq!(state.summary.failed, 1);
+
+        let rerun = parse("dart", loaded);
+        let result_rows: Vec<_> = rerun
+            .iter()
+            .filter(|n| n.kind == TestNodeKind::Test)
+            .collect();
+        assert_eq!(result_rows.len(), 2);
+        assert!(result_rows.iter().any(|n| n.state == TestState::Unknown));
+        assert!(!result_rows
+            .iter()
+            .any(|n| n.label.starts_with("loading ") && n.state == TestState::Pass));
+        state.merge_results(&rerun);
+        assert_eq!(state.summary.failed, 0);
+        assert_eq!(state.summary.passed, 1);
+        assert!(state.nodes.iter().all(|n| n.id != "loading test/calc_test.dart"));
     }
 
     #[test]

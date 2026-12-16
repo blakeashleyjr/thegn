@@ -173,10 +173,22 @@ fn node(
     }
 }
 
-/// Extract a double-quoted XML attribute value (`key="value"`).
+/// Extract a double-quoted XML attribute value (`key="value"`). The key must
+/// start an attribute name, so `name` never matches inside `classname="…"`.
 fn attr(tag: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=\"");
-    let start = tag.find(&needle)? + needle.len();
+    let mut from = 0;
+    let start = loop {
+        let at = from + tag[from..].find(&needle)?;
+        let starts_name = tag[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_ascii_whitespace());
+        if starts_name {
+            break at + needle.len();
+        }
+        from = at + needle.len();
+    };
     let rest = &tag[start..];
     let end = rest.find('"')?;
     Some(xml_unescape(&rest[..end]))
@@ -213,7 +225,10 @@ fn collect(dir: &Path, ext: Option<&str>, recursive: bool, out: &mut Vec<PathBuf
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        // `DirEntry::file_type` does not follow symlinks: recursing through a
+        // symlinked directory could loop forever (e.g. `link -> ..`).
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
             if recursive {
                 collect(&p, ext, recursive, out);
             }
@@ -286,6 +301,37 @@ mod tests {
         assert_eq!(by("M.Broken").unwrap().state, TestState::Fail);
         assert_eq!(by("Old.Skipped").unwrap().state, TestState::Skip);
         assert_eq!(by("Old.Pass").unwrap().state, TestState::Pass);
+    }
+
+    #[test]
+    fn junit_name_is_not_read_from_classname_when_classname_comes_first() {
+        // pytest's junitxml writes `classname` before `name`.
+        let xml = r#"<testsuite><testcase classname="tests.test_calc" name="test_adds" time="0.1"/></testsuite>"#;
+        let nodes = parse_report(xml);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "tests.test_calc::test_adds");
+    }
+
+    #[test]
+    fn recursive_glob_does_not_follow_a_directory_symlink_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join("build/test-results");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("TEST-a.xml"),
+            r#"<testsuite><testcase name="a" classname="A"/></testsuite>"#,
+        )
+        .unwrap();
+        // A symlink back to an ancestor: following it recursed without end.
+        if thegn_core::fsperm::create_symlink(dir.path(), &reports.join("loop"), true).is_err() {
+            return;
+        }
+        let nodes = parse_glob(dir.path(), "build/test-results/**/*.xml");
+        let tests: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.kind == TestNodeKind::Test)
+            .collect();
+        assert_eq!(tests.len(), 1);
     }
 
     #[test]
