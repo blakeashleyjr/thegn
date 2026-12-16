@@ -163,13 +163,14 @@ pub fn capture_script_staged(workdir: &str, dir: &str) -> String {
         "cd {wd} || exit 1; git rev-parse --git-dir >/dev/null 2>&1 || exit 1; \
          if git rev-parse --verify HEAD >/dev/null 2>&1; then \
            git bundle create {bundle} HEAD --not --remotes >/dev/null 2>&1 || exit 1; \
-           git diff HEAD --binary > {patch} 2>/dev/null || exit 1; \
+           tg_base=HEAD; \
            head=$(git rev-parse HEAD 2>/dev/null) || exit 1; \
            branch=$(git symbolic-ref --short HEAD 2>/dev/null) || branch=HEAD; \
          else \
            head=none; branch=$(git symbolic-ref --short HEAD 2>/dev/null) || exit 1; \
-           : > {patch} || exit 1; \
+           tg_base=$(git hash-object -t tree /dev/null 2>/dev/null) || exit 1; \
          fi; \
+         git diff --binary \"$tg_base\" -- > {patch} 2>/dev/null || exit 1; \
          git ls-files --others --exclude-standard -z > {list} 2>/dev/null || exit 1; \
          if [ -s {list} ]; then tar -C {wd} --null -T {list} -czf {tar} 2>/dev/null || exit 1; fi; \
          rm -f -- {list} || exit 1; \
@@ -890,8 +891,16 @@ mod tests {
                 .unwrap()
         };
         assert!(run_git(&["init", "-q"]).status.success());
-        assert!(run_git(&["config", "user.name", "Capture Test"]).status.success());
-        assert!(run_git(&["config", "user.email", "capture@example.invalid"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Capture Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "capture@example.invalid"])
+                .status
+                .success()
+        );
         std::fs::write(repo.path().join("tracked.txt"), "before\n").unwrap();
         assert!(run_git(&["add", "tracked.txt"]).status.success());
         assert!(run_git(&["commit", "-q", "-m", "initial"]).status.success());
