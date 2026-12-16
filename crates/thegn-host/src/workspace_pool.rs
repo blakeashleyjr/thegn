@@ -108,6 +108,15 @@ pub(crate) struct WorkspacePool {
     limit: Option<usize>,
 }
 
+pub(crate) fn identity_capture_matches(
+    current: &crate::session::WorktreeGroup,
+    captured: &crate::session::WorktreeGroup,
+) -> bool {
+    captured.epoch == current.epoch
+        && captured.name == current.name
+        && captured.path == current.path
+}
+
 impl WorkspacePool {
     /// Set the cap on parked (resident) workspaces from `[session]
     /// resident_pool_limit`. Applied on the next `stash`; lowering it doesn't
@@ -127,6 +136,24 @@ impl WorkspacePool {
     /// last-known.
     pub(crate) fn resident_groups(&self) -> impl Iterator<Item = &crate::session::WorktreeGroup> {
         self.parked.iter().flat_map(|(_, rw)| rw.worktrees.iter())
+    }
+
+    pub(crate) fn apply_group_identities(
+        &mut self,
+        captures: &[crate::session::WorktreeGroup],
+    ) {
+        for group in self
+            .parked
+            .iter_mut()
+            .flat_map(|(_, rw)| rw.worktrees.iter_mut())
+        {
+            if let Some(captured) = captures
+                .iter()
+                .find(|captured| identity_capture_matches(group, captured))
+            {
+                group.git_identity.clone_from(&captured.git_identity);
+            }
+        }
     }
 
     /// Like [`resident_groups`](Self::resident_groups) but keeps the repo key
@@ -450,6 +477,17 @@ mod tests {
         group.tabs[0].center = CenterTree::Leaf(id);
         group.tabs[0].focused_pane = id;
         group
+    }
+
+    #[test]
+    fn identity_capture_is_rejected_after_a_same_epoch_rename() {
+        let captured = group("app/old", GroupKind::Branch, 1);
+        let mut renamed = captured.clone();
+        renamed.name = "app/new".into();
+        renamed.path = "/repo/new".into();
+        assert_eq!(renamed.epoch, captured.epoch);
+        assert!(!identity_capture_matches(&renamed, &captured));
+        assert!(identity_capture_matches(&captured, &captured));
     }
 
     #[test]

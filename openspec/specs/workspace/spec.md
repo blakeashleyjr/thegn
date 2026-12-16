@@ -80,19 +80,6 @@ non-fatal and SHALL be surfaced after the workspace creation request is queued.
 - **WHEN** the user submits a manual path or URL while its filesystem is slow
 - **THEN** the host remains responsive while classifying it on a blocking worker
 
-### Requirement: Workspace identity probes release the DB writer before Git
-
-Workspace switches and registered-worktree adoption SHALL read the registry
-rows and determine eligible local groups while using the DB writer, then
-release it before running Git identity probes on a blocking worker.
-
-#### Scenario: Workspace switch identity capture does not hold the writer
-
-- **WHEN** a workspace switch or worktree adoption needs local Git identities
-- **THEN** the DB writer finishes its registry reads before any identity Git
-  probe runs
-- **AND** the prepared result is sent only after the background probes finish
-
 #### Scenario: Relative projects directory uses the home directory
 
 - **WHEN** the configured projects directory is relative or empty
@@ -160,6 +147,19 @@ When repositories exist under the configured root directories, the native create
 - **WHEN** the user pastes text containing tabs, escape characters, or other
   control characters into either picker field
 - **THEN** the picker strips control characters and inserts the rest as one line
+
+### Requirement: Workspace identity probes release the DB writer before Git
+
+Workspace switches and registered-worktree adoption SHALL read the registry
+rows and determine eligible local groups while using the DB writer, then
+release it before running Git identity probes on a blocking worker.
+
+#### Scenario: Workspace switch identity capture does not hold the writer
+
+- **WHEN** a workspace switch or worktree adoption needs local Git identities
+- **THEN** the DB writer finishes its registry reads before any identity Git
+  probe runs
+- **AND** the prepared result is sent only after the background probes finish
 
 ### Requirement: Removing a live tab or group preserves positional runtime state
 

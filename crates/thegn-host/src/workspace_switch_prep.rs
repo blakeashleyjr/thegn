@@ -244,7 +244,7 @@ pub(crate) fn request_workspace_create_with_notice(
                 crate::db_task::persist_critical(move |db| {
                     let queue_wait_ms = enqueued_at.elapsed().as_millis() as u64;
                     let seed_started = std::time::Instant::now();
-                    let result =
+                    let mut result =
                         crate::workspace_create::seed_workspace_create(db, &root, &name, &cfg);
                     let seed_ms = seed_started.elapsed().as_millis() as u64;
                     tracing::debug!(
@@ -369,33 +369,42 @@ pub(crate) fn request_workspace_switch(
     let wake = waker.clone();
     let cfg = cfg.clone();
     let runtime = tokio::runtime::Handle::current();
-    crate::db_task::persist_critical(move |db| {
-        let mut result = Session::prepare_workspace_switch(&job_request.target, db, &cfg);
-        let capture_plan = match result.as_mut() {
-            Ok(prepared) => crate::drawer_state::prepare_group_identity_capture(
-                db,
-                &cfg,
-                &mut prepared.worktrees,
-            ),
-            Err(_) => crate::drawer_state::GroupIdentityCapturePlan::default(),
-        };
-        runtime.spawn_blocking(move || {
-            let result = result.map(|mut prepared| {
-                crate::drawer_state::run_group_identity_capture(
+    tokio::spawn(async move {
+        let target = std::path::PathBuf::from(&job_request.target);
+        let is_git_repo = tokio::task::spawn_blocking(move || {
+            thegn_core::repo::main_worktree(&target).is_some()
+        })
+        .await
+        .unwrap_or(false);
+        crate::db_task::persist_critical(move |db| {
+            let mut result =
+                Session::prepare_workspace_switch(&job_request.target, db, &cfg, is_git_repo);
+            let capture_plan = match result.as_mut() {
+                Ok(prepared) => crate::drawer_state::prepare_group_identity_capture(
+                    db,
+                    &cfg,
                     &mut prepared.worktrees,
-                    capture_plan,
-                );
-                prepared
+                ),
+                Err(_) => crate::drawer_state::GroupIdentityCapturePlan::default(),
+            };
+            runtime.spawn_blocking(move || {
+                let result = result.map(|mut prepared| {
+                    crate::drawer_state::run_group_identity_capture(
+                        &mut prepared.worktrees,
+                        capture_plan,
+                    );
+                    prepared
+                });
+                if let Err(error) = job_tx.send(SwitchResult::Cold {
+                    request: job_request,
+                    result,
+                }) {
+                    tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result receiver is gone");
+                }
+                if let Err(error) = wake.wake() {
+                    tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result wake failed");
+                }
             });
-            if let Err(error) = job_tx.send(SwitchResult::Cold {
-                request: job_request,
-                result,
-            }) {
-                tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result receiver is gone");
-            }
-            if let Err(error) = wake.wake() {
-                tracing::debug!(target: "thegn::workspace_switch", %error, "workspace switch result wake failed");
-            }
         });
     });
     request
@@ -519,6 +528,19 @@ pub(crate) fn drop_removed_placeholders(
 /// unpersisted (the same carry-over rule hydration honours).
 pub(crate) fn adopted_snapshot_may_replace(optimistic_edit_at: Option<std::time::Instant>) -> bool {
     !optimistic_edit_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+}
+
+pub(crate) fn adopted_snapshot_is_newest(
+    session_id: &str,
+    seq: u64,
+    newest_by_session: &mut std::collections::HashMap<String, u64>,
+) -> bool {
+    let newest = newest_by_session.entry(session_id.to_owned()).or_insert(seq);
+    if seq < *newest {
+        return false;
+    }
+    *newest = seq;
+    true
 }
 
 pub(crate) fn request_connect_root(
@@ -846,22 +868,35 @@ mod tests {
     fn switch_identity_capture_runs_after_db_writer_callback() {
         let source = include_str!("workspace_switch_prep.rs");
         for function in [
-            "pub(crate) fn request_workspace_create(",
+            "pub(crate) fn request_workspace_create_with_notice(",
             "pub(crate) fn request_workspace_switch(",
             "pub(crate) fn request_registered_adoption(",
         ] {
             let start = source.find(function).expect("switch request function");
             let function_source = &source[start..];
+            let function_open = function_source.find('{').expect("function body");
+            let mut function_depth = 0usize;
+            let function_close = function_source[function_open..]
+                .char_indices()
+                .find_map(|(offset, ch)| {
+                    match ch {
+                        '{' => function_depth += 1,
+                        '}' => function_depth -= 1,
+                        _ => {}
+                    }
+                    (function_depth == 0).then_some(function_open + offset)
+                })
+                .expect("closed request function");
+            let function_source = &function_source[..=function_close];
             let callback = function_source
                 .find("persist_critical(move |db| {")
                 .expect("DB writer callback");
-            let open = start
-                + callback
+            let open = callback
                 + function_source[callback..]
                     .find('{')
                     .expect("callback body");
             let mut depth = 0usize;
-            let close = source[open..]
+            let close = function_source[open..]
                 .char_indices()
                 .find_map(|(offset, ch)| {
                     match ch {
@@ -872,7 +907,7 @@ mod tests {
                     (depth == 0).then_some(open + offset)
                 })
                 .expect("closed DB writer callback");
-            let callback_body = &source[open..=close];
+            let callback_body = &function_source[open..=close];
             let worker = callback_body
                 .find("runtime.spawn_blocking(move ||")
                 .expect("identity worker scheduled after DB reads");
@@ -880,6 +915,14 @@ mod tests {
             assert!(!callback_body[..worker].contains("run_group_identity_capture("));
             assert!(callback_body[worker..].contains("run_group_identity_capture("));
         }
+    }
+
+    #[test]
+    fn reverse_delivered_adoption_snapshots_reject_the_older_result() {
+        let mut newest = std::collections::HashMap::new();
+        assert!(adopted_snapshot_is_newest("/workspace/a", 2, &mut newest));
+        assert!(!adopted_snapshot_is_newest("/workspace/a", 1, &mut newest));
+        assert!(adopted_snapshot_is_newest("/workspace/b", 1, &mut newest));
     }
 
     fn group(name: &str, path: &str) -> WorktreeGroup {
