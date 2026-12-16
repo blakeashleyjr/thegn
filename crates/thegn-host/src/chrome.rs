@@ -3095,7 +3095,15 @@ pub fn statusbar_items_fitted(
     model: &FrameModel,
     cols: usize,
 ) -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
-    let avail = cols.saturating_sub(statusbar_left_reserve(model));
+    // The compact LOCKED chip plus the daemon chip, their separators, and the
+    // cluster's trailing pad need nine cells. On a narrower locked bar, let
+    // that keeper pair take precedence over the help chip's usual reserve.
+    let reserve = if model.key_locked {
+        statusbar_left_reserve(model).min(cols.saturating_sub(9))
+    } else {
+        statusbar_left_reserve(model)
+    };
+    let avail = cols.saturating_sub(reserve);
     crate::statusbar_fit::fit(statusbar_items(model), avail)
 }
 
@@ -3112,9 +3120,12 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
     let (r, spans) = statusbar_right_layout(&items, None);
     let rl = seg_width(&r);
     // `Line::Split` right-aligns the right cluster: it begins at `cols - rl`.
-    let base = (rect.x + rect.cols).saturating_sub(rl);
+    let base = rect.x + rect.cols.saturating_sub(rl);
     spans
         .into_iter()
+        .filter(|(_, off, w)| {
+            *w > 0 && base + *off >= rect.x && base + *off + *w <= rect.x + rect.cols
+        })
         .map(|(id, off, w)| {
             (
                 id,

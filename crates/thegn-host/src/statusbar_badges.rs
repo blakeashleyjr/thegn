@@ -563,26 +563,29 @@ mod tests {
     #[test]
     fn statusbar_badge_golden_set() {
         use crate::chrome::DaemonChipState;
-
-        let glyphs = crate::caps::active_glyphs();
-        let golden = [
-            (DaemonChipState::NonPersist, glyphs.dot_hollow),
-            (DaemonChipState::Persist, glyphs.diamond_filled),
-            (DaemonChipState::Server, glyphs.role_server),
-            (DaemonChipState::Client, glyphs.role_client),
-            (DaemonChipState::Error, glyphs.warn),
-        ];
-        for (state, glyph) in golden {
-            let model = FrameModel {
-                daemon_state: state,
-                ..Default::default()
-            };
-            let mut items = Vec::new();
-            push_daemon_chip(&model, &mut items);
-            assert_eq!(items.len(), 1, "{state:?} emits one badge");
-            assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
-            assert_eq!(chip_text(&items), format!(" {glyph} "), "{state:?}");
-        }
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let golden = [
+                    (DaemonChipState::NonPersist, " ○ "),
+                    (DaemonChipState::Persist, " ◆ "),
+                    (DaemonChipState::Server, " ▲ "),
+                    (DaemonChipState::Client, " ▽ "),
+                    (DaemonChipState::Error, " ⚠ "),
+                ];
+                for (state, expected) in golden {
+                    let model = FrameModel {
+                        daemon_state: state,
+                        ..Default::default()
+                    };
+                    let mut items = Vec::new();
+                    push_daemon_chip(&model, &mut items);
+                    assert_eq!(items.len(), 1, "{state:?} emits one badge");
+                    assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
+                    assert_eq!(chip_text(&items), expected, "{state:?}");
+                }
+            },
+        );
     }
 
     #[test]

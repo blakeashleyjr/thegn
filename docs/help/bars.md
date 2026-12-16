@@ -182,6 +182,9 @@ and `disk` widgets, `status`, other widgets, then the quieter badges (media,
 ingress, disk warning, network, usage, notifications, PR queue, merge queue,
 CI, zoom, maximized, sync, attention). The attention `✋` chip is the last
 badge to go; the `LOCKED`, help and daemon chips are never the ones to go.
+When a locked bar gets too narrow for the full label, `LOCKED` shortens to its
+lock glyph so it and the daemon indicator can stay visible together. They take
+the remaining cells before the help chip and key hints.
 
 The `loc` and `disk` widgets are **measured in the background**, not computed
 per frame: a `du` and a `tokei` walk are both far too slow to sit on the render

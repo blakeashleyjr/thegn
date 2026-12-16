@@ -12,7 +12,7 @@
 //! `fit` is the single pass every consumer runs (painter, hit-test, ←/→
 //! navigation, Enter): it first clips the free-text `status` widget to a
 //! budget, then sheds whole items lowest-priority-first until the cluster fits,
-//! never touching the items marked `KEEP`.
+//! never dropping the items marked `KEEP`.
 
 use crate::chrome::{BarBadge, BarItemId};
 use crate::seg::{Seg, seg_width};
@@ -107,6 +107,16 @@ pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemI
         let target = cur.saturating_sub(excess).max(STATUS_MIN_COLS.min(cur));
         if target < cur {
             items[pos].1 = crate::seg::cut(&items[pos].1, target);
+            // A space at the cutoff belongs to the discarded continuation,
+            // not to the ellipsis that replaces it.
+            let ellipsis = crate::caps::active_glyphs().ellipsis;
+            if let Some(ellipsis_idx) = items[pos].1.len().checked_sub(1)
+                && items[pos].1[ellipsis_idx].text == ellipsis
+                && ellipsis_idx > 0
+            {
+                let body = &mut items[pos].1[ellipsis_idx - 1].text;
+                body.truncate(body.trim_end_matches(' ').len());
+            }
         }
     }
     // 2. Shed whole items, lowest priority first, until the cluster fits.
@@ -120,6 +130,18 @@ pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemI
             break;
         };
         items.remove(pos);
+    }
+    // At the smallest useful widths keep both persistent affordances visible:
+    // shorten LOCKED to its lock glyph while retaining its padded chip.
+    if cluster_width(&items) > avail
+        && items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
+        && let Some((_, segs)) = items
+            .iter_mut()
+            .find(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock))
+        && let Some(lock) = segs.first_mut()
+        && let Some(glyph) = lock.text.trim().chars().next()
+    {
+        lock.text = format!(" {glyph} ");
     }
     items
 }
@@ -198,22 +220,55 @@ mod tests {
     #[test]
     fn statusbar_drops_lowest_priority_first() {
         let items = vec![
-            widget("loc", "12.3k LOC"),
-            widget("tests", "✓12"),
-            badge(BarBadge::Ci, " ✗ CI "),
-            badge(BarBadge::Attention, " ✋ 2 "),
-            badge(BarBadge::Lock, " ⌁ LOCKED "),
-            badge(BarBadge::Persist, " ◆ "),
+            badge(BarBadge::Attention, "A"),
+            widget("tests", "T"),
+            badge(BarBadge::Ci, "C"),
+            widget("loc", "L"),
+            badge(BarBadge::Persist, "D"),
+            badge(BarBadge::Lock, "K"),
         ];
-        let out = fit(items.clone(), cluster_width(&items) - 1);
+        let one_less_budget = cluster_width(&items) - 1;
+        let fitted = fit(items, one_less_budget);
+        assert!(cluster_width(&fitted) <= one_less_budget);
+        let out = ids(&fitted);
+        assert_eq!(
+            out,
+            [
+                BarItemId::Badge(BarBadge::Attention),
+                BarItemId::Widget("tests".into()),
+                BarItemId::Badge(BarBadge::Ci),
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+            ]
+        );
 
-        assert!(!ids(&out).contains(&BarItemId::Widget("loc".into())));
-        assert!(ids(&out).contains(&BarItemId::Widget("tests".into())));
-        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Ci)));
-        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Attention)));
-        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Lock)));
-        assert!(ids(&out).contains(&BarItemId::Badge(BarBadge::Persist)));
-        assert!(cluster_width(&out) <= cluster_width(&items) - 1);
+        let reversed = vec![
+            badge(BarBadge::Persist, "D"),
+            badge(BarBadge::Lock, "K"),
+            widget("loc", "L"),
+            badge(BarBadge::Attention, "A"),
+            badge(BarBadge::Ci, "C"),
+            widget("tests", "T"),
+        ];
+        let at_ten = ids(&fit(reversed.clone(), 10));
+        assert_eq!(
+            at_ten,
+            [
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+                BarItemId::Badge(BarBadge::Attention),
+                BarItemId::Badge(BarBadge::Ci),
+            ]
+        );
+        let at_eight = ids(&fit(reversed, 8));
+        assert_eq!(
+            at_eight,
+            [
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+                BarItemId::Badge(BarBadge::Attention),
+            ]
+        );
     }
 
     #[test]
@@ -360,5 +415,46 @@ mod tests {
         ];
         let out = fit(items.clone(), 3);
         assert_eq!(ids(&out), ids(&items));
+    }
+
+    #[test]
+    fn status_ellipsis_drops_padding_and_never_splits_a_wide_glyph() {
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let text = "123456789012345678界 你好后续文本";
+                let status_at_23 = fit(vec![widget("status", text)], 23);
+                let rendered: String = status_at_23[0]
+                    .1
+                    .iter()
+                    .map(|seg| seg.text.as_str())
+                    .collect();
+                assert_eq!(rendered, "123456789012345678界…");
+
+                let status_at_21 = fit(vec![widget("status", text)], 21);
+                let rendered: String = status_at_21[0]
+                    .1
+                    .iter()
+                    .map(|seg| seg.text.as_str())
+                    .collect();
+                assert_eq!(rendered, "123456789012345678…");
+            },
+        );
+    }
+
+    #[test]
+    fn narrow_fit_keeps_compact_lock_and_daemon_badges() {
+        let items = vec![
+            widget("loc", "12.3k LOC"),
+            badge(BarBadge::Lock, " ⌁ LOCKED "),
+            badge(BarBadge::Persist, " ◆ "),
+        ];
+        let fitted = fit(items, 9);
+        assert_eq!(
+            ids(&fitted),
+            [BarItemId::Badge(BarBadge::Lock), BarItemId::Badge(BarBadge::Persist)]
+        );
+        assert_eq!(fitted[0].1[0].text, " ⌁ ");
+        assert_eq!(cluster_width(&fitted), 9);
     }
 }
