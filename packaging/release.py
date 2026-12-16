@@ -3033,6 +3033,151 @@ def read_publication_ledger(remote: str, *, tag: str) -> dict[str, Any]:
         return _publication_ledger_load(repository / "ledger.json", tag=tag)
 
 
+def _publication_candidate_blobs(
+    bundle: str, *, candidate_oid: str, target: str, tag: str
+) -> dict[str, bytes]:
+    paths = (
+        ("Formula/thegn.rb",)
+        if target == "homebrew"
+        else ("PKGBUILD", ".SRCINFO")
+    )
+    with tempfile.TemporaryDirectory(prefix="thegn-publication-candidate-") as temporary:
+        repository = Path(temporary)
+        _ledger_git("init", "--quiet", cwd=repository)
+        bundle_path = repository / "candidate.bundle"
+        try:
+            bundle_path.write_bytes(base64.b64decode(bundle, validate=True))
+        except (OSError, ValueError, binascii.Error) as error:
+            raise ReleaseError(f"cannot read approved {target} publication bundle: {error}") from error
+        _ledger_git("fetch", "--quiet", str(bundle_path), candidate_oid, cwd=repository)
+        blobs: dict[str, bytes] = {}
+        for path in paths:
+            try:
+                blobs[path] = subprocess.run(
+                    ["git", "show", f"{candidate_oid}:{path}"],
+                    cwd=repository,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ).stdout
+            except (OSError, subprocess.CalledProcessError) as error:
+                raise ReleaseError(f"approved {target} candidate is missing {path}") from error
+    try:
+        decoded = {path: value.decode("utf-8") for path, value in blobs.items()}
+    except UnicodeDecodeError as error:
+        raise ReleaseError(f"approved {target} metadata is not UTF-8") from error
+    version = tag.removeprefix("v")
+    if target == "homebrew":
+        formula = decoded["Formula/thegn.rb"]
+        if (
+            f'version "{version}"' not in formula
+            or f"/releases/download/{tag}/" not in formula
+        ):
+            raise ReleaseError("approved Homebrew formula does not match the release tag")
+    else:
+        package_version = arch_pkgver(version)
+        if (
+            f"pkgver={package_version}" not in decoded["PKGBUILD"]
+            or f"pkgver = {package_version}" not in decoded[".SRCINFO"]
+        ):
+            raise ReleaseError("approved AUR metadata does not match the release tag")
+        if f"/releases/download/{tag}/" not in decoded["PKGBUILD"]:
+            raise ReleaseError("approved AUR source URL does not match the release tag")
+    return blobs
+
+
+def publication_reconcile(
+    ledger_remote: str,
+    *,
+    tag: str,
+    homebrew_remote: str,
+    aur_remote: str,
+) -> dict[str, Any]:
+    """Read configured registry tips and recover only verified candidate receipts."""
+    ledger = read_publication_ledger(ledger_remote, tag=tag)
+    generation = ledger["generation"]
+    if generation is None:
+        raise ReleaseError("publication ledger has no approved release generation")
+    remotes = {"homebrew": homebrew_remote, "aur": aur_remote}
+    states: dict[str, dict[str, Any]] = {}
+    for target in PUBLICATION_LEDGER_TARGETS:
+        intent = ledger["targets"][target]
+        if not isinstance(intent, dict):
+            states[target] = {"state": "unconfigured"}
+            continue
+        try:
+            _publication_candidate_blobs(
+                intent["candidate_bundle"],
+                candidate_oid=intent["candidate_oid"],
+                target=target,
+                tag=tag,
+            )
+            with tempfile.TemporaryDirectory(prefix="thegn-publication-tip-") as temporary:
+                repository = Path(temporary)
+                _ledger_git("init", "--quiet", cwd=repository)
+                _ledger_git("remote", "add", "origin", remotes[target], cwd=repository)
+                listed = _ledger_git(
+                    "ls-remote", "origin", intent["target_ref"], cwd=repository
+                )
+                observed_oid = listed.split()[0] if listed else ""
+                if observed_oid:
+                    _ledger_git(
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "origin",
+                        intent["target_ref"],
+                        cwd=repository,
+                    )
+                    fetched_oid = _ledger_git("rev-parse", "FETCH_HEAD", cwd=repository)
+                    if fetched_oid != observed_oid:
+                        raise ReleaseError("registry tip changed while it was being read")
+                    if observed_oid == intent["candidate_oid"]:
+                        for path, expected in _publication_candidate_blobs(
+                            intent["candidate_bundle"],
+                            candidate_oid=intent["candidate_oid"],
+                            target=target,
+                            tag=tag,
+                        ).items():
+                            actual = subprocess.run(
+                                ["git", "show", f"FETCH_HEAD:{path}"],
+                                cwd=repository,
+                                check=True,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                            ).stdout
+                            if actual != expected:
+                                raise ReleaseError(f"published {target} metadata differs at {path}")
+                if observed_oid == intent["candidate_oid"]:
+                    outcome = "unchanged" if observed_oid == intent["old_oid"] else "committed"
+                    publication_ledger_outcome(
+                        ledger_remote,
+                        tag=tag,
+                        manifest_sha256=generation,
+                        target=target,
+                        outcome=outcome,
+                        observed_oid=observed_oid,
+                    )
+                    states[target] = {
+                        "state": "verified",
+                        "outcome": outcome,
+                        "observed_oid": observed_oid,
+                    }
+                elif observed_oid and observed_oid == intent["old_oid"]:
+                    states[target] = {"state": "pending", "observed_oid": observed_oid}
+                else:
+                    states[target] = {"state": "divergent", "observed_oid": observed_oid or None}
+        except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+            reason = str(error)
+            state = (
+                "metadata_mismatch"
+                if "metadata" in reason or "formula" in reason
+                else "unreadable"
+            )
+            states[target] = {"state": state, "reason": reason}
+    return {"tag": tag, "generation": generation, "targets": states}
+
+
 def check_release_asset_sizes(document: Any, patterns: Sequence[str]) -> list[str]:
     if not isinstance(document, dict) or not isinstance(document.get("assets"), list):
         raise ReleaseError("malformed release asset listing: expected an assets list")
@@ -3420,6 +3565,15 @@ def _run(args: argparse.Namespace) -> None:
         ledger = read_publication_ledger(args.remote, tag=args.tag)
         print(json.dumps(ledger, sort_keys=True))
         return
+    if args.command == "publication-reconcile":
+        result = publication_reconcile(
+            args.remote,
+            tag=args.tag,
+            homebrew_remote=args.homebrew_remote,
+            aur_remote=args.aur_remote,
+        )
+        print(json.dumps(result, sort_keys=True))
+        return
     if args.command == "publication-ledger-ready":
         ledger = read_publication_ledger(args.remote, tag=args.tag)
         ready = ledger["generation"] == args.manifest_sha256 and all(
@@ -3767,6 +3921,14 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_read_parser = subparsers.add_parser("publication-ledger-read")
     ledger_read_parser.add_argument("--remote", required=True)
     ledger_read_parser.add_argument("--tag", required=True)
+    reconcile_parser = subparsers.add_parser(
+        "publication-reconcile",
+        help="read registry tips and recover verified publication receipts",
+    )
+    reconcile_parser.add_argument("--remote", required=True, help="publication ledger remote")
+    reconcile_parser.add_argument("--tag", required=True)
+    reconcile_parser.add_argument("--homebrew-remote", required=True)
+    reconcile_parser.add_argument("--aur-remote", required=True)
     check_sizes_parser = subparsers.add_parser("check-asset-sizes")
     check_sizes_parser.add_argument("--assets-json", required=True, type=Path)
     check_sizes_parser.add_argument("--pattern", action="append")

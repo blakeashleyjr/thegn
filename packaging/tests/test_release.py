@@ -2368,6 +2368,174 @@ class PublicationLedgerTests(unittest.TestCase):
         self.assertEqual(2, len(target["observations"]))
 
 
+class PublicationReconcileTests(unittest.TestCase):
+    TAG = "v1.2.3"
+    MANIFEST_SHA = "b" * 64
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.ledger_remote = self.root / "ledger.git"
+        self.registry_remote = self.root / "homebrew.git"
+        self.repo = self.root / "repo"
+        self.bundle = self.root / "candidate.bundle"
+        for remote in (self.ledger_remote, self.registry_remote):
+            subprocess.run(
+                ["git", "init", "--bare", str(remote)], check=True, capture_output=True
+            )
+        subprocess.run(
+            ["git", "init", str(self.repo)], check=True, capture_output=True
+        )
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Fixture"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "config", "user.email", "fixture@example.invalid"],
+            check=True,
+        )
+        self.write_formula(
+            'version "1.2.3"\n'
+            'url "https://example.invalid/releases/download/v1.2.3/thegn.tar.gz"\n'
+        )
+        self.git("add", "Formula/thegn.rb")
+        self.git("commit", "-m", "old")
+        self.old_oid = self.git("rev-parse", "HEAD")
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+        self.write_formula(
+            'version "1.2.3"\n'
+            'url "https://example.invalid/releases/download/v1.2.3/thegn.tar.gz"\n'
+            "# candidate\n"
+        )
+        self.git("commit", "-am", "candidate")
+        self.candidate_oid = self.git("rev-parse", "HEAD")
+        self.git("bundle", "create", str(self.bundle), "HEAD")
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    def write_formula(self, content: str) -> None:
+        formula = self.repo / "Formula" / "thegn.rb"
+        formula.parent.mkdir(exist_ok=True)
+        formula.write_text(content, encoding="utf-8")
+
+    def approve(self) -> None:
+        release.publication_ledger_intent(
+            str(self.ledger_remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            identity={
+                "tag": self.TAG,
+                "tag_object": "c" * 40,
+                "source_commit": "d" * 40,
+                "workflow_sha": "e" * 40,
+                "release_run_id": "12345",
+                "release_run_attempt": 1,
+                "repository": "owner/thegn",
+            },
+            target="homebrew",
+            old_oid=self.old_oid,
+            candidate_oid=self.candidate_oid,
+            target_repository="owner/homebrew-thegn",
+            target_ref="refs/heads/main",
+            candidate_bundle=self.bundle,
+        )
+
+    def reconcile(self, registry_remote: Path | None = None) -> dict[str, object]:
+        return release.publication_reconcile(
+            str(self.ledger_remote),
+            tag=self.TAG,
+            homebrew_remote=str(registry_remote or self.registry_remote),
+            aur_remote=str(self.registry_remote),
+        )
+
+    def test_recovers_candidate_tip_when_receipt_was_lost(self) -> None:
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("verified", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertEqual("committed", ledger["targets"]["homebrew"]["outcome"])
+
+    def test_candidate_with_mismatched_metadata_is_not_recovered(self) -> None:
+        self.write_formula('version "9.9.9"\nurl "https://example.invalid/old.tar.gz"\n')
+        self.git("commit", "-am", "bad candidate metadata")
+        self.candidate_oid = self.git("rev-parse", "HEAD")
+        self.bundle.unlink()
+        self.git("bundle", "create", str(self.bundle), "HEAD")
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("metadata_mismatch", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["homebrew"]["outcome"])
+
+    def test_approved_old_tip_is_pending(self) -> None:
+        self.approve()
+
+        result = self.reconcile()
+
+        self.assertEqual("pending", result["targets"]["homebrew"]["state"])
+
+    def test_divergent_maintainer_tip_is_reported_without_receipt(self) -> None:
+        self.approve()
+        self.write_formula('version "1.2.3"\n# maintainer update\n')
+        self.git("commit", "-am", "maintainer update")
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("divergent", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["homebrew"]["outcome"])
+
+    def test_unreadable_remote_is_reported_distinctly(self) -> None:
+        self.approve()
+
+        result = self.reconcile(self.root / "missing.git")
+
+        self.assertEqual("unreadable", result["targets"]["homebrew"]["state"])
+
+    def test_repeated_recovery_from_fresh_invocations_is_idempotent(self) -> None:
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        command = [
+            sys.executable,
+            str(RELEASE_PATH),
+            "publication-reconcile",
+            "--remote",
+            str(self.ledger_remote),
+            "--tag",
+            self.TAG,
+            "--homebrew-remote",
+            str(self.registry_remote),
+            "--aur-remote",
+            str(self.registry_remote),
+        ]
+        first_process = subprocess.run(
+            command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        second_process = subprocess.run(
+            command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        first = json.loads(first_process.stdout)
+        second = json.loads(second_process.stdout)
+
+        self.assertEqual(first, second)
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertEqual(1, len(ledger["targets"]["homebrew"]["observations"]))
+
+
 class ReleaseAssetSizePrecheckTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()

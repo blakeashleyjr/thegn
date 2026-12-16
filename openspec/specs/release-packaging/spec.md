@@ -88,3 +88,33 @@ natively.
 - **WHEN** a maintainer runs the pre-push smoke gate on Linux or macOS
 - **THEN** the built-binary smoke and first-run harness regression test run
   before the gate succeeds
+
+### Requirement: Publication reconciliation recovers verified registry receipts
+
+The publication reconciliation operation SHALL load the approved release
+generation from the durable publication ledger and read each configured
+registry ref without pushing to either registry. It SHALL recover a missing
+ledger receipt through compare-and-swap only when the observed tip is the
+approved candidate and its target metadata matches the candidate bundle and
+release tag. A registry still at its approved old tip SHALL be reported as
+pending. A divergent tip, invalid candidate metadata, or unreadable registry
+SHALL be reported as a distinct machine-readable per-target state.
+
+#### Scenario: Candidate was pushed but its receipt was lost
+
+- **WHEN** reconciliation reads a registry at the approved candidate tip with
+  valid target metadata
+- **THEN** it records the verified outcome in the publication ledger and
+  reports that target as verified
+
+#### Scenario: Registry remains at the approved old tip
+
+- **WHEN** reconciliation reads a registry at its approved old tip
+- **THEN** it reports the target as pending and does not push to the registry
+
+#### Scenario: Registry has a maintainer update or cannot be read
+
+- **WHEN** reconciliation reads a tip outside the approved old and candidate
+  OIDs, or cannot read the configured registry
+- **THEN** it reports divergent or unreadable respectively and does not replace
+  the registry tip
