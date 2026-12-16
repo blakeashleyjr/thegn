@@ -1012,6 +1012,9 @@ default_config_thegn() {
   env XDG_CONFIG_HOME="$DEFAULT_CONFIG" XDG_STATE_HOME="$DEFAULT_STATE" "$@"
 }
 git -C "$R" worktree add -qb smoke-default-merge "$DEFAULT_WT" main
+# The fresh state root has no database yet; let the CLI create it with its
+# schema before registering the worktree row directly.
+default_config_thegn "$SZ" merge list >/dev/null
 sqlite3 "$DEFAULT_STATE/thegn/thegn.db" \
   "INSERT INTO worktrees(worktree,repo_path,branch,location) VALUES('$DEFAULT_WT','$R','smoke-default-merge','local')"
 echo default >"$DEFAULT_WT/default-merge.txt"
