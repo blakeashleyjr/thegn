@@ -158,7 +158,7 @@ fn main_worktree_checked(dir: &Path) -> (Option<PathBuf>, bool) {
 /// `git rev-parse --git-common-dir` for inputs the file reader cannot answer.
 fn main_worktree_from_git(dir: &Path) -> (Option<PathBuf>, bool) {
     const ARGS: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let out = util::git_cmd(dir).args(ARGS).output();
+    let out = util::git_cmd_with_args(dir, &ARGS).output();
     let Ok(out) = out else {
         return (None, false);
     };

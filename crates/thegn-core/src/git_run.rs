@@ -239,9 +239,9 @@ fn bounded_stderr_tail(bytes: &[u8], cap: usize) -> String {
 /// This is blocking; call it off the UI loop.
 #[track_caller]
 pub fn git_run(dir: &Path, args: &[&str], policy: &GitPolicy, cancel: &AtomicBool) -> GitOutcome {
-    // `git_cmd` already pins `core.fsmonitor=false` (THE-225).
-    let mut cmd = crate::util::git_cmd(dir);
-    cmd.args(args);
+    // `git_cmd_with_args` pins `core.fsmonitor=false` and preserves the
+    // subcommand label in the shared spawn ledger.
+    let mut cmd = crate::util::git_cmd_with_args(dir, args);
     run_command(&mut cmd, policy, cancel)
 }
 
@@ -262,8 +262,12 @@ pub fn git_run_fenced(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> GitOutcome {
-    let mut cmd = fenced_git_cmd(dir);
-    cmd.args(args);
+    let all_args: Vec<&str> = HOST_MUTATION_FENCE
+        .iter()
+        .copied()
+        .chain(args.iter().copied())
+        .collect();
+    let mut cmd = crate::util::git_cmd_with_args(dir, &all_args);
     run_command(&mut cmd, policy, cancel)
 }
 
@@ -276,8 +280,16 @@ pub fn git_run_fenced_os<S: AsRef<std::ffi::OsStr>>(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> GitOutcome {
-    let mut cmd = fenced_git_cmd(dir);
-    cmd.args(args);
+    let lossy: Vec<String> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect();
+    let labels: Vec<&str> = HOST_MUTATION_FENCE
+        .iter()
+        .copied()
+        .chain(lossy.iter().map(String::as_str))
+        .collect();
+    let mut cmd = crate::util::git_cmd_with_os_args(dir, &labels, &HOST_MUTATION_FENCE, args);
     run_command(&mut cmd, policy, cancel)
 }
 

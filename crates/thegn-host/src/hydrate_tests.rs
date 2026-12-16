@@ -5,18 +5,59 @@ use std::fmt::Write as _;
 
 /// Real Git fixture at the size that exposed per-registry-row subprocesses.
 /// Creating 2,000 linked worktrees is intentionally reserved for Mac perf runs.
-#[cfg(target_os = "macos")]
 #[test]
 fn git_spawn_budget_at_two_thousand_worktrees() {
+    if !cfg!(target_os = "macos")
+        || std::env::var_os("THEGN_RUN_GIT_BUDGET_PERF").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
     std::thread::Builder::new()
         .name("git-budget".into())
-        .spawn(git_spawn_budget_probe)
+        .spawn(|| {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            git_spawn_budget_probe();
+        })
         .expect("spawn git budget probe")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-#[cfg(target_os = "macos")]
+#[test]
+fn raw_git_cmd_launch_is_counted_once_with_its_source_site() {
+    std::thread::Builder::new()
+        .name("rawgitprobe".into())
+        .spawn(|| {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            let repo = tempfile::tempdir().expect("temporary raw Git repository");
+            let _guard = thegn_core::git_spawn_stats::TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(thegn_core::git_spawn_stats::take_window());
+            let before = thegn_core::util::core_git_spawn_count();
+            let output = thegn_core::util::git_cmd(repo.path())
+                .arg("--version")
+                .output()
+                .expect("launch raw Git command");
+            assert!(output.status.success());
+            assert_eq!(thegn_core::util::core_git_spawn_count() - before, 1);
+            let entries = thegn_core::git_spawn_stats::take_window();
+            let matching: Vec<_> = entries
+                .iter()
+                .filter(|(site, thread, _, _)| {
+                    site.starts_with("hydrate_tests.rs:") && thread == "rawgitprobe"
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "expected exactly one raw Git source site");
+            assert_eq!(matching[0].2, "?");
+            assert_eq!(matching[0].3, 1);
+        })
+        .expect("spawn raw Git probe")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "this Mac-only perf gate creates its real Git fixture"
@@ -35,18 +76,19 @@ fn git_spawn_budget_probe() {
         ] {
             let status = thegn_core::util::git_cmd(path)
                 .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+                .env("GIT_CONFIG_VALUE_0", "/dev/null")
                 .status()
                 .expect("run fixture git command");
             assert!(status.success(), "fixture git {args:?} failed");
         }
     }
 
-    fn take_probe_spawns() -> u64 {
+    fn take_probe_stats() -> Vec<thegn_core::git_spawn_stats::SpawnEntry> {
         thegn_core::git_spawn_stats::take_window()
-            .into_iter()
-            .filter(|(_, thread, _, _)| thread == "git-budget")
-            .map(|(_, _, _, count)| count)
-            .sum()
     }
 
     let temp = tempfile::tempdir().expect("temporary fixture directory");
@@ -71,6 +113,11 @@ fn git_spawn_budget_probe() {
             .args(["worktree", "add", "-q", "--detach"])
             .arg(&worktree)
             .arg("HEAD")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "/dev/null")
             .status()
             .expect("create linked fixture worktree");
         assert!(status.success(), "could not create {branch}");
@@ -87,52 +134,89 @@ fn git_spawn_budget_probe() {
     assert_eq!(db.worktrees().expect("read fixture registry").len(), 2_000);
 
     drop(thegn_core::git_spawn_stats::take_window());
+    let before_session_load = thegn_core::util::core_git_spawn_count();
     let session = Session::resurrect_with_cfg(&db, &repo_s, &cfg)
         .expect("load session from registry");
-    let session_load_spawns = take_probe_spawns();
+    let session_load_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_session_load);
+    let session_load_stats = take_probe_stats();
     assert_eq!(session.worktrees.len(), 2_000);
     assert!(
-        session_load_spawns <= 8,
-        "session load used {session_load_spawns} git spawns for two repos; budget is four per repo"
+        session_load_spawns <= 4,
+        "busy session load used {session_load_spawns} git spawns; budget is four per repo; \
+         stats: {}",
+        thegn_core::git_spawn_stats::top_text(&session_load_stats, 16)
     );
-
-    // Warm the sidebar's observations once, then count the next refresh.
-    let _ = db_worktree_list_with_snapshot(&db, &cfg);
     drop(thegn_core::git_spawn_stats::take_window());
-    let (sidebar_rows, _) = db_worktree_list_with_snapshot(&db, &cfg);
-    let sidebar_refresh_spawns = take_probe_spawns();
-    assert_eq!(sidebar_rows.len(), 2_000);
+    let before_dormant_load = thegn_core::util::core_git_spawn_count();
+    let dormant_session = Session::resurrect_with_cfg(&db, &dormant_s, &cfg)
+        .expect("load dormant session from registry");
+    let dormant_load_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_dormant_load);
+    let dormant_load_stats = take_probe_stats();
+    assert!(
+        dormant_load_spawns <= 4,
+        "dormant session load used {dormant_load_spawns} git spawns; budget is four per repo; \
+         stats: {}",
+        thegn_core::git_spawn_stats::top_text(&dormant_load_stats, 16)
+    );
+    drop(dormant_session);
+
+    // Run the production model refresh twice with both workspaces registered.
+    // This includes workspace discovery, glyph collection, and status scans.
+    let _ = super::build_model(&session, &db, super::HydrateHints::default());
+    drop(thegn_core::git_spawn_stats::take_window());
+    let before_sidebar_refresh = thegn_core::util::core_git_spawn_count();
+    let sidebar_model = super::build_model(&session, &db, super::HydrateHints::default());
+    let sidebar_refresh_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_sidebar_refresh);
+    let sidebar_refresh_stats = take_probe_stats();
+    assert!(sidebar_model.sidebar_rows.len() >= 2_000);
     assert!(
         sidebar_refresh_spawns <= 10,
-        "second sidebar refresh used {sidebar_refresh_spawns} git spawns for 2,000 rows"
+        "second sidebar refresh used {sidebar_refresh_spawns} git spawns for 2,000 rows; stats: {}",
+        thegn_core::git_spawn_stats::top_text(&sidebar_refresh_stats, 16)
     );
 
-    let dormant_slug = thegn_core::repo::repo_slug_with(&db, &dormant);
-    let worktree = temp.path().join("dormant-feature");
-    let status = thegn_core::util::git_cmd(&dormant)
+    let worktree = temp.path().join("busy-feature");
+    let status = thegn_core::util::git_cmd(&repo)
         .args(["worktree", "add", "-q", "--detach"])
         .arg(&worktree)
         .arg("HEAD")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null")
         .status()
         .expect("create adopted worktree");
-    assert!(status.success(), "could not create dormant worktree");
+    assert!(status.success(), "could not create busy worktree");
     db.put_worktree(
-        &format!("{dormant_slug}/feature"),
-        &dormant_s,
+        &format!("{repo_slug}/busy-feature"),
+        &repo_s,
         &worktree.to_string_lossy(),
-        "feature",
+        "busy-feature",
         None,
         None,
     )
     .expect("register adopted worktree");
 
     drop(thegn_core::git_spawn_stats::take_window());
-    let adopted = Session::prepare_registered_adoption(&dormant_s, &[], &db, &cfg);
-    let adoption_spawns = take_probe_spawns();
+    let before_adoption = thegn_core::util::core_git_spawn_count();
+    let adopted = Session::prepare_registered_adoption(
+        &repo_s,
+        &session.worktrees,
+        &db,
+        &cfg,
+    );
+    let adoption_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_adoption);
+    let adoption_stats = take_probe_stats();
     assert_eq!(adopted.len(), 1);
     assert!(
         adoption_spawns <= 4,
-        "adopting one group used {adoption_spawns} git spawns"
+        "adopting one group used {adoption_spawns} git spawns; stats: {}",
+        thegn_core::git_spawn_stats::top_text(&adoption_stats, 16)
     );
 }
 

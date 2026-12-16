@@ -87,13 +87,23 @@ render a zero bar; an unavailable reading SHALL render as `—` (THE-3318).
 The live performance rollup SHALL attribute recorded Git spawns by source
 file and line, thread prefix, and Git subcommand. Source labels MUST omit
 absolute paths and argument values, and the attribution table MUST remain
-bounded.
+bounded. Git commands created through the shared Git command entry point SHALL
+increment the process counter once and record their source site. Callers that
+provide argv at construction SHALL retain the sanitized subcommand label;
+commands whose arguments are appended later MAY use the unknown label.
 
 #### Scenario: Identify an idle Git producer
 
 - **WHEN** a Git spawn is included in the live performance rollup
 - **THEN** `git_spawn_top` identifies its source file and line, thread prefix,
   and subcommand, without including a machine path or argument values
+
+#### Scenario: Count a raw shared-command launch once
+
+- **WHEN** a caller launches a command created through the shared Git command
+  entry point
+- **THEN** the process counter increases once
+- **AND** the spawn table records the command's source site
 
 ### Requirement: All system sampling runs off the event loop
 
