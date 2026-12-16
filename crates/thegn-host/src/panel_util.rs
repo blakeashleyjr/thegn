@@ -29,13 +29,28 @@ pub(crate) fn editor_launch(
 /// Run an editor shell line as a detached, reaped process (windowed editors
 /// and the explicit "open externally" keys).
 pub(crate) fn spawn_editor_detached(command: &str, cwd: Option<&std::path::Path>) {
-    let argv = thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command);
+    crate::actions::spawn_detached_reaped(editor_detached_command(command, cwd));
+}
+
+fn editor_detached_command(command: &str, cwd: Option<&std::path::Path>) -> std::process::Command {
+    editor_detached_command_with_shell(&thegn_core::util::shell(), command, cwd)
+}
+
+fn editor_detached_command_with_shell(
+    shell: &str,
+    command: &str,
+    cwd: Option<&std::path::Path>,
+) -> std::process::Command {
+    let argv = thegn_core::shellinv::run_argv(shell, command);
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]);
     if let Some(d) = cwd {
         c.current_dir(d);
     }
-    crate::actions::spawn_detached_reaped(c);
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
 }
 
 /// Open `path` in the editor the way its placement wants: terminal editors
@@ -221,6 +236,22 @@ mod tests {
             editor_launch(&cfg, "a'b.rs", None).command,
             r"ed 'a'\''b.rs' +"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs a harmless shell command to check detached stdio"
+    )]
+    fn detached_editor_command_discards_terminal_stdio() {
+        let Some(shell) = crate::platform::known_test_shell() else {
+            return;
+        };
+        let mut command = editor_detached_command_with_shell(shell, "echo out; echo err >&2", None);
+        let output = command.output().expect("run detached editor command");
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
     }
 
     #[test]

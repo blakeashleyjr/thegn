@@ -111,3 +111,11 @@ modifier bits, and match outcomes without changing dispatched or forwarded input
 
 - **WHEN** an input event resolves to an action carrying a custom payload
 - **THEN** the log reports a match without serializing the action payload
+
+#### Scenario: A custom shell action runs
+
+- **WHEN** a configured `[[actions]]` shell action is invoked
+- **THEN** the host runs it as a detached command with stdin, stdout and stderr
+  disconnected from the terminal UI
+- **AND** the action configuration does not expose pane placement or
+  close-on-exit options

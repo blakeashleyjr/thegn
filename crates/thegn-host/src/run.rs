@@ -6916,8 +6916,12 @@ enum TestNarrow {
     None,
     /// `(filter_id, display_label)`
     Id(String, String),
+    /// A single Go test id, matched as an escaped exact-name expression.
+    GoTestId(String, String),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
+    /// Multiple Go test ids, matched as escaped exact names.
+    GoTestIds(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
 }
@@ -6945,19 +6949,38 @@ fn test_task_for_run(
         base.matcher.as_str(),
         "pytest" | "vitest" | "jest" | "javascript"
     );
+    let go_test = base.matcher == "go-test";
     let narrow = match kind {
         TestRun::All => TestNarrow::None,
-        TestRun::Selected => id_of(selected),
+        TestRun::Selected => match selected {
+            Some(node) if go_test => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+            _ => id_of(selected),
+        },
         TestRun::Failed => {
             let ids = tests.failing_ids();
             match ids.len() {
+                0 if go_test => match selected {
+                    Some(node) => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+                    None => TestNarrow::None,
+                },
                 0 => id_of(selected),
+                1 if go_test => {
+                    let id = ids[0].clone();
+                    let label = tests
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.label.clone())
+                        .unwrap_or_else(|| id.clone());
+                    TestNarrow::GoTestId(id, label)
+                }
                 1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0])),
                 count if count > 64 => {
                     let mut task = base;
                     task.name = format!("{} ({} failed: whole suite)", task.name, count);
                     return task;
                 }
+                count if go_test => TestNarrow::GoTestIds(ids, format!("{count} failed")),
                 count => TestNarrow::Ids(ids, format!("{count} failed")),
             }
         }
@@ -6993,12 +7016,13 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestId(id, label) => {
+            let pattern = format!("^{}$", regex::escape(&id));
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
+            label
+        }
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
-                "go-test" => {
-                    let pattern = ids.join("|");
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
-                }
                 "nix-flake" => {
                     let attrs = ids
                         .iter()
@@ -7029,6 +7053,16 @@ fn test_task_for_run(
                     task.command = format!("{} {filters}", task.command);
                 }
             }
+            label
+        }
+        TestNarrow::GoTestIds(ids, label) => {
+            let alternatives = ids
+                .iter()
+                .map(|id| regex::escape(id))
+                .collect::<Vec<_>>()
+                .join("|");
+            let pattern = format!("^({alternatives})$");
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
             label
         }
         TestNarrow::Path(path, label) => {
