@@ -23,6 +23,11 @@ pub(crate) fn is_windows() -> bool {
     cfg!(windows)
 }
 
+/// Whether a child process ended from the platform's Ctrl-C signal.
+pub(crate) fn exit_was_sigint(status: &std::process::ExitStatus) -> bool {
+    platform_exit_was_sigint(status)
+}
+
 /// A Linux-only resident descendant refresh timer. Other platforms leave the
 /// refresh branch pending because their process tracking follows platform
 /// policy.

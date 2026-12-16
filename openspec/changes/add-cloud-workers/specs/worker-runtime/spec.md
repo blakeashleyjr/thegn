@@ -137,11 +137,16 @@ provider call, no event or transcript body, no provider reference).
 ### Requirement: Codex Cloud follow-ups resume one registered thread
 
 The Codex Cloud transport SHALL invoke `codex exec --cloud --json resume`
-with the already-validated thread UUID and send the follow-up message through
-stdin. It SHALL stream the JSONL bytes to a new durable per-turn output file,
-preserving partial output when the CLI fails. Approval or user-input requests,
-interruption, malformed output, and other failed invocations SHALL be returned
+with the already-validated thread UUID, using the approved absolute executable
+and the worker's trusted Git worktree as its working directory, and send the
+follow-up message through stdin. It SHALL stream the JSONL bytes to a new durable
+per-turn output file, preserving partial output when the CLI fails. Approval or
+user-input requests, interruption, malformed output, and other failed invocations SHALL be returned
 as outcomes without retrying the invocation or creating another task.
+The transport SHALL classify interruption only from an observed process SIGINT.
+Codex 0.175 may end an interrupted Cloud turn with exit status 1 and no terminal
+JSONL event, which is indistinguishable from a generic failure with the same
+output; recognizing that Cloud-reported interruption remains blocked upstream.
 
 #### Scenario: A Codex Cloud follow-up succeeds
 
@@ -154,3 +159,10 @@ as outcomes without retrying the invocation or creating another task.
   malformed output or an ambiguous failure
 - **THEN** the transport preserves all streamed bytes, returns the matching
   non-success outcome, and invokes the CLI exactly once
+
+#### Scenario: A Cloud interruption has no verifiable process signal
+
+- **WHEN** a failed invocation emits no terminal event, or emits a failure
+  message containing interruption wording, without an observed SIGINT exit
+- **THEN** the transport reports an ambiguous failure because the CLI contract
+  does not distinguish that Cloud interruption from a generic failure

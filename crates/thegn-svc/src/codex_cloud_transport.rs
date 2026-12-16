@@ -1,11 +1,12 @@
 //! Non-interactive follow-up transport for an existing Codex Cloud thread.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
+const JSONL_RECORD_LIMIT: usize = 64 * 1024;
 
 /// Outcome of one Codex Cloud resume invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,7 +15,7 @@ pub enum ResumeOutcome {
     Completed,
     /// Codex reported that the Cloud thread is waiting for approval or user input.
     NeedsApprovalOrUserInput,
-    /// Codex reported an interrupted turn or exited due to an interrupt signal.
+    /// The Codex process exited due to an observed interrupt signal.
     Interrupted,
     /// The invocation failed, emitted malformed output, or gave no terminal success signal.
     AmbiguousFailure,
@@ -24,38 +25,73 @@ pub enum ResumeOutcome {
 ///
 /// The message is sent on stdin as a separate prompt. The output path must be a new,
 /// durable per-turn destination; it is created exclusively and flushed to stable storage
-/// before this function returns. Partial output remains there on every invocation failure.
+/// before this function returns. `working_directory` must be the trusted Git worktree for
+/// the worker. Partial output remains there on every invocation failure.
 pub async fn resume(
+    thread_uuid: &str,
+    message: &str,
+    working_directory: &Path,
+    output_path: &Path,
+) -> Result<ResumeOutcome, String> {
+    resume_with(
+        std::env::var_os("PATH"),
+        working_directory.to_path_buf(),
+        thread_uuid,
+        message,
+        output_path,
+    )
+    .await
+}
+
+async fn resume_with(
+    path: Option<std::ffi::OsString>,
+    working_directory: PathBuf,
     thread_uuid: &str,
     message: &str,
     output_path: &Path,
 ) -> Result<ResumeOutcome, String> {
+    let executable =
+        crate::codex_cloud_probe::resolve_codex_on_path(path.as_deref()).ok_or_else(|| {
+            "codex_cloud_spawn_failed: trusted Codex executable not found".to_string()
+        })?;
     let thread_uuid = thread_uuid.to_owned();
     let message = message.to_owned();
     let output_path = output_path.to_owned();
     tokio::task::spawn_blocking(move || {
-        resume_blocking("codex", None, &thread_uuid, &message, &output_path)
+        resume_blocking(
+            &executable,
+            path.as_deref(),
+            &working_directory,
+            &thread_uuid,
+            &message,
+            &output_path,
+        )
     })
     .await
     .map_err(|_| "codex_cloud_worker_failed: resume worker stopped".to_string())?
 }
 
 fn resume_blocking(
-    executable: &str,
+    executable: &Path,
     path: Option<&std::ffi::OsStr>,
+    working_directory: &Path,
     thread_uuid: &str,
     message: &str,
     output_path: &Path,
 ) -> Result<ResumeOutcome, String> {
-    let output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_path)
+    let output = thegn_core::fsperm::create_owner_only_exclusive(output_path)
         .map_err(|error| format!("codex_cloud_output_unavailable: {error}"))?;
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    thegn_core::fsperm::sync_parent_dir(parent)
+        .map_err(|error| format!("codex_cloud_output_sync_failed: {error}"))?;
 
     let mut command = Command::new(executable);
     command
         .args(["exec", "--cloud", "--json", "resume", thread_uuid])
+        .current_dir(working_directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -74,14 +110,47 @@ fn resume_blocking(
         .take()
         .ok_or_else(|| "codex_cloud_stderr_unavailable".to_string())?;
 
-    let stdout_thread = std::thread::spawn(move || persist_jsonl(stdout, output));
-    let stderr_thread = std::thread::spawn(move || capture_stderr(stderr));
+    let stdout_thread = match thegn_core::thread_name::try_spawn_named(
+        "thegn-codex-out",
+        move || persist_jsonl(stdout, output),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => {
+            if let Err(kill_error) = child.kill() {
+                tracing::debug!(%kill_error, "unable to kill Codex after stdout reader setup failed");
+            }
+            if let Err(wait_error) = child.wait() {
+                tracing::debug!(%wait_error, "unable to reap Codex after stdout reader setup failed");
+            }
+            return Err(format!("codex_cloud_output_worker_failed: {error}"));
+        }
+    };
+    let stderr_thread = match thegn_core::thread_name::try_spawn_named(
+        "thegn-codex-err",
+        move || capture_stderr(stderr),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => {
+            if let Err(kill_error) = child.kill() {
+                tracing::debug!(%kill_error, "unable to kill Codex after stderr reader setup failed");
+            }
+            if let Err(wait_error) = child.wait() {
+                tracing::debug!(%wait_error, "unable to reap Codex after stderr reader setup failed");
+            }
+            if let Err(join_error) = stdout_thread.join() {
+                tracing::debug!(
+                    ?join_error,
+                    "Codex stdout reader panicked after stderr setup failed"
+                );
+            }
+            return Err(format!("codex_cloud_stderr_worker_failed: {error}"));
+        }
+    };
 
     let input_result = match child.stdin.take() {
         Some(mut stdin) => stdin.write_all(message.as_bytes()),
         None => Err(std::io::Error::other("Codex stdin was not piped")),
     };
-    drop(child.stdin.take());
     let status = child
         .wait()
         .map_err(|error| format!("codex_cloud_wait_failed: {error}"))?;
@@ -96,13 +165,18 @@ fn resume_blocking(
         .map_err(|error| format!("codex_cloud_stderr_read_failed: {error}"))?;
 
     let diagnostic = String::from_utf8_lossy(&stderr);
-    if diagnostic.contains("is waiting for approval or user input.") {
-        return Ok(ResumeOutcome::NeedsApprovalOrUserInput);
-    }
-    if stdout_result.interrupted || is_interrupted_status(&status) {
+    if crate::plugin::platform::exit_was_sigint(&status) {
         return Ok(ResumeOutcome::Interrupted);
     }
-    if status.success() && input_result.is_ok() && !stdout_result.malformed && stdout_result.completed
+    let approval_diagnostic =
+        format!("Cloud thread {thread_uuid} is waiting for approval or user input.");
+    if !status.success() && diagnostic.contains(&approval_diagnostic) {
+        return Ok(ResumeOutcome::NeedsApprovalOrUserInput);
+    }
+    if status.success()
+        && input_result.is_ok()
+        && !stdout_result.malformed
+        && stdout_result.completed
     {
         return Ok(ResumeOutcome::Completed);
     }
@@ -111,44 +185,86 @@ fn resume_blocking(
 
 struct PersistedOutput {
     completed: bool,
-    interrupted: bool,
     malformed: bool,
 }
 
 fn persist_jsonl(mut source: impl Read, mut destination: File) -> std::io::Result<PersistedOutput> {
-    let mut reader = BufReader::new(&mut source);
-    let mut line = Vec::new();
     let mut state = PersistedOutput {
         completed: false,
-        interrupted: false,
         malformed: false,
     };
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        destination.write_all(&line)?;
-        let json = serde_json::from_slice::<serde_json::Value>(&line);
-        match json {
-            Ok(event) => match event.get("type").and_then(serde_json::Value::as_str) {
-                Some("turn.completed") => state.completed = true,
-                Some("turn.failed") => {
-                    let message = event
-                        .get("error")
-                        .and_then(|error| error.get("message"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
-                    state.interrupted |= is_interrupted_message(message);
+    let mut record = Vec::new();
+    let mut discarding_record = false;
+    let mut buffer = [0; 8192];
+    let result = (|| {
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let bytes = &buffer[..read];
+            destination.write_all(bytes)?;
+            for byte in bytes {
+                if *byte == b'\n' {
+                    if !discarding_record {
+                        parse_record(&record, &mut state);
+                    }
+                    record.clear();
+                    discarding_record = false;
+                } else if !discarding_record {
+                    if record.len() == JSONL_RECORD_LIMIT {
+                        state.malformed = true;
+                        record.clear();
+                        discarding_record = true;
+                    } else {
+                        record.push(*byte);
+                    }
                 }
-                _ => {}
-            },
-            Err(_) => state.malformed = true,
+            }
+        }
+        if !record.is_empty() && !discarding_record {
+            parse_record(&record, &mut state);
+        }
+        destination.flush()?;
+        destination.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Err(error) = destination.flush() {
+            tracing::debug!(%error, "failed to flush partial Codex Cloud output");
+        }
+        if let Err(error) = destination.sync_all() {
+            tracing::debug!(%error, "failed to sync partial Codex Cloud output");
         }
     }
-    destination.flush()?;
-    destination.sync_all()?;
-    Ok(state)
+    result.map(|()| state)
+}
+
+fn parse_record(record: &[u8], state: &mut PersistedOutput) {
+    match serde_json::from_slice::<serde_json::Value>(record) {
+        Ok(event) if valid_completion(&event) => state.completed = true,
+        Ok(_) => {}
+        Err(_) => state.malformed = true,
+    }
+}
+
+fn valid_completion(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("turn.completed")
+        && event.get("usage").is_some_and(|usage| {
+            [
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+            ]
+            .iter()
+            .all(|field| {
+                usage
+                    .get(field)
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some()
+            })
+        })
 }
 
 fn capture_stderr(mut source: impl Read) -> std::io::Result<Vec<u8>> {
@@ -174,23 +290,6 @@ fn capture_stderr(mut source: impl Read) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(captured)
-}
-
-fn is_interrupted_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("interrupted") || message.contains("cancelled") || message.contains("canceled")
-}
-
-fn is_interrupted_status(status: &std::process::ExitStatus) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        status.signal() == Some(libc::SIGINT) || status.code() == Some(130)
-    }
-    #[cfg(not(unix))]
-    {
-        status.code() == Some(130)
-    }
 }
 
 #[cfg(test)]

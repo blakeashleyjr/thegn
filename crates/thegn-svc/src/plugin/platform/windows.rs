@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
@@ -18,6 +18,10 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::Terminated;
+
+pub(crate) fn platform_exit_was_sigint(_status: &ExitStatus) -> bool {
+    false
+}
 
 pub(crate) fn platform_is_executable_file(_metadata: &std::fs::Metadata) -> bool {
     true
