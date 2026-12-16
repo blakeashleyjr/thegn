@@ -147,7 +147,9 @@ values do not yet share this lock.
   `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
 "vscode"|"jetbrains"` overlays familiar IDE chords.
 - `[[actions]]` — custom shell or composite actions, surfaced in the
-  [[command-palette]] and bindable.
+  [[command-palette]] and bindable. Shell actions default to a command pane
+  that closes when the command exits; set `floating = false` to run detached,
+  or `close_on_exit = false` to return to an interactive shell after exit.
 - `[[agents]]` / `[[tools]]` — the `Alt-w` "what to run" picker entries, and
   the cast a pipeline names. Each entry carries its `command`, and optionally
   its `harness`, `model`, `env` overlay and headless `permissions` — see

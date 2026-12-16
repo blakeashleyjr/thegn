@@ -6734,6 +6734,15 @@ fn custom_shell_action_command_with_shell(
     cmd
 }
 
+/// Keep a command pane open after its command exits only when requested.
+fn custom_action_pane_command(run: &str, close_on_exit: bool) -> String {
+    if close_on_exit {
+        run.to_string()
+    } else {
+        format!("{run}; exec \"${{SHELL:-sh}}\" -i")
+    }
+}
+
 /// Arguments for the command pane that follows a sandbox container's logs.
 /// `[sandbox] oci_host` is free-form config and may contain shell metacharacters.
 fn container_logs_argv(
@@ -6980,7 +6989,8 @@ fn test_task_for_run(
         TestNarrow::Id(id, label) => {
             match task.matcher.as_str() {
                 "go-test" => {
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&id))
+                    let pattern = format!("^{}$", regex::escape(&id));
+                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern))
                 }
                 "nix-flake" => {
                     let attr = format!("checks.{}", id.replace("::", "."));
@@ -6996,7 +7006,12 @@ fn test_task_for_run(
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
                 "go-test" => {
-                    let pattern = ids.join("|");
+                    let pattern = ids
+                        .iter()
+                        .map(|id| regex::escape(id))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    let pattern = format!("^({pattern})$");
                     task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
                 }
                 "nix-flake" => {
@@ -29805,14 +29820,39 @@ async fn event_loop<T: Terminal>(
                                 // the mutable wizard/session/panes state.
                                 match keymap.custom_actions().get(idx as usize).cloned() {
                                     Some(crate::keymap::HostCustomAction::Shell {
-                                        run, ..
+                                        run,
+                                        floating,
+                                        close_on_exit,
+                                        ..
                                     }) => {
-                                        crate::actions::spawn_detached_reaped(
-                                            custom_shell_action_command(
-                                                &run,
-                                                active_cwd(&session),
-                                            ),
-                                        );
+                                        if floating {
+                                            let command =
+                                                custom_action_pane_command(&run, close_on_exit);
+                                            let cwd = active_cwd(&session);
+                                            let focused = session
+                                                .active_tab()
+                                                .map(|tab| tab.focused_pane)
+                                                .unwrap_or(0);
+                                            crate::actions::open_command_pane(
+                                                &mut session,
+                                                &mut panes,
+                                                focused,
+                                                &command,
+                                                cwd.as_deref(),
+                                                chrome.center,
+                                            );
+                                            focus.zone = crate::focus::Zone::Center;
+                                            refresh_tab_model(&mut model, &session, &mut sb);
+                                            need_relayout = true;
+                                            dirty = true;
+                                        } else {
+                                            crate::actions::spawn_detached_reaped(
+                                                custom_shell_action_command(
+                                                    &run,
+                                                    active_cwd(&session),
+                                                ),
+                                            );
+                                        }
                                     }
                                     Some(crate::keymap::HostCustomAction::Composite {
                                         action: composite,
