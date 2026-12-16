@@ -1,6 +1,7 @@
 //! Jira Cloud/Server REST backend.
 //!
-//! Auth: `Authorization: Basic base64(email:api_token)`.
+//! Auth: Jira Cloud uses Basic auth; Server/Data Center uses Basic auth or a
+//! Bearer personal access token when the configured email/username is empty.
 //! Jira Cloud uses `/rest/api/3/…`; Server/Data Center can use `/rest/api/2/…`.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -70,8 +71,12 @@ impl JiraBackend {
         issue_type: String,
         budget: std::sync::Arc<TrackerHttpBudget>,
     ) -> Self {
-        let creds = format!("{email}:{api_token}");
-        let auth = format!("Basic {}", B64.encode(creds.as_bytes()));
+        let auth = if api_version == "2" && email.is_empty() {
+            format!("Bearer {api_token}")
+        } else {
+            let creds = format!("{email}:{api_token}");
+            format!("Basic {}", B64.encode(creds.as_bytes()))
+        };
         let (http, http_error) = match TrackerHttpClient::new("jira", &base_url, auth, budget) {
             Ok(http) => (Some(http), None),
             Err(IssueError::Policy(message)) => (None, Some(message)),
@@ -82,7 +87,7 @@ impl JiraBackend {
             http_error,
             base_url,
             project_key,
-            api_version: if api_version == "2" { "2" } else { "3" }.into(),
+            api_version,
             issue_type,
         }
     }
@@ -375,9 +380,16 @@ fn extract_text(val: &serde_json::Value) -> String {
                         .and_then(|attrs| attrs.get("timestamp"))
                         .and_then(|timestamp| timestamp.as_str())
                     {
-                        return chrono::DateTime::parse_from_rfc3339(timestamp)
-                            .map(|date| date.format("%Y-%m-%d").to_string())
-                            .unwrap_or_else(|_| timestamp.to_string());
+                        if let Ok(date) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+                            return date.format("%Y-%m-%d").to_string();
+                        }
+                        if let Ok(milliseconds) = timestamp.parse::<i64>()
+                            && let Some(date) =
+                                chrono::DateTime::from_timestamp_millis(milliseconds)
+                        {
+                            return date.format("%Y-%m-%d").to_string();
+                        }
+                        return timestamp.to_string();
                     }
                 }
                 _ => {}
@@ -603,12 +615,11 @@ async fn collect_jira_pages(
                 });
             }
             if backend.api_version == "3" && !is_last && next_page_token.is_some() {
-                return Err(IssueError::PartialList {
-                    issues,
-                    reason: reasons.empty_before_total,
-                });
+                // A valid continuation token can point past an empty page.
+                // Keep walking; the shared page cap still bounds the scan.
+            } else {
+                return Ok(issues);
             }
-            return Ok(issues);
         }
         start_at += received;
         if backend.api_version == "2" && total.is_some_and(|total| start_at >= total) {
@@ -820,7 +831,7 @@ impl IssueBackend for JiraBackend {
                 summary: &'a str,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 description: Option<serde_json::Value>,
-                issuetype: IssueType,
+                issuetype: IssueType<'a>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 priority: Option<PriorityName>,
             }
@@ -1155,21 +1166,27 @@ fn status_category_jql(statuses: &[IssueStatus]) -> String {
 }
 
 /// Escape a user string for embedding inside a JQL double-quoted literal.
-/// JQL escapes with a backslash; a raw `"` or trailing `\` would otherwise
-/// terminate/break the literal, and newlines are illegal inside one.
+/// Escape Lucene query syntax first, then quote the result for JQL. JQL
+/// backslashes must be doubled so Jira passes the Lucene escape through once.
 fn escape_jql_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut lucene = String::with_capacity(s.len());
     for c in s.chars() {
+        match c {
+            '\\' | '+' | '-' | '&' | '|' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '~'
+            | '*' | '?' | ':' => {
+                lucene.push('\\');
+                lucene.push(c);
+            }
+            _ => lucene.push(c),
+        }
+    }
+    let mut out = String::with_capacity(lucene.len());
+    for c in lucene.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '+' | '-' | '&' | '|' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '~' | '*'
-            | '?' | ':' => {
-                out.push_str("\\\\");
-                out.push(c);
-            }
             _ => out.push(c),
         }
     }
@@ -1345,6 +1362,13 @@ mod tests {
             extract_text(&doc),
             "ping @Dana :thumbsup: 2026-12-16 In Review"
         );
+        assert_eq!(
+            extract_text(&json!({
+                "type": "date",
+                "attrs": { "timestamp": "1700000000000" }
+            })),
+            "2023-11-14"
+        );
     }
 
     #[test]
@@ -1430,9 +1454,10 @@ mod tests {
     #[test]
     fn escape_jql_str_neutralizes_quote_backslash_newline() {
         assert_eq!(escape_jql_str(r#"say "hi""#), r#"say \"hi\""#);
-        assert_eq!(escape_jql_str(r"trailing\"), r"trailing\\");
+        assert_eq!(escape_jql_str(r"trailing\"), r"trailing\\\\");
         assert_eq!(escape_jql_str("line1\nline2\rx"), "line1\\nline2\\rx");
         assert_eq!(escape_jql_str("plain"), "plain");
+        assert_eq!(escape_jql_str(r"foo\("), format!("foo{}(", "\\".repeat(6)));
     }
 
     #[test]
@@ -1533,6 +1558,7 @@ mod tests {
     struct RecordedRequest {
         call: String,
         body: serde_json::Value,
+        authorization: String,
     }
 
     type RecordedCalls = Arc<std::sync::Mutex<Vec<RecordedRequest>>>;
@@ -1552,6 +1578,12 @@ mod tests {
                 let route_calls = Arc::clone(&route_calls);
                 async move {
                     let route = format!("{} {}", request.method(), request.uri().path());
+                    let authorization = request
+                        .headers()
+                        .get(reqwest::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
                     let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
                         .await
                         .unwrap();
@@ -1559,7 +1591,11 @@ mod tests {
                     let call = {
                         let mut calls = route_calls.lock().unwrap();
                         let call = calls.len();
-                        calls.push(RecordedRequest { call: route, body });
+                        calls.push(RecordedRequest {
+                            call: route,
+                            body,
+                            authorization,
+                        });
                         call
                     };
                     let fixture = route_responses.get(call).cloned().unwrap_or_else(|| {
@@ -2028,6 +2064,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_search_follows_token_after_empty_nonterminal_page() {
+        let empty_page = FixtureResponse::new(
+            StatusCode::OK,
+            json!({
+                "issues": [],
+                "nextPageToken": "after-empty",
+                "isLast": false
+            })
+            .to_string(),
+        );
+        let populated_page = FixtureResponse::new(
+            StatusCode::OK,
+            json!({
+                "issues": [{
+                    "id": "1",
+                    "key": "PROJ-1",
+                    "self": "https://jira.example/rest/api/3/issue/1",
+                    "fields": { "summary": "Issue" }
+                }],
+                "isLast": true
+            })
+            .to_string(),
+        );
+        let (result, requests) = run_search(
+            "needle",
+            0,
+            vec![empty_page, populated_page],
+            "3",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+
+        assert_eq!(
+            result
+                .unwrap()
+                .iter()
+                .map(|issue| issue.number.as_str())
+                .collect::<Vec<_>>(),
+            ["PROJ-1"]
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("nextPageToken=after-empty"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
     async fn cloud_search_page_cap_keeps_collected_rows_as_partial() {
         let responses = (0..MAX_LIST_PAGES)
             .map(|page| {
@@ -2486,18 +2571,22 @@ mod tests {
                 RecordedRequest {
                     call: "PUT /rest/api/3/issue/PROJ-1".into(),
                     body: json!({"fields": {"summary": "new title"}}),
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1/transitions".into(),
                     body: serde_json::Value::Null,
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "POST /rest/api/3/issue/PROJ-1/transitions".into(),
                     body: json!({"transition": {"id": "31"}}),
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1".into(),
                     body: serde_json::Value::Null,
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
             ]
         );
@@ -2997,7 +3086,7 @@ mod tests {
         .await;
         result.expect("create succeeds");
         assert!(
-            calls[0].body["fields"]["description"].is_null(),
+            calls[0].body["fields"].get("description").is_none(),
             "{}",
             calls[0].body
         );
@@ -3023,6 +3112,37 @@ mod tests {
         assert_eq!(calls[0].body["fields"]["issuetype"]["name"], "Story");
         assert_eq!(calls[0].body["fields"]["description"], "plain description");
         assert_eq!(calls[1].call, "GET /rest/api/2/issue/PROJ-1");
+    }
+
+    #[tokio::test]
+    async fn server_create_uses_bearer_pat_under_configured_base_path() {
+        let (base_url, calls, server) = spawn_recording_server(created_fixture()).await;
+        let account = thegn_core::config::IssueAccount {
+            provider: thegn_core::config::IssueProviderKind::Jira,
+            base_url: format!("{base_url}/company/jira"),
+            token: "jira-pat".into(),
+            api_version: thegn_core::config::JiraApiVersion::V2,
+            ..Default::default()
+        };
+        let backend = super::super::backend_from_account(
+            &account,
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .expect("configured Jira account builds a backend");
+        let result = backend
+            .create_issue(&IssueDraft {
+                title: "created".into(),
+                project_id: Some("PROJ".into()),
+                ..Default::default()
+            })
+            .await;
+        server.abort();
+        let _ = server.await;
+        result.expect("create succeeds");
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls[0].call, "POST /company/jira/rest/api/2/issue");
+        assert_eq!(calls[0].authorization, "Bearer jira-pat");
     }
 
     #[tokio::test]

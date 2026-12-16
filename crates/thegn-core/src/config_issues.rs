@@ -178,7 +178,7 @@ impl IssuesConfig {
                 a.base_url = self.jira.base_url.clone();
                 a.email = self.jira.email.clone();
                 a.project_key = self.jira.project_key.clone();
-                a.api_version = self.jira.api_version.clone();
+                a.api_version = self.jira.api_version;
                 a.issue_type = self.jira.issue_type.clone();
             }
             IssueProviderKind::Github => {
@@ -223,12 +223,13 @@ pub struct IssueAccount {
     /// Jira / Kaneo: instance base URL, e.g. `"https://myorg.atlassian.net"` or
     /// `"https://kaneo.example.com"`.
     pub base_url: String,
-    /// Jira: user email (Basic-auth identity).
+    /// Jira: Cloud email or Server/Data Center username for Basic auth. Leave
+    /// empty for a Server/Data Center personal access token (Bearer auth).
     pub email: String,
     /// Jira: restrict to a single project key (`""` = all).
     pub project_key: String,
     /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
-    pub api_version: String,
+    pub api_version: JiraApiVersion,
     /// Jira issue type name used when creating issues.
     pub issue_type: String,
     /// Kaneo: restrict to a single workspace id (`""` = the first workspace).
@@ -258,7 +259,7 @@ impl Default for IssueAccount {
             base_url: String::new(),
             email: String::new(),
             project_key: String::new(),
-            api_version: "3".into(),
+            api_version: JiraApiVersion::V3,
             issue_type: "Task".into(),
             workspace_id: String::new(),
             project_id: String::new(),
@@ -277,6 +278,14 @@ config_enum! {
         Jira    = "jira",
         Kaneo   = "kaneo",
     } default = None;
+}
+
+config_enum! {
+    /// Which Jira REST API version this account uses.
+    pub enum JiraApiVersion : "Jira API version" {
+        V2 = "2",
+        V3 = "3",
+    } default = V3;
 }
 
 /// `[issues.linear]` — Linear.app configuration.
@@ -316,14 +325,16 @@ pub struct GitHubIssuesConfig {
 pub struct JiraConfig {
     /// Jira instance base URL, e.g. `"https://myorg.atlassian.net"`.
     pub base_url: String,
-    /// Jira user email.
+    /// Jira Cloud email or Server/Data Center username for Basic auth. Leave
+    /// empty for a Server/Data Center personal access token (Bearer auth).
     pub email: String,
-    /// API token. Use `"env:JIRA_API_TOKEN"` to read from the environment.
+    /// Cloud API token or Server/Data Center password/PAT. Use
+    /// `"env:JIRA_API_TOKEN"` to read from the environment.
     pub api_token: String,
     /// Restrict to a single project key, e.g. `"PROJ"`. `""` = all projects.
     pub project_key: String,
     /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
-    pub api_version: String,
+    pub api_version: JiraApiVersion,
     /// Issue type name used when creating issues (Jira default: `"Task"`).
     pub issue_type: String,
 }
@@ -335,7 +346,7 @@ impl Default for JiraConfig {
             email: String::new(),
             api_token: "env:JIRA_API_TOKEN".into(),
             project_key: String::new(),
-            api_version: "3".into(),
+            api_version: JiraApiVersion::V3,
             issue_type: "Task".into(),
         }
     }
@@ -700,7 +711,7 @@ mod tests {
                 email: "me@x".into(),
                 api_token: "jt".into(),
                 project_key: "PROJ".into(),
-                api_version: "2".into(),
+                api_version: JiraApiVersion::V2,
                 issue_type: "Story".into(),
             },
             ..Default::default()
@@ -722,7 +733,7 @@ mod tests {
         assert_eq!(jira.token, "jt");
         assert_eq!(jira.base_url, "https://x");
         assert_eq!(jira.project_key, "PROJ");
-        assert_eq!(jira.api_version, "2");
+        assert_eq!(jira.api_version, JiraApiVersion::V2);
         assert_eq!(jira.issue_type, "Story");
     }
 

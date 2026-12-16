@@ -289,6 +289,11 @@ token-based JQL pagination; Jira Server/Data Center can be selected with
 `[issues.jira] api_version = "2"`, which uses REST API v2 and plain-text
 descriptions. `[issues.jira] issue_type` (default `"Task"`) selects the issue
 type sent by create operations; both options can be set per named Jira account.
+For a Data Center personal access token, set `api_version = "2"`, leave
+`email` blank, and put the PAT in `api_token` (or the named account's `token`);
+this sends it as a Bearer credential. Set `email` to the account username to
+keep using Server/Data Center Basic authentication. Cloud continues to use
+email plus API token with Basic authentication.
 
 Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]

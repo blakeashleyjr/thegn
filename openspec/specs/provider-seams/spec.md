@@ -189,16 +189,21 @@ including an unapplied status and an unverified title when both disagree.
 ADF plain-text extraction SHALL concatenate inline text runs without adding
 spaces, render hard breaks as newlines, and preserve this behavior when inline
 media nodes appear in a paragraph. It SHALL render mention and status text,
-emoji short names, and date timestamps from their ADF attributes. Jira issue
+emoji short names, and date timestamps from their ADF attributes; numeric date
+timestamps are Unix milliseconds and SHALL render as calendar dates. Jira issue
 creation SHALL use the configured issue type (default `Task`), omit priority
 when the requested priority is unset so the project default applies, and omit
 an empty description rather than sending an invalid empty ADF text node.
 
 Jira SHALL support REST API v3 for Jira Cloud and REST API v2 for Jira
-Server/Data Center, selected by `api_version` (default `"3"`). Version 2
-descriptions SHALL be plain strings. Jira Cloud listing and search SHALL use
+Server/Data Center, selected by `api_version` (default `"3"`); only `"2"` and
+`"3"` SHALL validate. Version 2 descriptions SHALL be plain strings. Jira
+Cloud SHALL use Basic auth with email and API token. Server/Data Center SHALL
+use Basic auth with username and password when `email` is set, and Bearer auth
+with a personal access token when `email` is empty. Jira Cloud listing and search SHALL use
 `/search/jql` and follow `nextPageToken`/`isLast` without depending on `total`;
-the existing page cap, deduplication and partial-list behavior SHALL remain.
+an empty page with a valid nonterminal token SHALL continue to the next page.
+The existing page cap, deduplication and partial-list behavior SHALL remain.
 JQL text literals SHALL escape Lucene reserved characters as well as JQL
 quotes, backslashes and line breaks.
 
@@ -237,6 +242,16 @@ quotes, backslashes and line breaks.
 
 - **WHEN** a Jira account configures `api_version = "2"`
 - **THEN** its requests use `/rest/api/2` and created descriptions are plain strings
+
+#### Scenario: Jira Server/Data Center uses a PAT
+
+- **WHEN** a v2 Jira account has an empty `email` and a configured PAT
+- **THEN** its requests send that PAT as a Bearer credential under the configured base path
+
+#### Scenario: Jira Cloud continues after an empty page
+
+- **WHEN** a Cloud search page has no issues, `isLast` is false, and a next-page token is present
+- **THEN** the next request uses that token and rows from later pages are returned
 
 #### Scenario: Jira creation uses a configured issue type
 

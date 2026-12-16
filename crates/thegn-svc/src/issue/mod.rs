@@ -530,7 +530,7 @@ pub(crate) fn backend_from_account(
                 a.email.clone(),
                 api_token,
                 (!a.project_key.is_empty()).then(|| a.project_key.clone()),
-                a.api_version.clone(),
+                a.api_version.as_str().to_owned(),
                 a.issue_type.clone(),
                 http_budget,
             )))
