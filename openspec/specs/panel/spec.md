@@ -49,6 +49,32 @@ count is already known to be zero MUST NOT show a loading placeholder.
 - **WHEN** the stash list is empty and the known stash count is zero
 - **THEN** the view says `no stashes` instead of `loading stashes`
 
+### Requirement: Files previews and stash details respect their row budgets
+
+The Files preview and stash detail SHALL keep their rendered rows within their
+allocated row budgets. The Files preview SHALL retain its
+`enter to stage lines` hint when clipping long hunks. In the Half-width commit
+summary, commit file summaries SHALL display the decoded path rather than Git's
+quoted `diff --git` path pair, with terminal-sensitive characters shown as
+visible escapes.
+
+#### Scenario: Clip a long Files summary
+
+- **WHEN** a selected file has more hunk rows than the Files detail region can show
+- **THEN** the summary fits the region and retains the stage-lines hint
+
+#### Scenario: Render a quoted commit path in the Half-width summary
+
+- **WHEN** a commit changes a path Git quotes because it contains spaces,
+  tabs or non-ASCII characters
+- **THEN** the Half-width commit summary displays the decoded path and renders
+  terminal-sensitive characters as visible escapes
+
+#### Scenario: Stash diff has no remaining rows
+
+- **WHEN** the stash header uses all rows allocated to the detail region
+- **THEN** no stash diff row is added beyond the region budget
+
 ### Requirement: Copy selected commit details to the system clipboard
 
 In the Git commits view, `y` SHALL copy the selected commit SHA values to the
