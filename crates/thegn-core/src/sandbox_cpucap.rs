@@ -691,7 +691,10 @@ pub fn mem_bytes(value: &str) -> Option<u64> {
         // greps for that spelling followed by a semicolon and flags the file.
         // The expanded `match` satisfies the ratchet, so silence clippy on this
         // one statement rather than pinning a whole file for a false positive.
-        #[allow(clippy::manual_ok_err)]
+        #[allow(
+            clippy::manual_ok_err,
+            reason = "the ignored-result ratchet flags the shorthand; keep the explicit error branch"
+        )]
         return match v.parse() {
             Ok(bytes) => Some(bytes),
             // Doesn't fit a u64 — nothing meaningful to compare, so it lands in

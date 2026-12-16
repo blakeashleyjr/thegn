@@ -318,11 +318,7 @@ fn launch_spec_with(
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
-    let program_name = if backend == SandboxBackend::Seatbelt {
-        split_lead_argv(&command).and_then(|argv| argv.into_iter().next())
-    } else {
-        command.split_whitespace().next().map(str::to_owned)
-    };
+    let program_name = lead_program_word(&command)?;
     let program = program_name
         .as_deref()
         .and_then(|word| (host.agent_program)(word));
@@ -617,9 +613,85 @@ impl Drop for McpTokenCleanup<'_> {
     }
 }
 
-/// Split a shell-quoted command into argv without evaluating shell syntax.
-/// This accepts the quoting emitted by the Lead's command and prompt helpers,
-/// while refusing expansions and operators that would require a shell.
+/// Resolve only the first shell-quoted word without evaluating shell syntax.
+/// Later argv validation belongs to `split_lead_argv` for Seatbelt.
+pub(super) fn lead_program_word(command: &str) -> anyhow::Result<Option<String>> {
+    let Some(raw_word) = first_lead_word(command) else {
+        return Ok(None);
+    };
+    if raw_word
+        .split_once('=')
+        .is_some_and(|(name, _)| valid_env_name(name))
+    {
+        anyhow::bail!("the Lead command must not start with an environment assignment");
+    }
+    let Some(argv) = split_lead_argv(raw_word) else {
+        return Ok(None);
+    };
+    Ok(argv.into_iter().next())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+/// Return the first syntactic shell word without parsing later arguments.
+/// Bwrap only needs this word for admission; Seatbelt still validates all argv.
+fn first_lead_word(command: &str) -> Option<&str> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut start = None;
+    for (index, ch) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Quote::Single if ch == '\'' => quote = Quote::None,
+            Quote::Single => {}
+            Quote::Double if ch == '"' => quote = Quote::None,
+            Quote::Double if ch == '\\' => escaped = true,
+            Quote::Double => {}
+            Quote::None if ch.is_whitespace() => {
+                if let Some(start) = start {
+                    return Some(&command[start..index]);
+                }
+            }
+            Quote::None if ch == '\'' => {
+                start.get_or_insert(index);
+                quote = Quote::Single;
+            }
+            Quote::None if ch == '"' => {
+                start.get_or_insert(index);
+                quote = Quote::Double;
+            }
+            Quote::None if ch == '\\' => {
+                start.get_or_insert(index);
+                escaped = true;
+            }
+            Quote::None if matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')') => return None,
+            Quote::None if ch.is_control() => return None,
+            Quote::None => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    if escaped || quote != Quote::None {
+        return None;
+    }
+    start.map(|start| &command[start..])
+}
+
 fn split_lead_argv(command: &str) -> Option<Vec<String>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
@@ -1391,6 +1463,20 @@ mod tests {
         assert!(split_lead_argv("claude $HOME").is_none());
     }
 
+    #[test]
+    fn lead_program_word_unquotes_paths_and_rejects_env_assignments() {
+        assert_eq!(
+            lead_program_word("'/opt/My Tools/claude' --flag").unwrap(),
+            Some("/opt/My Tools/claude".to_owned())
+        );
+        assert!(lead_program_word("FOO=1 claude").is_err());
+        assert!(lead_program_word("FOO=\"$HOME\" claude").is_err());
+        assert_eq!(
+            lead_program_word("claude --flag \"$HOME\"").unwrap(),
+            Some("claude".to_owned())
+        );
+    }
+
     struct Fixture {
         _tmp: tempfile::TempDir,
         root: PathBuf,
@@ -1493,7 +1579,14 @@ mod tests {
                 })
             };
         let program = fx.program.clone();
-        let agent_program = move |_: &str| program.clone();
+        let expected_word = lead_program_word(&fx.cfg.agents[0].command)
+            .ok()
+            .flatten();
+        let agent_program = move |word: &str| {
+            (expected_word.as_deref() == Some(word))
+                .then(|| program.clone())
+                .flatten()
+        };
         let exe = fx.exe.clone();
         let current_exe = move || exe.clone();
         launch_spec_with(
@@ -2445,10 +2538,14 @@ mod tests {
     #[test]
     fn launch_refuses_an_agent_binary_under_the_masked_claude_home() {
         let mut fx = fixture();
-        let local = fx.root.join("home/.claude/local");
+        let local = fx.root.join("home/.claude/local bin");
         std::fs::create_dir_all(&local).unwrap();
         std::fs::write(local.join("claude"), "").unwrap();
         fx.program = Some(local.join("claude"));
+        fx.cfg.agents[0].command = format!(
+            "{} --flag \"$HOME\"",
+            thegn_core::util::sh_quote(&local.join("claude").to_string_lossy())
+        );
         let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
         assert!(err.starts_with("the Lead's agent binary "), "{err}");
         assert!(
@@ -2459,6 +2556,18 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("~/.local/bin"), "{err}");
+    }
+
+    #[test]
+    fn launch_refuses_a_leading_environment_assignment() {
+        let mut fx = fixture();
+        fx.cfg.agents[0].command = "FOO=\"$HOME\" claude".into();
+
+        let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
+        assert!(
+            err.contains("must not start with an environment assignment"),
+            "{err}"
+        );
     }
 
     #[test]
