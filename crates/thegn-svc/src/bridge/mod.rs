@@ -1981,9 +1981,8 @@ pub fn serve(reader: impl Read, writer: impl Write + Send + 'static) {
                     let req_id = req.id;
                     let request_cancel = Arc::new(AtomicBool::new(false));
                     {
-                        let mut requests = cancellable
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut requests =
+                            cancellable.lock().unwrap_or_else(PoisonError::into_inner);
                         if requests.contains_key(&req_id) {
                             write_frame(
                                 &writer,
@@ -2967,8 +2966,8 @@ fn do_exec_with_timeout(
     // `bridge-exec` thread + live process forever. The client abandons its RPC on
     // timeout without cancelling us, so cap it here — deadline defaults above the
     // client's read timeout so a legitimately-slow-but-live command still finishes.
-    let mut result =
-        output_bounded_until(c, deadline_at, cancel, require_tree_cleanup).context("bridge exec failed")?;
+    let mut result = output_bounded_until(c, deadline_at, cancel, require_tree_cleanup)
+        .context("bridge exec failed")?;
     // Diagnostics cross the bridge into host logs and status lines: scrub
     // secret-shaped text (THE-312). stdout is data and is never rewritten.
     result.stderr = thegn_core::ci_log::redact(&result.stderr);
@@ -3008,7 +3007,12 @@ fn check_command_shape(argv: &[String], env: &[(String, String)]) -> Result<()> 
 /// deadlocks) and killing the child if it outlives `deadline`. Mirrors the host's
 /// `git::output_bounded`. A killed child yields `exit = -1`.
 #[cfg(test)]
-fn output_bounded(c: Command, deadline: Duration, cancel: &Arc<AtomicBool>, require_tree_cleanup: bool) -> Result<ExecResult> {
+fn output_bounded(
+    c: Command,
+    deadline: Duration,
+    cancel: &Arc<AtomicBool>,
+    require_tree_cleanup: bool,
+) -> Result<ExecResult> {
     output_bounded_until(c, Instant::now() + deadline, cancel, require_tree_cleanup)
 }
 
@@ -3109,9 +3113,8 @@ fn output_bounded_until(
                 }
             }
         } else {
-            match child.try_wait().context("wait")? {
-                Some(status) => break Some(status),
-                None => {}
+            if let Some(status) = child.try_wait().context("wait")? {
+                break Some(status);
             }
         }
         std::thread::sleep(Duration::from_millis(20));
