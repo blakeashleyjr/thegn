@@ -19,6 +19,6 @@
 
 - Build and test outcomes remain unverified under the lane restriction. Central CI should run the new regression and Clippy gates.
 - Non-Unix replacement identity relies on the opened file's length and modification time; a replacement with both values unchanged could evade detection.
-- The canonical per-worktree handoff directory was derived from `scripts/delivery_state.py` as `/home/blake/.local/state/thegn/worktrees/baad171fa207618a3fd302358a451f7e33fafae9fc3c1c99e2c40ec0bc409087/pipeline/THE-3620`, but its state mount is read-only. This checked-in handoff is the fallback.
+- The canonical per-worktree handoff directory was derived from `scripts/delivery_state.py` as `~/.local/state/thegn/worktrees/baad171fa207618a3fd302358a451f7e33fafae9fc3c1c99e2c40ec0bc409087/pipeline/THE-3620`, but its state mount is read-only. This checked-in handoff is the fallback.
 - No AgentMemory tool is exposed in this session, so no AgentMemory entry was written.
 - THE-3620 is outside the reviewed active delivery inventory; no delivery entry or OpenSpec change directory was added.
