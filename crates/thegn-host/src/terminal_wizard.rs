@@ -490,7 +490,10 @@ impl TerminalWizard {
 
         // --- name (editable) ----------------------------------------------
         let name_focused = self.focus == Field::Name;
-        let shown_name = if self.name_edited {
+        // A name typed and then erased (or pasted as nothing but control
+        // characters) submits the default, so the preview must show it too.
+        let typed_name = self.name_edited && !self.name.trim().is_empty();
+        let shown_name = if typed_name {
             self.name.clone()
         } else {
             self.resolved_name()
@@ -503,7 +506,7 @@ impl TerminalWizard {
             &Line::segs(vec![
                 seg(label_fg(name_focused), "name    ❯ ".to_string()).bold(),
                 seg(
-                    if self.name_edited {
+                    if typed_name {
                         Tok::Slot(S::Text)
                     } else {
                         Tok::Slot(S::Faint)
@@ -1073,6 +1076,22 @@ mod tests {
         assert_eq!(model.sidebar_db_terminals, registered_before);
         assert!(!state_db_path.exists());
         assert!(!Config::path().exists());
+    }
+
+    #[test]
+    fn erased_name_previews_the_default_it_will_submit() {
+        let mut w = wiz();
+        w.handle_key(&KeyCode::Char('x'), Modifiers::NONE);
+        w.handle_key(&KeyCode::Backspace, Modifiers::NONE);
+        let submitted = match w.submit() {
+            Outcome::Submit(choice) => choice.name,
+            other => panic!("expected submit, got {other:?}"),
+        };
+        assert_eq!(submitted, w.generated_slug);
+        assert!(
+            frame(&w).contains(&format!("name    ❯ {submitted}")),
+            "the preview shows the name Enter would create"
+        );
     }
 
     #[test]
