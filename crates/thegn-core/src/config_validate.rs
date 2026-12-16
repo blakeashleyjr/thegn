@@ -188,6 +188,8 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "workers",
     "watch",
     "weather",
+    "workflow",
+    "workflows",
     "workspace",
     "worktree_templates",
     "worktrees_dir",
@@ -1032,6 +1034,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
+    batch!(crate::config_workflow::validate_workflows(cfg));
     // `model` / `env` on [[agents]]/[[tools]] and stage overrides: a
     // model must land on a harness with a model flag, env keys must be
     // exportable names.

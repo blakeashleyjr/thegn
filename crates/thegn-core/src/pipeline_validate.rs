@@ -83,17 +83,37 @@ pub enum ValidationClass {
     EnvironmentError,
 }
 
+/// Stable tokens accepted by recorded validation facts and workflow conditions.
+pub const VALIDATION_CLASS_TOKENS: [&str; 6] = [
+    "green",
+    "compile-error",
+    "test-failure",
+    "lint-finding",
+    "inconclusive",
+    "environment-error",
+];
+
+const VALIDATION_CLASSES: [ValidationClass; 6] = [
+    ValidationClass::Green,
+    ValidationClass::CompileError,
+    ValidationClass::TestFailure,
+    ValidationClass::LintFinding,
+    ValidationClass::Inconclusive,
+    ValidationClass::EnvironmentError,
+];
+
 impl ValidationClass {
     /// A short, stable token for tables, `--json` and the DB column.
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Green => "green",
-            Self::CompileError => "compile-error",
-            Self::TestFailure => "test-failure",
-            Self::LintFinding => "lint-finding",
-            Self::Inconclusive => "inconclusive",
-            Self::EnvironmentError => "environment-error",
-        }
+        let index = match self {
+            Self::Green => 0,
+            Self::CompileError => 1,
+            Self::TestFailure => 2,
+            Self::LintFinding => 3,
+            Self::Inconclusive => 4,
+            Self::EnvironmentError => 5,
+        };
+        VALIDATION_CLASS_TOKENS[index]
     }
 
     /// Parse a stored token. Total by construction — an unrecognised string
@@ -101,14 +121,11 @@ impl ValidationClass {
     /// the same reason [`crate::issue::AgentDispatchStatus::parse`] coerces:
     /// a record written by a future build must stay listable.
     pub fn parse(s: &str) -> ValidationClass {
-        match s.trim() {
-            "green" => Self::Green,
-            "compile-error" => Self::CompileError,
-            "test-failure" => Self::TestFailure,
-            "lint-finding" => Self::LintFinding,
-            "environment-error" => Self::EnvironmentError,
-            _ => Self::Inconclusive,
-        }
+        VALIDATION_CLASS_TOKENS
+            .iter()
+            .position(|token| *token == s.trim())
+            .map(|index| VALIDATION_CLASSES[index])
+            .unwrap_or(Self::Inconclusive)
     }
 
     /// Does this class establish that the lane is good as far as this task can
