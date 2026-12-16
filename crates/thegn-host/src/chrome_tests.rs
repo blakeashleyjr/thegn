@@ -3518,6 +3518,184 @@ fn tab_layout_counts_every_overflow_gap_and_uses_compact_narrow_fallback() {
 }
 
 #[test]
+fn strip_lists_all_tabs_wide() {
+    let mut wide_frames = Surface::new(120, 9);
+    let mut frame_row = 0;
+    for cols in [40, 80, 120] {
+        for count in [1, 5] {
+            let model = FrameModel {
+                tabs: (1..=count).map(|index| index.to_string()).collect(),
+                active_tab: count / 2,
+                ..FrameModel::default()
+            };
+            let strip = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let mut surface = Surface::new(cols, 1);
+            draw_center_tabs(&mut surface, strip, &model);
+            let chips = strip_chip_layout(&model, strip);
+
+            assert_eq!(
+                chips.iter().filter_map(|chip| chip.tab_index).collect::<Vec<_>>(),
+                (0..count).collect::<Vec<_>>(),
+                "all {count} tabs should render at width {cols}"
+            );
+            let expected = if count == 1 {
+                "  1"
+            } else {
+                "  1   2   3   4   5"
+            };
+            assert!(
+                lines(&surface)[0].trim_end().starts_with(expected),
+                "frame at width {cols}"
+            );
+            draw_center_tabs(
+                &mut wide_frames,
+                Rect {
+                    x: 0,
+                    y: frame_row,
+                    cols,
+                    rows: 1,
+                },
+                &model,
+            );
+            frame_row += 1;
+        }
+    }
+    for (frame_row, cols) in [40, 80, 120].into_iter().enumerate() {
+        let crowded = FrameModel {
+            tabs: (65..95)
+                .map(|code| char::from_u32(code).expect("valid ASCII tab title").to_string())
+                .collect(),
+            active_tab: 14,
+            ..FrameModel::default()
+        };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        draw_center_tabs(&mut surface, strip, &crowded);
+        let chips = strip_chip_layout(&crowded, strip);
+        assert!(chips.iter().any(|chip| chip.tab_index == Some(14)));
+        assert!(chips.iter().any(|chip| chip.overflow_target.is_some()) == (cols < 120));
+        assert!(chips
+            .iter()
+            .all(|chip| chip.x + chip.width <= strip_chip_end(&crowded, strip)));
+        assert_eq!(UnicodeWidthStr::width(lines(&surface)[0].as_str()), cols);
+        draw_center_tabs(
+            &mut wide_frames,
+            Rect {
+                x: 0,
+                y: frame_row + 6,
+                cols,
+                rows: 1,
+            },
+            &crowded,
+        );
+    }
+    crate::testkit::frame::assert_frame(&wide_frames, "chrome/tab-strip-wide.txt");
+}
+
+#[test]
+fn strip_overflow_shows_plus_n() {
+    let model = FrameModel {
+        tabs: (1..=30).map(|index| format!("{index} long agent task")).collect(),
+        active_tab: 14,
+        ..FrameModel::default()
+    };
+    for cols in [18, 13] {
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(strip.cols, 1);
+        draw_center_tabs(&mut surface, strip, &model);
+        let chips = strip_chip_layout(&model, strip);
+
+        assert!(chips.iter().any(|chip| chip.text == "+29"));
+        assert!(chips.iter().any(|chip| chip.tab_index == Some(model.active_tab)));
+        let row = lines(&surface).remove(0);
+        assert!(row.contains("+29"), "overflow count missing at {cols}: {row:?}");
+        let active = chips
+            .iter()
+            .find(|chip| chip.tab_index == Some(model.active_tab))
+            .expect("the focused tab remains visible");
+        assert!(row.contains(active.text.as_str()), "focused chip missing at {cols}");
+    }
+}
+
+#[test]
+fn focused_tab_never_dropped_when_narrow() {
+    let model = FrameModel {
+        tabs: (1..=30).map(|index| format!("{index} task title")).collect(),
+        active_tab: 21,
+        ..FrameModel::default()
+    };
+    let palette = theme::preset("prism").expect("built-in theme");
+    with_test_palette(palette, || {
+        for cols in [18, 24, 40] {
+            let strip = Rect {
+                x: 0,
+                y: 0,
+                cols,
+                rows: 1,
+            };
+            let mut surface = Surface::new(cols, 1);
+            draw_center_tabs(&mut surface, strip, &model);
+            let chips = strip_chip_layout(&model, strip);
+            let active = chips
+                .iter()
+                .find(|chip| chip.tab_index == Some(model.active_tab))
+                .expect("focused tab remains in the visible window");
+            assert!(active.x + active.width <= strip_chip_end(&model, strip));
+            assert!(lines(&surface)[0].contains(active.text.as_str()));
+
+            let cells = surface.screen_cells();
+            let focused_offset = if active.padded { 1 } else { 0 };
+            let focused = &cells[strip.y][active.x + focused_offset];
+            let expected_bg = theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            assert_eq!(focused.attrs().foreground(), col(S::Focus));
+            assert_eq!(focused.attrs().background(), expected_bg);
+        }
+    });
+}
+
+#[test]
+fn strip_includes_agent_opened_tab() {
+    let model = FrameModel {
+        tabs: vec![
+            "1 shell".into(),
+            "2 agent opened".into(),
+            "3 agent resumed".into(),
+            "4 agent forked".into(),
+        ],
+        active_tab: 3,
+        ..FrameModel::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 1,
+    };
+    let mut surface = Surface::new(strip.cols, 1);
+    draw_center_tabs(&mut surface, strip, &model);
+    let rendered = lines(&surface).remove(0);
+
+    for title in ["1 shell", "2 agent opened", "3 agent resumed", "4 agent forked"] {
+        assert!(rendered.contains(title), "missing {title:?} in {rendered:?}");
+    }
+}
+
+#[test]
 fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
     let model = FrameModel {
         tabs: vec![
