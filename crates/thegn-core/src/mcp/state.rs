@@ -806,8 +806,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         cap: "sessions.open",
         description: "Open a new terminal session: a raw argv, or a configured agent (an \
                       [[agents]]/[[tools]] name or provider id) launched with the daemon's \
-                      full sandbox/env/credential composition. Requires \
-                      `--allow-raw-session-launch`, `--scopes write` and a running daemon.",
+                      full sandbox/env/credential composition. Write-scoped \
+                      (`--scopes write`). Requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "argv",
@@ -1167,8 +1167,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         cap: "sessions.split",
         description: "Create a sibling pane/session next to an existing one (the wire \
                       mirror of `POST /v1/sessions/{s}/split`). It launches `argv` (a login \
-                      shell when empty) but never sends input to the target. Requires \
-                      `--allow-raw-session-launch`, `--scopes write` and a running daemon.",
+                      shell when empty) but never sends input to the target. Write-scoped \
+                      (`--scopes write`); requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "session",
@@ -1875,7 +1875,6 @@ impl<'a> StateRouter<'a> {
                     "description": t.description,
                     "inputSchema": input_schema(t.args),
                     "annotations": tool_annotations(t.cap),
-                    "_meta": tool_meta(t.cap),
                 })
             })
             .collect()
@@ -1887,15 +1886,13 @@ impl<'a> StateRouter<'a> {
     pub fn call(&self, name: &str, args: &Value) -> Option<Result<Value, (i32, String)>> {
         let spec = STATE_TOOLS.iter().find(|t| tool_name(t.cap) == name)?;
         if !self.allowed.contains(&spec.cap) {
-            let scope = tool_scope(spec.cap).unwrap_or(Scope::Read).as_str();
-            if spec.cap == "sessions.input" && self.allowed.contains(&"sessions.kill") {
-                return Some(Err((
-                    -32001,
-                    format!(
-                        "tool `{name}` requires `--allow-session-input` in addition to scope `{scope}`"
-                    ),
-                )));
-            }
+            let scope = if matches!(spec.cap, "merge.add" | "merge.drain") {
+                "git"
+            } else {
+                lookup(spec.cap)
+                    .map(|c| scope_of(c).as_str())
+                    .unwrap_or("read")
+            };
             return Some(Err((
                 -32001,
                 format!(
@@ -2064,7 +2061,7 @@ fn shrink_result(value: &mut Value) -> bool {
 /// rejecting it beats silently ignoring it.
 fn input_schema(args: &[ArgSpec]) -> Value {
     if args.is_empty() {
-        return json!({ "type": "object", "properties": {}, "additionalProperties": false });
+        return json!({ "type": "object", "properties": {} });
     }
     let mut properties = Map::new();
     let mut required = Vec::new();
@@ -2105,8 +2102,10 @@ const NON_DESTRUCTIVE_WRITE_CAPS: &[&str] = &[
     "editor.open",
     "merge.add",
     "notify.push",
+    "sessions.open",
     "sessions.fork",
     "sessions.resize",
+    "sessions.split",
     "worktrees.open",
     // Lead tool surface (THE-2172): acknowledging only marks rows read, a
     // request only asks, and enabling is reversible.
@@ -2126,138 +2125,9 @@ const NON_DESTRUCTIVE_WRITE_CAPS: &[&str] = &[
 /// MCP `annotations` for a state tool, derived from the catalog scope. Hints
 /// only: `--scopes` is the enforcement.
 fn tool_annotations(cap: &str) -> Value {
-    let category = tool_category(cap);
-    json!({
-        "readOnlyHint": category == ToolCategory::Read,
-        "destructiveHint": category == ToolCategory::Destructive,
-    })
-}
-
-/// Version of the thegn-specific MCP tool contract advertised in each
-/// `tools/list` entry's `_meta` (`thegn/contract`). Tool names, argument
-/// schemas and result JSON paths are additive-only within one version; an
-/// incompatible change bumps it (and keeps the old name as a deprecated
-/// catalog alias), so agents can pin the contract they were written against.
-pub const MCP_TOOL_CONTRACT_VERSION: u32 = 2;
-
-/// The explicit safety category of an MCP state tool, advertised in
-/// discovery (`_meta["thegn/category"]`) and mirrored by the standard
-/// `readOnlyHint` / `destructiveHint` annotations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ToolCategory {
-    /// Needs only `read` scope; observes state, never changes it.
-    Read,
-    /// Changes state additively or reversibly (open, fork, comment, enqueue…).
-    Write,
-    /// Changes state in a way that can lose work or interrupt a client
-    /// (kill, input, commit, delete, drain…). Fail-closed default for writes.
-    Destructive,
-}
-
-impl ToolCategory {
-    /// Stable machine code: `read`, `write`, `destructive`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Destructive => "destructive",
-        }
-    }
-}
-
-/// The category of a state tool, derived from the catalog scope plus the
-/// `NON_DESTRUCTIVE_WRITE_CAPS` allowlist (a write tool not on it is
-/// destructive). Unknown capability ids are destructive (fail closed).
-pub fn tool_category(cap: &str) -> ToolCategory {
-    if lookup(cap).is_some_and(|c| scope_of(c) == Scope::Read) {
-        ToolCategory::Read
-    } else if NON_DESTRUCTIVE_WRITE_CAPS.contains(&cap) {
-        ToolCategory::Write
-    } else {
-        ToolCategory::Destructive
-    }
-}
-
-/// The `--scopes` grant that enables a state tool on `thegn mcp serve`: the
-/// catalog's [`crate::control::required_scope`], except the merge-queue tools,
-/// which need `git` (the narrow `merge_add` grant is for worktree-bound route
-/// tokens, not MCP). `None` for an id that is not a catalog row. Discovery
-/// metadata, refusal messages and the generated tool ledger all read this.
-pub fn tool_scope(cap: &str) -> Option<Scope> {
-    if matches!(cap, "merge.add" | "merge.drain") {
-        return Some(Scope::Git);
-    }
-    lookup(cap).map(scope_of)
-}
-
-/// thegn-specific discovery metadata for a state tool (MCP `_meta`): the
-/// catalog id, explicit category, enabling scope, the control-API version that
-/// introduced it, and the tool contract version. Additive: clients that ignore
-/// `_meta` see the same entry as before.
-fn tool_meta(cap: &str) -> Value {
-    json!({
-        "thegn/capability": cap,
-        "thegn/category": tool_category(cap).as_str(),
-        "thegn/scope": tool_scope(cap).unwrap_or(Scope::Read).as_str(),
-        "thegn/since": lookup(cap).map_or("1", |c| c.since),
-        "thegn/contract": MCP_TOOL_CONTRACT_VERSION,
-    })
-}
-
-/// The generated MCP tool ledger (`docs/api/mcp-tools.md`): every catalog row
-/// whose surface set includes MCP, either as a tool (name, category, scope) or
-/// as an excluded row with its typed disposition and written reason from
-/// `capability::SURFACE_GAPS`. Regenerated by `just ratchet-update`; pinned by
-/// `mcp_tools_doc_matches_the_catalog`.
-pub fn render_mcp_tools_doc() -> String {
-    use crate::capability::{Surface, for_surface, gap_disposition};
-    use std::fmt::Write as _;
-
-    let mut rows: Vec<_> = for_surface(Surface::Mcp).collect();
-    rows.sort_by_key(|c| c.id.0);
-    let tools = rows
-        .iter()
-        .filter(|c| MCP_STATE_CAPS.contains(&c.id.0))
-        .count();
-    let excluded = rows.len() - tools;
-    let mut doc = format!(
-        "# MCP tool ledger\n\nGenerated from `thegn_core::capability::CATALOG`, `SURFACE_GAPS`, \
-`GAP_DISPOSITIONS` and\n`thegn_core::mcp::state::MCP_STATE_CAPS` by `just ratchet-update`; do not \
-edit by hand.\n\nEvery catalog row whose surface set includes MCP is listed: either served as a \
-`thegn mcp serve`\ntool or excluded with a typed disposition (see `surface-gaps.md`). Rows whose \
-surface set omits\nMCP (admin, secrets, programs, streams) are not applicable to MCP.\n\n\
-Categories: `read` (observes only), `write` (additive or reversible), `destructive` (can lose \
-work\nor interrupt a client). A tool is advertised only when `--scopes` and any required \
-tool-specific opt-in allow it; discovery\ncarries the category, scope and contract version {MCP_TOOL_CONTRACT_VERSION} in each \
-entry's `_meta`.\n\nApplicable: {}. Tools: {tools}. Excluded: {excluded}.\n\n\
-| Capability | Tool | Category | Scope | Status |\n| --- | --- | --- | --- | --- |\n",
-        rows.len()
-    );
-    for c in rows {
-        let id = c.id.0;
-        let (category, scope, status) = if MCP_STATE_CAPS.contains(&id) {
-            (
-                tool_category(id).as_str(),
-                tool_scope(id).unwrap_or(Scope::Read).as_str(),
-                "tool".to_string(),
-            )
-        } else {
-            let code = gap_disposition(id, Surface::Mcp).map_or("unclassified", |d| d.code());
-            let reason = crate::capability::SURFACE_GAPS
-                .iter()
-                .find(|(g, s, _)| *g == id && *s == Surface::Mcp)
-                .map_or("no recorded reason", |(_, _, why)| *why);
-            ("-", "-", format!("excluded ({code}): {reason}"))
-        };
-        let tool = if status == "tool" {
-            format!("`{}`", tool_name(id))
-        } else {
-            "-".to_string()
-        };
-        writeln!(doc, "| {id} | {tool} | {category} | {scope} | {status} |")
-            .expect("writing a String cannot fail");
-    }
-    doc
+    let read_only = lookup(cap).is_some_and(|c| scope_of(c) == Scope::Read);
+    let destructive = !read_only && !NON_DESTRUCTIVE_WRITE_CAPS.contains(&cap);
+    json!({ "readOnlyHint": read_only, "destructiveHint": destructive })
 }
 
 /// Validate `value` against a tool's declared arguments: `Value::Null` is
@@ -2473,13 +2343,6 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
             }
         }
         "sessions.open" | "sessions.split" => {
-            if let Some(argv) = out.get("argv").and_then(Value::as_array) {
-                let safe = argv
-                    .iter()
-                    .map(|arg| format!("<{} bytes>", arg.as_str().map_or(0, str::len)))
-                    .collect::<Vec<_>>();
-                out.insert("argv".to_string(), json!(safe));
-            }
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
@@ -2512,136 +2375,6 @@ mod tests {
     fn mcp_tools_cover_catalog() {
         let problems = coverage_problems(Surface::Mcp, MCP_STATE_CAPS);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
-    }
-
-    /// THE-203: every catalog row applicable to MCP is either a served tool
-    /// or a classified exclusion with a written reason — none unclassified.
-    #[test]
-    fn every_applicable_mcp_row_is_a_tool_or_a_classified_exclusion() {
-        use crate::capability::{SURFACE_GAPS, for_surface, gap_disposition};
-        for c in for_surface(Surface::Mcp) {
-            let id = c.id.0;
-            if MCP_STATE_CAPS.contains(&id) {
-                continue;
-            }
-            assert!(
-                gap_disposition(id, Surface::Mcp).is_some(),
-                "{id}: MCP exclusion has no typed disposition"
-            );
-            let reason = SURFACE_GAPS
-                .iter()
-                .find(|(g, s, _)| *g == id && *s == Surface::Mcp)
-                .map(|(_, _, why)| *why);
-            assert!(
-                reason.is_some_and(|why| !why.trim().is_empty()),
-                "{id}: MCP exclusion has no written reason"
-            );
-        }
-    }
-
-    /// THE-203: the generated ledger is committed and current.
-    #[test]
-    fn mcp_tools_doc_matches_the_catalog() {
-        // Compare cell content, not padding, so a markdown formatter's table
-        // alignment never reads as drift; the counts line and prose are pinned.
-        fn table_rows(doc: &str) -> Vec<Vec<String>> {
-            doc.lines()
-                .filter(|line| line.starts_with('|'))
-                .map(|line| {
-                    line.trim_matches('|')
-                        .split('|')
-                        .map(|cell| cell.trim().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .filter(|cells| !cells.iter().all(|c| c.chars().all(|ch| ch == '-')))
-                .collect()
-        }
-        fn counts(doc: &str) -> Option<&str> {
-            doc.lines().find(|line| line.starts_with("Applicable: "))
-        }
-        const DOC: &str = include_str!("../../../../docs/api/mcp-tools.md");
-        let rendered = render_mcp_tools_doc();
-        assert_eq!(
-            table_rows(DOC),
-            table_rows(&rendered),
-            "regenerate with `just ratchet-update`"
-        );
-        assert_eq!(
-            counts(DOC),
-            counts(&rendered),
-            "regenerate with `just ratchet-update`"
-        );
-        let prose = |doc: &str| {
-            doc.lines()
-                .take_while(|line| !line.starts_with('|'))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        assert_eq!(
-            prose(DOC),
-            prose(&rendered),
-            "regenerate with `just ratchet-update`"
-        );
-        assert!(counts(&rendered).is_some());
-        assert!(!rendered.contains("unclassified"));
-    }
-
-    /// THE-203: discovery's explicit category agrees with the standard hints
-    /// and with the canonical scope policy; the advertised scope is the one a
-    /// refused call names.
-    #[test]
-    fn discovery_meta_matches_canonical_scope_and_category() {
-        let router = StateRouter::new(MCP_STATE_CAPS.to_vec(), |_, _| Ok(json!(null)));
-        let entries = router.tool_entries();
-        assert_eq!(entries.len(), MCP_STATE_CAPS.len());
-        for entry in &entries {
-            let name = entry["name"].as_str().unwrap();
-            let meta = &entry["_meta"];
-            let cap = meta["thegn/capability"].as_str().unwrap();
-            assert_eq!(tool_name(cap), name);
-            let row = lookup(cap).expect("tool is a catalog row");
-            let category = meta["thegn/category"].as_str().unwrap();
-            let canonical_read = crate::control::required_scope(row.verb) == Scope::Read;
-            assert_eq!(category == "read", canonical_read, "{cap}");
-            assert_eq!(
-                entry["annotations"]["readOnlyHint"],
-                json!(category == "read"),
-                "{cap}"
-            );
-            assert_eq!(
-                entry["annotations"]["destructiveHint"],
-                json!(category == "destructive"),
-                "{cap}"
-            );
-            assert_eq!(meta["thegn/since"], json!(row.since), "{cap}");
-            assert_eq!(meta["thegn/contract"], json!(MCP_TOOL_CONTRACT_VERSION));
-
-            let scope = meta["thegn/scope"].as_str().unwrap();
-            let denied = StateRouter::new(Vec::new(), |_, _| Ok(json!(null)));
-            let refused = denied.call(name, &json!({})).expect("known tool");
-            assert!(
-                matches!(&refused, Err((-32001, msg)) if msg.contains(&format!("scope `{scope}`"))),
-                "{cap}: refusal must name the advertised scope `{scope}`: {refused:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_category_codes_are_stable_and_fail_closed() {
-        assert_eq!(ToolCategory::Read.as_str(), "read");
-        assert_eq!(ToolCategory::Write.as_str(), "write");
-        assert_eq!(ToolCategory::Destructive.as_str(), "destructive");
-        assert_eq!(tool_category("sessions.list"), ToolCategory::Read);
-        assert_eq!(tool_category("sessions.open"), ToolCategory::Destructive);
-        assert_eq!(tool_category("sessions.split"), ToolCategory::Destructive);
-        assert_eq!(tool_category("sessions.kill"), ToolCategory::Destructive);
-        assert_eq!(tool_category("no.such.cap"), ToolCategory::Destructive);
-        assert_eq!(tool_scope("merge.add"), Some(Scope::Git));
-        assert_eq!(tool_scope("merge.drain"), Some(Scope::Git));
-        assert_eq!(tool_scope("no.such.cap"), None);
     }
 
     #[test]
@@ -2710,13 +2443,15 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(names, ["worktrees_list", "me"]);
-        // No-arg tools reject extra fields just like the runtime validator.
+        // No-arg tools keep the exact pre-existing schema shape (no
+        // additionalProperties/required leaking onto tools that never
+        // declared any args).
         for t in r.tool_entries() {
             assert!(!t["description"].as_str().unwrap().is_empty());
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(
                 t["inputSchema"],
-                json!({ "type": "object", "properties": {}, "additionalProperties": false })
+                json!({ "type": "object", "properties": {} })
             );
         }
     }
@@ -3315,26 +3050,6 @@ mod tests {
         let env = red["env"].as_str().unwrap();
         assert!(!env.contains("sk-verysecret"), "{env}");
         assert!(env.contains("1 vars"), "{env}");
-    }
-
-    #[test]
-    fn redact_for_audit_hides_raw_session_launch_arguments() {
-        for (cap, args, expected) in [
-            (
-                "sessions.open",
-                json!({ "argv": ["/bin/tool", "--token=launch-secret"] }),
-                json!(["<9 bytes>", "<21 bytes>"]),
-            ),
-            (
-                "sessions.split",
-                json!({ "session": "s1", "argv": ["/bin/tool", "launch-secret"] }),
-                json!(["<9 bytes>", "<13 bytes>"]),
-            ),
-        ] {
-            let redacted = redact_for_audit(cap, &args);
-            assert!(!redacted.to_string().contains("launch-secret"), "{redacted}");
-            assert_eq!(redacted["argv"], expected);
-        }
     }
 
     #[test]

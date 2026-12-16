@@ -471,20 +471,10 @@ rejected with a JSON-RPC "Invalid params" error before any daemon call is
 made. Mutating state tools (`required_scope` above `Read`) MUST log an
 audit event naming the capability and a redacted view of the call's
 arguments; a tool's argument redaction MUST replace any value that can carry
-a secret (terminal input bytes, launch argv, launch environment variables,
-calendar event payloads) with a
+a secret (terminal input bytes, launch environment variables, calendar event
+payloads) with a
 non-reversible size descriptor rather than omitting the field, so the audit
 trail still shows _that_ a value was present and roughly how large it was.
-Raw session launch tools (`sessions.open` and `sessions.split`) MUST be
-classified destructive in MCP discovery and MUST require both write scope and
-`--allow-raw-session-launch`; without the flag they MUST be absent from
-`tools/list` and refused by `tools/call`.
-The stdio server MUST reject any request frame larger than 64 KiB before JSON
-parsing, return JSON-RPC error `-32600` with a stable size-limit message, drain
-the oversized line, and continue serving the following frame.
-No-argument state tool schemas MUST set `additionalProperties: false`, and
-omitted `arguments` and `{}` MUST reach the control route as the same empty
-object.
 `thegn mcp serve` MAY require an additional, tool-specific opt-in beyond
 scope for a capability whose blast radius exceeds its scope tier's other
 members; such an opt-in MUST be an explicit flag or config key checked
@@ -542,24 +532,6 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
   server is launched with the opt-in but not the scope
 - **THEN** the tool is neither listed nor callable — the opt-in narrows what
   the granted scope covers, it never substitutes for the scope
-
-#### Scenario: Raw session launch requires explicit opt-in
-
-- **WHEN** a server has `write` scope without `--allow-raw-session-launch`
-- **THEN** `sessions_open` and `sessions_split` are absent from discovery and
-  calls are refused; with both grants they are listed as destructive tools
-
-#### Scenario: Oversized stdio frame does not prevent the next call
-
-- **WHEN** a frame exceeds 64 KiB and a valid JSON-RPC frame follows it
-- **THEN** the server returns the stable `-32600` size error, drains the first
-  frame and handles the valid call
-
-#### Scenario: Empty no-argument call matches the control route
-
-- **WHEN** a no-argument tool call omits `arguments` or supplies `{}`
-- **THEN** the service receives an empty object; an extra field is rejected
-  with `-32602` before the control route is called
 
 #### Scenario: A scoped-but-not-opted-in tool stays refused
 

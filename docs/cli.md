@@ -30,7 +30,7 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 | Workspace     | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `info` · `map` · `land` · `integrate` · `merge` · `stop --project <slug>\|--worktree <path> --dry-run` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                      | stable  |
 | Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in worktree text files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | stable  |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status [--repo PATH] [--json]` — Read-only issue-to-PR supervisor audit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | stable  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                                                                                 | stable  |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                 | stable  |
 | Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable  |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                                                                                                                                                                                                               | stable  |
 | Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage [--json] [--tokens]` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                               | stable  |
@@ -770,10 +770,10 @@ until its scope is granted.
 | `dispatches_list`           | `read`        | the agent-dispatch roster, newest first (limit/before paging)             |
 | `merge_add`                 | `git`         | enqueue a worktree's branch on the merge queue                            |
 | `notify_push`               | `write`       | push a tray notification (title, optional body/urgency/source)            |
-| `sessions_open`             | `write` **+** | open a session — raw `argv`, or a configured agent by name                |
+| `sessions_open`             | `write`       | open a session — raw `argv`, or a configured agent by name                |
 | `sessions_kill`             | `write`       | kill a session's process (idempotent)                                     |
 | `sessions_resize`           | `write`       | resize a live session's PTY (`session`, `rows`, `cols`)                   |
-| `sessions_split`            | `write` **+** | split a session: sibling pane (`session`, `dir`, `argv`, `cwd`, `env`)    |
+| `sessions_split`            | `write`       | split a session: sibling pane (`session`, `dir`, `argv`, `cwd`, `env`)    |
 | `worktrees_open`            | `write`       | focus a workspace in the running instance (`repo`, optional `branch`)     |
 | `dispatches_put`            | `write`       | append a roster row (`issue_id`, `worktree_path`, `agent_name`, ...)      |
 | `dispatches_set_status`     | `write`       | set a roster row's status (`id`, `status`, optional `lead` proof)         |
@@ -806,27 +806,17 @@ under `--scopes write` until an operator opts in per-invocation:
 thegn mcp serve --scopes write --allow-session-input
 ```
 
-Raw-launch tools `sessions_open` and `sessions_split` also need the explicit
-`--allow-raw-session-launch` flag, in addition to `write` scope. They are
-advertised as destructive when enabled, and their audit records show argv
-element lengths rather than command text:
-
-```sh
-thegn mcp serve --scopes write --allow-raw-session-launch
-```
-
 Every mutating tool call is audited (`tracing`, target `thegn::mcp`) with its
-capability id and a redacted view of its arguments — terminal input bytes,
-launch argv elements and environment values are replaced by size descriptors, and free text (an
+capability id and a redacted view of its arguments — terminal input bytes and
+launch environment values are replaced by a size descriptor, and free text (an
 issue comment body, a dispatch task) by a length-and-digest marker, never logged
 verbatim.
 
 Every tool in `tools/list` carries MCP `annotations`: the docs tools and the
 `read`-scope state tools (including `sessions_snapshot`) are `readOnlyHint: true`; `sessions_kill`,
-`sessions_input`, `sessions_open`, `sessions_split`, `agent_dispatch`,
-`dispatches_set_status`, `issues_update` and `tools_run` are `destructiveHint: true`; `folders_assign`,
-`editor_open`, `merge_add`, `notify_push`, `sessions_fork`,
-`sessions_resize`, `worktrees_open`, `dispatches_put` and `issues_comment` are write tools marked `destructiveHint: false`. A new write tool is marked destructive until it is
+`sessions_input`, `agent_dispatch`, `dispatches_set_status`, `issues_update` and `tools_run` are `destructiveHint: true`; `folders_assign`,
+`editor_open`, `merge_add`, `notify_push`, `sessions_open`, `sessions_fork`,
+`sessions_resize`, `sessions_split`, `worktrees_open`, `dispatches_put` and `issues_comment` are write tools marked `destructiveHint: false`. A new write tool is marked destructive until it is
 reviewed. The hints help clients ask before acting; the scopes above are what
 thegn enforces.
 

@@ -54,15 +54,15 @@ remote-transport setup.
 Noun-verb namespaces mirror the domain model (repo → worktree, with
 programs grouping repos):
 
-| Group         | Commands                                                                                                                                                                                                                                                                                                         |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                     |
-| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                        |
-| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                  |
+| Group         | Commands                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                                                                                     |
+| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                                                                                        |
+| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                                                                                  |
 | Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `browser setup` — Install the pinned native agent-browser CLI · `mcp` · `plugin` |
-| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                    |
-| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                           |
-| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                         |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                                                                                    |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                           |
+| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                                                                                         |
 
 ### Subcommand reference
 
@@ -191,13 +191,9 @@ Three reversible write tools need `--scopes write`, the same scope HTTP and
 plugin `host.call` require, with no extra flag: `sessions_resize` resizes a
 live session's PTY (`session`, `rows`, `cols`; sizes over 1000x1000 are refused, as on every other surface), and `worktrees_open` focuses a
 workspace in the running instance (`repo`, optional `branch`), like `thegn
-open`. It never creates a worktree on disk. `sessions_open` and
-`sessions_split` accept arbitrary command arguments, so both require
-`--scopes write` and the explicit `--allow-raw-session-launch` flag. The flag
-also controls their listing in MCP discovery. Their audit events show each
-argument's byte length, never its content. `sessions_split` creates a sibling
-pane next to a session (`session`, optional `dir` of `right` or `down`, `argv`,
-`cwd`, `env`, `rows`, `cols`); it sends
+open`. It never creates a worktree on disk. `sessions_split` (also `write`,
+no extra flag) creates a sibling pane next to a session (`session`, optional
+`dir` of `right` or `down`, `argv`, `cwd`, `env`, `rows`, `cols`); it sends
 no input to the target. `sessions_snapshot` returns a session's current
 screen and needs only `--scopes read`.
 The dispatch roster's writes are MCP tools too, under the same `--scopes

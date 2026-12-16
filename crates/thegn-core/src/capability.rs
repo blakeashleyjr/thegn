@@ -2245,12 +2245,11 @@ mod tests {
         }
     }
 
-    /// Regenerate `test/surface-gaps-ratchet.txt`, `docs/api/surface-gaps.md`
-    /// and `docs/api/mcp-tools.md`.
+    /// Regenerate `test/surface-gaps-ratchet.txt` and `docs/api/surface-gaps.md`.
     /// Ignored (run via `just ratchet-update` with `THEGN_RATCHET_UPDATE=1`);
     /// never adds debt — the pin is the guard.
     #[test]
-    #[ignore = "regenerates test/surface-gaps-ratchet.txt, docs/api/surface-gaps.md and docs/api/mcp-tools.md; run via `just ratchet-update`"]
+    #[ignore = "regenerates test/surface-gaps-ratchet.txt and docs/api/surface-gaps.md; run via `just ratchet-update`"]
     fn surface_gaps_ratchet_update() {
         if std::env::var_os("THEGN_RATCHET_UPDATE").is_none() {
             return;
@@ -2286,9 +2285,6 @@ mod tests {
         );
         std::fs::write(doc_path, render_surface_gaps_doc())
             .expect("write docs/api/surface-gaps.md");
-        let mcp_doc_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/api/mcp-tools.md");
-        std::fs::write(mcp_doc_path, crate::mcp::state::render_mcp_tools_doc())
-            .expect("write docs/api/mcp-tools.md");
     }
 
     #[test]
