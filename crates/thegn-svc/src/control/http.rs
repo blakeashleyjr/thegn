@@ -468,11 +468,7 @@ pub(super) async fn authed_shaped(
     let audit_target = audit_resource(target);
     let token = bearer(headers);
     let ctx = if token.is_none()
-        && auth::implicit_local_admin(
-        state.local_admin,
-        state.daemon_euid,
-        headers.peer.as_ref(),
-    )
+        && auth::implicit_local_admin(state.local_admin, state.daemon_euid, headers.peer.as_ref())
     {
         AuthCtx::local_admin()
     } else {
@@ -545,6 +541,7 @@ pub(super) async fn authed_shaped(
         return Err(e.into_response());
     }
     if ctx.device.is_some() {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
         return Err(error_json(
             StatusCode::FORBIDDEN,
             ControlErrorCode::NoScope,

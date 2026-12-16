@@ -1845,24 +1845,24 @@ async fn device_credentials_are_denied_on_http_and_local_management() {
 
     // The private pairing-management route never treats a bearer device as
     // the matching Unix peer; tokenless same-UID management remains intact.
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
     assert_eq!(
         call_as(
             &r,
             "DELETE",
-            "/_local/pairings/unused",
+            &format!("/_local/pairings/{pairing_id}"),
             Some(&token),
             Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
         )
         .await,
         StatusCode::UNAUTHORIZED
     );
-    let row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
-        .unwrap()
-        .unwrap();
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+            .unwrap()
+            .unwrap();
     assert_eq!(row.revoked_at, None);
     assert_eq!(
         call_as(
@@ -1876,6 +1876,38 @@ async fn device_credentials_are_denied_on_http_and_local_management() {
         StatusCode::OK
     );
     assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn device_admin_mutation_denial_is_audited() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("pairing_id").map(String::as_str),
+        Some(pairing_id.as_str())
+    );
+    assert_eq!(
+        records[0].get("capability").map(String::as_str),
+        Some("pairings.issue")
+    );
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("no_scope")
+    );
 }
 
 #[cfg(feature = "control-grpc")]

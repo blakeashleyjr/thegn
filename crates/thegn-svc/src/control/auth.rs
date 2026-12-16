@@ -1066,7 +1066,7 @@ mod tests {
         assert_eq!(device_ctx.policy, policy);
         assert_eq!(device_ctx.bound_peer.as_deref(), Some("device-peer"));
         assert!(!ctx.lead_confined);
-        assert!(!ctx.clone().on_listener(true).lead_confined);
+        assert!(!ctx.on_listener(true).lead_confined);
         assert!(AuthCtx::local_admin().device.is_none());
 
         for bad_policy in [None, Some("{not json".to_string())] {

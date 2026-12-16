@@ -1424,11 +1424,17 @@ named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
 and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
 require an otherwise valid scoped token or be rejected; they MUST NOT be
 silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
-token policy regardless of local identity.
+token policy regardless of local identity. Credential selection SHALL precede
+local peer evaluation: HTTP SHALL select a presented bearer or `x-api-key`
+credential, and gRPC SHALL select presented bearer metadata, before considering
+implicit Admin. The private local pairing revoke route SHALL reject any
+presented credential, even when the peer matches the daemon identity. These
+precedence rules apply to ordinary credentials as well as device credentials.
 
 #### Scenario: Same UID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified peer/daemon UIDs match
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  peer/daemon UIDs match
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown UID fails closed
@@ -1438,8 +1444,8 @@ token policy regardless of local identity.
 
 #### Scenario: Same Windows SID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified named-pipe client SID equals
-  the daemon process user SID
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  named-pipe client SID equals the daemon process user SID
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown or mismatched Windows SID fails closed
