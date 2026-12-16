@@ -2258,16 +2258,25 @@ async fn run(
             listener,
             app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
         )
-        .with_graceful_shutdown(shutdown.cancelled_owned());
-        match tokio::time::timeout(CONTROL_DRAIN_DEADLINE, serve).await {
-            Ok(result) => result.context("daemon serve"),
-            Err(_) => {
-                tracing::warn!(
-                    target: "thegn::daemon",
-                    deadline = ?CONTROL_DRAIN_DEADLINE,
-                    "control connections did not drain before shutdown deadline"
-                );
-                Ok(())
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(serve));
+        // The drain deadline starts at shutdown, not at startup: serving runs
+        // until cancellation, then open control connections get
+        // CONTROL_DRAIN_DEADLINE to finish.
+        tokio::select! {
+            result = &mut serve => result.context("daemon serve"),
+            () = shutdown.cancelled() => {
+                match tokio::time::timeout(CONTROL_DRAIN_DEADLINE, serve).await {
+                    Ok(result) => result.context("daemon serve"),
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "thegn::daemon",
+                            deadline = ?CONTROL_DRAIN_DEADLINE,
+                            "control connections did not drain before shutdown deadline"
+                        );
+                        Ok(())
+                    }
+                }
             }
         }
     };
