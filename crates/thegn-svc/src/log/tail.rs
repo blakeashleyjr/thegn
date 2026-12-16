@@ -107,6 +107,13 @@ impl FileFollower {
     /// if its writer is still appending; otherwise the new file could starve.
     /// A partial retired record is dropped, never joined to replacement bytes.
     pub(super) fn poll(&mut self) -> Vec<String> {
+        self.poll_with_open(Active::open)
+    }
+
+    fn poll_with_open(
+        &mut self,
+        mut open: impl FnMut(Handle, bool) -> std::io::Result<Active>,
+    ) -> Vec<String> {
         let skip_history = std::mem::take(&mut self.first_poll);
         let mut lines = Vec::new();
         let mut remaining = READ_BUDGET;
@@ -126,9 +133,12 @@ impl FileFollower {
             }
             if self.active.is_none() {
                 // best-effort: failed attach is retried; replacement history starts at zero
-                match Active::open(handle, skip_history) {
+                match open(handle, skip_history) {
                     Ok(active) => self.active = Some(active),
-                    Err(_) => return lines,
+                    Err(_) => {
+                        self.first_poll = skip_history;
+                        return lines;
+                    }
                 }
             }
         }
@@ -210,6 +220,33 @@ mod tests {
         assert!(reader.poll().is_empty());
         fs::write(&path, b"first\n").unwrap();
         assert_eq!(reader.poll(), ["first"]);
+    }
+
+    #[test]
+    fn failed_initial_attach_keeps_skipping_history_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.log");
+        fs::write(&path, b"historical\n").unwrap();
+        let mut reader = FileFollower::new(path.clone());
+        let mut fail_once = true;
+        let first = reader.poll_with_open(|handle, skip_history| {
+            assert!(skip_history);
+            if fail_once {
+                fail_once = false;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "injected initial attach failure",
+                ))
+            } else {
+                Active::open(handle, skip_history)
+            }
+        });
+        assert!(first.is_empty());
+
+        let retry = reader.poll_with_open(Active::open);
+        assert!(retry.is_empty());
+        append(&path, b"later\n");
+        assert_eq!(reader.poll(), ["later"]);
     }
 
     #[test]

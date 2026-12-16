@@ -12,7 +12,14 @@ The log follower SHALL skip pre-existing history on initial attachment, read a
 replacement file from its start, and restart at zero on detected truncation.
 Partial records MUST NOT combine across generations. Missing paths SHALL be
 retried, and retired-file draining SHALL be bounded so replacement progress is
-not starved by a writer that continues appending to the retired file.
+not starved by a writer that continues appending to the retired file. A failed
+initial attachment SHALL preserve the initial-history skip for its retry.
+
+#### Scenario: Initial attachment fails and retries
+
+- **WHEN** opening an existing file fails during the initial attachment
+- **THEN** the retry skips the file's pre-existing history and reads later
+  complete appends
 
 #### Scenario: Rename and recreate rotation
 
