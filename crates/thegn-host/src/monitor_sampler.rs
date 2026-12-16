@@ -227,6 +227,11 @@ impl MonitorSampler {
         }
     }
 
+    pub(crate) fn is_retired(&mut self) -> bool {
+        self.reap_finished();
+        self.handle.is_none() && self.shared.lock().phase == Phase::Stopped
+    }
+
     #[allow(dead_code)]
     pub(crate) fn poster(&self) -> Option<ExternalPoster> {
         let state = self.shared.lock();

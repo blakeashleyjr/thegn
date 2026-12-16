@@ -3,25 +3,43 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 pattern='client_caps'
-tmpdir="$(mktemp -d)"
+tmpdir="$(mktemp -d test/.client-caps-boundary.XXXXXX)"
 trap 'rm -rf "$tmpdir"' EXIT
+mkdir -p \
+    "$tmpdir/crates/thegn-host/src/cmd" \
+    "$tmpdir/crates/thegn-host/src/handlers" \
+    "$tmpdir/crates/thegn-host/src/daemon"
+printf '%s\n' 'use crate::client_caps::ClientCaps;' \
+    'crate::client_caps::ClientCaps::new(waker);' \
+    > "$tmpdir/crates/thegn-host/src/cmd/attach.rs"
+printf '%s\n' 'crate::client_caps::ClientCaps::new(waker);' \
+    > "$tmpdir/crates/thegn-host/src/run.rs"
 
-# Positive control: the same import/call forms rejected in production paths are
-# recognized when placed in a forbidden fixture.
-printf '%s\n' 'use crate::client_caps::ClientCaps;' > "$tmpdir/forbidden.rs"
-printf '%s\n' 'crate::client_caps::ClientCaps::new(waker);' >> "$tmpdir/forbidden.rs"
-if ! grep -qE "$pattern" "$tmpdir/forbidden.rs"; then
-    echo 'ERROR: client capability boundary fixture did not match' >&2
-    exit 1
-fi
-
-# UI use is expected and remains outside the forbidden source roots.
-if ! grep -qE 'crate::client_caps::ClientCaps::new' crates/thegn-host/src/run.rs; then
-    echo 'ERROR: expected UI-owned client capability caller is missing' >&2
-    exit 1
-fi
-
-bash test/ratchet.sh client-caps-boundary "$pattern" \
-    crates/thegn-host/src/handlers \
-    crates/thegn-host/src/daemon \
+scan_paths=(
+    crates/thegn-host/src/handlers
+    crates/thegn-host/src/daemon
+    crates/thegn-host/src/cmd/attach.rs
     crates/thegn-svc/src/control
+)
+fixture_scan_paths=()
+for path in "${scan_paths[@]}"; do
+    case "$path" in
+        crates/thegn-host/src/*) fixture_scan_paths+=("$tmpdir/$path") ;;
+        *) fixture_scan_paths+=("$path") ;;
+    esac
+done
+if ! git grep --untracked -qE "$pattern" -- "${fixture_scan_paths[@]}"; then
+    echo 'ERROR: production client capability scan missed forbidden attach fixture' >&2
+    exit 1
+fi
+if ! git grep --untracked -qE "$pattern" -- "$tmpdir/crates/thegn-host/src/run.rs"; then
+    echo 'ERROR: valid UI caller fixture did not match the capability pattern' >&2
+    exit 1
+fi
+scan_output="$(git grep --untracked -nE "$pattern" -- "${fixture_scan_paths[@]}" || true)"
+if [[ "$scan_output" == *"$tmpdir/crates/thegn-host/src/run.rs"* ]]; then
+    echo 'ERROR: production client capability scan included the valid UI caller fixture' >&2
+    exit 1
+fi
+
+bash test/ratchet.sh client-caps-boundary "$pattern" "${scan_paths[@]}"

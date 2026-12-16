@@ -2,23 +2,40 @@
 //! at the point where the capability is used; no capability crosses the control
 //! socket boundary.
 
-use crate::monitor_sampler::{Demand, MonitorSampler};
+use termwiz::terminal::TerminalWaker;
 use thegn_core::{
     client_scope::{self, HostRelation, Surface, Target},
     config::Config,
 };
-use termwiz::terminal::TerminalWaker;
 use thegn_metrics::collect::{frame::MonitorFrame, schedule::Mode};
+
+use crate::monitor_sampler::{Demand, MonitorSampler};
 
 /// Lazily allocated client-local capabilities.
 pub(crate) struct ClientCaps {
-    waker: TerminalWaker,
+    waker: Option<TerminalWaker>,
     perf: Option<PerfHandle>,
+    #[cfg(test)]
+    test_sampler: Option<MonitorSampler>,
 }
 
 impl ClientCaps {
     pub(crate) fn new(waker: TerminalWaker) -> Self {
-        Self { waker, perf: None }
+        Self {
+            waker: Some(waker),
+            perf: None,
+            #[cfg(test)]
+            test_sampler: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_sampler(sampler: MonitorSampler) -> Self {
+        Self {
+            waker: None,
+            perf: None,
+            test_sampler: Some(sampler),
+        }
     }
 
     /// Refresh the perf capability against the current config and host relation.
@@ -32,7 +49,15 @@ impl ClientCaps {
         demand: Demand,
     ) {
         if !perf_selected_here(config, relation) {
-            self.perf = None;
+            let retired = if let Some(perf) = self.perf.as_mut() {
+                perf.sync(Mode::Closed, demand);
+                perf.is_retired()
+            } else {
+                false
+            };
+            if retired {
+                self.perf = None;
+            }
             return;
         }
 
@@ -41,9 +66,20 @@ impl ClientCaps {
             None => return,
         };
 
-        let perf = self
-            .perf
-            .get_or_insert_with(|| PerfHandle::new(self.waker.clone()));
+        if self.perf.is_none() {
+            #[cfg(test)]
+            let sampler = self.test_sampler.take();
+            #[cfg(not(test))]
+            let sampler = None;
+            let sampler = sampler.or_else(|| self.waker.clone().map(MonitorSampler::new));
+            let Some(sampler) = sampler else {
+                return;
+            };
+            self.perf = Some(PerfHandle { sampler });
+        }
+        let Some(perf) = self.perf.as_mut() else {
+            return;
+        };
         perf.sync(mode, demand);
     }
 
@@ -74,14 +110,12 @@ pub(crate) struct PerfHandle {
 }
 
 impl PerfHandle {
-    fn new(waker: TerminalWaker) -> Self {
-        Self {
-            sampler: MonitorSampler::new(waker),
-        }
-    }
-
     fn sync(&mut self, mode: Mode, demand: Demand) {
         self.sampler.sync(mode, demand);
+    }
+
+    fn is_retired(&mut self) -> bool {
+        self.sampler.is_retired()
     }
 
     pub(crate) fn take_latest(&mut self) -> Option<Box<MonitorFrame>> {
