@@ -757,10 +757,19 @@ fn staging_region(
                     } else {
                         rows.push(spinner(ui.docs.tick, "file diff"));
                     }
-                    rows.push(PanelRow::plain(Line::segs(vec![seg(
+                    let hint = PanelRow::plain(Line::segs(vec![seg(
                         g2(),
                         "enter to stage lines",
                     )])));
+                    // The Files summary is a region in both the fused Full
+                    // frame and the stacked Half frame. Reserve its final
+                    // row for the staging hint so a tall diff cannot push it
+                    // beyond the region's allocation.
+                    if avail == 0 {
+                        return Vec::new();
+                    }
+                    rows.truncate(avail.saturating_sub(1));
+                    rows.push(hint);
                     rows
                 }
                 // A clean tree has no Files detail; the commit selection stays
@@ -875,6 +884,46 @@ fn diff_text_rows(text: &str, scroll: usize, body: usize) -> Vec<PanelRow> {
         .collect()
 }
 
+/// Decode the bytes inside a Git C-quoted path. Git uses octal escapes for
+/// bytes outside its printable path range when `core.quotePath` is enabled.
+fn unquote_git_path(path: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut chars = path.bytes();
+    while let Some(byte) = chars.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let escaped = chars.next()?;
+        match escaped {
+            b'a' => bytes.push(0x07),
+            b'b' => bytes.push(0x08),
+            b't' => bytes.push(b'\t'),
+            b'n' => bytes.push(b'\n'),
+            b'v' => bytes.push(0x0b),
+            b'f' => bytes.push(0x0c),
+            b'r' => bytes.push(b'\r'),
+            b'\\' => bytes.push(b'\\'),
+            b'"' => bytes.push(b'"'),
+            b'0'..=b'7' => {
+                let mut value = u32::from(escaped - b'0');
+                for _ in 0..2 {
+                    match chars.clone().next() {
+                        Some(next @ b'0'..=b'7') => {
+                            chars.next();
+                            value = value * 8 + u32::from(next - b'0');
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(u8::try_from(value).ok()?);
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Compact the selected commit's patch into one file/stat row per changed path.
 fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
     let mut files: Vec<(String, u32, u32)> = Vec::new();
@@ -886,11 +935,13 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let path = rest
-                .rsplit_once(" b/")
-                .map(|(_, path)| path)
-                .unwrap_or(rest)
-                .to_string();
+            let quoted = rest
+                .rsplit_once(" \"b/")
+                .and_then(|(_, path)| path.strip_suffix('"'))
+                .and_then(unquote_git_path);
+            let path = quoted
+                .or_else(|| rest.rsplit_once(" b/").map(|(_, path)| path.to_string()))
+                .unwrap_or_else(|| rest.to_string());
             current = Some((path, 0, 0));
         } else if let Some((_, added, deleted)) = current.as_mut() {
             if header {
@@ -1145,7 +1196,7 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
     ];
     match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
         Some((_, text)) => {
-            let body = avail.saturating_sub(out.len()).max(1);
+            let body = avail.saturating_sub(out.len());
             out.extend(diff_text_rows(text, ui.scroll, body));
         }
         None => out.push(spinner(ui.docs.tick, "stash diff")),
@@ -2266,6 +2317,28 @@ mod tests {
     }
 
     #[test]
+    fn files_summary_respects_region_budget_and_keeps_stage_hint() {
+        let mut m = model();
+        m.panel.hunks.insert(
+            "src/a.rs".into(),
+            vec![thegn_svc::git::Hunk {
+                header: "@@ -1 +1 @@".into(),
+                func: String::new(),
+                lines: (0..10)
+                    .map(|i| ('+', format!("line {i}")))
+                    .collect(),
+                truncated: false,
+            }],
+        );
+
+        let rows = staging_region(&m.panel, &ui(GitView::Files), true, 120, 5);
+        let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
+
+        assert_eq!(rows.len(), 5, "summary fits its region: {rendered:?}");
+        assert_eq!(rendered.last().map(String::as_str), Some("enter to stage lines"));
+    }
+
+    #[test]
     fn semantic_impact_summary_rides_the_full_frame() {
         use thegn_core::semantic::{EntityChange, EntityKind, EntitySummary, Touch};
         let mut m = model();
@@ -2975,6 +3048,17 @@ mod tests {
     }
 
     #[test]
+    fn stash_patch_does_not_exceed_three_row_region() {
+        let m = model();
+        let mut u = ui(GitView::Stash);
+        u.git.stash_diff = Some((m.panel.stashes[0].sha.clone(), "+patch line".into()));
+
+        let rows = stash_region(&m.panel, &u, 3);
+
+        assert_eq!(rows.len(), 3, "stash region must stay within budget");
+    }
+
+    #[test]
     fn commit_stat_counts_content_lines_that_look_like_file_headers() {
         // Deleting `-- sql comment` renders as `--- sql comment`; adding
         // `++counter` renders as `+++counter`. Inside a hunk those are content
@@ -3001,6 +3085,30 @@ mod tests {
         assert_eq!(rendered[0], "FILES · 2", "{rendered:?}");
         assert_eq!(rendered[1], "q.sql|+1 −1", "{rendered:?}");
         assert_eq!(rendered[2], "next.rs|+1 −1", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_decodes_git_quoted_paths() {
+        let text = concat!(
+            "commit abc\n",
+            "diff --git \"a/space name.rs\" \"b/space name.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+            "diff --git \"a/tab\\tname.rs\" \"b/tab\\tname.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+            "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[0], "FILES · 3", "{rendered:?}");
+        assert_eq!(rendered[1], "space name.rs|+1 −0", "{rendered:?}");
+        assert_eq!(rendered[2], "tab\tname.rs|+1 −0", "{rendered:?}");
+        assert_eq!(rendered[3], "café.rs|+1 −0", "{rendered:?}");
     }
 
     #[test]

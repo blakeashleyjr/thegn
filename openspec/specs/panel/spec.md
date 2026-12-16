@@ -482,6 +482,28 @@ and MUST NOT offer or submit a partial line patch.
 - **WHEN** the user stages a submodule row
 - **THEN** the recorded gitlink is staged atomically
 
+### Requirement: Full Git regions respect their row budgets
+
+The Full Git frame SHALL keep region content within its allocated rows. The
+Files summary SHALL retain its staging hint when its diff is clipped, stash
+patches SHALL not exceed the main-region budget, and compact commit statistics
+SHALL display paths decoded from Git's C-quoted diff headers.
+
+#### Scenario: A long Files summary is clipped
+
+- **WHEN** the Files summary has more diff rows than its main region can show
+- **THEN** it stays within the region and keeps `enter to stage lines` visible
+
+#### Scenario: A stash patch fills a narrow region
+
+- **WHEN** the stash main region has three rows
+- **THEN** the three stash header rows consume its budget without an extra patch row
+
+#### Scenario: A commit changes a quoted path
+
+- **WHEN** Git quotes a changed path containing whitespace or non-ASCII bytes
+- **THEN** compact commit statistics show the decoded path
+
 ### Requirement: Compact test failures retain typed source locations
 
 The compact Tests snapshot SHALL retain a failing test's optional typed source
