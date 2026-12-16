@@ -940,3 +940,17 @@ and preserve its exit status.
 - **WHEN** an unknown instance is selected or its binary is unavailable
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
+
+### Requirement: Worktree listing uses the configured Git read backend
+
+`wt list` SHALL read status and default-branch-relative ahead/behind metadata
+through the configured Git read backend. With the native `gix` backend, it
+MUST NOT start a separate Git process for each local worktree. The command
+SHALL enumerate Git worktrees once per repository and MUST NOT probe remote
+registry rows as local checkouts.
+
+#### Scenario: Listing many worktrees
+
+- **WHEN** `thegn wt list` reads a repository with many registered local worktrees
+- **THEN** it reuses the repository's worktree listing and obtains each row's
+  status metadata through the configured Git backend
