@@ -988,6 +988,27 @@ Cleanup SHALL compare retained parent and leaf identities before removing an ent
 - **WHEN** a failure occurs after exclusive creation
 - **THEN** the retained descriptor is closed and cleanup checks ownership without recursive removal or pathname-only fallback
 
+### Requirement: Remove verified scratch trees with inaccessible owned directories
+
+Descriptor-relative removal of an owned scratch tree SHALL repair owner access
+to an owned child directory before opening or enumerating it. Permission repair
+SHALL use the retained parent descriptor without following symlinks, and the
+opened child SHALL match the observed device, inode and owner before recursion.
+Symlinks SHALL remain leaves, and identity mismatches SHALL refuse removal.
+
+#### Scenario: An owned child directory has no read or search permission
+
+- **WHEN** a verified scratch tree contains a populated owned child directory
+  with mode `0444`, `0000` or `0300`
+- **THEN** removal repairs access and removes the tree while leaving symlink
+  targets outside the tree unchanged
+
+#### Scenario: A child directory changes identity during permission repair
+
+- **WHEN** a child directory no longer matches its observed identity after
+  access repair or reopen
+- **THEN** removal refuses to recurse into it
+
 ### Requirement: Publish only observed final queue outcomes
 
 The system MUST capture queue and registry observations before folding and MUST

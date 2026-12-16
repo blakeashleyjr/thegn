@@ -422,6 +422,8 @@ fn remove_directory_contents(
         // SAFETY: a zeroed libc::stat is a valid output buffer for fstatat;
         // directory_fd is pinned and name is one terminated component.
         let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: same valid output buffer shape as metadata above.
+        let mut current: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: metadata is writable and arguments are valid.
         if unsafe {
             libc::fstatat(
@@ -437,6 +439,42 @@ fn remove_directory_contents(
         if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {
             if metadata.st_dev as u64 != root_device || metadata.st_uid != owner {
                 return Err(refused("directory removal found a mount or foreign owner"));
+            }
+            // Repair access through the retained parent before opening or
+            // enumerating the child. NOFOLLOW keeps a concurrent symlink
+            // replacement from redirecting the permission change.
+            // SAFETY: directory_fd is pinned and name is one entry component.
+            if unsafe {
+                libc::fchmodat(
+                    directory_fd,
+                    name.as_ptr(),
+                    0o700,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Verify that permission repair applied to the same observed
+            // directory before opening it.
+            // SAFETY: metadata is writable and arguments are valid.
+            if unsafe {
+                libc::fstatat(
+                    directory_fd,
+                    name.as_ptr(),
+                    &mut current,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if current.st_dev != metadata.st_dev
+                || current.st_ino != metadata.st_ino
+                || current.st_uid != owner
+                || current.st_mode & libc::S_IFMT != libc::S_IFDIR
+            {
+                return Err(refused("directory removal child identity changed"));
             }
             // SAFETY: parent is pinned; no-follow and directory-only flags
             // prevent opening a symlink or non-directory.
@@ -851,6 +889,87 @@ mod tests {
 
         assert!(!tree_path.exists());
         assert_eq!(std::fs::read(target.join("sentinel")).unwrap(), b"keep");
+    }
+
+    struct RestoreDirectoryPermissions {
+        file: std::fs::File,
+        permissions: std::fs::Permissions,
+    }
+
+    impl RestoreDirectoryPermissions {
+        fn new(path: &Path) -> Self {
+            let file = std::fs::File::open(path).unwrap();
+            let permissions = file.metadata().unwrap().permissions();
+            Self { file, permissions }
+        }
+    }
+
+    impl Drop for RestoreDirectoryPermissions {
+        fn drop(&mut self) {
+            if let Err(error) = self.file.set_permissions(self.permissions.clone()) {
+                if !std::thread::panicking() {
+                    panic!("restore owned removal fixture permissions: {error}");
+                }
+                std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "owned removal fixture permission restoration failed during unwind: {error}\n"
+                    ),
+                )
+                .unwrap_or(());
+            }
+        }
+    }
+
+    fn remove_tree_repairs_owned_child_mode(mode: u32) {
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "native permission coverage requires an unprivileged runner"
+        );
+        let root = private_root();
+        let tree_path = root.path().join("tree");
+        std::fs::create_dir(&tree_path).unwrap();
+        let tree = Directory::open(&tree_path, Some(&tree_path)).unwrap();
+        let nested = tree_path.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let restricted = nested.join("restricted");
+        std::fs::create_dir(&restricted).unwrap();
+        std::fs::write(restricted.join("payload"), b"remove me").unwrap();
+        let restore = RestoreDirectoryPermissions::new(&restricted);
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        let sibling = root.path().join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("sentinel"), b"keep").unwrap();
+        let sibling_mode = std::fs::metadata(&sibling).unwrap().permissions().mode() & 0o777;
+        symlink(&sibling, tree_path.join("sibling-link")).unwrap();
+
+        let removal = tree.remove_tree();
+        drop(restore);
+        removal.unwrap();
+
+        assert!(!tree_path.exists());
+        assert_eq!(
+            std::fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
+            sibling_mode
+        );
+        assert_eq!(std::fs::read(sibling.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn remove_tree_repairs_owned_child_mode_0444() {
+        remove_tree_repairs_owned_child_mode(0o444);
+    }
+
+    #[test]
+    fn remove_tree_repairs_owned_child_mode_0000() {
+        remove_tree_repairs_owned_child_mode(0o000);
+    }
+
+    #[test]
+    fn remove_tree_repairs_owned_child_mode_0300() {
+        remove_tree_repairs_owned_child_mode(0o300);
     }
 
     #[test]
