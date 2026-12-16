@@ -2828,17 +2828,19 @@ mod tests {
     fn github_account_lookup_is_memoised_and_backs_off() {
         use std::cell::Cell;
         let calls = Cell::new(0);
-        let probe = |value: Option<&str>| {
-            let calls = &calls;
-            move || {
-                calls.set(calls.get() + 1);
-                value.map(str::to_owned)
-            }
-        };
         let t0 = Instant::now();
         let host = "memo-test.example";
-        let get = |now, backed_off: bool, value| {
-            cached_github_account(host, now, || backed_off, || false, probe(value))
+        let get = |now, backed_off: bool, value: Option<&'static str>| {
+            cached_github_account(
+                host,
+                now,
+                || backed_off,
+                || false,
+                || {
+                    calls.set(calls.get() + 1);
+                    value.map(str::to_owned)
+                },
+            )
         };
         // A hit is reused for the TTL, then probed again.
         assert_eq!(get(t0, false, Some("7")).as_deref(), Some("7"));
