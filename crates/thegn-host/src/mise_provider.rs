@@ -29,8 +29,7 @@ use thegn_core::toolchain::MiseInject;
 use thegn_core::toolchain_activation::{
     ActivationLayer, ActivationPlan, ActivationPolicy, ConfigSetIdentity, DetectedToolchainFiles,
     ProviderAnswer, ProviderContext, ProviderProbe, ProviderState, ToolchainProvider,
-    compose_activation, config_set_identity_with_env, config_set_identity_from_bytes_with_env,
-    mise_env_request,
+    compose_activation, config_set_identity, config_set_identity_from_bytes, mise_env_request,
 };
 use thegn_proc::{End, GroupState, Leader, Limits, Stream, Which};
 
@@ -183,12 +182,7 @@ fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdent
         std::env::var("MISE_ENV").ok().as_deref(),
     )
     .toolchain_files;
-    let identity = config_set_identity_with_env(
-        &worktree.to_string_lossy(),
-        worktree,
-        &detected,
-        std::env::var("MISE_ENV").ok().as_deref(),
-    );
+    let identity = config_set_identity(&worktree.to_string_lossy(), worktree, &detected);
     (detected, identity)
 }
 
@@ -458,11 +452,7 @@ fn remote_identity(
     if let Some(lock) = remote_file(loc, "mise.lock") {
         contents.push(("mise.lock".into(), lock));
     }
-    config_set_identity_from_bytes_with_env(
-        worktree_identity,
-        &contents,
-        std::env::var("MISE_ENV").ok().as_deref(),
-    )
+    config_set_identity_from_bytes(worktree_identity, &contents)
 }
 
 fn approved_identity(identity: Option<&ConfigSetIdentity>, approved: &[String]) -> bool {
@@ -621,11 +611,7 @@ pub(crate) fn detect_on_target(
         contents.push(("mise.lock".into(), lock));
     }
     let identity = contents.and_then(|contents| {
-        thegn_core::toolchain_activation::config_set_identity_from_bytes_with_env(
-            target_worktree,
-            &contents,
-            std::env::var("MISE_ENV").ok().as_deref(),
-        )
+        thegn_core::toolchain_activation::config_set_identity_from_bytes(target_worktree, &contents)
     });
     Ok((requirements, identity.map(|identity| identity.hash)))
 }
@@ -667,11 +653,7 @@ fn target_identity(
     if let Some(lock) = target_file(runner, container, target_worktree, "mise.lock") {
         contents.push(("mise.lock".into(), lock));
     }
-    config_set_identity_from_bytes_with_env(
-        worktree_identity,
-        &contents,
-        std::env::var("MISE_ENV").ok().as_deref(),
-    )
+    config_set_identity_from_bytes(worktree_identity, &contents)
 }
 
 /// Run the provider-owned install inside the selected target. This is the
@@ -1226,12 +1208,7 @@ pub(crate) fn activation_for_launch(
         std::env::var("MISE_ENV").ok().as_deref(),
     );
     let detected = requirements.toolchain_files.clone();
-    let identity = config_set_identity_with_env(
-        worktree,
-        Path::new(worktree),
-        &detected,
-        std::env::var("MISE_ENV").ok().as_deref(),
-    );
+    let identity = config_set_identity(worktree, Path::new(worktree), &detected);
     let desired = policy(cfg, approved);
     let cached = identity.as_ref().and_then(read_cache);
     if desired == ActivationPolicy::Environment
@@ -1337,11 +1314,10 @@ pub(crate) fn status(
         worktree,
         std::env::var("MISE_ENV").ok().as_deref(),
     );
-    let identity = config_set_identity_with_env(
+    let identity = config_set_identity(
         &worktree.to_string_lossy(),
         worktree,
         &requirements.toolchain_files,
-        std::env::var("MISE_ENV").ok().as_deref(),
     );
     let approved = db
         .map(|db| approvals_for(Some(db), repo_root))

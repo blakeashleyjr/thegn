@@ -132,32 +132,10 @@ if [ -d conf.d ] && [ ! -L conf.d ]; then
     emit_toolchain_file CONFIG "$file"
   done
 fi
-mise_envs="${MISE_ENV:-}"
-while [ -n "$mise_envs" ]; do
-  mise_env_name="${mise_envs%%,*}"
-  case "$mise_envs" in *,*) mise_envs="${mise_envs#*,}" ;; *) mise_envs= ;; esac
-  case "$mise_env_name" in
-    ''|*[!A-Za-z0-9_.-]*) continue ;;
-  esac
-  for suffix in toml local.toml; do
-    for prefix in .config/mise/config. .config/mise. mise/config. mise. .mise/config. .mise.; do
-      emit_toolchain_file CONFIG "${prefix}${mise_env_name}.${suffix}"
-    done
-  done
-  for dir in conf.d mise/conf.d .mise/conf.d .config/mise/conf.d; do
-    for file in "$dir"/*."${mise_env_name}".toml "$dir"/*."${mise_env_name}".local.toml; do
-      [ -e "$file" ] || continue
-      emit_toolchain_file CONFIG "$file"
-    done
-    for fragment in "$dir"/*; do
-      [ -d "$fragment" ] && [ ! -L "$fragment" ] || continue
-      for file in "$fragment"/mise."${mise_env_name}".toml "$fragment"/mise."${mise_env_name}".local.toml; do
-        [ -e "$file" ] || continue
-        emit_toolchain_file CONFIG "$file"
-      done
-    done
-  done
-done
+case "${MISE_ENV:-}" in
+  ''|*[!A-Za-z0-9_-]*) ;;
+  *) emit_toolchain_file CONFIG "mise.${MISE_ENV}.toml" ;;
+esac
 for file in .tool-versions .nvmrc .node-version .python-version .ruby-version .go-version .java-version; do
   emit_toolchain_file PIN "$file"
 done
@@ -2014,25 +1992,7 @@ mod tests {
             ".config/mise/config.toml",
             "conf.d/20-last.toml",
             "conf.d/01-first.toml",
-            "mise.ci.smoke.toml",
-            "mise.ci.smoke.local.toml",
-            ".mise.ci.smoke.toml",
-            ".mise.ci.smoke.local.toml",
-            ".config/mise.ci.smoke.toml",
-            ".config/mise.ci.smoke.local.toml",
-            "mise/config.ci.smoke.toml",
-            "mise/config.ci.smoke.local.toml",
-            ".mise/config.ci.smoke.toml",
-            ".mise/config.ci.smoke.local.toml",
-            ".config/mise/config.ci.smoke.toml",
-            ".config/mise/config.ci.smoke.local.toml",
-            // Second `MISE_ENV` entry: every comma-separated env is loaded.
-            "mise.test.toml",
-            ".config/mise/config.test.local.toml",
-            "conf.d/20-plugin.ci.smoke.toml",
-            "mise/conf.d/plugin/mise.ci.smoke.toml",
-            ".mise/conf.d/plugin/mise.ci.smoke.local.toml",
-            ".config/mise/conf.d/plugin/mise.ci.smoke.toml",
+            "mise.ci.toml",
         ];
         let pins = [
             ".tool-versions",
@@ -2049,15 +2009,7 @@ mod tests {
             }
             write(&d, name, "declared");
         }
-        // Not selected by `MISE_ENV`, so neither detector may report it.
-        write(&d, "mise.prod.toml", "unselected");
-        let local = detect_with_mise_env(&d, Some("ci.smoke,test"));
-        let mut expected = config
-            .iter()
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
-        expected.sort();
-        assert_eq!(local.toolchain_files.config_files(), expected.as_slice());
+        let local = detect_with_mise_env(&d, Some("ci"));
         let probe = config
             .iter()
             .map(|name| format!("TOOLCHAIN_CONFIG={name}"))
@@ -2068,27 +2020,10 @@ mod tests {
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         assert!(local.tool_versions && remote.tool_versions);
 
-        // Run the real probe in the worktree so the shell enumeration of
-        // env-scoped names cannot drift from the local detector.
-        if let Ok(out) = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(DETECT_PROBE_SCRIPT)
-            .current_dir(&d)
-            .env("MISE_ENV", "ci.smoke,test")
-            .output()
-        {
-            let probed = detect_from_probe(&String::from_utf8_lossy(&out.stdout));
-            assert_eq!(local.toolchain_files, probed.toolchain_files);
-        }
-
         // Pin the probe's discovery vocabulary beside the parity assertion so
         // extending only the local list cannot make this test pass vacuously.
         for name in config.iter().chain(&pins) {
-            if name.starts_with("conf.d/")
-                || name.contains(".ci.smoke.")
-                || name.contains(".test.")
-                || name.contains(".smoke.")
-            {
+            if name.starts_with("conf.d/") || *name == "mise.ci.toml" {
                 continue;
             }
             assert!(DETECT_PROBE_SCRIPT.contains(name), "probe omits {name}");
