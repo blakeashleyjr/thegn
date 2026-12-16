@@ -951,3 +951,152 @@ fn refresh_key_forces_a_real_refetch_but_navigation_does_not() {
         _ => panic!("paging to an unloaded month must request it"),
     }
 }
+
+#[test]
+fn enter_never_focuses_an_agenda_that_is_not_drawn() {
+    // Regression: Tab honoured `show_agenda`, but Enter on a day with events
+    // moved the cursor into the hidden agenda anyway — after which `j`/`k`
+    // walked an invisible list instead of moving weeks, and a second Enter
+    // opened the link of an event the user could not see.
+    use crate::detail::DetailOutcome;
+    use termwiz::input::{KeyCode, Modifiers};
+    for hide in [
+        (|st: &mut CalState| st.ui.show_agenda = false) as fn(&mut CalState),
+        |st: &mut CalState| st.ui.has_sources = false,
+    ] {
+        let mut st = busy_day(3, 3);
+        st.pane = CalPane::Grid;
+        hide(&mut st);
+        let day = st.cursor.selected();
+        assert!(matches!(
+            keys::handle_calendar_key(&mut st, &KeyCode::Enter, Modifiers::NONE),
+            DetailOutcome::Pending
+        ));
+        assert_eq!(st.pane, CalPane::Grid, "Enter focused a hidden agenda");
+        assert!(matches!(
+            keys::handle_calendar_key(&mut st, &KeyCode::Enter, Modifiers::NONE),
+            DetailOutcome::Pending
+        ));
+        keys::handle_calendar_key(&mut st, &KeyCode::Tab, Modifiers::NONE);
+        assert_eq!(st.pane, CalPane::Grid, "Tab focused a hidden agenda");
+        keys::handle_calendar_key(&mut st, &KeyCode::Char('j'), Modifiers::NONE);
+        assert_eq!(st.cursor.selected(), day + chrono::Days::new(7));
+    }
+    // With the agenda drawn, Enter still focuses it.
+    let mut st = busy_day(3, 3);
+    st.pane = CalPane::Grid;
+    keys::handle_calendar_key(&mut st, &KeyCode::Enter, Modifiers::NONE);
+    assert_eq!(st.pane, CalPane::Agenda);
+}
+
+#[test]
+fn a_failed_manual_refresh_keeps_the_last_good_month_marked_stale() {
+    // Regression: `r` dropped the month from `loaded` before re-fetching, so
+    // the retained events and markers vanished behind "loading…" and a failed
+    // refresh then read "unavailable" — the first-load wording — instead of
+    // keeping the last valid snapshot marked stale.
+    use crate::calendar_docs::CalendarViewError;
+    use crate::detail::{DetailAction, DetailOutcome};
+    use termwiz::input::{KeyCode, Modifiers};
+    use thegn_core::calendar::{ExpansionError, ExpansionLimit};
+
+    let date = NaiveDate::from_ymd_opt(2061, 4, 10).unwrap();
+    let month = (2061, 4);
+    let mut st = status_state(BTreeMap::new(), false, None);
+    st.cursor = CalCursor::new(date);
+    st.today = date;
+    st.loaded.insert(month);
+    st.events.insert(
+        date,
+        vec![Arc::new(CalEvent::new(
+            "e",
+            "E",
+            EventTime::Date { date },
+            EventTime::Date {
+                date: date.succ_opt().unwrap(),
+            },
+        ))],
+    );
+
+    let out = keys::handle_calendar_key(&mut st, &KeyCode::Char('r'), Modifiers::NONE);
+    assert!(
+        matches!(
+            out,
+            DetailOutcome::Act(DetailAction::FetchCalendar {
+                year: 2061,
+                month: 4,
+                ..
+            })
+        ),
+        "{out:?}"
+    );
+    assert_eq!(st.pending, Some(month));
+    assert!(
+        st.has_events(date),
+        "the retained marker vanished mid-refresh"
+    );
+    assert_eq!(agenda_note_of(&st), "1 event");
+
+    // The refresh fails: nothing new, an error.
+    let (from, to) = thegn_core::calendar::month_bounds(month.0, month.1).unwrap();
+    let failed = CalendarPayload {
+        month,
+        covered: crate::hydrate_calendar::widen(from, to),
+        // This fixture exercises only the cache fold; leaving it untagged
+        // avoids advancing process-global navigation request state.
+        request: None,
+        events: None,
+        error: Some(CalendarViewError::Expansion(ExpansionError::Budget(
+            ExpansionLimit::BucketEntries,
+        ))),
+    };
+    crate::calendar_docs::fold_month(&mut st.events, &mut st.loaded, &mut st.errors, &failed);
+    let note = agenda_note_of(&st);
+    assert!(
+        note.starts_with("1 event ") && note.ends_with(" stale"),
+        "{note}"
+    );
+    assert_eq!(month_status_of(&st).as_deref(), Some("stale"));
+}
+
+#[test]
+fn an_undrawn_today_chip_is_not_clickable() {
+    // Regression: below `TODAY_CHIP_MIN_COLS` the header drops the today chip,
+    // but the hit test still laid out its 19-cell rect over the right of the
+    // header row — so a click on the month title or the blank header jumped
+    // to today.
+    let mut st = status_state(BTreeMap::new(), true, None);
+    st.ui.show_agenda = false;
+    st.cursor
+        .apply(thegn_core::calendar::CalNav::NextMonth, st.today);
+    let before = st.cursor.selected();
+    let w = layout::TODAY_CHIP_MIN_COLS - 4;
+    let inner = Rect {
+        x: 0,
+        y: 0,
+        cols: w,
+        rows: 30,
+    };
+    // Every cell right of the `⟨l⟩` keycap on the header row is blank.
+    let title_w = crate::seg::cells("October 2026");
+    for x in (3 + 1 + title_w + 1 + 3)..w {
+        assert_eq!(hit(inner, 0, &st, x, 0), None, "blank header x={x} hit");
+    }
+    assert_eq!(st.cursor.selected(), before);
+    // A drawn chip (wide popup) still hits.
+    let wide = Rect { cols: 60, ..inner };
+    assert_eq!(hit(wide, 0, &st, 59, 0), Some(layout::CalHit::Today));
+
+    // A month status replaces the chip visually; its text must not inherit a
+    // Today or next-month hit target when the narrow header makes them overlap.
+    let failed = crate::calendar_docs::CalendarViewError::Expansion(
+        thegn_core::calendar::ExpansionError::Budget(
+            thegn_core::calendar::ExpansionLimit::BucketEntries,
+        ),
+    );
+    let mut unavailable = status_state(BTreeMap::new(), false, Some(failed));
+    unavailable.ui.show_agenda = false;
+    let narrow = Rect { cols: 28, ..inner };
+    assert_eq!(hit(narrow, 0, &unavailable, 27, 0), None);
+    assert_eq!(hit(narrow, 0, &unavailable, 21, 0), None);
+}

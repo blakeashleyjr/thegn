@@ -22612,7 +22612,11 @@ async fn event_loop<T: Terminal>(
                             continue;
                         }
                     }
-                    match d.handle_key_on_screen(&k.key, k.modifiers, Rect::full(cols, rows)) {
+                    match d.handle_key_on_screen(
+                        &k.key,
+                        k.modifiers,
+                        Rect::full(cols, rows),
+                    ) {
                         crate::detail::DetailOutcome::Close => bar_detail = None,
                         crate::detail::DetailOutcome::Pending => {}
                         crate::detail::DetailOutcome::Refused(refusal) => {

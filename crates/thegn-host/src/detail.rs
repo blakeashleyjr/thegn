@@ -847,6 +847,25 @@ impl DetailOverlay {
     /// row cursor with j/k, fires the selected row's `enter` action on Enter,
     /// and its char-keyed actions on the bound key (all as `Act`).
     pub fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> DetailOutcome {
+        self.handle_key_with_viewport(key, mods, None)
+    }
+
+    /// Handle a key using the content height the layer actually paints.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
+    }
+
+    fn handle_key_with_viewport(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        viewport_rows: Option<usize>,
+    ) -> DetailOutcome {
         // The log viewer owns every key (it has a text-filter edit sub-mode where
         // Esc/letters must not close/navigate), so it dispatches before the shared
         // guards below.
@@ -857,7 +876,12 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            let out = calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            let out = calendar::keys::handle_calendar_key_with_viewport(
+                &mut c.st,
+                key,
+                mods,
+                viewport_rows,
+            );
             self.refit_calendar();
             return out;
         }
@@ -1385,18 +1409,37 @@ impl DetailOverlay {
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
-    pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
+    pub fn handle_wheel(&mut self, delta: i32, screen: Rect) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
             let out = calendar::keys::handle_calendar_wheel(&mut c.st, delta);
             self.refit_calendar();
             return out;
         }
-        let max = self.scroll_max();
+        let inner_rows = self.inner_rect(screen).map_or(self.rows, |r| r.rows);
+        let visible_rows = match &self.content {
+            DetailContent::List(_) => inner_rows.saturating_sub(self.hint.is_some() as usize),
+            DetailContent::Log(_) => inner_rows.saturating_sub(1),
+            _ => inner_rows,
+        };
+        let max = if matches!(self.content, DetailContent::List(_) | DetailContent::Log(_)) {
+            self.content_len().saturating_sub(visible_rows.max(1))
+        } else {
+            self.scroll_max()
+        };
         self.scroll = if delta < 0 {
             self.scroll.saturating_sub(1)
         } else {
             (self.scroll + 1).min(max)
         };
+        // Cursor-follow painting otherwise undoes an explicit wheel scroll.
+        // Move the cursor to the first row in the requested window so both the
+        // painted offset and its cursor agree, including on a clipped layer.
+        if matches!(self.content, DetailContent::Log(_)) {
+            self.log_untail();
+            self.sel = self.scroll;
+        } else if self.actionable() {
+            self.sel = self.scroll;
+        }
         DetailOutcome::Pending
     }
 }
@@ -1415,6 +1458,25 @@ fn render_graph(surface: &mut Surface, inner: Rect, g: &GraphDetail) {
         ..Default::default()
     };
     draw_graph_block(surface, inner, inner.x, inner.y as i64, inner.cols, &sec);
+}
+
+/// The scroll offset that keeps row `sel` inside a window of `body_rows` rows
+/// actually drawn.
+///
+/// The key handlers scroll against the overlay's requested `rows`, but the
+/// layer clamps the box to the screen, so on a short terminal the drawn window
+/// can be smaller than the one they assumed. Re-deriving the offset from the
+/// rect being painted keeps the cursor row (the log viewer's pinned newest
+/// line, an actionable list's `❯`) on screen whatever the requested size.
+fn keep_row_visible(scroll: usize, sel: usize, body_rows: usize) -> usize {
+    if body_rows == 0 || sel < scroll {
+        return scroll.min(sel);
+    }
+    if sel >= scroll + body_rows {
+        sel + 1 - body_rows
+    } else {
+        scroll
+    }
 }
 
 fn render_list(
@@ -1439,6 +1501,7 @@ fn render_list(
     // Reserve the last inner row for the key-hint footer, when present.
     let body_rows = inner.rows.saturating_sub(hint.is_some() as usize);
     let scroll = scroll.min(l.rows.len().saturating_sub(1));
+    let scroll = sel.map_or(scroll, |sel| keep_row_visible(scroll, sel, body_rows));
     // Actionable lists reserve a leading `❯`/space column for the row cursor;
     // plain lists keep their original layout (no extra indent).
     let cursored = sel.is_some();
@@ -1641,6 +1704,7 @@ fn render_log(surface: &mut Surface, inner: Rect, lg: &LogDetail, scroll: usize,
         );
     } else {
         let scroll = scroll.min(idxs.len().saturating_sub(1));
+        let scroll = keep_row_visible(scroll, sel, body_rows);
         for (row, &li) in idxs.iter().skip(scroll).take(body_rows).enumerate() {
             let Some(line) = lg.lines.get(li) else {
                 continue;

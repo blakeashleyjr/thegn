@@ -369,10 +369,18 @@ pub(crate) fn hit(
                 &g.week_dates(),
                 g.week_numbers.is_some(),
                 crate::seg::cells(&g.title),
-                chip_width,
+                if g.status.is_some() { 0 } else { chip_width },
             );
             if let Some(lay) = lay
-                && let Some(h) = layout::hit_grid(inner, &lay, x, y)
+                && let Some(h) = layout::hit_grid(
+                    inner,
+                    &lay,
+                    x,
+                    y,
+                    // Status text is painted in the chip slot only when it
+                    // fits; it is never a navigation control.
+                    if g.status.is_some() { chip_width } else { 0 },
+                )
             {
                 return Some(h);
             }
@@ -556,6 +564,57 @@ mod request_tests {
             panic!("calendar overlay expected");
         };
         assert!(calendar.st.weather.is_none());
+    }
+
+    #[test]
+    fn short_screen_keeps_calendar_grid_focus_when_agenda_is_clipped() {
+        use termwiz::input::{KeyCode, Modifiers};
+        use termwiz::surface::Surface;
+        use thegn_core::calendar::{CalEvent, EventTime};
+
+        let month = (2026, 8);
+        let date = NaiveDate::from_ymd_opt(month.0, month.1, 1).unwrap();
+        let mut ov = overlay(month);
+        ov.cols = 44;
+        ov.rows = 24;
+        let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+            unreachable!()
+        };
+        c.st.ui.has_sources = true;
+        c.st.ui.show_agenda = true;
+        c.st.ui.six_weeks = true;
+        let mut event = CalEvent::new(
+            "short-screen",
+            "Clipped event",
+            EventTime::Date { date },
+            EventTime::Date {
+                date: date.succ_opt().unwrap(),
+            },
+        );
+        event.url = "https://example.invalid/event".into();
+        c.st.events.insert(date, vec![Arc::new(event)]);
+
+        let screen = Rect::full(60, 12);
+        assert_eq!(ov.inner_rect(screen).map(|r| r.rows), Some(9));
+        let mut surface = Surface::new(screen.cols, screen.rows);
+        ov.render(&mut surface, screen);
+        let pending = super::super::DetailOutcome::Pending;
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, screen),
+            pending
+        );
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Tab, Modifiers::NONE, screen),
+            pending
+        );
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, screen),
+            pending
+        );
+        let super::super::DetailContent::Calendar(c) = &ov.content else {
+            unreachable!()
+        };
+        assert_eq!(c.st.pane, CalPane::Grid);
     }
 
     fn payload(month: (i32, u32), request: u64) -> CalendarPayload {
