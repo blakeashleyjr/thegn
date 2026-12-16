@@ -7,7 +7,7 @@
 # binary left in the other. Joining to the justfile directory preserves `..`
 # and symlink traversal the same way Cargo resolves a relative target dir.
 target_dir := env("CARGO_TARGET_DIR", "")
-bin := justfile_directory() / (if target_dir == "" { "target" } else { target_dir }) / "debug" / "thegn"
+bin := join(justfile_directory(), if target_dir == "" { "target" } else { target_dir }, "debug", "thegn")
 
 # Detach a long-running GUI process from this shell, portably. `setsid` is
 # util-linux and absent on macOS; `nohup … &` is the POSIX equivalent that

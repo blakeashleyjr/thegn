@@ -190,11 +190,14 @@ hook_head_before="$(git_fixture -C "$hook_repo" rev-parse HEAD)"
 repo_index_before="$(sha256sum "$repo/.git/index" | cut -d ' ' -f 1)"
 hook_index_before="$(sha256sum "$hook_repo/.git/index" | cut -d ' ' -f 1)"
 rc=0
-env GIT_DIR="$hook_repo/.git" GIT_WORK_TREE="$hook_repo" \
-  GIT_INDEX_FILE="$hook_repo/.git/index" GIT_COMMON_DIR="$hook_repo/.git" \
-  GIT_NAMESPACE=hook GIT_OBJECT_DIRECTORY="$hook_repo/.git/objects" \
-  GIT_ALTERNATE_OBJECT_DIRECTORIES="$repo/.git/objects" \
-  thegn_binary_freshness "$fresh_repo_bin" "$repo" 2>"$TMP/hook-env.err" || rc=$?
+# A subshell, not env(1): env cannot run a shell function.
+(
+  export GIT_DIR="$hook_repo/.git" GIT_WORK_TREE="$hook_repo" \
+    GIT_INDEX_FILE="$hook_repo/.git/index" GIT_COMMON_DIR="$hook_repo/.git" \
+    GIT_NAMESPACE=hook GIT_OBJECT_DIRECTORY="$hook_repo/.git/objects" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$repo/.git/objects"
+  thegn_binary_freshness "$fresh_repo_bin" "$repo"
+) 2>"$TMP/hook-env.err" || rc=$?
 [[ $rc -eq 0 ]] || fail "hook Git environment made fresh binary stale: rc=$rc $(cat "$TMP/hook-env.err")"
 [[ $(git_fixture -C "$ROOT" rev-parse HEAD) == "$caller_head_before" ]] || fail "probe changed caller HEAD"
 [[ $(sha256sum "$caller_index" | cut -d ' ' -f 1) == "$caller_index_before" ]] || fail "probe changed caller index"
