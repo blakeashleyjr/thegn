@@ -1055,7 +1055,7 @@ mod tests {
             "fresh record\nreopened record\n"
         );
         assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-        assert_eq!(crate::fsperm::mode_bits(&dir).unwrap(), Some(0o755));
+        assert_eq!(crate::fsperm::mode_bits(dir).unwrap(), Some(0o755));
     }
 
     #[cfg(unix)]
@@ -1117,15 +1117,12 @@ mod tests {
         std::fs::write(&path, vec![b'x'; 2 * 1024 * 1024]).unwrap();
         std::fs::write(&rotated, b"keep prior generation\n").unwrap();
 
-        let did_rotate = crate::fsperm::rotate_owner_only_file_if_over_with_for_test(
-            &path,
-            1024 * 1024,
-            || {
+        let did_rotate =
+            crate::fsperm::rotate_owner_only_file_if_over_with_for_test(&path, 1024 * 1024, || {
                 std::fs::write(&replacement, b"replacement entry\n").unwrap();
                 std::fs::rename(&replacement, &path).unwrap();
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
 
         assert!(!did_rotate);
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement entry\n");
@@ -1189,7 +1186,7 @@ mod tests {
     fn bridge_file_sink_is_private_append_only_and_no_follow() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        crate::fsperm::restrict_dir_to_owner(&dir).unwrap();
+        crate::fsperm::restrict_dir_to_owner(dir).unwrap();
         let path = dir.join("trace.log");
         {
             let mut sink = BridgeFileSink::open(&path).unwrap();
@@ -1233,7 +1230,7 @@ mod tests {
         // Shrink the cap so we don't write a megabyte in a test.
         sink.0.lock().unwrap().cap_bytes = 20;
         for index in 0..10 {
-            write!(sink, "record-{index:02}\n").unwrap();
+            writeln!(sink, "record-{index:02}").unwrap();
         }
         sink.flush().unwrap();
         // Active file + at least one rotated file exist.
@@ -1637,13 +1634,16 @@ mod tests {
                 });
             {
                 let _worktree = enter_wt("original-wt");
-                tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-                    tracing::error!(
-                        target: "thegn::inject",
-                        detail = %format!("y\r\n{forged}"),
-                        "x\n{forged}"
-                    );
-                });
+                tracing::subscriber::with_default(
+                    tracing_subscriber::registry().with(layer),
+                    || {
+                        tracing::error!(
+                            target: "thegn::inject",
+                            detail = %format!("y\r\n{forged}"),
+                            "x\n{forged}"
+                        );
+                    },
+                );
             }
             let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert_eq!(out.matches('\n').count(), 1, "{out:?}");

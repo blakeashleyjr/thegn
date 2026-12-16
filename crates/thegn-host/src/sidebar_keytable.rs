@@ -473,7 +473,7 @@ pub(crate) fn footer_hints_with_layers(
             // A range is honest only when all nine effective bindings still
             // share the same modifier chord. Individual slot overrides must
             // remain concrete hints.
-            out.push((digit_family_hint(cfg, id, &chord), label.to_string()));
+            out.push((digit_family_hint(layers, id, &chord), label.to_string()));
         }
     }
     out.extend(hints(HintTier::Common));
@@ -488,7 +488,11 @@ pub(crate) fn footer_hints_with_layers(
     out
 }
 
-fn digit_family_hint(cfg: &thegn_core::config::Config, first_id: &str, chord: &str) -> String {
+fn digit_family_hint(
+    layers: &[thegn_core::config::KeybindConfig],
+    first_id: &str,
+    chord: &str,
+) -> String {
     let Some(prefix) = chord.strip_suffix('1') else {
         return chord.to_string();
     };
@@ -499,8 +503,12 @@ fn digit_family_hint(cfg: &thegn_core::config::Config, first_id: &str, chord: &s
         return chord.to_string();
     };
     let complete = (2..=9).all(|digit| {
-        crate::keymap::chord_hint_for(cfg, &format!("{family}{digit}"))
-            .is_some_and(|slot| slot == format!("{prefix}{digit}"))
+        crate::keymap::chord_hint_for_mode_with_layers(
+            &format!("{family}{digit}"),
+            crate::keymap::Mode::Normal,
+            layers,
+        )
+        .is_some_and(|slot| slot == format!("{prefix}{digit}"))
     });
     if complete {
         digit_range(chord)

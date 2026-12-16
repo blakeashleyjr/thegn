@@ -111,7 +111,8 @@ pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemI
             // Status messages often end in several pad cells. The ellipsis
             // marks the cut, so remove the whole retained run before it.
             if clipped.len() > 1 {
-                for seg in clipped[..clipped.len() - 1].iter_mut().rev() {
+                let keep = clipped.len() - 1;
+                for seg in clipped[..keep].iter_mut().rev() {
                     while seg.text.ends_with(' ') {
                         seg.text.pop();
                     }
@@ -345,7 +346,11 @@ mod tests {
                 .iter()
                 .find(|(id, _)| *id == BarItemId::Widget("status".into()))
                 .expect("status survives fitting");
-            let clipped = status.1.iter().map(|seg| seg.text.as_str()).collect::<String>();
+            let clipped = status
+                .1
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect::<String>();
             assert_eq!(clipped, "12345678901234567界…");
             assert!(seg_width(&status.1) <= 23);
         });

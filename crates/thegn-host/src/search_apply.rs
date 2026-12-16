@@ -19,7 +19,7 @@
 //! `spawn_blocking`, the CLI directly).
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::platform::open_beneath::open_dir_beneath;
 
@@ -495,7 +495,12 @@ mod tests {
             vec![("alias.txt".into(), FileEdits::Line(vec![foo_edit()]))],
         );
         assert_eq!(report.total_applied(), 0, "{:?}", report.files);
-        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
+        assert!(
+            report.files[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink"))
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("real.txt")).unwrap(),
             "foo\n"
@@ -525,8 +530,16 @@ mod tests {
             vec![("selected.txt".into(), FileEdits::Line(vec![foo_edit()]))],
         );
         assert_eq!(report.total_applied(), 0);
-        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
-        assert_eq!(std::fs::read_to_string(root.join("deselected.txt")).unwrap(), "foo\n");
+        assert!(
+            report.files[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("deselected.txt")).unwrap(),
+            "foo\n"
+        );
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -541,7 +554,10 @@ mod tests {
         let canon_root = root.canonicalize().unwrap();
         let error = validate_target(&canon_root, &root, "match.txt").unwrap_err();
         assert!(error.contains("symlink"), "{error}");
-        assert_eq!(std::fs::read_to_string(root.join("target.txt")).unwrap(), "secret\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("target.txt")).unwrap(),
+            "secret\n"
+        );
         std::fs::remove_dir_all(&root).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
@@ -563,7 +579,12 @@ mod tests {
             &root,
             vec![("out".into(), FileEdits::Line(vec![foo_edit()]))],
         );
-        assert!(report.files[0].error.as_deref().is_some_and(|e| e.contains("symlink")));
+        assert!(
+            report.files[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink"))
+        );
         std::fs::remove_dir_all(&base).ok(); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 

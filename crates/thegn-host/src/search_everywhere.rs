@@ -2684,6 +2684,7 @@ mod tests {
                 sg: 1,
                 matches: vec![content_match("stale.rs")],
                 done: false,
+                truncated: false,
             })
             .unwrap();
         session
@@ -2692,6 +2693,7 @@ mod tests {
                 sg: 2,
                 matches: vec![content_match("first.rs")],
                 done: false,
+                truncated: false,
             })
             .unwrap();
         assert!(session.drain_results());
@@ -2706,6 +2708,7 @@ mod tests {
                 sg: 2,
                 matches: vec![content_match("last.rs")],
                 done: true,
+                truncated: false,
             })
             .unwrap();
         assert!(session.drain_results());

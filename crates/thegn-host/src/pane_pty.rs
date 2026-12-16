@@ -560,10 +560,9 @@ pub(crate) fn open_pty(
     for (k, v) in launch_env {
         cmd.env(k, v);
     }
-    let child = thegn_core::sandbox_cpucap::scope_launch_attempt(
-        scope_probe_key.as_ref(),
-        || pair.slave.spawn_command(cmd),
-    )
+    let child = thegn_core::sandbox_cpucap::scope_launch_attempt(scope_probe_key.as_ref(), || {
+        pair.slave.spawn_command(cmd)
+    })
     .context("spawn child")?;
     // Capture the pid before `child` moves into the reader thread below —
     // it's the handle we use to read the pane's live cwd for persistence.
@@ -748,7 +747,7 @@ mod tests {
         let mut command = std::process::Command::new("sh");
         command.args(["-c", "trap '' TERM; echo ready; sleep 0.05; exit 23"]);
         command.stdout(std::process::Stdio::piped());
-        let (mut child, group) = crate::platform::unix::spawn_grouped(&mut command)
+        let (mut child, group) = crate::platform::spawn_grouped(&mut command)
             .expect("spawn synchronized process fixture");
         let mut ready = String::new();
         std::io::BufReader::new(child.stdout.take().expect("fixture stdout"))

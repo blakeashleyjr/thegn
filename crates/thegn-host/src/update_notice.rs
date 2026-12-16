@@ -314,16 +314,16 @@ fn latest_version<S: ReleaseSource>(
                     stable_check: if result.not_modified {
                         cached
                             .as_ref()
-                            .map(|c| check_outcome(c, false))
-                            .unwrap_or(result.stable_check)
+                            .and_then(|c| check_outcome(c, false))
+                            .or(Some(result.stable_check))
                     } else {
                         Some(result.stable_check)
                     },
                     prerelease_check: if result.not_modified {
                         cached
                             .as_ref()
-                            .map(|c| check_outcome(c, true))
-                            .unwrap_or(result.prerelease_check)
+                            .and_then(|c| check_outcome(c, true))
+                            .or(Some(result.prerelease_check))
                     } else {
                         Some(result.prerelease_check)
                     },

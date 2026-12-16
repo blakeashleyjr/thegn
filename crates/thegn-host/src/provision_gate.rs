@@ -2592,6 +2592,8 @@ mod tests {
             route_via_proxy: false,
             drawer_scope: None,
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         });
         let worktree = format!("/wt/evil\u{1b}]0;pwned\u{7}\nline2{}", "x".repeat(1000));
         let mut pending = Journal::pending(&worktree, "cloud");
@@ -2629,6 +2631,8 @@ mod tests {
             route_via_proxy: false,
             drawer_scope: None,
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         });
         let path = "/work/tree; touch /tmp/pwned";
         let pending = Journal::pending(path, "cloud");

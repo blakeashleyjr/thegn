@@ -5,7 +5,7 @@ mod vercel_mock_support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use thegn_core::vercel::api::LogLine;
+use thegn_core::vercel::api::{LogLine, Scope};
 use thegn_svc::provider::{EXEC_EXIT_STATUS_UNKNOWN, RemoteProvider};
 use thegn_svc::vercel::client::ExtendOutcome;
 use thegn_svc::vercel::{VercelProvider, VercelSpec, VercelToken};

@@ -6156,6 +6156,8 @@ mod tests {
             model: None,
             env: Default::default(),
             permissions: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         });
         let (svc, _events) = service_with_config(0, config);
         let path = worktree.path().to_string_lossy().into_owned();
@@ -6940,6 +6942,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                agent_launch: false,
             },
         )
         .await
@@ -6999,6 +7002,7 @@ mod tests {
                         forked_from: None,
                         handoff: None,
                         prompt_file: None,
+                        agent_launch: false,
                     },
                 )
                 .await
@@ -7043,6 +7047,7 @@ mod tests {
                 forked_from: None,
                 handoff: None,
                 prompt_file: None,
+                agent_launch: false,
             },
         )
         .await;
@@ -10764,6 +10769,8 @@ mod tests {
             model: None,
             env: Default::default(),
             permissions: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         });
         let (svc, _events) = service_with_config(0, cfg);
         let session = svc
@@ -14463,7 +14470,10 @@ harness = "claude"
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    #[expect(clippy::disallowed_methods, reason = "synchronous Git fixture in a test")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous Git fixture in a test"
+    )]
     async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -14503,6 +14513,8 @@ harness = "claude"
             model: None,
             env: Default::default(),
             permissions: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
         });
         let (svc, _events) = service_with_config(0, cfg);
         let open = || OpenSpec {

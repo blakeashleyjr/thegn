@@ -615,8 +615,7 @@ fn resolved_chord_for_mode_with_layers(
                     .and_then(|legacy| layer.normal.get(legacy))
             })
         {
-            if !override_chord.chars().any(char::is_control)
-                && parse_chord(override_chord).is_ok()
+            if !override_chord.chars().any(char::is_control) && parse_chord(override_chord).is_ok()
             {
                 chord = Some(override_chord.clone());
                 overridden = true;
@@ -633,8 +632,7 @@ fn resolved_chord_for_mode_with_layers(
                 .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
                 .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
         }) {
-            if !override_chord.chars().any(char::is_control)
-                && parse_chord(override_chord).is_ok()
+            if !override_chord.chars().any(char::is_control) && parse_chord(override_chord).is_ok()
             {
                 chord = Some(override_chord.clone());
                 overridden = true;
@@ -1963,10 +1961,10 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
             ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
         "jetbrains" => &[
-            ("Ctrl Shift a", Action::OpenPalette),    // Find Action
-            ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
-            ("Ctrl Shift f", Action::SearchReplace),  // Find and Replace
-            ("Alt 1", Action::ToggleSidebar),         // Project tool window
+            ("Ctrl Shift a", Action::OpenPalette),   // Find Action
+            ("Ctrl e", Action::OpenPalette),         // Recent Files: All mode lists them first
+            ("Ctrl Shift f", Action::SearchReplace), // Find and Replace
+            ("Alt 1", Action::ToggleSidebar),        // Project tool window
         ],
         _ => return,
     };
@@ -1976,16 +1974,6 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
                 "keymap_preset {preset}: chord {chord:?}: {e}; skipped"
             ));
         }
-    }
-}
-
-/// Return the canonical name for a built-in keymap preset alias.
-pub(crate) fn canonical_keymap_preset(preset: &str) -> &str {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "default" => "default",
-        "vscode" | "vs-code" | "code" => "vscode",
-        "jetbrains" | "intellij" | "idea" => "jetbrains",
-        _ => preset,
     }
 }
 
@@ -2145,9 +2133,7 @@ pub(crate) fn resolve_keybind_layers(
 
 /// Keep repo-authored bindings away from ordinary terminal input and actions
 /// that can mutate or publish user state. Trusted config layers are unaffected.
-fn filter_untrusted_repo_keybinds(
-    layer: &mut thegn_core::config::KeybindConfig,
-) -> Vec<String> {
+fn filter_untrusted_repo_keybinds(layer: &mut thegn_core::config::KeybindConfig) -> Vec<String> {
     let mut ignored = Vec::new();
     for binds in [
         &mut layer.normal,
@@ -2227,8 +2213,7 @@ fn repo_keybind_is_allowed(id: &str, chord: &str) -> bool {
     let Some(first) = keys.first() else {
         return false;
     };
-    first.mods != Modifiers::NONE
-        || (keys.len() > 1 && first.code == KeyCode::Char(' '))
+    first.mods != Modifiers::NONE || (keys.len() > 1 && first.code == KeyCode::Char(' '))
 }
 
 /// The native-host mode a config implies on startup: the active profile's
@@ -3059,8 +3044,7 @@ mod tests {
         );
 
         let mut cfg = thegn_core::config::Config::default();
-        cfg.keybinds
-            .insert("focus-left".into(), "Alt Left".into());
+        cfg.keybinds.insert("focus-left".into(), "Alt Left".into());
         let layers = cfg.effective_keybinds(None, None);
         assert_eq!(
             chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
@@ -3094,8 +3078,7 @@ mod tests {
             vec!["Alt-p"]
         );
 
-        cfg.keybinds
-            .insert("scroll-up".into(), "\u{1b}[31m".into());
+        cfg.keybinds.insert("scroll-up".into(), "\u{1b}[31m".into());
         let layers = cfg.effective_keybinds(None, None);
         assert_eq!(
             chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
@@ -3378,7 +3361,13 @@ mod tests {
             map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
             MatchResult::None
         );
-        assert!(!map.keybind_layers.last().unwrap().normal.contains_key("git-push"));
+        assert!(
+            !map.keybind_layers
+                .last()
+                .unwrap()
+                .normal
+                .contains_key("git-push")
+        );
     }
 
     #[test]
@@ -3413,8 +3402,7 @@ mod tests {
         .unwrap();
 
         let mut cfg = thegn_core::config::Config::default();
-        cfg.keybinds
-            .insert("git-push".into(), "Ctrl Alt x".into());
+        cfg.keybinds.insert("git-push".into(), "Ctrl Alt x".into());
         let mut map = default_keymap_for(&cfg, Some(root.path()), None);
 
         assert_eq!(
@@ -3431,7 +3419,10 @@ mod tests {
             ),
             MatchResult::None
         );
-        assert!(map.ignored_repo_keybinds().contains(&"git-push".to_string()));
+        assert!(
+            map.ignored_repo_keybinds()
+                .contains(&"git-push".to_string())
+        );
     }
 
     #[test]
@@ -3459,7 +3450,10 @@ mod tests {
             ),
             MatchResult::Matched(Action::FocusDown)
         );
-        assert!(map.ignored_repo_keybinds().contains(&"focus-down".to_string()));
+        assert!(
+            map.ignored_repo_keybinds()
+                .contains(&"focus-down".to_string())
+        );
     }
 
     #[test]

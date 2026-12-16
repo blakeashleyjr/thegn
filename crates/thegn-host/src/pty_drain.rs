@@ -784,11 +784,7 @@ pub(crate) fn drain<T: Terminal>(
     }
     // Each fallback replaces the status, so append once after the whole batch
     // to retain the final pane's fresh-session/relaunch status.
-    note_discarded_clipboard_after_fallbacks(
-        &mut *ctx.model,
-        &mut *ctx.dirty,
-        discarded_clipboard,
-    );
+    note_discarded_clipboard_after_fallbacks(&mut *ctx.model, &mut *ctx.dirty, discarded_clipboard);
 
     // 2+3+4. Parse ordinary and pending-exit panes under one shared budget,
     // with input preemption between every parser slice. An exit is finalized
@@ -2655,7 +2651,18 @@ mod tests {
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut Default::default(),
+                shell_watchdog_fired: &mut Default::default(),
+                shell_watchdog_extended: &mut Default::default(),
+            },
+        );
 
         assert_eq!(closed, None);
         let g = session.active_group().expect("terminal still active");
@@ -3548,9 +3555,10 @@ mod tests {
         let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
         let mut panes = Panes::new(pane_tx);
-        panes
-            .table
-            .insert(9, crate::pane::PtyPane::test_stream(ctrl_tx.clone(), 24, 80));
+        panes.table.insert(
+            9,
+            crate::pane::PtyPane::test_stream(ctrl_tx.clone(), 24, 80),
+        );
         panes
             .table
             .insert(10, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));

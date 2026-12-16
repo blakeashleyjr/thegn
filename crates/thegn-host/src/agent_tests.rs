@@ -3554,6 +3554,7 @@ fn provider_home_mounts_expands_tilde_before_selecting_mounts() {
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,
+        params: Default::default(),
     };
     eff.env.insert("CODEX_HOME".into(), "~/.codex-work".into());
 
@@ -4952,6 +4953,11 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
             model: None,
             env: Default::default(),
             account: None,
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
         }],
         hints: Vec::new(),
         provider: Some("codex".into()),
@@ -4963,6 +4969,8 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
         permissions: Vec::new(),
         drawer_scope: None,
         drawer_cwd: None,
+        failover: Default::default(),
+        params: Default::default(),
     });
     let loc = GitLoc::from_db("/wt/x", None);
     let provider = outcome_for(Some(provider_spec_with_transport()), true, None);

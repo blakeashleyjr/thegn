@@ -9,16 +9,19 @@ fn zone_catalog_keeps_the_picker_remainder_accurate_past_sixty_four_zones() {
     use thegn_core::store::ZoneStore;
 
     let temp = tempfile::tempdir().unwrap();
-    let db = thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db"))
-        .unwrap();
+    let db =
+        thegn_core::db::Db::open_at_allowing_older_build(&temp.path().join("state.db")).unwrap();
     for index in 0..100 {
         db.create_zone(&format!("zone-{index:03}"), index).unwrap();
     }
 
-    let catalog = ZoneCatalog::read(&db);
+    let catalog = ZoneCatalog::read(&db, None);
     assert_eq!(catalog.names.len(), 100);
     let menu = crate::zone_ui::pick_menu(&catalog, None);
-    assert_eq!(menu.items().last().unwrap().label, "+80 more: thegn zone assign");
+    assert_eq!(
+        menu.items().last().unwrap().label,
+        "+80 more: thegn zone assign"
+    );
 }
 
 #[test]
@@ -3015,7 +3018,9 @@ fn issue_badge_reserves_its_sanitized_width_before_tab_hits() {
     let mut surface = Surface::new(80, 1);
     draw_center_tabs(&mut surface, strip, &model);
     let row: Vec<char> = surface.screen_chars_to_string().chars().collect();
-    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12".chars().collect();
+    let badge: Vec<char> = "feature \u{25c8}4\u{FFFD}\u{FFFD}\u{FFFD}12"
+        .chars()
+        .collect();
     let badge_start = row
         .windows(badge.len())
         .position(|cells| cells == badge.as_slice())
@@ -3539,7 +3544,10 @@ fn strip_lists_all_tabs_wide() {
             let chips = strip_chip_layout(&model, strip);
 
             assert_eq!(
-                chips.iter().filter_map(|chip| chip.tab_index).collect::<Vec<_>>(),
+                chips
+                    .iter()
+                    .filter_map(|chip| chip.tab_index)
+                    .collect::<Vec<_>>(),
                 (0..count).collect::<Vec<_>>(),
                 "all {count} tabs should render at width {cols}"
             );
@@ -3568,7 +3576,11 @@ fn strip_lists_all_tabs_wide() {
     for (frame_row, cols) in [40, 80, 120].into_iter().enumerate() {
         let crowded = FrameModel {
             tabs: (65..95)
-                .map(|code| char::from_u32(code).expect("valid ASCII tab title").to_string())
+                .map(|code| {
+                    char::from_u32(code)
+                        .expect("valid ASCII tab title")
+                        .to_string()
+                })
                 .collect(),
             active_tab: 14,
             ..FrameModel::default()
@@ -3584,9 +3596,11 @@ fn strip_lists_all_tabs_wide() {
         let chips = strip_chip_layout(&crowded, strip);
         assert!(chips.iter().any(|chip| chip.tab_index == Some(14)));
         assert!(chips.iter().any(|chip| chip.overflow_target.is_some()) == (cols < 120));
-        assert!(chips
-            .iter()
-            .all(|chip| chip.x + chip.width <= strip_chip_end(&crowded, strip)));
+        assert!(
+            chips
+                .iter()
+                .all(|chip| chip.x + chip.width <= strip_chip_end(&crowded, strip))
+        );
         assert_eq!(UnicodeWidthStr::width(lines(&surface)[0].as_str()), cols);
         draw_center_tabs(
             &mut wide_frames,
@@ -3605,7 +3619,9 @@ fn strip_lists_all_tabs_wide() {
 #[test]
 fn strip_overflow_shows_plus_n() {
     let model = FrameModel {
-        tabs: (1..=30).map(|index| format!("{index} long agent task")).collect(),
+        tabs: (1..=30)
+            .map(|index| format!("{index} long agent task"))
+            .collect(),
         active_tab: 14,
         ..FrameModel::default()
     };
@@ -3621,21 +3637,33 @@ fn strip_overflow_shows_plus_n() {
         let chips = strip_chip_layout(&model, strip);
 
         assert!(chips.iter().any(|chip| chip.text == "+29"));
-        assert!(chips.iter().any(|chip| chip.tab_index == Some(model.active_tab)));
+        assert!(
+            chips
+                .iter()
+                .any(|chip| chip.tab_index == Some(model.active_tab))
+        );
         let row = lines(&surface).remove(0);
-        assert!(row.contains("+29"), "overflow count missing at {cols}: {row:?}");
+        assert!(
+            row.contains("+29"),
+            "overflow count missing at {cols}: {row:?}"
+        );
         let active = chips
             .iter()
             .find(|chip| chip.tab_index == Some(model.active_tab))
             .expect("the focused tab remains visible");
-        assert!(row.contains(active.text.as_str()), "focused chip missing at {cols}");
+        assert!(
+            row.contains(active.text.as_str()),
+            "focused chip missing at {cols}"
+        );
     }
 }
 
 #[test]
 fn focused_tab_never_dropped_when_narrow() {
     let model = FrameModel {
-        tabs: (1..=30).map(|index| format!("{index} task title")).collect(),
+        tabs: (1..=30)
+            .map(|index| format!("{index} task title"))
+            .collect(),
         active_tab: 21,
         ..FrameModel::default()
     };
@@ -3690,8 +3718,16 @@ fn strip_includes_agent_opened_tab() {
     draw_center_tabs(&mut surface, strip, &model);
     let rendered = lines(&surface).remove(0);
 
-    for title in ["1 shell", "2 agent opened", "3 agent resumed", "4 agent forked"] {
-        assert!(rendered.contains(title), "missing {title:?} in {rendered:?}");
+    for title in [
+        "1 shell",
+        "2 agent opened",
+        "3 agent resumed",
+        "4 agent forked",
+    ] {
+        assert!(
+            rendered.contains(title),
+            "missing {title:?} in {rendered:?}"
+        );
     }
 }
 
@@ -6269,12 +6305,22 @@ fn statusbar_badge_golden_set() {
             };
             let items = crate::chrome::statusbar_items_fitted(&model, cols);
             assert_eq!(
-                items.iter().any(|(id, _)| *id == BarItemId::Widget("loc".into())),
+                items
+                    .iter()
+                    .any(|(id, _)| *id == BarItemId::Widget("loc".into())),
                 loc_survives,
                 "LOC survivor at {cols}"
             );
-            assert!(items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock)));
-            assert!(items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist)));
+            assert!(
+                items
+                    .iter()
+                    .any(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock))
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
+            );
             let mut surface = Surface::new(cols, 1);
             draw_statusbar(&mut surface, rect, &model);
             let row = surface.screen_chars_to_string();
@@ -6283,7 +6329,7 @@ fn statusbar_badge_golden_set() {
                 "{expected_left}{}{expected_right}",
                 " ".repeat(
                     cols - unicode_width::UnicodeWidthStr::width(expected_left)
-                        - unicode_width::UnicodeWidthStr::width(expected_right.as_str())
+                        - unicode_width::UnicodeWidthStr::width(expected_right)
                 )
             );
             assert_eq!(row, expected, "full statusbar frame at {cols}");
@@ -7514,10 +7560,8 @@ fn forge_repo_from_url_preserves_repository_segments_before_pr_suffix() {
         Some("owner/repo")
     );
     assert_eq!(
-        forge_repo_from_url(
-            "https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7"
-        )
-        .as_deref(),
+        forge_repo_from_url("https://gitlab.example/group/sub/pull/42/repo/-/merge_requests/7")
+            .as_deref(),
         Some("group/sub/pull/42/repo")
     );
     assert_eq!(

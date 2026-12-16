@@ -84,8 +84,11 @@ pub(crate) fn count() -> usize {
 }
 
 fn count_in(anchor: &Path) -> usize {
-    existing_dir(anchor)
-        .and_then(|dir| dir.file_names().ok())
+    let Some(dir) = existing_dir(anchor) else {
+        return 0;
+    };
+    dir.file_names()
+        .ok()
         .map(|names| {
             names
                 .iter()

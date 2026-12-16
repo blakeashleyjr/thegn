@@ -318,7 +318,16 @@ fn apply_completions_from(
     sb: &mut crate::run::SidebarState,
 ) -> bool {
     let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
-    apply_completion_batch(completions, session, panes, &mut workspace_pool, model, sb, None).changed
+    apply_completion_batch(
+        completions,
+        session,
+        panes,
+        &mut workspace_pool,
+        model,
+        sb,
+        None,
+    )
+    .changed
 }
 
 fn complete(completion: LifecycleCompletion, waker: Option<termwiz::terminal::TerminalWaker>) {
@@ -1427,10 +1436,7 @@ fn destroy_one_checked_with_loss(
                     worktree.display(),
                     marker.display()
                 ));
-                return (
-                    false,
-                    format!("{reason} at {}", worktree.display()),
-                );
+                return (false, format!("{reason} at {}", worktree.display()));
             }
         }
         match thegn_core::worktree::prune_registrations(repo_root) {
@@ -1439,10 +1445,7 @@ fn destroy_one_checked_with_loss(
                 let reason =
                     format!("could not detach kept worktree: git worktree prune failed: {why}");
                 thegn_core::msg::warn(&format!("{reason} at {}", worktree.display()));
-                return (
-                    false,
-                    format!("{reason} at {}", worktree.display()),
-                );
+                return (false, format!("{reason} at {}", worktree.display()));
             }
         }
     } else {
@@ -1541,9 +1544,7 @@ fn sandbox_pull_guard(
     let (sandbox, identified) = match crate::provider_git::bound_offline(cfg, worktree) {
         Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), None)),
         Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => (sandbox, true),
-        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
-            ("of this worktree".into(), false)
-        }
+        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => ("of this worktree".into(), false),
         Err(error) if !accept_loss => {
             return Err(format!(
                 "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
@@ -1845,10 +1846,7 @@ mod remote_session_reaper_tests {
             "{script}"
         );
         assert!(script.contains("kill -TERM \"$pid\""), "{script}");
-        assert!(
-            script.contains(".cache/thegn/dtach/*) rel="),
-            "{script}"
-        );
+        assert!(script.contains(".cache/thegn/dtach/*) rel="), "{script}");
         assert!(script.contains("*/*|.|.."), "{script}");
     }
 
@@ -3580,8 +3578,7 @@ mod tests {
         };
         let db = Db::open_memory().unwrap();
         db.set_active_tab("s-empty-layout", "app/gone", 1).unwrap();
-        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1)
-            .unwrap();
+        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
         note_worktree_removed(&path);
 
@@ -4320,6 +4317,7 @@ mod tests {
             &mut workspace_pool,
             &mut model,
             &mut sb,
+            None,
         );
 
         let parked: Vec<_> = workspace_pool

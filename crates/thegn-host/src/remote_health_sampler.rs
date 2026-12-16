@@ -357,8 +357,7 @@ pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(|envc| {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
-            EnvProviderKind::Custom
-                | EnvProviderKind::ClaudeManaged
+            EnvProviderKind::Custom | EnvProviderKind::ClaudeManaged
         ) && !envc.provider.provider.trim().is_empty()
     }) {
         return;
@@ -897,7 +896,11 @@ mod tests {
         // ...without storing the sample, journaling or notifying anywhere.
         let stored = db.remote_health("sx/s1").unwrap().unwrap().sample.unwrap();
         assert_eq!(stored.boot_id.as_deref(), Some("boot-a"));
-        assert!(db.remote_events("sx/s1", NOW + 600_000, 10).unwrap().is_empty());
+        assert!(
+            db.remote_events("sx/s1", NOW + 600_000, 10)
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.get_unread_notifications().unwrap().is_empty());
         // The sampler's next visit raises the restart for the owning worktree.
         let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
@@ -955,12 +958,18 @@ mod tests {
 
         assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
         assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
-        assert_eq!(db.remote_events(&t.key(), 10).unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            1
+        );
 
         t.created_ms = Some(t.created_ms.unwrap() + 120_000);
         assert!(raise_lifetime(&db, &t, NOW + 300_000).unwrap());
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
-        assert_eq!(db.remote_events(&t.key(), 10).unwrap().len(), 2);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            2
+        );
     }
 
     #[test]

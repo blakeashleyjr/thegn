@@ -1086,6 +1086,8 @@ mod hook_tests {
             route_via_proxy: false,
             drawer_scope: Default::default(),
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         };
         role.backends = vec![thegn_core::config::AgentBackend {
             name: "claude".into(),
@@ -1093,6 +1095,11 @@ mod hook_tests {
             model: None,
             env: Default::default(),
             account: None,
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
         }];
         cfg.agents.push(role);
         let now = thegn_core::util::now_ms() / 1000;

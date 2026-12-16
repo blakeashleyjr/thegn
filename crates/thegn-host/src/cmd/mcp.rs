@@ -1966,7 +1966,9 @@ fn known_agent_worktrees_with(
     let Some(db) = open().map_err(|error| error.to_string())? else {
         return Ok(std::collections::HashSet::new());
     };
-    db.worktree_paths().map_err(|error| error.to_string())
+    db.worktree_paths()
+        .map(|paths| paths.into_iter().collect())
+        .map_err(|error| error.to_string())
 }
 
 fn list(cfg: &Config) -> Result<()> {
@@ -2100,7 +2102,7 @@ mod tests {
     use super::state_fetch_jsonrpc_error;
     use super::with_raw_session_launch_opt_in;
     use super::with_terminal_search_opt_in;
-    use super::{MCP_REQUEST_TOO_LARGE, MAX_MCP_REQUEST_BYTES};
+    use super::{MAX_MCP_REQUEST_BYTES, MCP_REQUEST_TOO_LARGE};
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
 
@@ -2116,10 +2118,9 @@ mod tests {
             .expect("register worktree");
         drop(writer);
 
-        let known = known_agent_worktrees_with(|| {
-            thegn_core::db::Db::open_read_only_current_at(&path)
-        })
-        .expect("read registered worktrees");
+        let known =
+            known_agent_worktrees_with(|| thegn_core::db::Db::open_read_only_current_at(&path))
+                .expect("read registered worktrees");
         assert!(known.contains("/repo/feature"));
 
         let missing = known_agent_worktrees_with(|| Ok(None)).expect("missing DB is empty");
@@ -2184,10 +2185,7 @@ mod tests {
 
         let scope_set = ScopeSet::parse(scopes);
         let allowed = with_raw_session_launch_opt_in(
-            with_terminal_search_opt_in(
-                allowed_state_caps(scope_set, allow_session_input),
-                true,
-            ),
+            with_terminal_search_opt_in(allowed_state_caps(scope_set, allow_session_input), true),
             allow_raw_session_launch,
         );
         let state = StateRouter::new_with_error_codes(allowed, move |cap, args| {
@@ -2197,7 +2195,10 @@ mod tests {
             if !ScopeSet::parse(scopes).allows(required) {
                 return Err((
                     -32001,
-                    format!("canonical control route requires scope `{}`", required.as_str()),
+                    format!(
+                        "canonical control route requires scope `{}`",
+                        required.as_str()
+                    ),
                 ));
             }
             let params = super::normalize_state_args(args)
@@ -2215,7 +2216,7 @@ mod tests {
             serde_json::json!({}),
             Vec::new(),
             &crate::fff_backend::fuzzy_rank,
-            |_, _| String::new(),
+            |_| String::new(),
         )
         .with_state(state);
         router.handle(&request)
@@ -2229,7 +2230,10 @@ mod tests {
         input.push(b'\n');
         input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n");
         let mut reader = Cursor::new(input);
-        assert!(matches!(super::read_mcp_frame(&mut reader).unwrap(), super::McpFrame::TooLarge));
+        assert!(matches!(
+            super::read_mcp_frame(&mut reader).unwrap(),
+            super::McpFrame::TooLarge
+        ));
         let error = super::oversized_frame_response();
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["error"]["message"], MCP_REQUEST_TOO_LARGE);
@@ -2254,10 +2258,9 @@ mod tests {
             }),
         );
         assert!(allowed.get("error").is_none(), "{allowed}");
-        let result: serde_json::Value = serde_json::from_str(
-            allowed["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(allowed["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(result["method"], "POST");
 
         let under_scoped = mcp_host_request(
@@ -2276,9 +2279,13 @@ mod tests {
             false,
             serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
         );
-        assert!(!listed["result"]["tools"].as_array().unwrap().iter().any(|tool| {
-            tool["name"] == "sessions_kill"
-        }));
+        assert!(
+            !listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| { tool["name"] == "sessions_kill" })
+        );
 
         let gated = mcp_host_request(
             "write",
@@ -2290,7 +2297,12 @@ mod tests {
             }),
         );
         assert_eq!(gated["error"]["code"], -32001);
-        assert!(gated["error"]["message"].as_str().unwrap().contains("--allow-session-input"));
+        assert!(
+            gated["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-session-input")
+        );
 
         let opted_in = mcp_host_request(
             "write",
@@ -2302,10 +2314,9 @@ mod tests {
             }),
         );
         assert!(opted_in.get("error").is_none(), "{opted_in}");
-        let routed: serde_json::Value = serde_json::from_str(
-            opted_in["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let routed: serde_json::Value =
+            serde_json::from_str(opted_in["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(routed["path"], "/v1/sessions/s1/input");
     }
 
@@ -2356,10 +2367,9 @@ mod tests {
             }),
         );
         assert!(admitted.get("error").is_none(), "{admitted}");
-        let routed: serde_json::Value = serde_json::from_str(
-            admitted["result"]["content"][0]["text"].as_str().unwrap(),
-        )
-        .unwrap();
+        let routed: serde_json::Value =
+            serde_json::from_str(admitted["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(routed["path"], "/v1/sessions");
 
         let opted_without_scope = mcp_host_request(
@@ -2388,10 +2398,9 @@ mod tests {
                 serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params }),
             );
             assert!(response.get("error").is_none(), "{response}");
-            let routed: serde_json::Value = serde_json::from_str(
-                response["result"]["content"][0]["text"].as_str().unwrap(),
-            )
-            .unwrap();
+            let routed: serde_json::Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
             assert_eq!(routed["body"], serde_json::json!({}));
         }
         let extra = mcp_host_request(

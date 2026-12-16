@@ -1037,11 +1037,16 @@ mod tests {
             let plan = Plan {
                 agent: name.into(),
                 restarted: false,
+                macos_keychain: true,
+                macos_keychain_chosen: false,
             };
             write_setup_config(&path, &plan, &Facts::default()).unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             let parsed: thegn_core::config::Config = toml::from_str(&text).unwrap();
-            assert_eq!(parsed.lead.as_ref().and_then(|lead| lead.agent.as_deref()), Some(name));
+            assert_eq!(
+                parsed.lead.as_ref().and_then(|lead| lead.agent.as_deref()),
+                Some(name)
+            );
         }
     }
 

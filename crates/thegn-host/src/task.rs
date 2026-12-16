@@ -118,7 +118,8 @@ impl ReaderState {
     fn push(&mut self, bytes: &[u8], with_live: bool) {
         self.produced = self.produced.saturating_add(bytes.len());
         let remaining = MAX_CAPTURE_BYTES.saturating_sub(self.capture.len());
-        self.capture.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        self.capture
+            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
         if with_live {
             self.live_tail.extend_from_slice(bytes);
             if self.live_tail.len() > LIVE_TAIL_BYTES {
@@ -744,7 +745,10 @@ fn register_slot(slot: &str, generation: u64, cancel: Arc<AtomicBool>) -> bool {
     let mut latest = latest_generations()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if latest.get(slot).is_some_and(|current| *current > generation) {
+    if latest
+        .get(slot)
+        .is_some_and(|current| *current > generation)
+    {
         cancel.store(true, Ordering::Release);
         return false;
     }
@@ -2217,9 +2221,15 @@ mod tests {
         assert_eq!(palette_task_line(&task), None);
         task.cwd = Some(String::new());
         task.args = vec!["plain".into()];
-        assert_eq!(palette_task_line(&task).as_deref(), Some("cargo test plain\n"));
+        assert_eq!(
+            palette_task_line(&task).as_deref(),
+            Some("cargo test plain\n")
+        );
         task.cwd = None;
-        assert_eq!(palette_task_line(&task).as_deref(), Some("cargo test plain\n"));
+        assert_eq!(
+            palette_task_line(&task).as_deref(),
+            Some("cargo test plain\n")
+        );
     }
 
     #[test]
@@ -3028,11 +3038,12 @@ mod tests {
         }
         assert_eq!(state.capture.len(), MAX_CAPTURE_BYTES);
         assert_eq!(state.stdout_capture, json);
-        let parsed = crate::testkit::json::parse(
-            "nextest",
-            &String::from_utf8_lossy(&state.stdout_capture),
+        let parsed =
+            crate::testkit::json::parse("nextest", &String::from_utf8_lossy(&state.stdout_capture));
+        assert!(
+            parsed.iter().any(|node| node.id.contains("kept")),
+            "{parsed:?}"
         );
-        assert!(parsed.iter().any(|node| node.id.contains("kept")), "{parsed:?}");
     }
 
     #[test]
@@ -4431,7 +4442,8 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
         }
         if line.trim_start().starts_with("--> ") {
             if let Some((severity_word, message, code)) = pending_rustc.take()
-                && let Some(mut diagnostic) = parse_rustc_location(line, severity_word, &message, source)
+                && let Some(mut diagnostic) =
+                    parse_rustc_location(line, severity_word, &message, source)
             {
                 diagnostic.code = code;
                 let key = (
@@ -4490,9 +4502,7 @@ fn parse_rustc_header(line: &str) -> Option<(&'static str, String, Option<String
         ("warning", rest)
     };
     let rest = rest.strip_prefix('[').map_or(rest, |with_code| {
-        with_code
-            .split_once(']')
-            .map_or(rest, |(_, suffix)| suffix)
+        with_code.split_once(']').map_or(rest, |(_, suffix)| suffix)
     });
     let rest = rest.strip_prefix(": ")?;
     let code = header
@@ -4813,6 +4823,7 @@ mod discovery_tests {
             timed_out: false,
             stopped: false,
             text: text.to_string(),
+            stdout: text.to_string(),
         }
     }
 
@@ -4823,8 +4834,12 @@ mod discovery_tests {
         assert_eq!(scan_failure(&scan_out(Some(1), ""), true, true), None);
         // A spawn failure or a missing remote tool is not an empty tree.
         assert_eq!(
-            scan_failure(&scan_out(None, "failed to spawn task: No such file"), true, false)
-                .as_deref(),
+            scan_failure(
+                &scan_out(None, "failed to spawn task: No such file"),
+                true,
+                false
+            )
+            .as_deref(),
             Some("failed to spawn task: No such file")
         );
         assert_eq!(
@@ -4908,9 +4923,16 @@ mod discovery_tests {
         let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
         assert!(names.contains(&"cargo ci"), "{names:?}");
         assert!(!names.contains(&"cargo wrong"), "{names:?}");
-        assert!(!names.iter().any(|name| name.contains("PWNED")), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.contains("PWNED")),
+            "{names:?}"
+        );
         assert_eq!(
-            tasks.iter().find(|task| task.name == "cargo ci").unwrap().command,
+            tasks
+                .iter()
+                .find(|task| task.name == "cargo ci")
+                .unwrap()
+                .command,
             "cargo ci"
         );
         let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
@@ -5005,7 +5027,10 @@ mod discovery_tests {
                       ./x.go:10:2: undefined: y\n";
         let diagnostics = extract_diagnostics(output, "compiler");
         assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
-        let rust = diagnostics.iter().find(|diag| diag.file == "src/main.rs").unwrap();
+        let rust = diagnostics
+            .iter()
+            .find(|diag| diag.file == "src/main.rs")
+            .unwrap();
         assert_eq!(rust.code.as_deref(), Some("E0308"));
         assert_eq!(rust.message, "mismatched types");
         assert!(diagnostics.iter().any(|diag| diag.file == "./x.go"
@@ -5032,11 +5057,15 @@ mod discovery_tests {
         let diagnostics = extract_diagnostics(output, "compiler");
         assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
         assert!(diagnostics.iter().any(|diag| {
-            diag.file == "./x.go" && diag.line == 10 && diag.col == Some(2)
+            diag.file == "./x.go"
+                && diag.line == 10
+                && diag.col == Some(2)
                 && diag.message == "undefined: y"
         }));
         assert!(diagnostics.iter().any(|diag| {
-            diag.file == "C:\\src\\x.go" && diag.line == 11 && diag.col == Some(4)
+            diag.file == "C:\\src\\x.go"
+                && diag.line == 11
+                && diag.col == Some(4)
                 && diag.message == "undefined: z: detail"
         }));
     }

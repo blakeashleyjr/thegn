@@ -12236,7 +12236,7 @@ async fn event_loop<T: Terminal>(
                         let previous_id = session.id.clone();
                         session.apply_workspace_switch(
                             &request.target,
-                            prepared,
+                            prepared.clone(),
                             &current_config,
                         );
                         if let Some(group) = request.group.as_deref() {
@@ -12681,18 +12681,17 @@ async fn event_loop<T: Terminal>(
                             provider_info.login_argv,
                         );
                         model.status = if let Some(login_line) = login_line {
-                            let queued = panes
-                                .table
-                                .get_mut(&pane)
-                                .is_some_and(|target| {
-                                    target.write_input(login_line.as_bytes()).is_ok()
-                                });
+                            let queued = panes.table.get_mut(&pane).is_some_and(|target| {
+                                target.write_input(login_line.as_bytes()).is_ok()
+                            });
                             match run_pending_db::account_add_drain_status(
                                 panes.table.contains_key(&pane),
                                 queued,
                             ) {
                                 run_pending_db::AccountAddDrainStatus::LoginQueued => {
-                                    format!("Logging into {provider}:{name} — finish in the terminal")
+                                    format!(
+                                        "Logging into {provider}:{name} — finish in the terminal"
+                                    )
                                 }
                                 run_pending_db::AccountAddDrainStatus::PaneNotReading => {
                                     "pane isn't reading input — command dropped".into()
@@ -14297,9 +14296,10 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
                 continue;
             }
-            if rollback.as_ref().is_some_and(|modal| {
-                !modal.belongs_to_worktree(&active_tab_path(&session))
-            }) {
+            if rollback
+                .as_ref()
+                .is_some_and(|modal| !modal.belongs_to_worktree(&active_tab_path(&session)))
+            {
                 rollback = None;
             } else if let Some(modal) = rollback.as_mut() {
                 modal.refresh_changes(&next_model.panel.changes);
@@ -23429,10 +23429,8 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ExportLayout => {
-                                        let path = layout_file_path(
-                                            &text,
-                                            &thegn_core::util::home(),
-                                        );
+                                        let path =
+                                            layout_file_path(&text, &thegn_core::util::home());
                                         match (
                                             active_tab_layout_spec(&session, &panes)
                                                 .and_then(|s| s.to_json().ok()),
@@ -23443,8 +23441,10 @@ async fn event_loop<T: Terminal>(
                                                 let wake = waker.clone();
                                                 let result_path = path.clone();
                                                 let export_sequence = register_layout_export(&path);
-                                                model.status =
-                                                    format!("Exporting layout to {}…", path.display());
+                                                model.status = format!(
+                                                    "Exporting layout to {}…",
+                                                    path.display()
+                                                );
                                                 tokio::task::spawn_blocking(move || {
                                                     let result = write_layout_export(
                                                         &result_path,
@@ -23477,10 +23477,8 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     HostInputKind::ImportLayout => {
-                                        let path = layout_file_path(
-                                            &text,
-                                            &thegn_core::util::home(),
-                                        );
+                                        let path =
+                                            layout_file_path(&text, &thegn_core::util::home());
                                         let tx = layout_file_tx.clone();
                                         let wake = waker.clone();
                                         let result_path = path.clone();
@@ -23966,11 +23964,8 @@ async fn event_loop<T: Terminal>(
                                         }
                                     }
                                     Some(target) => {
-                                        model.status = crate::zone_ui::apply(
-                                            &target,
-                                            arg,
-                                            refresh_tx.clone(),
-                                        );
+                                        model.status =
+                                            crate::zone_ui::apply(&target, arg, refresh_tx.clone());
                                     }
                                 }
                                 dirty = true;
@@ -25509,7 +25504,8 @@ async fn event_loop<T: Terminal>(
                                         ) {
                                             Some(argv) => {
                                                 let active_profile = thegn_core::profile::active();
-                                                let c = profile_window_command(&argv, &active_profile);
+                                                let c =
+                                                    profile_window_command(&argv, &active_profile);
                                                 let spawned =
                                                     crate::actions::spawn_detached_reaped(c);
                                                 model.status = if spawned {

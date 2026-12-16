@@ -499,7 +499,9 @@ fn ensure_running_with_secret_using(
         match probe() {
             ProbeState::Owned => return Ok(true),
             ProbeState::Down => {}
-            failed @ (ProbeState::Foreign(_) | ProbeState::Incompatible(_) | ProbeState::LocalError(_)) => {
+            failed @ (ProbeState::Foreign(_)
+            | ProbeState::Incompatible(_)
+            | ProbeState::LocalError(_)) => {
                 let diagnostic = probe_diagnostic(cfg, failed);
                 terminate_unready_spawned_child(spawned_slot)
                     .with_context(|| diagnostic.clone())?;
@@ -857,9 +859,7 @@ fn reap_spawned_child() -> bool {
     }
 }
 
-fn ensure_spawn_slot(
-    spawned_slot: &std::sync::Mutex<Option<std::process::Child>>,
-) -> Result<()> {
+fn ensure_spawn_slot(spawned_slot: &std::sync::Mutex<Option<std::process::Child>>) -> Result<()> {
     let mut spawned = spawned_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1481,13 +1481,17 @@ mod tests {
         };
 
         let error = listen_addr(&cfg).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("invalid [model_proxy] listen address"));
-        assert!(ensure_running_with_secret(&cfg, b"secret")
-            .unwrap_err()
-            .to_string()
-            .contains("invalid [model_proxy] listen address"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid [model_proxy] listen address")
+        );
+        assert!(
+            ensure_running_with_secret(&cfg, b"secret")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid [model_proxy] listen address")
+        );
 
         let app_cfg = Config {
             model_proxy: cfg,
@@ -1505,6 +1509,8 @@ mod tests {
                 route_via_proxy: true,
                 drawer_scope: None,
                 drawer_cwd: None,
+                failover: Default::default(),
+                params: Default::default(),
             }],
             ..Default::default()
         };
@@ -1569,7 +1575,10 @@ mod tests {
             listen: addr.to_string(),
             ..Default::default()
         };
-        assert_eq!(supervisor_step(&valid, applied.as_ref()), SupervisorStep::Ensure);
+        assert_eq!(
+            supervisor_step(&valid, applied.as_ref()),
+            SupervisorStep::Ensure
+        );
         assert!(ensure_running_with_secret(&valid, secret).unwrap());
         applied = applied_after_ensure(&valid);
         assert_eq!(applied, Some(valid));
@@ -1590,17 +1599,21 @@ mod tests {
             ..Default::default()
         };
         let no_bind_slot = std::sync::Mutex::new(None);
-        assert!(!ensure_running_with_secret_using(
-            &no_bind_cfg,
-            b"readiness-test-secret",
-            &no_bind_slot,
-            || spawn_sleeping_child(&no_bind_slot),
-        )
-        .unwrap());
-        assert!(no_bind_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none());
+        assert!(
+            !ensure_running_with_secret_using(
+                &no_bind_cfg,
+                b"readiness-test-secret",
+                &no_bind_slot,
+                || spawn_sleeping_child(&no_bind_slot),
+            )
+            .unwrap()
+        );
+        assert!(
+            no_bind_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
         ensure_spawn_slot(&no_bind_slot).unwrap();
         spawn_sleeping_child(&no_bind_slot).unwrap();
         terminate_unready_spawned_child(&no_bind_slot).unwrap();
@@ -1614,18 +1627,16 @@ mod tests {
             ..Default::default()
         };
         let slot = std::sync::Mutex::new(None);
-        let error = ensure_running_with_secret_using(
-            &cfg,
-            b"readiness-test-secret",
-            &slot,
-            || spawn_hanging_probe_child(&slot, addr),
-        )
+        let error = ensure_running_with_secret_using(&cfg, b"readiness-test-secret", &slot, || {
+            spawn_hanging_probe_child(&slot, addr)
+        })
         .unwrap_err();
         assert!(format!("{error:#}").contains("identity response unavailable"));
-        assert!(slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none());
+        assert!(
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
         ensure_spawn_slot(&slot).unwrap();
         spawn_sleeping_child(&slot).unwrap();
         terminate_unready_spawned_child(&slot).unwrap();
@@ -1641,9 +1652,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(30));
     }
 
-    fn spawn_sleeping_child(
-        slot: &std::sync::Mutex<Option<std::process::Child>>,
-    ) -> Result<bool> {
+    fn spawn_sleeping_child(slot: &std::sync::Mutex<Option<std::process::Child>>) -> Result<bool> {
         let child = std::process::Command::new("sleep")
             .arg("30")
             .stdout(std::process::Stdio::null())
@@ -1661,7 +1670,9 @@ mod tests {
         addr: SocketAddr,
     ) -> Result<bool> {
         // libtest names omit the crate prefix that `module_path!` carries.
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
         let test_name = format!("{module}::readiness_child_binds_and_never_answers");
         let child = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")

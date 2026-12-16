@@ -254,12 +254,7 @@ pub(crate) fn perform_close(cx: &mut DeleteCtx<'_>, targets: Vec<usize>) {
     targets.sort_unstable_by(|a, b| b.cmp(a));
     let mut active_removed = false;
     for gi in targets {
-        active_removed |= remove_group(
-            cx.session,
-            cx.panes,
-            gi,
-            Some(&mut cx.group_indexed_state),
-        );
+        active_removed |= remove_group(cx.session, cx.panes, gi, Some(&mut cx.group_indexed_state));
     }
     if active_removed {
         landing.land(cx.session);
@@ -1237,6 +1232,11 @@ mod tests {
                 cfg: &cfg,
                 center: crate::compositor::Rect::full(80, 24),
                 confirm_delete: true,
+                group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut Default::default(),
+                    shell_watchdog_fired: &mut Default::default(),
+                    shell_watchdog_extended: &mut Default::default(),
+                },
             },
             vec![0],
         );

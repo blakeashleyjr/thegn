@@ -381,7 +381,7 @@ mod tests {
 
         let outcome = rename_theme(dir, "zz-old", "zz-new", Some("prism")).unwrap();
 
-        assert!(outcome.old_removed);
+        assert_eq!(outcome.old_removal, OldFileRemoval::Removed);
         assert!(!dir.join("zz-old.toml").exists());
         assert!(dir.join("zz-new.toml").exists());
     }

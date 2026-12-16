@@ -633,13 +633,12 @@ mod tests {
             &mut p,
         );
 
-        pool.retain_removed_workspace_paths(
-            "lib",
-            &["/repo/removed".into()],
-            &mut p,
-        );
+        pool.retain_removed_workspace_paths("lib", &["/repo/removed".into()], &mut p);
 
-        let groups: Vec<_> = pool.resident_groups().map(|group| group.name.as_str()).collect();
+        let groups: Vec<_> = pool
+            .resident_groups()
+            .map(|group| group.name.as_str())
+            .collect();
         assert_eq!(groups, ["lib/refused"]);
         assert!(!p.table.contains_key(&40));
         assert!(p.table.contains_key(&41));
@@ -689,7 +688,9 @@ mod tests {
             &mut p,
         );
 
-        let exit = pool.detach_exited_terminal_pane(41).expect("parked owner");
+        let exit = pool
+            .detach_exited_terminal_pane(41, &mut LoopNamedState::default().scoped())
+            .expect("parked owner");
         assert!(exit.tab_closed && !exit.group_closed);
 
         let rw = pool.take("repo").expect("still parked");

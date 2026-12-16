@@ -544,7 +544,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     let list_w = 45_usize.min(cols / 2);
 
     // Left column: compact list
-    let mut list_rows: Vec<(Vec<Seg>, Option<usize>)> = items
+    let list_rows: Vec<(Vec<Seg>, Option<usize>)> = items
         .iter()
         .enumerate()
         .map(|(i, n)| {
@@ -589,7 +589,8 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         &detail_rows,
         cursor,
         list_w,
-        ctx.rows.saturating_sub(rows.len() + 2 + if has_approvals { 1 } else { 0 }),
+        ctx.rows
+            .saturating_sub(rows.len() + 2 + if has_approvals { 1 } else { 0 }),
     );
     if has_approvals {
         list.insert(0, approvals_header());

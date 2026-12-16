@@ -326,7 +326,11 @@ mod tests {
         if thegn_core::fsperm::create_symlink(dir.path(), &reports.join("loop"), true).is_err() {
             return;
         }
-        let nodes = parse_glob(dir.path(), "build/test-results/**/*.xml");
+        let nodes = parse_glob_since(
+            dir.path(),
+            "build/test-results/**/*.xml",
+            SystemTime::UNIX_EPOCH,
+        );
         let tests: Vec<_> = nodes
             .iter()
             .filter(|n| n.kind == TestNodeKind::Test)
@@ -345,7 +349,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(reports.join("ignore.txt"), "nope").unwrap();
-        let nodes = parse_glob_since(&dir, "target/surefire-reports/*.xml", SystemTime::UNIX_EPOCH);
+        let nodes = parse_glob_since(
+            &dir,
+            "target/surefire-reports/*.xml",
+            SystemTime::UNIX_EPOCH,
+        );
         assert!(nodes.iter().any(|n| n.id == "A::a"));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }

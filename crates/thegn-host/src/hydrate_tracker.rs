@@ -858,7 +858,7 @@ fn refresh_issue_router(
     // An empty miss list must mean no accounts, not the legacy synthesis.
     scoped.accounts_restricted = true;
     let mut router = thegn_svc::issue::IssueRouter::from_config_at(&scoped, Some(cwd));
-    crate::plugin_providers::extend_issue_router_scoped(&mut router, repo_cfg);
+    crate::plugin_providers::extend_issue_router_scoped(&mut router, Some(repo_cfg));
     router
 }
 
@@ -1175,8 +1175,7 @@ mod tests {
         crate::plugin_providers::test_support::clear_registry();
 
         let repo = crate::repo_issues::test_support::git_repo();
-        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n")
-            .unwrap();
+        std::fs::write(repo.path().join(".thegn.toml"), "[issues]\naccounts = []\n").unwrap();
         let db = thegn_core::db::Db::open_memory().unwrap();
         let mut panel = crate::panel::PanelData::default();
         let repo_key = repo.path().to_string_lossy().into_owned();

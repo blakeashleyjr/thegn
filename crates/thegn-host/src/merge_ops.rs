@@ -248,7 +248,7 @@ fn local_enqueue_snapshot_after(
         let repository_root = registered_root;
         let registration = thegn_core::worktree::inspect_registered(&repository_root, &canonical)?;
         anyhow::ensure!(
-            registration.registered_path() == canonical.as_path()
+            registration.registered_path().as_path() == canonical.as_path()
                 && registration.common_dir().as_path() == common.as_path()
                 && registration.admin_dir().as_path() == admin.as_path()
                 && registration
@@ -337,15 +337,14 @@ pub(crate) fn local_enqueue_identity(
         .to_str()
         .ok_or_else(|| "worktree identity is not valid UTF-8".to_string())?;
     if admin_dir.as_path() != Path::new(common_dir) {
-        let backlink =
-            std::fs::read_to_string(Path::new(admin_dir).join("gitdir")).map_err(|_| {
-                "Git administrative directory has no reciprocal registration".to_string()
-            })?;
+        let backlink = std::fs::read_to_string(admin_dir.join("gitdir")).map_err(|_| {
+            "Git administrative directory has no reciprocal registration".to_string()
+        })?;
         let backlink = Path::new(backlink.trim());
         let backlink = if backlink.is_absolute() {
             backlink.to_path_buf()
         } else {
-            Path::new(admin_dir).join(backlink)
+            admin_dir.join(backlink)
         };
         let backlink = backlink
             .canonicalize()

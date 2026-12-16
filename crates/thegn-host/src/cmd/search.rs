@@ -306,6 +306,7 @@ fn run_structural_results(
             applied: 0,
             skipped_drift: 0,
             error: Some(error),
+            skipped_invalid: 0,
         });
     }
     outln!("{}", report.summary_line());
@@ -542,7 +543,10 @@ mod tests {
             .collect();
 
         let error = run_structural_results(dir.path(), &command, 0, matches).unwrap_err();
-        assert!(error.to_string().contains("5000-match result cap"), "{error:#}");
+        assert!(
+            error.to_string().contains("5000-match result cap"),
+            "{error:#}"
+        );
         assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
     }
 }

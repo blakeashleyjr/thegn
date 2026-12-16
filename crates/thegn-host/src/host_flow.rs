@@ -1848,9 +1848,10 @@ mod tests {
         });
         let waiter_path = path.clone();
         let waiter_binding = b.clone();
+        let waiter_key = key.clone();
         let waiter = std::thread::spawn(move || {
             let waiter_db = Db::open_at(&waiter_path).unwrap();
-            wait_for_consent(&waiter_db, &waiter_binding, &answer_key, map, cv)
+            wait_for_consent(&waiter_db, &waiter_binding, &waiter_key, map, cv)
         });
 
         let pending_deadline = std::time::Instant::now() + Duration::from_secs(1);

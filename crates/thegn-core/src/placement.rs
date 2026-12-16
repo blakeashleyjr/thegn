@@ -1530,10 +1530,7 @@ mod tests {
             "remote_command=$1\n",
             "exec /bin/sh -c \"$remote_command\"\n",
         );
-        let ssh_script = ssh_script.replace(
-            "PATH='{}'",
-            &format!("PATH='{}'", fake_bin.display()),
-        );
+        let ssh_script = ssh_script.replace("PATH='{}'", &format!("PATH='{}'", fake_bin.display()));
         if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, &ssh_script).is_err() {
             std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
@@ -2190,7 +2187,7 @@ mod tests {
         {
             Ok(output) => output,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipping ssh -G regression: OpenSSH is a test prerequisite");
+                // OpenSSH is a test prerequisite; skip the ssh -G regression without it.
                 return;
             }
             Err(error) => panic!("failed to run ssh -G: {error}"),

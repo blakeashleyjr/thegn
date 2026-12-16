@@ -1699,8 +1699,8 @@ pub(crate) fn apply_enqueue_guard(
     cands: &mut Candidates,
     enqueued: anyhow::Result<HashSet<String>>,
 ) -> anyhow::Result<Vec<String>> {
-    let enqueued = enqueued
-        .context("merge queue preparation hold: queue entries could not be read")?;
+    let enqueued =
+        enqueued.context("merge queue preparation hold: queue entries could not be read")?;
     Ok(hold_unenqueued(cands, &enqueued))
 }
 
@@ -3419,7 +3419,7 @@ fn attempt_land_admitted(
 mod enqueue_guard_tests {
     use super::*;
 
-    fn cands(pairs: &[(&str, &str)]) -> Candidates {
+    pub(super) fn cands(pairs: &[(&str, &str)]) -> Candidates {
         Candidates {
             branches: pairs
                 .iter()
@@ -6327,7 +6327,8 @@ mod tests {
 
     #[test]
     fn enqueue_database_read_errors_are_not_converted_to_an_empty_queue() {
-        let mut candidates = cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
+        let mut candidates =
+            super::enqueue_guard_tests::cands(&[("feat/a", "/wt/a"), ("feat/b", "/wt/b")]);
         let error = apply_enqueue_guard(
             &mut candidates,
             Err(anyhow::anyhow!("merge queue read failed")),
@@ -6337,7 +6338,11 @@ mod tests {
         assert!(format!("{error:#}").contains("merge queue read failed"));
         assert!(error.to_string().contains("preparation hold"));
         assert_eq!(
-            candidates.branches.iter().map(|branch| branch.name.as_str()).collect::<Vec<_>>(),
+            candidates
+                .branches
+                .iter()
+                .map(|branch| branch.name.as_str())
+                .collect::<Vec<_>>(),
             ["feat/a", "feat/b"]
         );
     }

@@ -1629,9 +1629,10 @@ pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
         return false;
     }
     cfg.activity.is_agent_program(program)
-        || cfg.agents.iter().any(|a| {
-            crate::pane::agent_program_name(&a.command, &a.name) == program
-        })
+        || cfg
+            .agents
+            .iter()
+            .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -2033,6 +2034,8 @@ mod tests {
             route_via_proxy: false,
             drawer_scope: None,
             drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
         });
         let built = build_actor_cfg("cat", None, "claude-opus", cfg);
         let live = built.harness.live.lock().unwrap();

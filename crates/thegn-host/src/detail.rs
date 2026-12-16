@@ -498,7 +498,7 @@ impl Placement {
 /// The summoned bar-item detail overlay.
 pub struct DetailOverlay {
     title: String,
-    content: DetailContent,
+    pub(crate) content: DetailContent,
     cols: usize,
     rows: usize,
     placement: Placement,

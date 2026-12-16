@@ -236,7 +236,7 @@ mod tests {
             "fds",
             None,
             Some(dir.path()),
-            crate::compositor::Rect::default(),
+            crate::compositor::Rect::full(0, 0),
             None,
         ));
 
@@ -247,7 +247,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let fds = std::fs::read_to_string(&report).expect("editor fd report");
-        assert_eq!(fds.lines().collect::<Vec<_>>(), ["/dev/null", "/dev/null", "/dev/null"]);
+        assert_eq!(
+            fds.lines().collect::<Vec<_>>(),
+            ["/dev/null", "/dev/null", "/dev/null"]
+        );
     }
 
     #[test]

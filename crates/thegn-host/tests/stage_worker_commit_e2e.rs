@@ -1158,7 +1158,8 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .collect::<Vec<_>>();
     assert_read_only_mcp_exchange(&responses, worktree_text, "db-cache");
     assert_read_only_semantic_exchange(&responses);
-    let sessions = mcp_tool_payload(&responses, 9)["sessions"]
+    let sessions_payload = mcp_tool_payload(&responses, 9);
+    let sessions = sessions_payload["sessions"]
         .as_array()
         .expect("agent.sessions returns a session array");
     let session = sessions

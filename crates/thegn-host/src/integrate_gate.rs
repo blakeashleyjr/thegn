@@ -1277,7 +1277,7 @@ impl NativeWorkspace {
             worktree.display(),
             output_tail(&output)
         );
-        quarantine_failed_native_prepare(&worktree, || prepare(repo, parent, worktree))
+        quarantine_failed_native_prepare(&worktree.clone(), || prepare(repo, parent, worktree))
     }
 
     #[expect(

@@ -1870,12 +1870,11 @@ pub(crate) fn apply_clone_event(
             input,
             plan,
         } => {
-            let awaited = clone_event_is_current(
-                generation,
-                CLONE_GENERATION.load(Ordering::SeqCst),
-            ) && picker
-                .as_ref()
-                .is_some_and(|p| p.checking_input() == Some(input.as_str()));
+            let awaited =
+                clone_event_is_current(generation, CLONE_GENERATION.load(Ordering::SeqCst))
+                    && picker
+                        .as_ref()
+                        .is_some_and(|p| p.checking_input() == Some(input.as_str()));
             if !awaited {
                 return;
             }
@@ -2309,14 +2308,9 @@ Receiving objects: 100% (10/10)\rdone.\n";
         let initialized = fixture_git(&repo, &["init"]);
         assert!(initialized.status.success());
 
-        let outcome = seed_workspace_create(
-            &db,
-            &repo,
-            "label",
-            &thegn_core::config::Config::default(),
-            None,
-        )
-        .unwrap();
+        let outcome =
+            seed_workspace_create(&db, &repo, "label", &thegn_core::config::Config::default())
+                .unwrap();
         let crate::workspace_switch_prep::CreateOutcome::Repo {
             root,
             prepared,
@@ -3123,7 +3117,11 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         let source_url = source.to_string_lossy().into_owned();
         let old_dest = root.join("repo-git-956f17a0713660c5");
         let old_dest_string = old_dest.to_string_lossy().into_owned();
-        assert!(fixture_git(&root, &["clone", &source_url, &old_dest_string]).status.success());
+        assert!(
+            fixture_git(&root, &["clone", &source_url, &old_dest_string])
+                .status
+                .success()
+        );
         assert!(
             fixture_git(&old_dest, &["remote", "set-url", "origin", url])
                 .status
@@ -3803,11 +3801,12 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         };
         let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
         assert_eq!(dest.parent(), Some(thegn_core::util::home().as_path()));
-        assert!(dest
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("project-"));
+        assert!(
+            dest.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("project-")
+        );
     }
 
     #[tokio::test]

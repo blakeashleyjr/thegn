@@ -3921,14 +3921,12 @@ mod tests {
         assert!(argv[2].starts_with("\"$0\" -lc \"$1\";"), "{argv:?}");
         assert!(argv[2].contains("read -r _"), "{argv:?}");
         assert_eq!(&argv[3..], ["/usr/bin/fish", "  git log  "]);
-        let ShellActionLaunch::Pane(pwsh) =
-            shell_action_launch("pwsh", "git log", true, false)
+        let ShellActionLaunch::Pane(pwsh) = shell_action_launch("pwsh", "git log", true, false)
         else {
             panic!("expected a PowerShell pane");
         };
         assert!(pwsh[3].contains("Read-Host"), "{pwsh:?}");
-        let ShellActionLaunch::Pane(cmd) =
-            shell_action_launch("cmd.exe", "git log", true, false)
+        let ShellActionLaunch::Pane(cmd) = shell_action_launch("cmd.exe", "git log", true, false)
         else {
             panic!("expected a cmd pane");
         };
@@ -3962,13 +3960,20 @@ mod tests {
             &mut session,
             &mut panes,
             None,
-            crate::compositor::Rect::default(),
+            crate::compositor::Rect::full(0, 0),
         );
         let ShellActionDispatch::Pane(pane_id) = pane else {
             panic!("default custom action must open a pane");
         };
         assert!(panes.table.contains_key(&pane_id));
-        assert!(session.active_tab().unwrap().center.pane_ids().contains(&pane_id));
+        assert!(
+            session
+                .active_tab()
+                .unwrap()
+                .center
+                .pane_ids()
+                .contains(&pane_id)
+        );
 
         let pane_count = panes.table.len();
         assert!(matches!(
@@ -3977,7 +3982,7 @@ mod tests {
                 &mut session,
                 &mut panes,
                 None,
-                crate::compositor::Rect::default(),
+                crate::compositor::Rect::full(0, 0),
             ),
             ShellActionDispatch::Background
         ));
@@ -3990,13 +3995,20 @@ mod tests {
             &mut session,
             &mut panes,
             None,
-            crate::compositor::Rect::default(),
+            crate::compositor::Rect::full(0, 0),
         );
         let ShellActionDispatch::Pane(held_id) = held else {
             panic!("held custom action must open a pane");
         };
         assert!(panes.table.contains_key(&held_id));
-        assert!(session.active_tab().unwrap().center.pane_ids().contains(&held_id));
+        assert!(
+            session
+                .active_tab()
+                .unwrap()
+                .center
+                .pane_ids()
+                .contains(&held_id)
+        );
     }
 
     /// The hold wrapper really runs the command, keeps going after it fails,
