@@ -5271,10 +5271,7 @@ fn provision_provider_env_inner_run(
                     crate::parity::apply_local_parity_mode(&provider, &id, wt, wd, &exec_env, mode);
                 crate::parity::record_outcome(wt, &result);
                 if let Err(e) = &result {
-                    thegn_core::msg::warn(&format!(
-                        "local parity: {e}; {}; autonomous agents are held on this worktree until parity succeeds.",
-                        crate::parity::failure_note(e)
-                    ));
+                    thegn_core::msg::warn(&crate::parity::provisioning_warning(e));
                 }
                 Ok(())
             }

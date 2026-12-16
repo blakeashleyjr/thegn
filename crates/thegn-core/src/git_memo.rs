@@ -613,7 +613,7 @@ fn global_git_print_inner_with_hook(
     global_config_files(env, home.as_deref(), &mut files, &mut conditional)?;
     // Resolve and capture the linked-worktree discovery inputs before reading
     // any config. Their identity must still match when the print is complete.
-    let discovery = dir.map(capture_git_discovery);
+    let discovery = dir.map(capture_git_discovery).transpose().ok()?;
     after_discovery();
     // The repo's own configs can name files outside the repo.
     if let Some((common, gitdir, _)) = discovery.as_ref() {
@@ -699,7 +699,9 @@ struct GitDiscoveryInput {
     content: Option<String>,
 }
 
-fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>) {
+fn capture_git_discovery(
+    dir: &Path,
+) -> std::io::Result<(PathBuf, Option<PathBuf>, Vec<GitDiscoveryInput>)> {
     let dot_git = dir.join(".git");
     let dot_git_meta = std::fs::metadata(&dot_git);
     let dot_git_content = dot_git_meta
@@ -757,7 +759,7 @@ fn capture_git_discovery(dir: &Path) -> (PathBuf, Option<PathBuf>, Vec<GitDiscov
             content,
         })
         .collect();
-    (common, gitdir, inputs)
+    Ok((common, gitdir, inputs))
 }
 
 fn git_discovery_unchanged(inputs: &[GitDiscoveryInput]) -> bool {

@@ -1213,8 +1213,16 @@ bytes, untracked paths, bytes and archive-relevant file modes, and Git status
 before publishing; a changing worktree is retried once, then reported as a
 failure. Captured artifacts are uploaded into a fresh operation-scoped sandbox
 directory through the provider's private-write request, then read back for size
-and digest verification before replay. Host-parity
-closure pushes use a per-installation signing key and are
+and digest verification before replay.
+When provisioning has a repository transport (an origin clone or a
+bundle seed), a worktree with no commits yet carries its staged and untracked
+files into that checkout. An originless worktree has no repository checkout to
+receive parity and does not schedule a parity replay. Each parity artifact
+(commit bundle, tracked patch, untracked-file tar) is capped at 256 MiB to fit
+the provider file-write limit; a larger one is refused before upload and the
+warning names it, so commit, push, ignore or remove the large files and re-open
+the worktree.
+Host-parity closure pushes use a per-installation signing key and are
 skipped with a warning rather than sent unsigned when signing is unavailable.
 The iroh call-home reach is available only in builds with the `iroh` feature;
 `thegn doctor` reports whether it is built in.
