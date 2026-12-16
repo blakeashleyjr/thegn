@@ -10,16 +10,16 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use thegn_core::{
+    client_scope::HostRelation,
+    config::{Config, Scope},
+};
 use thegn_metrics::collect::{
     self, Collector, CollectorId, CollectorSet, TickCtx,
     env::Env,
     frame::MonitorFrame,
     health::{Absent, Health},
     schedule::{Cadence, Mode},
-};
-use thegn_core::{
-    client_scope::HostRelation,
-    config::{Config, Scope},
 };
 
 #[test]
@@ -351,7 +351,7 @@ fn client_caps_stays_idle_until_visible_and_reuses_worker_after_hide() {
 
     caps.sync_perf(&config, HostRelation::Same, Mode::Open, demand());
     let discovery = poll_for("discovery frame", || {
-        let mut perf = caps.perf(&config, HostRelation::Same)?;
+        let perf = caps.perf(&config, HostRelation::Same)?;
         perf.take_latest()
     });
     caps.perf(&config, HostRelation::Same)

@@ -5622,10 +5622,7 @@ fn test_run_go_failed_anchors_and_escapes_each_test_id() {
 
 #[test]
 fn custom_action_pane_honors_close_on_exit() {
-    assert_eq!(
-        custom_action_pane_command("lazygit", "sh", true),
-        "lazygit"
-    );
+    assert_eq!(custom_action_pane_command("lazygit", "sh", true), "lazygit");
     assert_eq!(
         custom_action_pane_command("lazygit; # keep this comment", "/bin/sh", false),
         "lazygit; # keep this comment\nexec '/bin/sh' -i"
@@ -5915,12 +5912,14 @@ fn detached_editor_launch_disconnects_all_stdio() {
             "cat > {}; printf EDITOR_STDOUT_SENTINEL; printf EDITOR_STDERR_SENTINEL >&2",
             test_shell_quote(&PathBuf::from(marker).display().to_string())
         );
-        let mut command = super::panel_util::editor_command(&script, None);
+        let mut command = crate::panel_util::editor_command(&script, None);
         command.env("SHELL", shell);
-        assert!(command
-            .status()
-            .expect("run detached editor command")
-            .success());
+        assert!(
+            command
+                .status()
+                .expect("run detached editor command")
+                .success()
+        );
         return;
     }
 

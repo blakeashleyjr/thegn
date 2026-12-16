@@ -35,10 +35,6 @@ impl OwnedChild {
     fn wait_until_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "fixture polls and reaps its observer child"
-            )]
             match self.0.try_wait().expect("poll attached client") {
                 Some(status) => return status,
                 None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
@@ -72,6 +68,11 @@ impl Fixture {
         std::fs::create_dir_all(root.join("runtime")).expect("create fixture runtime directory");
         let log = root.join("ssh-argv.log");
         let dtach_log = root.join("dtach.log");
+        let remote_path = format!(
+            "{}:{}",
+            remote_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let ssh = format!(
             concat!(
                 "#!/bin/sh\ni=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i + 1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\n",
@@ -83,11 +84,7 @@ impl Fixture {
                 "case \"$remote\" in '/bin/sh -lc '* ) body=${{remote#'/bin/sh -lc '}}; eval \"$body\" ;; * ) exec /bin/sh -c \"$remote\" ;; esac\n",
             ),
             remote_home = remote_home.display(),
-            remote_path = format!(
-                "{}:{}",
-                remote_bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
+            remote_path = remote_path,
             dtach_log = dtach_log.display(),
             remote_tmp = root.join("remote-tmp").display(),
         );

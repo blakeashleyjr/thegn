@@ -704,7 +704,10 @@ fn seed_from_bundle_with_reader_inner(
                 t,
                 &staged_pack,
                 &bytes,
-                matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+                matches!(
+                    history,
+                    SeedHistory::ProviderShallow | SeedHistory::ProviderFull
+                ),
             )
             .with_context(|| format!("upload the repository pack to {staged_pack}"))
             .and_then(|()| {
@@ -712,7 +715,10 @@ fn seed_from_bundle_with_reader_inner(
                     t,
                     &staged_shallow,
                     &boundaries,
-                    matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+                    matches!(
+                        history,
+                        SeedHistory::ProviderShallow | SeedHistory::ProviderFull
+                    ),
                 )
                 .with_context(|| format!("upload the shallow boundary to {staged_shallow}"))
             }) {
@@ -763,7 +769,10 @@ fn seed_from_bundle_with_reader_inner(
             t,
             &staged,
             &bytes,
-            matches!(history, SeedHistory::ProviderShallow | SeedHistory::ProviderFull),
+            matches!(
+                history,
+                SeedHistory::ProviderShallow | SeedHistory::ProviderFull
+            ),
         )
         .with_context(|| format!("upload the repository bundle to {staged}"))
         {
@@ -2599,16 +2608,17 @@ mod tests {
         assert_eq!(git(&source, &["rev-list", "--count", "HEAD"]), "3");
         let tip = branch_tip(&source, "lane").unwrap();
         let linked = root.path().join("linked-source");
-        assert!(git(
+        // `git` panics on a failed command, so this is the success check.
+        git(
             &source,
             &[
                 "worktree",
                 "add",
                 "--detach",
                 linked.to_str().unwrap(),
-                &tip
-            ]
-        ));
+                &tip,
+            ],
+        );
         let sandbox = root.path().join("sandbox");
 
         super::seed_from_bundle_with_history(
