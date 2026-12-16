@@ -170,6 +170,8 @@ pub(crate) struct SessionMeta {
     pub id: String,
     pub worktree: Option<String>,
     pub program: String,
+    /// The session was resolved from an explicit `AgentLaunch` request.
+    pub agent_launch: bool,
     pub cwd: Option<String>,
     pub created_at_ms: i64,
     /// The PTY child's pid, exposed in listings so a same-host compositor can
@@ -371,7 +373,7 @@ impl SessionActor {
         fork_handoff: Option<std::path::PathBuf>,
         daemon_id: String,
     ) -> Self {
-        let has_agent = is_agent_program(&meta.program, &cfg);
+        let has_agent = meta.agent_launch || is_agent_program(&meta.program, &cfg);
         if has_agent && let Ok(mut live) = live.lock() {
             live.agent = true;
             live.agent_state = Some(PaneAgentState::Idle);
@@ -1696,7 +1698,9 @@ fn classify_error_history(
 
 /// Whether a session's launched program can be an agent, by the same rules the
 /// sidebar applies: a recognized `[activity] agent_programs` program or a
-/// configured `[[agents]]` entry name or command.
+/// configured `[[agents]]` command. Entry names are handled by the explicit
+/// launch identity carried in `SessionMeta`, so a raw command cannot collide
+/// with an unrelated agent alias.
 pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
@@ -1705,9 +1709,7 @@ pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
         || cfg
             .agents
             .iter()
-            .any(|a| {
-                a.name == program || crate::pane::agent_program_name(&a.command, &a.name) == program
-            })
+            .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -1902,6 +1904,7 @@ mod tests {
             id: id.into(),
             worktree: Some("/wt/a".into()),
             program: program.into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
@@ -2045,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn named_agent_launch_initializes_live_agent_state() {
+    fn configured_agent_alias_alone_does_not_classify_a_raw_program() {
         let cfg = Config {
             agents: vec![thegn_core::config::NamedCommand {
                 name: "claude-opus".into(),
@@ -2068,8 +2071,8 @@ mod tests {
         };
         let built = build_actor_cfg("cat", None, "claude-opus", cfg);
         let live = built.harness.live.lock().unwrap();
-        assert!(live.agent);
-        assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
+        assert!(!live.agent);
+        assert_eq!(live.agent_state, None);
     }
 
     #[test]
