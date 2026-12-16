@@ -1,4 +1,4 @@
-//! SSH credential plumbing for sandboxes.
+//! SSH client-file and identity plumbing for sandboxes.
 //!
 //! Two problems keep ssh-based git from working inside a sandbox on
 //! NixOS/home-manager hosts, and both are solved here on the (unsandboxed)
@@ -12,11 +12,12 @@
 //!    permissions". [`prepare_ssh_config`] flattens top-level includes into
 //!    a single user-owned `0600` file under the state dir. Configs with a
 //!    conditional include are declined because flattening would change its
-//!    scope. The caller points sandboxed git at it via
-//!    `GIT_SSH_COMMAND='ssh -F <file>'`. (We
-//!    cannot bind it over `~/.ssh/config`: when `$HOME` is rw-bound and that
-//!    path is a symlink, bwrap dereferences the symlink onto the read-only
-//!    store and fails with "Can't create file".)
+//!    scope. Git-only fallbacks point sandboxed git at it via
+//!    `GIT_SSH_COMMAND='ssh -F <file>'`. Standard (read-only root) bwrap
+//!    launches instead bind the complete securely published snapshot from
+//!    [`prepare_ssh_dir_at`] over `~/.ssh`. A file-only bind cannot replace a
+//!    symlinked `~/.ssh/config`: bwrap follows the symlink onto the read-only
+//!    store and fails with "Can't create file".
 //!
 //! 2. **Dangling identity keys.** Secret managers (agenix, sops-nix) keep
 //!    private keys on a tmpfs outside `$HOME` — e.g. `~/.ssh/id_rsa` is a
@@ -31,6 +32,9 @@ use crate::fsperm::ensure_private_dir_beneath;
 use crate::sandbox::Mount;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SSH_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Materialize a flattened, user-owned copy of `~/.ssh/config` under the
 /// state dir. Returns its path (which is also its in-sandbox path, since it
@@ -46,6 +50,23 @@ pub fn prepare_ssh_config() -> Option<String> {
     prepare_ssh_config_at(Path::new(&home), &state)
 }
 
+/// Host-environment wrapper for [`prepare_ssh_dir_at`].
+pub fn prepare_ssh_dir() -> Option<PathBuf> {
+    prepare_ssh_dir_for_mounts(&[])
+}
+
+/// Host-environment wrapper that stages target placeholders for mounts under
+/// `~/.ssh`, so explicit bwrap binds can follow the read-only directory bind.
+pub fn prepare_ssh_dir_for_mounts(mounts: &[Mount]) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    let state = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&home).join(".local/state"));
+    prepare_ssh_dir_at_with_mounts(Path::new(&home), &state, mounts)
+}
+
 /// Testable core of [`prepare_ssh_config`]: explicit home and state dirs.
 pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let flattened = flattened_config(home)?;
@@ -53,6 +74,107 @@ pub fn prepare_ssh_config_at(home: &Path, state: &Path) -> Option<String> {
     let dir = ensure_private_dir_beneath(state, Path::new("thegn/sandbox")).ok()?;
     let out = dir.write_owner_only_atomic("ssh_config", flattened.as_bytes()).ok()?;
     Some(out.to_string_lossy().into_owned())
+}
+
+/// Materialize SSH config, known_hosts, public identities and configured
+/// certificates in a private snapshot for a standard bwrap `.ssh` bind.
+/// Private keys are never copied; authentication continues through the
+/// forwarded agent socket.
+pub fn prepare_ssh_dir_at(home: &Path, state: &Path) -> Option<PathBuf> {
+    prepare_ssh_dir_at_with_mounts(home, state, &[])
+}
+
+fn prepare_ssh_dir_at_with_mounts(home: &Path, state: &Path, mounts: &[Mount]) -> Option<PathBuf> {
+    let flattened = flattened_config(home)?;
+    let ssh_dir = home.join(".ssh");
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = Vec::new();
+    files.insert(PathBuf::from("config"), flattened.into_bytes());
+
+    let known_hosts = ssh_dir.join("known_hosts");
+    if known_hosts.is_file() {
+        files.insert(
+            PathBuf::from("known_hosts"),
+            std::fs::read(known_hosts).ok()?,
+        );
+    }
+    // Preserve public identities and certificates that OpenSSH may need for
+    // IdentitiesOnly selection. Private key files are never copied.
+    if let Ok(entries) = std::fs::read_dir(&ssh_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".pub") && entry.path().is_file() {
+                files.insert(PathBuf::from(name), std::fs::read(entry.path()).ok()?);
+            }
+        }
+    }
+    let config = String::from_utf8(files.get(Path::new("config"))?.clone()).ok()?;
+    for identity in config_identity_paths(&config, home) {
+        if ssh_relative_file(&identity, &ssh_dir).is_some()
+            && identity.extension().is_some_and(|ext| ext == "pub")
+            && identity.is_file()
+        {
+            files.insert(
+                ssh_relative_file(&identity, &ssh_dir)?,
+                std::fs::read(identity).ok()?,
+            );
+        }
+    }
+    for certificate in config_certificate_paths(&config, home) {
+        if let Some(relative) = ssh_relative_file(&certificate, &ssh_dir)
+            && certificate.is_file()
+        {
+            files.insert(relative, std::fs::read(certificate).ok()?);
+        }
+    }
+    for mount in mounts {
+        let dest = Path::new(&mount.dest);
+        if let Some(relative) = ssh_relative_file(dest, &ssh_dir)
+            && let Ok(metadata) = std::fs::metadata(&mount.host)
+        {
+            if metadata.is_dir() {
+                directories.push(relative);
+            } else {
+                files.entry(relative).or_insert_with(Vec::new);
+            }
+        }
+    }
+
+    std::fs::create_dir_all(state).ok()?;
+    let tick = SSH_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let snapshot = PathBuf::from(format!(
+        "thegn/sandbox/ssh-{}-{nonce:x}-{tick:x}",
+        std::process::id()
+    ));
+    let dir = crate::fsperm::ensure_private_dir_beneath(state, &snapshot).ok()?;
+    if std::fs::read_dir(dir.path()).ok()?.next().is_some() {
+        return None;
+    }
+    for (relative, bytes) in files {
+        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+            return None;
+        };
+        if let Some(parent) = relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let nested =
+                crate::fsperm::ensure_private_dir_beneath(state, &snapshot.join(parent)).ok()?;
+            nested.write_owner_only_atomic(name, &bytes).ok()?;
+        } else {
+            dir.write_owner_only_atomic(name, &bytes).ok()?;
+        }
+    }
+    directories.sort();
+    directories.dedup();
+    for relative in directories {
+        crate::fsperm::ensure_private_dir_beneath(state, &snapshot.join(relative)).ok()?;
+    }
+    Some(dir.path().to_path_buf())
 }
 
 /// Read `<home>/.ssh/config` and inline its `Include` directives.
@@ -162,6 +284,53 @@ fn config_identity_paths(flattened: &str, home: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// `CertificateFile` values from a flattened config, limited to paths beneath
+/// `~/.ssh` because the staged directory bind cannot expose other locations.
+fn config_certificate_paths(flattened: &str, home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in flattened.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue;
+        }
+        let mut parts = t.splitn(2, [' ', '\t', '=']);
+        let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("certificatefile") {
+            continue;
+        }
+        let value = value.trim().trim_matches('"');
+        let path = if let Some(rest) = value.strip_prefix("~/") {
+            home.join(rest)
+        } else if let Some(rest) = value.strip_prefix("%d/") {
+            home.join(rest)
+        } else if value.starts_with('/') {
+            PathBuf::from(value)
+        } else {
+            continue;
+        };
+        if !path.to_string_lossy().contains('%') && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn ssh_relative_file(path: &Path, ssh_dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let relative = path.strip_prefix(ssh_dir).ok()?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(relative.to_path_buf())
 }
 
 /// Walk the symlink chain from `link`. Hops whose targets stay inside a
@@ -649,6 +818,97 @@ mod tests {
         assert!(prepare_ssh_config_at(&home, &state).is_none());
         // No ~/.ssh/config at all → None.
         assert!(prepare_ssh_config_at(&root.join("nohome"), &state).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_ssh_dir_stages_client_files_with_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("prepare-ssh-dir");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(
+            ssh.join("config"),
+            "Host ws-mac-1\n  User build\n  IdentitiesOnly yes\n  IdentityFile ~/.ssh/build.pub\n  CertificateFile ~/.ssh/certs/build-cert\n",
+        )
+        .unwrap();
+        fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 key\n").unwrap();
+        fs::write(ssh.join("id_ed25519"), "private key").unwrap();
+        fs::write(ssh.join("build.pub"), "ssh-ed25519 public-key\n").unwrap();
+        fs::create_dir_all(ssh.join("certs")).unwrap();
+        fs::write(
+            ssh.join("certs/build-cert"),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n",
+        )
+        .unwrap();
+
+        let staged = prepare_ssh_dir_at(&home, &root.join("state")).unwrap();
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 4);
+        for (path, mode) in [
+            (staged.clone(), 0o700),
+            (staged.join("config"), 0o600),
+            (staged.join("known_hosts"), 0o600),
+            (staged.join("build.pub"), 0o600),
+            (staged.join("certs"), 0o700),
+            (staged.join("certs/build-cert"), 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(staged.join("build.pub")).unwrap(),
+            "ssh-ed25519 public-key\n"
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("certs/build-cert")).unwrap(),
+            "ssh-ed25519-cert-v01@openssh.com certificate\n"
+        );
+        assert!(!staged.join("id_ed25519").exists());
+    }
+
+    #[test]
+    fn ssh_snapshot_ignores_preexisting_entries_and_failed_refresh_keeps_old_snapshot() {
+        let root = scratch("ssh-snapshot-refresh");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(ssh.join("config"), "Host ws-mac-1\n  User build\n").unwrap();
+        fs::write(ssh.join("known_hosts"), "ws-mac-1 ssh-ed25519 key\n").unwrap();
+
+        let state = root.join("state");
+        let legacy = state.join("thegn/sandbox/ssh");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("unrelated"), "must not enter the mount").unwrap();
+        symlink(root.join("outside"), legacy.join("outside-link")).unwrap();
+
+        let first = prepare_ssh_dir_at(&home, &state).unwrap();
+        assert_ne!(first, legacy);
+        assert!(!first.join("unrelated").exists());
+        assert!(!first.join("outside-link").exists());
+        assert_eq!(
+            fs::read_to_string(first.join("config")).unwrap(),
+            "Host ws-mac-1\n  User build\n"
+        );
+        assert_eq!(
+            fs::read_to_string(first.join("known_hosts")).unwrap(),
+            "ws-mac-1 ssh-ed25519 key\n"
+        );
+
+        fs::remove_file(ssh.join("config")).unwrap();
+        symlink(root.join("missing-config"), ssh.join("config")).unwrap();
+        assert!(prepare_ssh_dir_at(&home, &state).is_none());
+        assert_eq!(
+            fs::read_to_string(first.join("config")).unwrap(),
+            "Host ws-mac-1\n  User build\n"
+        );
+        assert_eq!(
+            fs::read_to_string(first.join("known_hosts")).unwrap(),
+            "ws-mac-1 ssh-ed25519 key\n"
+        );
     }
 
     #[test]

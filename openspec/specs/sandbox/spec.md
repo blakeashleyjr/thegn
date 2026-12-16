@@ -891,6 +891,21 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 - **WHEN** a sealed spec gains a bound identity's ssh key, `GH_CONFIG_DIR`, `GNUPGHOME` or an ambient agent home after resolution
 - **THEN** none of those paths appear in the launch argv
 
+#### Scenario: Standard bwrap agent can use the user's SSH config
+
+- **WHEN** a standard local bwrap agent has a readable `~/.ssh/config` and
+  `~/.ssh/known_hosts`, including a configured public identity or certificate
+- **THEN** the sandbox mounts a complete user-owned snapshot at `~/.ssh` with
+  `0600` client files accepted by OpenSSH, leaves private keys out, and retains
+  SSH-agent forwarding when `SSH_AUTH_SOCK` is admitted and live
+
+#### Scenario: Standard bwrap agent forwards only the admitted SSH socket
+
+- **WHEN** a standard local bwrap agent has a live admitted `SSH_AUTH_SOCK`
+  under `/tmp` or `/run/user`
+- **THEN** bwrap binds that socket at its configured path without exposing the
+  containing temporary or runtime directory
+
 ### Requirement: Per-worktree tunnel via a sidecar leaves the host untouched
 
 A worktree MAY attach to its own overlay network through a per-worktree sidecar container whose network namespace the worktree joins (`--network container:<sidecar>`); thegn MUST NOT embed a tunnel datapath, and the host's networking (including any host `tailscaled`) MUST remain unchanged.
@@ -996,6 +1011,16 @@ responsible for any later environment work.
 `[sandbox] nix_daemon` SHALL mount the compatible host Nix daemon socket and set `NIX_REMOTE=daemon` when enabled. When the setting is omitted, thegn SHALL enable it only for a standalone local interactive terminal pane after a native local `bwrap` or `systemd` backend is resolved, on NixOS, when a compatible host daemon socket exists, the effective network mode is NAT, no network allow/block/audit or VPN policy is configured, and the profile is not sealed. Automatic enablement MUST NOT apply to agent or unattended execution, SSH worktrees, provider placements, or OCI backends (local or remotely addressed). An explicit `false` MUST opt out; an explicit `true` MUST preserve the existing explicit-enable behavior. If the host has no compatible daemon socket, thegn MUST leave the integration off (and warn for an explicit request) rather than half-wiring Nix.
 
 The daemon socket grants sandbox processes authority to ask the host daemon to build arbitrary derivations and access paths in the host Nix store. It is a trust grant, not a sandbox security boundary.
+
+Automatic package caches, including `~/.cache/nix`, SHALL remain read-only in
+standard sandboxes because the host may later execute cached content.
+
+#### Scenario: Nix cache is cold inside a sandbox
+
+- **WHEN** a sandboxed command such as `nix develop` needs to populate
+  `~/.cache/nix`
+- **THEN** the cache write is refused and the user-facing sandbox help explains
+  that target-side Nix setup may need to run outside the sandbox
 
 #### Scenario: Omitted setting on a local NixOS developer pane
 
