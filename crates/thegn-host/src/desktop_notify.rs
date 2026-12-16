@@ -621,6 +621,7 @@ mod tests {
                 true,
                 NotificationUrgency::Low,
                 Arc::new(AtomicBool::new(false)),
+                HELPER_TIMEOUT,
                 move |_| {
                     worker_launches.fetch_add(1, Ordering::Relaxed);
                     let mut command = Command::new("/bin/sh");

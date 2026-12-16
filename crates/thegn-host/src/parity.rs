@@ -604,7 +604,6 @@ fn failure_summary(error: &anyhow::Error) -> &'static str {
         Some(ReplayStage::Exec) => "parity replay failed",
         None => "parity capture or upload failed",
     }
-    }
 }
 
 /// The provisioning warning for a failed best-effort parity step. Formats the
@@ -1378,8 +1377,16 @@ mod tests {
                 .unwrap()
         };
         assert!(run_git(&["init", "-q"]).status.success());
-        assert!(run_git(&["config", "user.name", "Parity Test"]).status.success());
-        assert!(run_git(&["config", "user.email", "parity@example.invalid"]).status.success());
+        assert!(
+            run_git(&["config", "user.name", "Parity Test"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.email", "parity@example.invalid"])
+                .status
+                .success()
+        );
         std::fs::write(repo.path().join("tracked.txt"), "initial\n").unwrap();
         assert!(run_git(&["add", "tracked.txt"]).status.success());
         assert!(run_git(&["commit", "-m", "initial"]).status.success());
@@ -1456,7 +1463,11 @@ mod tests {
         };
         assert!(run_git(host.path(), &["init", "-q"]).status.success());
         assert!(std::fs::write(host.path().join("staged.txt"), "staged contents\n").is_ok());
-        assert!(run_git(host.path(), &["add", "staged.txt"]).status.success());
+        assert!(
+            run_git(host.path(), &["add", "staged.txt"])
+                .status
+                .success()
+        );
         assert!(std::fs::write(host.path().join("loose.txt"), "untracked contents\n").is_ok());
 
         let tmp = tempfile::tempdir().unwrap();

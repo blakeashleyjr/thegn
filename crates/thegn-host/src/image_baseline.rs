@@ -520,7 +520,7 @@ mod tests {
         let source = Repo::new();
         source.put("img.png", b"promised image");
         source.commit();
-        git(&source.0, &["config", "uploadpack.allowFilter", "true"]);
+        git(source.root(), &["config", "uploadpack.allowFilter", "true"]);
 
         let clone_root = tempfile::tempdir().unwrap();
         let clone_path = clone_root.path().join("partial");
@@ -528,7 +528,7 @@ mod tests {
         let source_url = format!("file://{source_path}");
         let clone_path_str = clone_path.to_str().unwrap();
         git(
-            &source.0,
+            source.root(),
             &[
                 "clone",
                 "--filter=blob:none",

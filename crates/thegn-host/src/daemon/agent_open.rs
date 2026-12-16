@@ -848,12 +848,9 @@ fn command_for_with(
                 "agent `{agent}` takes its task by {{prompt_file}}: launch it headless to hand it a prompt"
             );
         }
-        let cmd = thegn_core::agent_task::with_model(
-            &eff.command,
-            &eff.harness,
-            eff.model.as_deref(),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cmd =
+            thegn_core::agent_task::with_model(&eff.command, &eff.harness, eff.model.as_deref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         let cmd = thegn_core::agent_task::with_model_effort(
             &cmd,
             &eff.harness,
@@ -1849,7 +1846,14 @@ mod tests {
                 model: None,
                 env: Default::default(),
                 account: None,
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
             }],
+            failover: Default::default(),
+            params: Default::default(),
         });
         let mut codex_launch = launch("worker", "task");
         codex_launch.backend = Some("codex-backend".into());

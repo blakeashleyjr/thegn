@@ -25,6 +25,9 @@ fn approving_an_expired_parked_token_exits_unsuccessfully() {
         redeemed_at: None,
         approved_at: None,
         revoked_at: None,
+        device_kind: None,
+        device_policy: None,
+        bound_peer: None,
     })
     .unwrap();
     drop(db);

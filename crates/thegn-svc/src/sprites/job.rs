@@ -3500,10 +3500,6 @@ impl SpritesSelectedRunner {
 /// (a checkout root, a sprite name or a URL) must never read as "absent",
 /// because the owner-marker check would then fail open and overwrite another
 /// project's marker.
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.root_cause().to_string().ends_with("(404 Not Found)")
-}
-
 pub(crate) fn millis_i64(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

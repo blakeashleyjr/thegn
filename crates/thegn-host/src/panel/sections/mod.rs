@@ -314,7 +314,6 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             )
             .len(),
         ),
-        Section::Environments => Some(ctx.model.panel.environments.len()),
         _ => None,
     }
 }
@@ -1367,7 +1366,6 @@ mod spec {
         m.panel.changes = vec![ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
-            staged_new: false,
             dir: "src/".into(),
             name: "lib.rs".into(),
             path: "src/lib.rs".into(),

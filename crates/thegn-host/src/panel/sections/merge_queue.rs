@@ -130,7 +130,7 @@ fn right_label(r: &thegn_core::db::MergeQueueRow) -> String {
         crate::panel::scope::merged_ttl_secs(),
         thegn_core::util::now(),
     )
-        .unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
+    .unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
 }
 
 fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
@@ -239,7 +239,11 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             seg(d(), display_cell(&r.target_branch)),
         ],
     ];
-    if let Some(expiry) = expiry_label(r) {
+    if let Some(expiry) = expiry_label(
+        r,
+        crate::panel::scope::merged_ttl_secs(),
+        thegn_core::util::now(),
+    ) {
         detail.push(vec![seg(g2(), "expiry  "), seg(g2(), expiry)]);
     }
     if let Some(host) = host_label(&r.location) {
@@ -382,11 +386,7 @@ fn claim_unavailable_notice(error: Option<&str>) -> Option<PanelRow> {
 /// `None` for anything that is not a landed row on a clock, so the caller falls
 /// back to the plain status text. A zero TTL means "no expiry", which correctly
 /// yields no countdown.
-fn expiry_label(
-    r: &thegn_core::db::MergeQueueRow,
-    ttl: u64,
-    now: i64,
-) -> Option<String> {
+fn expiry_label(r: &thegn_core::db::MergeQueueRow, ttl: u64, now: i64) -> Option<String> {
     if MqStatus::parse(&r.status) != Some(MqStatus::Landed) {
         return None;
     }
@@ -459,10 +459,7 @@ mod expiry_tests {
     #[test]
     fn no_countdown_without_a_grace_period() {
         let now = thegn_core::util::now();
-        assert_eq!(
-            expiry_label(&row("landed", now), 0, now),
-            None
-        );
+        assert_eq!(expiry_label(&row("landed", now), 0, now), None);
     }
 
     #[test]
@@ -489,7 +486,12 @@ mod expiry_tests {
     fn landed_countdown_is_visible_in_normal_half_and_full_details() {
         crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
         let landed = row("landed", thegn_core::util::now());
-        let expected = expiry_label(&landed).unwrap();
+        let expected = expiry_label(
+            &landed,
+            crate::panel::scope::merged_ttl_secs(),
+            thegn_core::util::now(),
+        )
+        .unwrap();
         let model = crate::chrome::FrameModel {
             panel: crate::panel::PanelData {
                 merge_queue: vec![landed],

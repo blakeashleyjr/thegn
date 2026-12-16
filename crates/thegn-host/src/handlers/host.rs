@@ -7,7 +7,6 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use thegn_core::host::HostFailure;
-use thegn_core::host_config::InstallConsent;
 use thegn_core::store::HostStore;
 
 use crate::agent::ProvisionStepView;
@@ -489,11 +488,9 @@ fn intercept_menu_choice_with_grant(
         MenuChoice::Confirm {
             tag: "host-grant",
             arg,
-        } => {
-            Some(host_grant_choice(arg, pending, cfg, || {
-                persist_grant(arg.clone());
-            }))
-        }
+        } => Some(host_grant_choice(arg, pending, cfg, || {
+            persist_grant(arg.clone());
+        })),
         // The panel's rm-cache confirm: reset provisioning state and retain the
         // stored host definition; the next use re-probes and re-provisions.
         MenuChoice::Confirm {
@@ -867,7 +864,7 @@ mod tests {
         cfg.host.insert(
             "a".into(),
             thegn_core::host_config::HostConfig {
-                install_runtime: InstallConsent::Never,
+                install_runtime: thegn_core::host_config::InstallConsent::Never,
                 ..Default::default()
             },
         );
@@ -889,7 +886,10 @@ mod tests {
         assert!(pending.is_none());
 
         let db = thegn_core::db::Db::open().unwrap();
-        assert_eq!(db.host_get(&id).unwrap().unwrap().install_consent, Some(false));
+        assert_eq!(
+            db.host_get(&id).unwrap().unwrap().install_consent,
+            Some(false)
+        );
     }
 
     #[test]

@@ -335,7 +335,7 @@ mod tests {
         }
 
         git(&repo, &["init", "-q"]);
-        let main_common = stage_git_common_dir(&repo).expect("main checkout has a common dir");
+        let main_common = stage_git_common_dir(&repo, &[]).expect("main checkout has a common dir");
         assert_eq!(
             main_common,
             std::fs::canonicalize(repo.join(".git")).unwrap()

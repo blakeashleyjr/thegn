@@ -3682,6 +3682,9 @@ async fn approve_and_revoke_refuse_unmatched_pairings_without_publishing() {
         redeemed_at: None,
         approved_at: None,
         revoked_at: None,
+        device_kind: None,
+        device_policy: None,
+        bound_peer: None,
     };
     {
         let db = r.db.lock().unwrap();

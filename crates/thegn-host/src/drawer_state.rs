@@ -2021,6 +2021,8 @@ mod tests {
     fn drawer_tool(name: &str, scope: DrawerScope) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: "tool-command".into(),
             hints: Vec::new(),
@@ -2308,6 +2310,8 @@ mod tests {
         let cfg = thegn_core::config::Config {
             tools: vec![thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "local".into(),
                 command: "atac".into(),
                 hints: Vec::new(),
@@ -2352,6 +2356,8 @@ mod tests {
             tools: vec![
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "db".into(),
                     command: "psql".into(),
                     hints: Vec::new(),
@@ -2367,6 +2373,8 @@ mod tests {
                 },
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "local".into(),
                     command: "atac".into(),
                     hints: Vec::new(),

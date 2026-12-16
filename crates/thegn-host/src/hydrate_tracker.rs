@@ -1206,7 +1206,7 @@ pub(crate) fn populate_tracker(
     // "clear".
     panel.issues_configured = issues_configured(
         &issues_cfg,
-        !crate::plugin_providers::issue_backends().is_empty(),
+        !crate::plugin_providers::issue_backends_for_scope(&issues_cfg).is_empty(),
     );
 }
 

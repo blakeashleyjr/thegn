@@ -193,7 +193,9 @@ pub(crate) fn consent_answerable(host: &str) -> bool {
     map.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(host)
-        .is_some_and(|flight| matches!(flight.consent, Some(None)) && flight.done.is_none())
+        .is_some_and(|flight| {
+            matches!(flight.consent, Some(None)) && flight.outcome.get().is_none()
+        })
 }
 
 #[cfg(test)]
@@ -2173,7 +2175,10 @@ mod tests {
     impl HostRunner for GatedRunner {
         fn connect(&mut self) -> Result<(), ClassifiedErr> {
             self.gate.recv().ok();
-            assert!(!self.panic_on_connect, "connect panicked after heartbeat stamp");
+            assert!(
+                !self.panic_on_connect,
+                "connect panicked after heartbeat stamp"
+            );
             self.inner.connect()
         }
         fn probe(&mut self) -> Result<HostCaps, ClassifiedErr> {
@@ -2421,9 +2426,15 @@ mod tests {
                 &mut mk,
             )
         }));
-        assert!(panicked.is_err(), "connect panicked after stamping heartbeat");
+        assert!(
+            panicked.is_err(),
+            "connect panicked after stamping heartbeat"
+        );
         let row = db.host_get(&b.id).unwrap().unwrap();
-        assert!(row.heartbeat.is_none(), "unwinding clears the drive heartbeat");
+        assert!(
+            row.heartbeat.is_none(),
+            "unwinding clears the drive heartbeat"
+        );
 
         // The immediate retry uses the same DB and can become leader instead
         // of attaching to the abandoned persisted heartbeat.

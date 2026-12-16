@@ -2862,7 +2862,6 @@ mod tests {
         let change = |name: &str| ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
-            staged_new: false,
             dir: String::new(),
             name: name.into(),
             path: name.into(),
@@ -4405,7 +4404,6 @@ mod tests {
             changes: vec![crate::panel::ChangeRow {
                 status: "M".into(),
                 stage: crate::panel::Stage::Unstaged,
-                staged_new: false,
                 dir: "src/".into(),
                 name: "a.rs".into(),
                 path: "src/a.rs".into(),

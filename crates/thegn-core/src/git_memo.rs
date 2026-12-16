@@ -721,10 +721,7 @@ fn capture_git_discovery(
             .as_deref()
             .and_then(|content| gitdir_from_dot_git_file(dir, content))
     };
-    let gitdir = gitdir_target
-        .as_ref()
-        .filter(|path| path.is_dir())
-        .cloned();
+    let gitdir = gitdir_target.as_ref().filter(|path| path.is_dir()).cloned();
     let commondir_content = gitdir_target
         .as_ref()
         .and_then(|gitdir| std::fs::read_to_string(gitdir.join("commondir")).ok());
@@ -1026,11 +1023,7 @@ impl<V: Clone> Memo<V> {
 
     pub fn put(&mut self, path: &Path, fp: Fingerprint, v: V) {
         let tick = self.next_tick();
-        if self
-            .map
-            .insert(path.to_path_buf(), (fp, v, tick))
-            .is_none()
-            && self.map.len() > self.cap
+        if self.map.insert(path.to_path_buf(), (fp, v, tick)).is_none() && self.map.len() > self.cap
         {
             // One O(cap) scan per eviction, never per hit.
             let oldest = self
@@ -1117,8 +1110,8 @@ pub fn peek<V: Clone>(
     fp: Option<Fingerprint>,
 ) -> Option<V> {
     let fp = fp?;
-    let guard = memo.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(|m| m.get(dir, &fp))
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().and_then(|m| m.get(dir, &fp))
 }
 
 /// The fingerprint for the origin URL of `dir`; `None` = bypass the memo.
@@ -1970,8 +1963,12 @@ mod tests {
 
         let before = global_git_print_with(None, &env).expect("global inputs are fingerprintable");
         std::fs::write(&excludes, "").unwrap();
-        let after = global_git_print_with(None, &env).expect("global inputs remain fingerprintable");
-        assert_ne!(before, after, "the HOME fallback excludes file affects the print");
+        let after =
+            global_git_print_with(None, &env).expect("global inputs remain fingerprintable");
+        assert_ne!(
+            before, after,
+            "the HOME fallback excludes file affects the print"
+        );
     }
 
     #[test]
@@ -2435,7 +2432,11 @@ mod tests {
         std::fs::rename(&tmp_git, wt.join(".git")).unwrap();
         let fresh = global_git_print_with(Some(&wt), &env).unwrap();
         assert_ne!(a, fresh, "the other repository's configs print differently");
-        assert_eq!(run_counted(), Some(fresh), "a rewritten .git file invalidates");
+        assert_eq!(
+            run_counted(),
+            Some(fresh),
+            "a rewritten .git file invalidates"
+        );
         assert_eq!(calls.get(), 2, "retarget recomputed the print");
         // A rewritten commondir (same .git file) invalidates too.
         let b = fresh;

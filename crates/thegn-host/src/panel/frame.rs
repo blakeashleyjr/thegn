@@ -1121,7 +1121,6 @@ mod tests {
             deleted: 2,
             count: thegn_svc::git::DiffCount::Exact(12),
             submodule: None,
-            added_in_index: false,
             incoming: false,
         }
     }

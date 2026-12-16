@@ -896,7 +896,6 @@ mod tests {
             deleted: 1,
             count: thegn_svc::git::DiffCount::Exact(4),
             submodule: None,
-            added_in_index: false,
             incoming: false,
         };
         for on in [false, true] {
@@ -938,7 +937,6 @@ mod tests {
                 deleted: 10,
                 count: thegn_svc::git::DiffCount::Exact(40),
                 submodule: None,
-                added_in_index: false,
                 incoming: false,
             }],
             entities: Some(EntitySummary::new(vec![(

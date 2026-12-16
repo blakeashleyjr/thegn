@@ -241,11 +241,10 @@ pub(crate) fn current_runtime() -> Option<tokio::runtime::Handle> {
 /// from the latch so tests sharing the process-wide static stay independent.
 #[cfg(test)]
 pub(crate) fn take_latched_orphan_kill(sid: &str) -> bool {
-    let latched = PENDING_ORPHAN_KILLS.lock().ok().is_some_and(|latch| {
-        latch
-            .as_ref()
-            .is_some_and(|(_, sids)| sids.iter().any(|s| s == sid))
-    });
+    let latched = PENDING_ORPHAN_KILLS
+        .lock()
+        .ok()
+        .is_some_and(|latch| latch.iter().any(|(_, sids)| sids.iter().any(|s| s == sid)));
     unlatch_orphan_kills(&[sid.to_string()]);
     latched
 }

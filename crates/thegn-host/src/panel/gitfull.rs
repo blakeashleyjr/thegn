@@ -1763,7 +1763,6 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
-            staged_new: false,
             dir,
             name,
             path: path.into(),

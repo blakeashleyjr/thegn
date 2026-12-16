@@ -428,7 +428,6 @@ mod tests {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(0),
             submodule: None,
-            added_in_index: false,
             incoming: false,
         }
     }
@@ -478,7 +477,10 @@ mod tests {
         m.refresh_changes(&current);
 
         assert_eq!(
-            m.rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+            m.rows
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
             vec!["b.rs"]
         );
         assert_eq!(m.marked, BTreeSet::from([0]));
@@ -488,7 +490,10 @@ mod tests {
     #[test]
     fn refresh_invalidates_marked_confirmation_when_no_marked_row_survives() {
         let mut m = RollbackModal::from_changes(
-            &[change("new.txt", Stage::Untracked), change("other.rs", Stage::Unstaged)],
+            &[
+                change("new.txt", Stage::Untracked),
+                change("other.rs", Stage::Unstaged),
+            ],
             PathBuf::from("/worktree"),
         );
         m.toggle();
@@ -499,13 +504,19 @@ mod tests {
             change("other.rs", Stage::Unstaged),
         ]);
 
-        assert_eq!(m.paths_for_worktree(Path::new("/worktree")), Some(Vec::new()));
+        assert_eq!(
+            m.paths_for_worktree(Path::new("/worktree")),
+            Some(Vec::new())
+        );
     }
 
     #[test]
     fn refresh_invalidates_cursor_confirmation_when_cursor_row_disappears() {
         let mut m = RollbackModal::from_changes(
-            &[change("new.txt", Stage::Untracked), change("other.rs", Stage::Unstaged)],
+            &[
+                change("new.txt", Stage::Untracked),
+                change("other.rs", Stage::Unstaged),
+            ],
             PathBuf::from("/worktree"),
         );
 
@@ -514,7 +525,10 @@ mod tests {
             change("other.rs", Stage::Unstaged),
         ]);
 
-        assert_eq!(m.paths_for_worktree(Path::new("/worktree")), Some(Vec::new()));
+        assert_eq!(
+            m.paths_for_worktree(Path::new("/worktree")),
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -596,7 +610,10 @@ mod tests {
         // while still taking the tracked (HEAD-probing) discard path.
         let mut added = change("fresh.rs", Stage::Staged);
         added.status = "A".into();
-        let m = RollbackModal::from_changes(&[added, change("a.rs", Stage::Unstaged)]);
+        let m = RollbackModal::from_changes(
+            &[added, change("a.rs", Stage::Unstaged)],
+            PathBuf::from("/worktree"),
+        );
         assert!(m.rows[0].deletes && !m.rows[0].untracked);
         assert!(!m.rows[1].deletes);
         assert_eq!(m.marked_paths(), vec![("fresh.rs".to_string(), false)]);
@@ -648,7 +665,7 @@ mod tests {
         let changes: Vec<ChangeRow> = (0..20)
             .map(|i| change(&format!("f{i}.rs"), Stage::Unstaged))
             .collect();
-        let mut m = RollbackModal::from_changes(&changes);
+        let mut m = RollbackModal::from_changes(&changes, PathBuf::from("/worktree"));
         for _ in 0..19 {
             m.move_down();
         }

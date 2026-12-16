@@ -3391,6 +3391,7 @@ mod tests {
             sg: s.search_gen,
             matches: vec![ContentMatch {
                 path: "src/a.rs".into(),
+                rel_path: "src/a.rs".into(),
                 line_no: 3,
                 line_text: "needle".into(),
             }],
@@ -3411,6 +3412,7 @@ mod tests {
         }
         s.async_results.content.push(ContentMatch {
             path: "src/a.rs".into(),
+            rel_path: "src/a.rs".into(),
             line_no: 1,
             line_text: "a".into(),
         });
@@ -3620,6 +3622,7 @@ mod tests {
     fn content_footer_marks_capped_count_but_not_complete_count() {
         let content = ContentMatch {
             path: "src/a.rs".into(),
+            rel_path: "src/a.rs".into(),
             line_no: 1,
             line_text: "needle".into(),
         };

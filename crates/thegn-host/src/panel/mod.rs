@@ -578,7 +578,6 @@ impl Default for ChangeRow {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(0),
             submodule: None,
-            added_in_index: false,
             incoming: false,
         }
     }
@@ -1089,8 +1088,7 @@ impl PanelData {
     /// same checkout before those rows were appended.
     pub(crate) fn reconcile_commit_page(&mut self, prev: &PanelData) -> bool {
         let same_checkout = self.branch == prev.branch
-            && self.commits.first().map(|row| &row.sha)
-                == prev.commits.first().map(|row| &row.sha);
+            && self.commits.first().map(|row| &row.sha) == prev.commits.first().map(|row| &row.sha);
         if !same_checkout || prev.commits.len() <= self.commits.len() {
             return false;
         }
@@ -2061,7 +2059,11 @@ mod tests {
 
         assert!(hydrated.reconcile_commit_page(&accepted));
         assert_eq!(
-            hydrated.commits.iter().map(|row| row.sha.as_str()).collect::<Vec<_>>(),
+            hydrated
+                .commits
+                .iter()
+                .map(|row| row.sha.as_str())
+                .collect::<Vec<_>>(),
             ["tip", "middle", "older"]
         );
     }
@@ -2319,9 +2321,13 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
         );
-        assert_eq!(rows[0].status, "M", "the Changes display glyph stays projected");
+        assert_eq!(
+            rows[0].status, "M",
+            "the Changes display glyph stays projected"
+        );
 
-        let modal = rollback::RollbackModal::from_changes(&rows);
+        let modal =
+            rollback::RollbackModal::from_changes(&rows, std::path::PathBuf::from("/worktree"));
         assert!(modal.rows[0].deletes);
         assert!(!modal.rows[0].untracked);
         assert_eq!(modal.deletes_in_selection(), 1);
