@@ -236,6 +236,12 @@ fn apply_completion_batch(
                             crate::drawer_state::request_worktree_eviction(Path::new(&gone));
                         }
                     }
+                    // The worker already forgot this path's registry row. When
+                    // a sibling fails the workspace (and its in-model rows) is
+                    // kept, so drop this row here or the sidebar's registry
+                    // union shows a ghost for a removed checkout.
+                    model.sidebar_db_worktrees.retain(|w| w.path != path);
+                    sb.note_deleted(&path);
                 } else {
                     workspace_failures
                         .entry(key)
@@ -1409,29 +1415,35 @@ fn destroy_one_checked_with_loss(
         }
     } else if keep_files {
         let marker = worktree.join(".git");
-        let marker_removed = match std::fs::remove_file(&marker) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                thegn_core::msg::warn(&format!("could not detach kept worktree: {error}"));
-                false
+                let reason = format!("could not detach kept worktree: {error}");
+                // Keep this warning even when the status widget is hidden or
+                // clips the path. The cause also leads the status message.
+                thegn_core::msg::warn(&format!(
+                    "{reason} at {} ({})",
+                    worktree.display(),
+                    marker.display()
+                ));
+                return (
+                    false,
+                    format!("{reason} at {}", worktree.display()),
+                );
             }
-        };
-        if marker_removed {
-            match thegn_core::worktree::prune_registrations(repo_root) {
-                Ok(()) => true,
-                Err(why) => {
-                    return (
-                        false,
-                        format!(
-                            "could not detach kept worktree at {}: git worktree prune failed: {why}",
-                            worktree.display()
-                        ),
-                    );
-                }
+        }
+        match thegn_core::worktree::prune_registrations(repo_root) {
+            Ok(()) => true,
+            Err(why) => {
+                let reason =
+                    format!("could not detach kept worktree: git worktree prune failed: {why}");
+                thegn_core::msg::warn(&format!("{reason} at {}", worktree.display()));
+                return (
+                    false,
+                    format!("{reason} at {}", worktree.display()),
+                );
             }
-        } else {
-            false
         }
     } else {
         match thegn_core::worktree::remove_detailed(
@@ -3833,6 +3845,44 @@ mod tests {
     }
 
     #[test]
+    fn keep_files_delete_reports_why_the_worktree_could_not_be_detached() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        let _ = sleep.kill(); // best-effort: the program is not part of this test
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // best-effort: reap the killed sleep
+        // A `.git` marker the detach cannot unlink (a non-empty directory).
+        let marker = worktree.join(".git");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("keep"), "x").unwrap();
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            true,
+            false,
+            HookExecutionMode::Force,
+            None,
+        );
+
+        assert!(!success, "a failed detach must not report success");
+        assert!(
+            message.contains("could not detach kept worktree")
+                && message.contains("Is a directory"),
+            "the status must name the detach failure and its cause: {message}"
+        );
+        assert!(worktree.exists() && marker.join("keep").exists());
+    }
+
+    #[test]
     fn destroy_refuses_main_and_locked_worktrees_without_stopping_anything() {
         if !cfg!(unix) {
             return;
@@ -4296,6 +4346,101 @@ mod tests {
         );
         assert!(model.sidebar_db_worktrees.is_empty());
         assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+    }
+
+    #[test]
+    fn partial_workspace_delete_drops_the_removed_worktrees_registry_ghost() {
+        let row = |path: &str, branch: &str| crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: branch.into(),
+            repo_path: "/tmp/repo".into(),
+            tab_name: format!("repo/{branch}"),
+            path: path.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+            folder_gone: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel {
+            sidebar_db_worktrees: vec![
+                row("/tmp/repo-feature", "feature"),
+                row("/tmp/repo-stuck", "stuck"),
+            ],
+            ..Default::default()
+        };
+        let mut sb = crate::run::SidebarState::default();
+
+        assert!(apply_completions_from(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-feature".into(),
+                    success: true,
+                    message: "removed".into(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-stuck".into(),
+                    success: false,
+                    message: "worktree is locked; run `git worktree unlock` first".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    failed_paths: vec![
+                        "/tmp/repo-stuck: worktree is locked; run `git worktree unlock` first"
+                            .into(),
+                    ],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut model,
+            &mut sb,
+        ));
+
+        assert!(session.worktrees.is_empty());
+        let kept: Vec<&str> = model
+            .sidebar_db_worktrees
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            ["/tmp/repo-stuck"],
+            "only the worktree that failed to delete keeps its row"
+        );
+        assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+        assert!(!sb.recently_deleted.contains_key("/tmp/repo-stuck"));
+        assert!(
+            model.status.contains("Workspace 'repo' kept"),
+            "{}",
+            model.status
+        );
+
+        // A delayed adoption worker can still return the registry snapshot it
+        // read before the successful removal. The completion tombstone must
+        // keep that row out while preserving the failed sibling.
+        let mut stale_registry_snapshot = vec![
+            row("/tmp/repo-feature", "feature"),
+            row("/tmp/repo-stuck", "stuck"),
+        ];
+        sb.filter_recently_deleted(&mut stale_registry_snapshot);
+        assert_eq!(
+            stale_registry_snapshot
+                .iter()
+                .map(|worktree| worktree.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/repo-stuck"]
+        );
     }
 
     #[test]
