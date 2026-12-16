@@ -565,13 +565,29 @@ pub(crate) fn note_discarded_clipboard(
     append_to_status: bool,
 ) {
     if discarded {
-        if append_to_status && !model.status.is_empty() {
-            model.status.push_str("; ");
-            model.status.push_str(PANE_CLIPBOARD_DISCARDED);
-        } else {
-            model.status = PANE_CLIPBOARD_DISCARDED.to_string();
+        // Several panes can discard in one drain (a daemon restart degrades
+        // every pane at once), and the status survives across drains: say it
+        // once rather than growing the line with repeats.
+        let already_noted = append_to_status && model.status.contains(PANE_CLIPBOARD_DISCARDED);
+        if !already_noted {
+            if append_to_status && !model.status.is_empty() {
+                model.status.push_str("; ");
+                model.status.push_str(PANE_CLIPBOARD_DISCARDED);
+            } else {
+                model.status = PANE_CLIPBOARD_DISCARDED.to_string();
+            }
         }
         *dirty = true;
+    }
+}
+
+fn note_discarded_clipboard_after_fallbacks(
+    model: &mut FrameModel,
+    dirty: &mut bool,
+    discarded: bool,
+) {
+    if discarded {
+        note_discarded_clipboard(model, dirty, true, true);
     }
 }
 
@@ -743,12 +759,17 @@ pub(crate) fn drain<T: Terminal>(
     // A warm reattach degraded to a fresh session: repaint the persisted
     // scrollback tail + arm the relaunch overlay (before parsing the fresh
     // session's output, so the restored history lands underneath it).
-    for (id, discarded) in fallbacks {
+    let discarded_clipboard = fallbacks.iter().any(|(_, discarded)| *discarded);
+    for (id, _) in fallbacks {
         crate::handlers::daemon_lifecycle::handle_session_fallback(ctx, id);
-        // The fallback handler sets the fresh-session/relaunch status. Add the
-        // discard notice afterwards so its Enter-to-relaunch instruction stays visible.
-        note_discarded_clipboard(&mut *ctx.model, &mut *ctx.dirty, discarded, true);
     }
+    // Each fallback replaces the status, so append once after the whole batch
+    // to retain the final pane's fresh-session/relaunch status.
+    note_discarded_clipboard_after_fallbacks(
+        &mut *ctx.model,
+        &mut *ctx.dirty,
+        discarded_clipboard,
+    );
 
     // 2+3+4. Parse ordinary and pending-exit panes under one shared budget,
     // with input preemption between every parser slice. An exit is finalized
@@ -2033,10 +2054,16 @@ fn detach_exited_terminal(
         // Other tabs are still alive — close just this one, keep the terminal.
         let g = &mut session.worktrees[gi];
         g.tabs.remove(ti);
+        // `Vec::remove` shifts every later tab down one slot: keep the same
+        // tab focused when the dead one sat before it, then clamp.
+        if ti < g.active_tab {
+            g.active_tab -= 1;
+        }
         if g.active_tab >= g.tabs.len() {
             g.active_tab = g.tabs.len().saturating_sub(1);
         }
         group_indexed_state.on_tab_closed(gi, ti);
+        g.renumber();
         None
     } else {
         // Last tab: drop the group. On an interactive close also remove the
@@ -2516,6 +2543,45 @@ mod tests {
         assert_eq!(crash_count, std::collections::HashMap::from([((1, 0), 3)]));
         assert_eq!(watchdog_fired, std::collections::HashSet::from([(1, 0)]));
         assert_eq!(watchdog_extended, std::collections::HashSet::from([(1, 0)]));
+    }
+
+    #[test]
+    fn detach_exited_terminal_keeps_focus_on_the_active_tab_when_an_earlier_tab_dies() {
+        // Tabs [main, 2, 3] with "2" focused. The background "main" tab's
+        // shell dies: the focused tab must stay focused (its index shifts
+        // down with the removal) and the ordinal chips renumber like an
+        // interactive close does.
+        let mut session = Session::default();
+        session.add_group(WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"));
+        let mut term = WorktreeGroup::terminal("local");
+        term.add_tab();
+        term.add_tab();
+        for (ti, tab) in term.tabs.iter_mut().enumerate() {
+            let id = 10 + ti as u32;
+            tab.center = crate::center::CenterTree::Leaf(id);
+            tab.focused_pane = id;
+        }
+        term.active_tab = 1;
+        session.add_group(term); // gi 1
+        session.switch_to(1);
+        let mut db_terminals = vec![term_row(7, "local")];
+
+        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+
+        assert_eq!(closed, None);
+        let g = session.active_group().expect("terminal still active");
+        assert_eq!(g.name, "local");
+        assert_eq!(g.tabs.len(), 2);
+        assert_eq!(
+            g.tabs[g.active_tab].focused_pane, 11,
+            "the tab the user was on stays focused"
+        );
+        let titles: Vec<&str> = g.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["1", "2"],
+            "ordinal chips renumber after the removal"
+        );
     }
 
     #[test]
@@ -3291,6 +3357,25 @@ mod tests {
     }
 
     #[test]
+    fn discarded_clipboard_note_is_not_repeated_on_the_status_line() {
+        // Two panes discard in one drain (or a second refusal lands while the
+        // first notice is still shown): the notice appears once.
+        let mut model = FrameModel {
+            status: "Session restarted; press Enter to relaunch".into(),
+            ..FrameModel::default()
+        };
+        let mut dirty = false;
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        assert_eq!(model.status.matches(PANE_CLIPBOARD_DISCARDED).count(), 1);
+        assert!(model.status.contains("press Enter to relaunch"));
+
+        note_discarded_clipboard(&mut model, &mut dirty, true, false);
+        assert_eq!(model.status, PANE_CLIPBOARD_DISCARDED);
+        assert!(dirty);
+    }
+
+    #[test]
     fn fallback_status_keeps_relaunch_instruction_and_adds_clipboard_discard_notice() {
         let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
@@ -3367,6 +3452,42 @@ mod tests {
                 .values()
                 .any(|progress| format!("{progress:?}").contains("exiting tab"))
         );
+    }
+
+    #[test]
+    fn mixed_fallback_batch_keeps_one_discard_notice_with_the_last_fallback_status() {
+        let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let mut panes = Panes::new(pane_tx);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(ctrl_tx.clone(), 24, 80));
+        panes
+            .table
+            .insert(10, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+        let mut model = FrameModel::default();
+        let mut degraded_at = std::collections::HashMap::new();
+        let visible = std::collections::HashSet::from([9, 10]);
+        let mut dirty_panes = std::collections::HashSet::new();
+        let mut dirty = false;
+        let discarded_flags = [(9, true), (10, false)];
+
+        for &(id, _) in &discarded_flags {
+            crate::handlers::daemon_lifecycle::apply_session_fallback(
+                &mut degraded_at,
+                &mut panes,
+                &mut model,
+                &visible,
+                &mut dirty_panes,
+                &mut dirty,
+                id,
+            );
+        }
+        let discarded_clipboard = discarded_flags.iter().any(|(_, discarded)| *discarded);
+        note_discarded_clipboard_after_fallbacks(&mut model, &mut dirty, discarded_clipboard);
+
+        assert!(model.status.contains("opened a fresh shell"));
+        assert_eq!(model.status.matches(PANE_CLIPBOARD_DISCARDED).count(), 1);
     }
 }
 
