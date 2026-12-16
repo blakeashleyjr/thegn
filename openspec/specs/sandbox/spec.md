@@ -291,6 +291,31 @@ another request holds the cache.
 - **WHEN** another thread holds the user namespace status cache lock
 - **THEN** the request waits and returns the cached or newly probed status
 
+### Requirement: Remote parity self-test tolerates host load
+
+The local remote-parity self-test SHALL allow up to five minutes for daemon
+startup and up to 30 seconds, shared across both sessions, for initial attach
+repaints. If an attach subprocess exits before repainting, the driver SHALL
+retry it within that shared readiness budget and report its last error if the
+budget expires. The driver SHALL wait for a bounded quiet period after command
+completion markers before comparing captured output. For P08, after sending
+Ctrl-\\ the driver SHALL wait until both shell prompts repaint before sending
+the completion markers, so each compared region includes the completed
+foreground command's prompt repaint.
+
+#### Scenario: Daemon becomes ready after a slow start
+
+- **WHEN** the local daemon answers its first session-list request within five
+  minutes
+- **THEN** the self-test continues without failing on the previous 60-second
+  startup deadline
+
+#### Scenario: A signal returns both shells to their prompts
+
+- **WHEN** P08 sends Ctrl-\\ to the foreground sleep command
+- **THEN** the parity driver waits until both shells repaint their prompts
+  before delimiting and comparing the captured output
+
 ### Requirement: TUI parity probe reports skipped runs consistently
 
 The remote TUI parity probe SHALL retain JSON status `SKIP` when no known shell

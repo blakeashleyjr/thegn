@@ -926,6 +926,15 @@ the same cases with a local pane on both sides, using no provider and no
 network. `just remote-parity` runs it. Each case prints PASS, WARN or FAIL;
 THE-2450 is reported as a WARN.
 
+The local self-test allows up to five minutes for the daemon to answer its
+first session-list request. Both attached sessions share a 30-second initial
+repaint budget; an attach process that exits before repainting is retried, and
+its last error is shown if the budget expires. After command completion markers,
+the driver gives output a short quiet period to collect delayed frames. For the
+Ctrl-\\ signal check, it waits for both shell prompts to repaint before sending
+those markers, so the compared output includes the foreground command's return
+to each prompt.
+
 Use `THEGN_CHANNEL=stable` for an SSH or mosh environment. Provider parity
 still follows the channel's provider support, so the dev channel remains the
 default for experimental providers.

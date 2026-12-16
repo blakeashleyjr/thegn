@@ -1607,6 +1607,7 @@ test-nix-metadata:
 # binary (THE-3115); without THEGN_BIN it fell back to a `thegn` on PATH.
 test-remote-parity-selftest: build
     bash test/remote-parity-startup-test.sh
+    python3 -B test/remote_parity_driver_test.py
     THEGN_BIN="{{bin}}" test/remote-parity.sh --self-test
 
 test-remote-parity-tui:
