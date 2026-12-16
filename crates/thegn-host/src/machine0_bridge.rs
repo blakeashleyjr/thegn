@@ -713,6 +713,7 @@ mod tests {
         write_cache("m0-dev", "203.0.113.9", "root");
         // …then the provider search failed. The failure path itself retires it.
         let provider = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         };
@@ -732,10 +733,12 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let providers = [
             thegn_core::config::EnvProviderConfig {
+            api_version: None,
                 provider: "machine0".into(),
                 ..Default::default()
             },
             thegn_core::config::EnvProviderConfig {
+            api_version: None,
                 provider: "machine0".into(),
                 ..Default::default()
             },

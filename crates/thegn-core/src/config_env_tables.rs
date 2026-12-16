@@ -272,6 +272,9 @@ pub struct EnvProviderConfig {
     pub api_base: String,
     /// Env var holding the provider API token.
     pub api_key_env: String,
+    /// Sprites API generation to use: `1` (default) or `2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<u8>,
     /// Explicit, trusted grants for credential categories sent to this
     /// provider's native interactive pane. Each grant names the provider and
     /// its account by the `api_key_env` variable reference. Empty (the
@@ -439,6 +442,7 @@ impl EnvProviderConfig {
             && self.down_command.is_empty()
             && self.api_base.is_empty()
             && self.api_key_env.is_empty()
+            && self.api_version.is_none()
             && self.native_pane_credential_grants.is_empty()
             && self.exec == ProviderExecMode::Auto
             && self.connect == ProviderConnect::Exec
@@ -1233,6 +1237,7 @@ mod tests {
             "unset".into(),
             crate::config::EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -1262,11 +1267,13 @@ mod tests {
     #[test]
     fn new_vercel_keys_make_the_provider_table_non_default() {
         let creds = EnvProviderConfig {
+            api_version: None,
             model_credentials: ModelCredentials::Upload,
             ..Default::default()
         };
         assert!(!creds.is_default());
         let hosts = EnvProviderConfig {
+            api_version: None,
             interactive_host_suffixes: vec!["vercel.run".into()],
             ..Default::default()
         };
@@ -1295,6 +1302,7 @@ mod tests {
         }
         assert!(SandboxEgress::from_str_validated("open").is_err());
         let pc = EnvProviderConfig {
+            api_version: None,
             egress: SandboxEgress::Registries,
             ..Default::default()
         };
@@ -1329,11 +1337,13 @@ mod tests {
     #[test]
     fn lifetime_reap_and_login_homes_make_the_provider_table_non_default() {
         let reap = EnvProviderConfig {
+            api_version: None,
             lifetime_reap: true,
             ..Default::default()
         };
         assert!(!reap.is_default());
         let homes = EnvProviderConfig {
+            api_version: None,
             login_homes: [("claude".to_string(), "/srv/a".to_string())]
                 .into_iter()
                 .collect(),
@@ -1344,6 +1354,7 @@ mod tests {
 
     fn provider_env(name: &str) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: name.into(),
             ..Default::default()
         }
@@ -1389,6 +1400,7 @@ mod tests {
         e.hibernate = HibernateMode::Off;
         assert!(!e.is_default());
         let e = EnvProviderConfig {
+            api_version: None,
             hibernate_idle_secs: 5,
             ..Default::default()
         };
@@ -1397,6 +1409,7 @@ mod tests {
         // provider table was skip-serialized and lost through the config
         // round-trip. A non-default `connect` must make is_default() false.
         let e = EnvProviderConfig {
+            api_version: None,
             connect: ProviderConnect::Ssh,
             ..Default::default()
         };
@@ -1429,6 +1442,7 @@ mod tests {
         assert!(!ssh_reached_provider_kind(""));
         // The pane/chrome reach the VM via the machine0-ssh self-bridge.
         let tpl = EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         }
@@ -1437,6 +1451,7 @@ mod tests {
         assert_eq!(tpl.last().map(String::as_str), Some("--"));
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
         let e = EnvProviderConfig {
+            api_version: None,
             provision_flake: format!("github:me/nix/{}#host", "0".repeat(40)),
             ..Default::default()
         };
@@ -1446,6 +1461,7 @@ mod tests {
             "default transport is mosh"
         );
         let e = EnvProviderConfig {
+            api_version: None,
             transport: RemoteTransport::Ssh,
             ..Default::default()
         };
@@ -1454,6 +1470,7 @@ mod tests {
 
     fn with_exec_command(provider: &str, exec: ProviderExecMode) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             exec,
             exec_command: vec!["vendor".into(), "exec".into(), "{id}".into(), "--".into()],
@@ -1745,11 +1762,13 @@ mod tests {
     #[test]
     fn vercel_ids_participate_in_is_default() {
         let e = EnvProviderConfig {
+            api_version: None,
             team_id: "team_abc".into(),
             ..Default::default()
         };
         assert!(!e.is_default());
         let e = EnvProviderConfig {
+            api_version: None,
             project_id: "prj_abc".into(),
             ..Default::default()
         };

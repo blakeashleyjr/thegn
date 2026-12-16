@@ -1213,6 +1213,7 @@ mod tests {
 
     fn provider(kind: &str, account_ref: &str) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: kind.into(),
             api_key_env: account_ref.into(),
             ..EnvProviderConfig::default()

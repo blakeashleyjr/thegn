@@ -65,7 +65,11 @@ data = "sync"
 provider = "sprites"
 id = "my-sprite"
 api_key_env = "env:SPRITES_TOKEN"
+# api_version = 1 # 1 (default) or 2
 ```
+
+`api_version = 2` selects the Sprites 2 API for this environment. Sprites 1
+remains the default, so existing environments keep using it.
 
 Literal provider IDs up to 50 bytes keep their configured name. Longer
 token-free IDs resolve to one shared, DNS-safe name derived from the literal.

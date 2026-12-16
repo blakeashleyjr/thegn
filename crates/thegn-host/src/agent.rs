@@ -4046,6 +4046,7 @@ mod env_selection_tests {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                         provider: "env-selection-test-provider".into(),
                         ..thegn_core::config::EnvProviderConfig::default()
                     },

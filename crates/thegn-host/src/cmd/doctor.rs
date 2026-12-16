@@ -9835,6 +9835,7 @@ mod tests {
     fn sprites_report_lines_cover_bridge_ledger_memory_and_hold() {
         use thegn_core::config::EnvProviderConfig;
         let mut pc = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..Default::default()
         };
@@ -9859,6 +9860,7 @@ mod tests {
             "sprites".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     min_ram_gb: 2,
                     ..Default::default()
@@ -9870,6 +9872,7 @@ mod tests {
             "vps".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "hetzner".into(),
                     ..Default::default()
                 },
@@ -9888,6 +9891,7 @@ mod tests {
     fn sprite_cli_required_only_for_sprites_pinned_to_cli_exec() {
         use thegn_core::config::{EnvProviderConfig, ProviderExecMode};
         let pc = |provider: &str, exec: ProviderExecMode| EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             exec,
             ..Default::default()
@@ -9900,6 +9904,7 @@ mod tests {
         assert!(!sprite_cli_required(&pc("fly", ProviderExecMode::Cli)));
         // The default exec mode (`auto`) never demands the vendor CLI.
         assert!(!sprite_cli_required(&EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..Default::default()
         }));
@@ -9911,6 +9916,7 @@ mod tests {
         let cli = vec!["sprite".to_string(), "exec".into(), "{id}".into()];
         let pc = |provider: &str, exec: ProviderExecMode, exec_cmd: bool, interactive: bool| {
             EnvProviderConfig {
+            api_version: None,
                 provider: provider.into(),
                 exec,
                 exec_command: if exec_cmd { cli.clone() } else { Vec::new() },
@@ -9943,7 +9949,9 @@ mod tests {
     }
 
     fn vercel_pc(token_ref: &str) -> thegn_core::config::EnvProviderConfig {
+            api_version: None,
         thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: token_ref.into(),
             team_id: "team_abc".into(),
@@ -11695,6 +11703,7 @@ args = ["--verbose"]
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+            api_version: None,
                         provider: provider.into(),
                         ..Default::default()
                     },
@@ -11757,6 +11766,7 @@ args = ["--verbose"]
             EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "claude-cloud".into(),
                     ..Default::default()
                 },
@@ -11784,6 +11794,7 @@ args = ["--verbose"]
             "sprites".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     host_cache: true,
                     ..Default::default()
@@ -11799,6 +11810,7 @@ args = ["--verbose"]
             "vps".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "hetzner".into(),
                     ..Default::default()
                 },
@@ -11824,6 +11836,7 @@ args = ["--verbose"]
         // env_devshell falls back to the global default when no override is set.
         let plain = EnvConfig {
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "fly".into(),
                 ..Default::default()
             },
@@ -11848,6 +11861,7 @@ args = ["--verbose"]
                     "sprites".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
+            api_version: None,
                             provider: "sprites".into(),
                             host_cache: true,
                             ..Default::default()
@@ -11859,6 +11873,7 @@ args = ["--verbose"]
                     "vercel".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
+            api_version: None,
                             provider: "vercel".into(),
                             host_cache: true,
                             ..Default::default()
@@ -11870,6 +11885,7 @@ args = ["--verbose"]
                     "vps".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
+            api_version: None,
                             provider: "hetzner".into(),
                             ..Default::default()
                         },
@@ -12011,6 +12027,7 @@ args = ["--verbose"]
                         "sprites".to_string(),
                         EnvConfig {
                             provider: EnvProviderConfig {
+            api_version: None,
                                 provider: "sprites".into(),
                                 host_cache,
                                 ..Default::default()
@@ -12120,6 +12137,7 @@ args = ["--verbose"]
             "daytona".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "daytona".into(),
                     ..Default::default()
                 },
@@ -12202,6 +12220,7 @@ args = ["--verbose"]
         let env_for = |provider: &str| EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: provider.into(),
                 ..Default::default()
             },
@@ -12920,6 +12939,7 @@ args = ["--verbose"]
         // A JWT-shaped (OIDC) fixture token.
         let token = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnLXNlY3JldC1ib2R5";
         let pc = EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             model_credentials: ModelCredentials::Upload,
             ..Default::default()

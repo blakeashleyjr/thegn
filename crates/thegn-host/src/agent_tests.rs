@@ -4569,6 +4569,7 @@ fn auto_provision_sandbox_refuses_an_unreadable_provider_location() {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     auto_provision: true,
                     ..Default::default()
                 },
@@ -5379,6 +5380,7 @@ fn unset_sprites_asks_once_and_withholds_headless() {
     use thegn_core::model_credential_consent::Launch;
 
     let mut pc = EnvProviderConfig {
+            api_version: None,
         provider: "sprites".into(),
         ..Default::default()
     };

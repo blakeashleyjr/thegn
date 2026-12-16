@@ -439,6 +439,7 @@ mod tests {
     #[test]
     fn ambiguity_precedes_inventory_deletion_and_ledger_retirement() {
         let first = EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "ACCOUNT_A".into(),
             max_lifetime_secs: 60,

@@ -1331,6 +1331,7 @@ mod tests {
         let sprites = |auto: bool| EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+            api_version: None,
                 provider: "sprites".into(),
                 auto_provision: auto,
                 ..Default::default()
@@ -1383,6 +1384,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: " vercel ".into(),
                     auto_provision: true,
                     ..Default::default()
@@ -1482,6 +1484,7 @@ mod tests {
             thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::Provider,
                 provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                     provider: "hetzner".into(),
                     // Token env deliberately unset in tests: provider_for_named
                     // is None ⇒ recycle refuses before any network.

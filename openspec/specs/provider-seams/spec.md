@@ -6,6 +6,23 @@ Every substitutable backend in thegn — forge, CI, issue tracker, calendar, med
 
 ## Requirements
 
+### Requirement: Sprites API generation is selected per environment
+
+An environment using the Sprites provider SHALL accept `api_version = 1` or
+`api_version = 2`. An omitted value SHALL select version 1. Version 2 requests
+SHALL carry `Sprites-Api-Version: 2026-12-01`; version 1 requests SHALL retain
+their existing headers and behavior.
+
+#### Scenario: Existing Sprites configuration defaults to version 1
+
+- **WHEN** an environment omits `api_version`
+- **THEN** its provider uses the Sprites 1 API
+
+#### Scenario: Sprites 2 requests select the versioned API
+
+- **WHEN** an environment sets `api_version = 2`
+- **THEN** its provider sends `Sprites-Api-Version: 2026-12-01`
+
 ### Requirement: Provider seams share one vocabulary
 
 `thegn-core` SHALL provide a pure `seam` module (no tokio/termwiz dependency) defining the vocabulary every provider seam uses: a `BoxFuture` alias, an `ErrorClass` classification (`Unsupported`, `NotInstalled`, `NotConfigured`, `Auth`, `Transient`, `NotFound`, `RateLimited`, `Other`), a `SeamError` trait exposing `class()` and a constructor `unsupported(op)`, an `Availability` state (`Ready`, `Degraded`, `Unavailable`), a `ProbeReport` record, a `Probe` trait, and a `Kind` trait (`ALL`, `as_str`, `is_reserved`). Every seam trait SHALL be object-safe: a seam is **sync** (plain `&self` methods) when every implementation is process-bound or wraps its own async client and its callers run on blocking threads (git, forge, sandbox, editor); it is **async** (`BoxFuture` methods) only when a native async client is the primary path and callers are async (control API, issues, calendar, media, remote providers). No seam trait or impl SHALL carry `#[allow(async_fn_in_trait)]`, and provider dispatch SHALL go through trait objects (`Box<dyn T>` / `&dyn T` accessors), never a hand-written per-method delegation enum.

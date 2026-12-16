@@ -3378,6 +3378,7 @@ mod vercel_surface_tests {
     #[test]
     fn vercel_token_error_names_the_ref_never_a_value() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "env:MY_VERCEL_REF".into(),
             ..Default::default()
@@ -5089,6 +5090,7 @@ mod hunt_host_26_tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },

@@ -782,6 +782,7 @@ pub struct SpritesProvider {
     api_base: String,
     base_error: Option<String>,
     token: String,
+    api_version: u8,
     /// The sprite name to create/attach (caller-chosen; sprites are persistent).
     name: String,
     /// Exact value-free custody namespace for managed SSH teardown. Direct
@@ -868,6 +869,7 @@ impl SpritesProvider {
             api_base,
             base_error,
             token: token.to_string(),
+            api_version: 1,
             name: name.trim().to_string(),
             custody_accounts: Vec::new(),
             scope: None,
@@ -880,6 +882,24 @@ impl SpritesProvider {
             destroy_poll: DESTROY_CONFIRM_POLL,
             client: provider_http_client(),
         }
+    }
+
+    /// Select the Sprites API generation. Version 1 remains the default.
+    #[must_use]
+    pub fn with_api_version(mut self, api_version: u8) -> Self {
+        self.api_version = api_version;
+        self
+    }
+
+    fn request_headers(&self) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if self.api_version == 2 {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("sprites-api-version"),
+                reqwest::header::HeaderValue::from_static("2026-12-01"),
+            );
+        }
+        headers
     }
 
     /// The ownership scope create records under and destroy proves against.
@@ -1142,6 +1162,7 @@ impl SpritesProvider {
                 .client
                 .get(url)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -1234,6 +1255,7 @@ impl SpritesProvider {
                     self.client
                         .get(self.sprite_name_url(id)?)
                         .bearer_auth(&self.token)
+                .headers(self.request_headers())
                         .timeout(CONTROL_TIMEOUT)
                         .send(),
                 ),
@@ -1371,6 +1393,7 @@ impl SpritesProvider {
                     .client
                     .get(self.sprite_name_url(id)?)
                     .bearer_auth(&self.token)
+                .headers(self.request_headers())
                     .timeout(CONTROL_TIMEOUT)
                     .send()
                     .await
@@ -1410,6 +1433,7 @@ impl SpritesProvider {
                 .client
                 .delete(self.sprite_name_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -1573,6 +1597,7 @@ impl RemoteProvider for SpritesProvider {
                     .client
                     .post(self.sprites_url()?)
                     .bearer_auth(&self.token)
+                .headers(self.request_headers())
                     .timeout(CONTROL_TIMEOUT)
                     .json(&Self::create_body(&self.name))
                     .send()
@@ -2122,6 +2147,7 @@ impl ProviderEgress for SpritesProvider {
                 .client
                 .post(self.policy_network_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .json(&body)
                 .send()
@@ -2145,6 +2171,7 @@ impl ProviderEgress for SpritesProvider {
                 .client
                 .get(self.policy_network_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -2317,6 +2344,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .post(self.checkpoint_create_url(id)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .json(&serde_json::Value::Object(body))
                 .send()
@@ -2406,6 +2434,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .get(self.checkpoint_url(id, checkpoint)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -2446,6 +2475,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .client
                 .post(self.restore_url(id, checkpoint)?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .send()
                 .await
@@ -3307,6 +3337,7 @@ impl SpritesProvider {
             .client
             .put(self.fs_op_url(id, "write")?)
             .bearer_auth(&self.token)
+                .headers(self.request_headers())
             .timeout(FILE_TRANSFER_TIMEOUT)
             .query(&[
                 ("path", path),
@@ -3377,6 +3408,7 @@ impl SpritesProvider {
             .client
             .get(self.fs_op_url(id, "read")?)
             .bearer_auth(&self.token)
+                .headers(self.request_headers())
             .timeout(FILE_TRANSFER_TIMEOUT)
             .query(&[("path", path), ("workingDir", "/")])
             .send()
@@ -3448,6 +3480,7 @@ impl ProviderFiles for SpritesProvider {
                 .client
                 .get(self.fs_op_url(id, "list")?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 .query(&[("path", path), ("workingDir", "/")])
                 .send()
@@ -3468,6 +3501,7 @@ impl ProviderFiles for SpritesProvider {
                 .client
                 .delete(self.fs_op_url(id, "delete")?)
                 .bearer_auth(&self.token)
+                .headers(self.request_headers())
                 .timeout(CONTROL_TIMEOUT)
                 // UNVERIFIED which form the server honours; send both the live
                 // query parameters and the documented JSON body.
@@ -6369,6 +6403,20 @@ mod tests {
 
     fn sprites() -> SpritesProvider {
         SpritesProvider::new("https://api.sprites.dev/v1/", "tok", "my-sprite")
+    }
+
+    #[test]
+    fn sprites_api_version_header_is_only_set_for_version_two() {
+        let v1 = SpritesProvider::new("", "tok", "sprite").request_headers();
+        assert!(!v1.contains_key("sprites-api-version"));
+
+        let v2 = SpritesProvider::new("", "tok", "sprite")
+            .with_api_version(2)
+            .request_headers();
+        assert_eq!(
+            v2.get("sprites-api-version").and_then(|value| value.to_str().ok()),
+            Some("2026-12-01")
+        );
     }
 
     #[test]

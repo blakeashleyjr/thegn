@@ -1563,6 +1563,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     exec: ProviderExecMode::Auto,
                     exec_command: argv(&["sprite", "exec", "-s", "{id}", "--"]),
@@ -1854,6 +1855,7 @@ mod tests {
                 thegn_core::config::EnvConfig {
                     placement: thegn_core::config::PlacementMode::Provider,
                     provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
                         provider: "sprites".into(),
                         api_base: format!("http://{address}/v1"),
                         api_key_env: "TG_TEST_SPRITES_CLAIM_TOKEN".into(),
@@ -2082,6 +2084,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -2178,6 +2181,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_NO_SUCH_TOKEN_VAR".into(),
                     ..Default::default()
@@ -2290,6 +2294,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+            api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_SPARE_LEDGER_NO_TOKEN".into(),
                     ..Default::default()
@@ -2658,6 +2663,7 @@ mod tests {
         // The host crate's guard: the same lock `provider_workdir`'s tests hold.
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         };
@@ -2670,6 +2676,7 @@ mod tests {
         );
         // An explicit workdir still wins for both.
         let pinned = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             workdir: "/srv/code".into(),
             ..pc
         };
@@ -2683,6 +2690,7 @@ mod tests {
     fn derived_cleanup_rechecks_home_after_listing_and_preserves_indeterminate_marker() {
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         };
