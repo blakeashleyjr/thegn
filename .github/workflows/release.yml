@@ -173,7 +173,7 @@ jobs:
           TAG: ${{ needs.admit.outputs.tag }}
         run: |
           set -euo pipefail
-          rows="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+          rows="$(bash .github/scripts/gh-retry.sh gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
             --jq '.[] | [.tag_name, (.draft | tostring)] | @tsv')"
           matches="$(printf '%s\n' "$rows" | awk -F '\t' -v tag="$TAG" '$1 == tag')"
           if [ -n "$matches" ]; then
@@ -553,7 +553,7 @@ jobs:
           }
           echo "asset_digests=$asset_digests" >> "$GITHUB_OUTPUT"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)"
           assets=("$release"/thegn-"$TAG"-*.tar.gz "$release"/thegn-"$TAG"-*.sha256)
           assets+=("$release/thegn-$TAG-release.json")
           bash .github/scripts/upload-release-assets.sh "${assets[@]}"
@@ -684,7 +684,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
+          bash .github/scripts/gh-retry.sh gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
           python3 packaging/release.py check-asset-sizes \
             --assets-json "$RUNNER_TEMP/release-assets.json" \
             --pattern "thegn-$TAG-*.tar.gz" \
@@ -883,7 +883,7 @@ jobs:
           }
           echo "package_digests=$package_digests" >> "$GITHUB_OUTPUT"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)"
           package_assets=("$PACKAGE_ROOT/release-assets/"*)
           bash .github/scripts/upload-release-assets.sh "${package_assets[@]}"
       - name: Summarize package outputs
@@ -934,7 +934,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXX")"
           echo "VERIFY_ROOT=$root" >> "$GITHUB_ENV"
           mkdir -p "$root/assets" "$RUNNER_TEMP/manifest"
-          gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
+          bash .github/scripts/gh-retry.sh gh release view "$TAG" --json assets > "$RUNNER_TEMP/release-assets.json"
           python3 packaging/release.py check-asset-sizes \
             --assets-json "$RUNNER_TEMP/release-assets.json"
           gh release download "$TAG" --dir "$root/assets"
@@ -1036,7 +1036,7 @@ jobs:
           set -euo pipefail
           manifest="$RUNNER_TEMP/manifest/thegn-$TAG-manifest.json"
           python3 packaging/release.py require-draft \
-            --is-draft "$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            --is-draft "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)"
           bash .github/scripts/upload-release-assets.sh "$manifest"
           asset_count="$(jq '.assets | length' "$manifest")"
           echo "Verified and attached $asset_count release assets in the manifest for $TAG." >> "$GITHUB_STEP_SUMMARY"
@@ -1070,7 +1070,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/publish-release.XXXXXX")"
           echo "PUBLISH_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
           release_json="$RUNNER_TEMP/publish-release.json"
-          gh release view "$TAG" --json isDraft,assets > "$release_json"
+          bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft,assets > "$release_json"
           python3 packaging/release.py check-asset-sizes --assets-json "$release_json"
           gh release download "$TAG" --dir "$root"
           manifest="$root/thegn-$TAG-manifest.json"
@@ -1154,7 +1154,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+          if [ "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
             echo "::error::Publish the draft release before external publication."
             exit 1
           fi
@@ -1249,7 +1249,7 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash .github/scripts/gh-retry.sh gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1307,7 +1307,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+          if [ "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
             echo "::error::Publish the draft release before external publication."
             exit 1
           fi
@@ -1671,7 +1671,7 @@ jobs:
             echo "::error::A ledger writer token, ruleset ID and writer actor ID are required."
             exit 1
           }
-          ruleset="$(gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
+          ruleset="$(bash .github/scripts/gh-retry.sh gh api "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID")"
           jq -e --argjson actor "$WRITER_ACTOR_ID" '
             .target == "branch" and
             .enforcement == "active" and
@@ -1764,7 +1764,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+          if [ "$(bash .github/scripts/gh-retry.sh gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
             echo "::error::Publish the draft release before external publication."
             exit 1
           fi

@@ -27,6 +27,77 @@ def read_workflow(name: str) -> dict:
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_release_reads_retry_transient_github_failures_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(
+                "#!/usr/bin/env bash\n"
+                'count=0; [[ ! -f "$COUNT_PATH" ]] || count=$(cat "$COUNT_PATH")\n'
+                'count=$((count + 1)); echo "$count" > "$COUNT_PATH"\n'
+                'if ((count <= FAILURES)); then echo "$FAILURE_TEXT" >&2; exit 1; fi\n'
+                'echo "read succeeded"\n',
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            sleeper = bindir / "sleep"
+            sleeper.write_text("#!/usr/bin/env bash\necho \"$1\" >> \"$SLEEP_PATH\"\n", encoding="utf-8")
+            sleeper.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{environment.get('PATH', '')}",
+                    "COUNT_PATH": str(root / "count"),
+                    "SLEEP_PATH": str(root / "sleeps"),
+                    "FAILURES": "2",
+                    "FAILURE_TEXT": "error connecting to api.github.com",
+                }
+            )
+            transient = subprocess.run(
+                ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), "gh", "api", "repos/example/repo"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, transient.returncode, transient.stderr)
+            self.assertEqual("read succeeded\n", transient.stdout)
+            self.assertEqual(["1", "2"], (root / "sleeps").read_text(encoding="utf-8").splitlines())
+
+            (root / "count").unlink()
+            (root / "sleeps").unlink()
+            environment.update({"FAILURES": "5", "FAILURE_TEXT": "HTTP 404: not found"})
+            terminal = subprocess.run(
+                ["bash", str(ROOT / ".github/scripts/gh-retry.sh"), "gh", "api", "repos/example/repo"],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, terminal.returncode)
+            self.assertEqual(["1"], (root / "count").read_text(encoding="utf-8").splitlines())
+            self.assertFalse((root / "sleeps").exists())
+
+    def test_release_read_retry_refuses_mutating_commands(self) -> None:
+        result = subprocess.run(
+            [
+                "bash",
+                str(ROOT / ".github/scripts/gh-retry.sh"),
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/example/repo/releases",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("only accepts idempotent GET", result.stderr)
+
     def test_run_blocks_do_not_interpolate_untrusted_or_secret_expressions(self) -> None:
         forbidden = ("${{ github.event.inputs", "${{ inputs.", "${{ secrets.", "${{ steps.")
         for name in ("release.yml", "sandbox-image.yml"):
