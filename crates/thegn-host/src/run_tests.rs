@@ -1352,10 +1352,75 @@ fn test_run_go_uses_run_flag() {
     let base = crate::panel::TestTask::new("go test", "go test ./...", "go-test");
     let task = test_task_for_run(&st, TestRun::Selected, base);
     assert!(
-        task.command.contains("-run 'mymod::test_a'"),
+        task.command.contains("-run '^mymod::test_a$'"),
         "{}",
         task.command
     );
+}
+
+#[test]
+fn test_run_go_anchors_and_escapes_selected_test_id() {
+    use crate::panel::{TestNodeKind, TestState};
+
+    let mut state = tests_state(Some("x_test.go"), 1);
+    state.nodes = vec![
+        t_node(
+            "TestFoo/case[fast]",
+            "case[fast]",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestFoo/case[fast]ish",
+            "case[fast]ish",
+            0,
+            TestNodeKind::Test,
+            TestState::Pass,
+            None,
+        ),
+    ];
+    state.cursor = 0;
+    let task = test_task_for_run(
+        &state,
+        TestRun::Selected,
+        crate::panel::TestTask::new("go", "go test ./...", "go-test"),
+    );
+
+    assert!(
+        task.command.ends_with("-run '^TestFoo$/^case\\[fast\\]$'"),
+        "{}",
+        task.command
+    );
+}
+
+#[test]
+fn test_run_go_group_keeps_substring_filter_for_package() {
+    use crate::panel::{TestNodeKind, TestState};
+
+    let mut state = tests_state(Some("x_test.go"), 0);
+    state.nodes = vec![t_node(
+        "TestFoo",
+        "TestFoo",
+        0,
+        TestNodeKind::Group,
+        TestState::Unknown,
+        None,
+    )];
+    let task = test_task_for_run(
+        &state,
+        TestRun::Package,
+        crate::panel::TestTask::new("go", "go test ./...", "go-test"),
+    );
+    assert!(task.command.ends_with("-run TestFoo"), "{}", task.command);
+
+    let task = test_task_for_run(
+        &state,
+        TestRun::File,
+        crate::panel::TestTask::new("go", "go test ./...", "go-test"),
+    );
+    assert!(task.command.ends_with("-run TestFoo"), "{}", task.command);
 }
 
 #[test]
@@ -5465,7 +5530,7 @@ fn test_run_failed_covers_every_failure() {
         crate::panel::TestTask::new("go", "go test ./...", "go-test"),
     );
     assert!(
-        go.command.ends_with("-run 'mod::a|mod::b|mod::c'"),
+        go.command.ends_with("-run '^mod::a$|^mod::b$|^mod::c$'"),
         "{}",
         go.command
     );
@@ -5516,6 +5581,86 @@ fn test_run_failed_single_and_none_unchanged() {
     let no_failures = tests_state(None, 1);
     let task = test_task_for_run(&no_failures, TestRun::Failed, base);
     assert_eq!(task.command, "cargo test 'mymod::test_a'");
+}
+
+#[test]
+fn test_run_go_failed_anchors_and_escapes_each_test_id() {
+    use crate::panel::{TestNodeKind, TestState};
+
+    let mut state = tests_state(None, 2);
+    state.nodes = vec![
+        t_node(
+            "TestFoo/case[1]",
+            "case[1]",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestFoo/case[2]",
+            "case[2]",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(
+        &state,
+        TestRun::Failed,
+        crate::panel::TestTask::new("go", "go test ./...", "go-test"),
+    );
+
+    assert!(
+        task.command
+            .ends_with("-run '^TestFoo$/^case\\[1\\]$|^TestFoo$/^case\\[2\\]$'"),
+        "{}",
+        task.command
+    );
+}
+
+#[test]
+fn custom_action_pane_honors_close_on_exit() {
+    assert_eq!(
+        custom_action_pane_command("lazygit", "sh", true),
+        "lazygit"
+    );
+    assert_eq!(
+        custom_action_pane_command("lazygit; # keep this comment", "/bin/sh", false),
+        "lazygit; # keep this comment\nexec '/bin/sh' -i"
+    );
+    assert_eq!(
+        custom_action_pane_command(
+            "lazygit && echo done",
+            "C:\\Program Files\\PowerShell\\pwsh.exe",
+            false
+        ),
+        "lazygit && echo done\n& 'C:\\Program Files\\PowerShell\\pwsh.exe' -NoExit"
+    );
+}
+
+#[test]
+fn custom_action_dispatch_seam_selects_pane_or_detached_launch() {
+    use super::CustomShellActionLaunch;
+
+    // The config defaults are floating=true and close_on_exit=true.
+    match custom_shell_action_launch("sh", "lazygit", None, true, true) {
+        CustomShellActionLaunch::Pane(command) => assert_eq!(command, "lazygit"),
+        CustomShellActionLaunch::Detached(_) => panic!("default action must open a pane"),
+    }
+    match custom_shell_action_launch("sh", "lazygit", None, false, true) {
+        CustomShellActionLaunch::Detached(command) => {
+            assert_eq!(command.get_args().next(), Some(std::ffi::OsStr::new("-c")));
+        }
+        CustomShellActionLaunch::Pane(_) => panic!("non-floating action must be detached"),
+    }
+    match custom_shell_action_launch("sh", "lazygit", None, true, false) {
+        CustomShellActionLaunch::Pane(command) => {
+            assert!(command.ends_with("\nexec 'sh' -i"));
+        }
+        CustomShellActionLaunch::Detached(_) => panic!("floating action must open a pane"),
+    }
 }
 
 #[test]
@@ -5753,6 +5898,58 @@ fn profile_window_launch_detaches_stdio() {
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("PROFILE_STDOUT_SENTINEL"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PROFILE_STDERR_SENTINEL"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached editor stdio"
+)]
+fn detached_editor_launch_disconnects_all_stdio() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_EDITOR_MARKER") {
+        let script = format!(
+            "cat > {}; printf EDITOR_STDOUT_SENTINEL; printf EDITOR_STDERR_SENTINEL >&2",
+            test_shell_quote(&PathBuf::from(marker).display().to_string())
+        );
+        let mut command = super::panel_util::editor_command(&script, None);
+        command.env("SHELL", shell);
+        assert!(command
+            .status()
+            .expect("run detached editor command")
+            .success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "run::tests::detached_editor_launch_disconnects_all_stdio",
+            "--nocapture",
+        ])
+        .env("THEGN_TEST_EDITOR_MARKER", &marker)
+        .env("SHELL", shell)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    let output = child
+        .wait_with_output()
+        .expect("wait for nested test process");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("EDITOR_STDOUT_SENTINEL"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("EDITOR_STDERR_SENTINEL"));
     assert_eq!(std::fs::read(marker).unwrap(), b"");
 }
 

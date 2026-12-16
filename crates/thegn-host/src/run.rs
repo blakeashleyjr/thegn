@@ -6719,14 +6719,6 @@ fn profile_window_command(
     command
 }
 
-/// The detached command for a `[[actions]] run = "…"` keybind, in `cwd`.
-fn custom_shell_action_command(
-    run: &str,
-    cwd: Option<std::path::PathBuf>,
-) -> std::process::Command {
-    custom_shell_action_command_with_shell(&thegn_core::util::shell(), run, cwd)
-}
-
 fn custom_shell_action_command_with_shell(
     shell: &str,
     run: &str,
@@ -6740,6 +6732,43 @@ fn custom_shell_action_command_with_shell(
     }
     detach_helper_stdio(&mut cmd);
     cmd
+}
+
+enum CustomShellActionLaunch {
+    Pane(String),
+    Detached(std::process::Command),
+}
+
+fn custom_shell_action_launch(
+    shell: &str,
+    run: &str,
+    cwd: Option<std::path::PathBuf>,
+    floating: bool,
+    close_on_exit: bool,
+) -> CustomShellActionLaunch {
+    if floating {
+        CustomShellActionLaunch::Pane(custom_action_pane_command(run, shell, close_on_exit))
+    } else {
+        CustomShellActionLaunch::Detached(custom_shell_action_command_with_shell(shell, run, cwd))
+    }
+}
+
+/// Keep a command pane open after its command exits only when requested.
+fn custom_action_pane_command(run: &str, shell: &str, close_on_exit: bool) -> String {
+    if close_on_exit {
+        run.to_string()
+    } else {
+        let continuation = match thegn_core::shellinv::flavor_of(shell) {
+            thegn_core::shellinv::ShellFlavor::Posix => {
+                format!("exec '{}' -i", shell.replace('\'', "'\\''"))
+            }
+            thegn_core::shellinv::ShellFlavor::Pwsh => {
+                format!("& '{}' -NoExit", shell.replace('\'', "''"))
+            }
+            thegn_core::shellinv::ShellFlavor::Cmd => format!("\"{shell}\" /K"),
+        };
+        format!("{run}\n{continuation}")
+    }
 }
 
 /// Arguments for the command pane that follows a sandbox container's logs.
@@ -6919,11 +6948,13 @@ enum TestRun {
 
 /// How a run is narrowed below the whole suite: by a test/group id filter (the
 /// mechanism shared by Selected/Failed/Package and File on id-filter runners),
-/// or by a file path (File on path-native runners). `None` → whole suite.
+/// or by a file path (File on path-native runners). Go test nodes carry exact
+/// matching intent, while package/file groups retain substring matching.
+/// `None` → whole suite.
 enum TestNarrow {
     None,
-    /// `(filter_id, display_label)`
-    Id(String, String),
+    /// `(filter_id, display_label, exact_test_id)`
+    Id(String, String, bool),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
     /// `(file_path, display_label)`
@@ -6940,27 +6971,27 @@ fn test_task_for_run(
     base: crate::panel::TestTask,
 ) -> crate::panel::TestTask {
     use crate::panel::TestNodeKind;
-    let id_of = |n: Option<&crate::panel::TestNode>| match n {
-        Some(n) => TestNarrow::Id(n.id.clone(), n.label.clone()),
+    let id_of = |n: Option<&crate::panel::TestNode>, exact_test: bool| match n {
+        Some(n) => TestNarrow::Id(n.id.clone(), n.label.clone(), exact_test),
         None => TestNarrow::None,
     };
     let selected = tests
         .selected_node()
         .filter(|n| n.kind == TestNodeKind::Test);
     // Path-native runners take a file path directly; everything else filters by
-    // a test/group id substring, so File on those falls back to the module.
+    // a test/group ID, so File on those falls back to the module.
     let path_native = matches!(
         base.matcher.as_str(),
         "pytest" | "vitest" | "jest" | "javascript"
     );
     let narrow = match kind {
         TestRun::All => TestNarrow::None,
-        TestRun::Selected => id_of(selected),
+        TestRun::Selected => id_of(selected, true),
         TestRun::Failed => {
             let ids = tests.failing_ids();
             match ids.len() {
-                0 => id_of(selected),
-                1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0])),
+                0 => id_of(selected, true),
+                1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0]), true),
                 count if count > 64 => {
                     let mut task = base;
                     task.name = format!("{} ({} failed: whole suite)", task.name, count);
@@ -6969,7 +7000,7 @@ fn test_task_for_run(
                 count => TestNarrow::Ids(ids, format!("{count} failed")),
             }
         }
-        TestRun::Package => id_of(tests.selected_group()),
+        TestRun::Package => id_of(tests.selected_group(), false),
         TestRun::File => match tests.selected_path() {
             Some(p) if path_native => {
                 let label = std::path::Path::new(p)
@@ -6978,15 +7009,20 @@ fn test_task_for_run(
                     .unwrap_or_else(|| p.to_string());
                 TestNarrow::Path(p.to_string(), label)
             }
-            _ => id_of(tests.selected_group()),
+            _ => id_of(tests.selected_group(), false),
         },
     };
 
     let mut task = base;
     let label = match narrow {
         TestNarrow::None => return task,
-        TestNarrow::Id(id, label) => {
+        TestNarrow::Id(id, label, exact_test) => {
             match task.matcher.as_str() {
+                "go-test" if exact_test => {
+                    let pattern = go_test_id_pattern(&id);
+                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern))
+                }
+                // Preserve group substring matching for Package and File fallback.
                 "go-test" => {
                     task.command = format!("{} -run {}", task.command, test_shell_quote(&id))
                 }
@@ -7004,7 +7040,11 @@ fn test_task_for_run(
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
                 "go-test" => {
-                    let pattern = ids.join("|");
+                    let pattern = ids
+                        .iter()
+                        .map(|id| go_test_id_pattern(id))
+                        .collect::<Vec<_>>()
+                        .join("|");
                     task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
                 }
                 "nix-flake" => {
@@ -7046,6 +7086,13 @@ fn test_task_for_run(
     };
     task.name = format!("{} ({})", task.name, label);
     task
+}
+
+fn go_test_id_pattern(id: &str) -> String {
+    id.split('/')
+        .map(|component| format!("^{}$", regex::escape(component)))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,
@@ -29813,14 +29860,41 @@ async fn event_loop<T: Terminal>(
                                 // the mutable wizard/session/panes state.
                                 match keymap.custom_actions().get(idx as usize).cloned() {
                                     Some(crate::keymap::HostCustomAction::Shell {
-                                        run, ..
+                                        run,
+                                        floating,
+                                        close_on_exit,
+                                        ..
                                     }) => {
-                                        crate::actions::spawn_detached_reaped(
-                                            custom_shell_action_command(
-                                                &run,
-                                                active_cwd(&session),
-                                            ),
-                                        );
+                                        let cwd = active_cwd(&session);
+                                        match custom_shell_action_launch(
+                                            &thegn_core::util::shell(),
+                                            &run,
+                                            cwd.clone(),
+                                            floating,
+                                            close_on_exit,
+                                        ) {
+                                            CustomShellActionLaunch::Pane(command) => {
+                                                let focused = session
+                                                    .active_tab()
+                                                    .map(|tab| tab.focused_pane)
+                                                    .unwrap_or(0);
+                                                crate::actions::open_command_pane(
+                                                    &mut session,
+                                                    &mut panes,
+                                                    focused,
+                                                    &command,
+                                                    cwd.as_deref(),
+                                                    chrome.center,
+                                                );
+                                                focus.zone = crate::focus::Zone::Center;
+                                                refresh_tab_model(&mut model, &session, &mut sb);
+                                                need_relayout = true;
+                                                dirty = true;
+                                            }
+                                            CustomShellActionLaunch::Detached(command) => {
+                                                crate::actions::spawn_detached_reaped(command);
+                                            }
+                                        }
                                     }
                                     Some(crate::keymap::HostCustomAction::Composite {
                                         action: composite,

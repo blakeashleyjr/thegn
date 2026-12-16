@@ -111,3 +111,27 @@ modifier bits, and match outcomes without changing dispatched or forwarded input
 
 - **WHEN** an input event resolves to an action carrying a custom payload
 - **THEN** the log reports a match without serializing the action payload
+
+### Requirement: Custom shell actions honor pane options
+
+A `[[actions]]` shell action with `floating = true` SHALL run in a visible
+command pane. When `close_on_exit = true`, the pane SHALL close when the
+command exits; when false, it SHALL leave an interactive shell open. An action
+with `floating = false` SHALL run detached.
+
+#### Scenario: A floating action exits on completion
+
+- **WHEN** a custom shell action uses the default `floating = true` and
+  `close_on_exit = true`
+- **THEN** its command runs in a command pane that closes when the command exits
+
+#### Scenario: A floating action remains available after completion
+
+- **WHEN** a custom shell action uses `floating = true` and
+  `close_on_exit = false`
+- **THEN** the command runs in a pane that returns to an interactive shell
+
+#### Scenario: A non-floating action runs detached
+
+- **WHEN** a custom shell action sets `floating = false`
+- **THEN** its command runs as a detached process
