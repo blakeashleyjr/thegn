@@ -56,7 +56,7 @@ fn summary_line(label: &str, data: &crate::panel::PanelData, now: i64) -> Line {
         segs.push(seg(g(), format!(" {}○", sum.pending)));
     }
     if sum.other > 0 {
-        segs.push(seg(g(), format!(" {}⊘", sum.other)));
+        segs.push(seg(g(), format!(" {}", sum.other)));
     }
     let age = data
         .ci_fetched_at
@@ -327,32 +327,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn summary_marks_cancelled_and_skipped_runs_with_a_glyph() {
-        let mut model = FrameModel::default();
-        model.panel.ci_runs = vec![
-            CiRun {
-                name: "cancelled workflow".into(),
-                state: CiState::Cancelled,
-                ..Default::default()
-            },
-            CiRun {
-                name: "skipped workflow".into(),
-                state: CiState::Skipped,
-                ..Default::default()
-            },
-        ];
-
-        let Line::Split { l, .. } = summary_line("CI ", &model.panel, 0) else {
-            panic!("CI summary should split state counts from the age");
-        };
-        let text: String = l.iter().map(|segment| segment.text.as_str()).collect();
-
-        assert!(
-            text.contains("2⊘"),
-            "summary omitted the other-state glyph: {text}"
-        );
     }
 }

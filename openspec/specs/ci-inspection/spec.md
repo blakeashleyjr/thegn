@@ -75,8 +75,6 @@ failing; a duplicate id within one page is a malformed response.
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
-The panel summary SHALL mark cancelled and skipped runs with a state glyph so
-their count is distinguishable from the other state counts.
 
 #### Scenario: A run is failing
 

@@ -35,64 +35,6 @@ fn scope_hint(all: bool) -> &'static str {
     }
 }
 
-/// Keep repeated labels identifiable by adding the owning checkout's directory.
-fn group_label(agg: &Aggregation, label: &str, occurrence: usize) -> String {
-    let mut worktrees: Vec<&str> = Vec::new();
-    for excerpt in agg.excerpts() {
-        if excerpt.worktree_label == label
-            && worktrees.last().copied() != Some(excerpt.worktree.as_str())
-        {
-            worktrees.push(excerpt.worktree.as_str());
-        }
-    }
-    if worktrees.len() < 2 {
-        return label.to_string();
-    }
-
-    let hints: Vec<String> = worktrees
-        .iter()
-        .map(|worktree| {
-            let path = std::path::Path::new(worktree);
-            let name = path.file_name().and_then(|name| name.to_str());
-            if name == Some(label) {
-                path.parent()
-                    .and_then(std::path::Path::file_name)
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(worktree)
-                    .to_string()
-            } else {
-                name.unwrap_or(worktree).to_string()
-            }
-        })
-        .collect();
-    let hint = hints.get(occurrence).map_or_else(String::new, Clone::clone);
-    let hint_collides = hints.iter().filter(|candidate| **candidate == hint).count() > 1;
-    let hint = if hint_collides {
-        worktrees
-            .get(occurrence)
-            .map_or_else(String::new, |worktree| {
-                std::path::Path::new(worktree).display().to_string()
-            })
-    } else {
-        hint
-    };
-    format!("{label} · {hint}")
-}
-
-fn next_group_occurrence(occurrences: &mut Vec<(String, usize)>, label: &str) -> usize {
-    if let Some(index) = occurrences
-        .iter()
-        .position(|(seen, _)| seen.as_str() == label)
-    {
-        let current = occurrences[index].1;
-        occurrences[index].1 += 1;
-        current
-    } else {
-        occurrences.push((label.to_string(), 1));
-        0
-    }
-}
-
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() && !ctx.model.panel.across.is_empty() {
         return full_view(ctx);
@@ -132,16 +74,11 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     // For row i of the list: Some(excerpt index) when it's an excerpt row.
     let mut list_hits: Vec<Option<usize>> = Vec::new();
     let mut excerpts: Vec<usize> = Vec::new();
-    let mut group_occurrences: Vec<(String, usize)> = Vec::new();
     for row in agg.rows() {
         match row {
             AggRow::Group { label, count } => {
-                let occurrence = next_group_occurrence(&mut group_occurrences, &label);
                 list_rows.push(vec![
-                    seg(
-                        hue(Hue::Blue),
-                        display_cell(&group_label(agg, &label, occurrence)),
-                    ),
+                    seg(hue(Hue::Blue), display_cell(&label)),
                     seg(d(), format!(" ·{count}")),
                 ]);
                 list_hits.push(None);
@@ -254,16 +191,11 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
     sum.push(seg(f(), scope_tail.to_string()));
     rows.push(PanelRow::plain(Line::segs(sum)));
 
-    let mut group_occurrences: Vec<(String, usize)> = Vec::new();
     for row in agg.rows() {
         match row {
             AggRow::Group { label, count } => {
-                let occurrence = next_group_occurrence(&mut group_occurrences, &label);
                 rows.push(PanelRow::plain(Line::segs(vec![
-                    seg(
-                        hue(Hue::Blue),
-                        display_cell(&group_label(agg, &label, occurrence)),
-                    ),
+                    seg(hue(Hue::Blue), label),
                     seg(d(), format!(" ·{count}")),
                 ])));
             }
@@ -296,8 +228,6 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chrome::FrameModel;
-    use crate::panel::PanelUi;
     use thegn_core::aggregate::Excerpt;
 
     fn ex(label: &str, kind: ExcerptKind, file: &str, text: &str) -> Excerpt {
@@ -368,48 +298,5 @@ mod tests {
         for i in hits {
             assert!(agg.jump_target(i).is_some());
         }
-    }
-
-    #[test]
-    fn disambiguates_group_headers_when_worktree_labels_collide() {
-        let mut first = ex("main", ExcerptKind::CiFailure, "", "build");
-        first.worktree = "/team-a/service".into();
-        let mut second = ex("main", ExcerptKind::CiFailure, "", "test");
-        second.worktree = "/team-b/service".into();
-        let agg = Aggregation::from_excerpts(vec![first, second]);
-
-        let rows = build_rows(&agg, false);
-
-        let compact_headers: Vec<String> = rows
-            .iter()
-            .map(row_text)
-            .filter(|text| text.starts_with("main ·"))
-            .collect();
-        assert_eq!(
-            compact_headers,
-            vec!["main · /team-a/service ·1", "main · /team-b/service ·1"]
-        );
-
-        let mut model = FrameModel::default();
-        model.panel.across = agg;
-        let ui = PanelUi {
-            width: crate::layout::PanelWidth::Full,
-            ..Default::default()
-        };
-        let rows = content(&SectionCtx {
-            model: &model,
-            ui: &ui,
-            cols: 150,
-            rows: 20,
-        });
-        let full_headers: Vec<String> = rows
-            .iter()
-            .map(row_text)
-            .filter(|text| text.starts_with("main ·"))
-            .collect();
-        assert_eq!(
-            full_headers,
-            vec!["main · /team-a/service ·1", "main · /team-b/service ·1"]
-        );
     }
 }
