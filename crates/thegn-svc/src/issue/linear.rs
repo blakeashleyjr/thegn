@@ -661,7 +661,17 @@ fn build_list_page_query(
         ));
     }
 
-    if let Some(team_id) = team_id {
+    if !filter.labels.is_empty() {
+        let labels = filter
+            .labels
+            .iter()
+            .map(|label| format!("\"{}\"", escape_graphql_str(label)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conditions.push(format!("labels: {{ some: {{ name: {{ in: [{labels}] }} }} }}"));
+    }
+
+    if let Some(team_id) = filter.team.as_deref().or(team_id) {
         let team_id = escape_graphql_str(team_id);
         let field = if is_uuid(team_id.as_str()) {
             "id"
@@ -1046,7 +1056,7 @@ impl IssueBackend for LinearBackend {
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
-            if let Some(team_id) = self.team_id.as_deref() {
+            if let Some(team_id) = filter.team.as_deref().or(self.team_id.as_deref()) {
                 ensure_dynamic_input(team_id)?;
             }
             collect_linear_pages(
@@ -1054,7 +1064,14 @@ impl IssueBackend for LinearBackend {
                 filter.limit,
                 &LIST_REASONS,
                 Some(LIST_LIMIT_REASON),
-                |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
+                |after, first| {
+                    build_list_page_query(
+                        filter,
+                        filter.team.as_deref().or(self.team_id.as_deref()),
+                        after,
+                        first,
+                    )
+                },
             )
             .await
         })
@@ -1072,14 +1089,19 @@ impl IssueBackend for LinearBackend {
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
-            if let Some(team_id) = self.team_id.as_deref() {
+            if let Some(team_id) = filter.team.as_deref().or(self.team_id.as_deref()) {
                 ensure_dynamic_input(team_id)?;
             }
             if let Some(cursor) = continuation {
                 ensure_dynamic_input(cursor)?;
             }
             let first = page_size(filter.limit);
-            let query = build_list_page_query(filter, self.team_id.as_deref(), continuation, first);
+            let query = build_list_page_query(
+                filter,
+                filter.team.as_deref().or(self.team_id.as_deref()),
+                continuation,
+                first,
+            );
             let data: IssueNodes = Self::gql(&mut op, &query, serde_json::json!({})).await?;
             let page_info = data.issues.page_info;
             let linear_issues = data.issues.nodes;
@@ -1744,11 +1766,18 @@ mod tests {
                 statuses: vec![IssueStatus::Backlog],
                 project_id: Some("Runtime Security & Host Architecture".into()),
                 query: Some("sandbox".into()),
+                team: Some("THE".into()),
+                labels: vec!["Dogfood".into()],
                 ..Default::default()
             },
-            Some("THE"),
+            Some("AGE"),
         );
         assert!(query.contains(r#"team: { key: { eq: "THE" } }"#), "{query}");
+        assert!(!query.contains(r#"team: { key: { eq: "AGE" } }"#), "{query}");
+        assert!(
+            query.contains(r#"labels: { some: { name: { in: ["Dogfood"] } } }"#),
+            "{query}"
+        );
         let uuid_query = build_list_page_query(
             &IssueFilter::default(),
             Some("00000000-0000-0000-0000-000000000001"),

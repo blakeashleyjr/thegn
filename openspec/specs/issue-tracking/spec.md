@@ -8,12 +8,19 @@ Define shared provider behavior for issue listings, reads and writes.
 
 ### Requirement: Linear issue lists apply active status and explicit filters
 
-Linear issue listings SHALL scope to the configured team and SHALL push the
-requested status, project, and text query filters to Linear. When no status is
-specified, listings SHALL include backlog, todo, and in-progress issues and
-exclude done and canceled issues. The `open` status alias SHALL mean those
-same three active statuses. Unknown status names SHALL return an invalid
-argument error on the HTTP and gRPC control surfaces.
+Linear issue listings SHALL scope to the configured team by default and SHALL
+push the requested status, project, and text query filters to Linear. When no
+status is specified, listings SHALL include backlog, todo, and in-progress
+issues and exclude done and canceled issues. The `open` status alias SHALL
+mean those same three active statuses. Unknown status names SHALL return an
+invalid argument error on the HTTP and gRPC control surfaces.
+
+An explicit team SHALL override the configured team. Callers SHALL be able to
+filter by one or more label names. `state` SHALL be accepted as an alias for
+`status` by the generic API call surface; supplying both SHALL be rejected.
+Positive limits SHALL be passed through to provider pagination, up to the
+provider's documented safety caps, and incomplete results SHALL be identified
+as partial.
 
 #### Scenario: The default listing omits closed work
 
@@ -26,6 +33,21 @@ argument error on the HTTP and gRPC control surfaces.
 - **WHEN** a caller supplies a project and text query
 - **THEN** the Linear request includes both filters as well as the configured
   team and requested status filters
+
+#### Scenario: An explicit team overrides the configured team
+
+- **WHEN** a caller supplies a team key to `issues.list`
+- **THEN** Linear lists that team instead of the account's configured team
+- **AND** the requested states, labels, project and query still apply
+
+#### Scenario: A caller requests an issue limit above one provider page
+
+- **WHEN** a caller requests up to 2000 issues from a team with more than 100
+  matching issues
+- **THEN** Linear follows its continuation pages until the limit or end of
+  results
+- **AND** the response reports partial completion if a provider safety cap is
+  reached first
 
 #### Scenario: An unknown control API status is rejected
 

@@ -944,7 +944,14 @@ impl IssueRouter {
             .map(|b| {
                 let metadata = (b.display_account.clone(), b.inner.provider_id());
                 let account = b.account.clone();
+                let unsupported_scope = (filter.team.is_some() || !filter.labels.is_empty())
+                    && b.inner.provider_id() != "linear";
                 (metadata, async move {
+                    if unsupported_scope {
+                        return Err(IssueError::unsupported(
+                            "team and label filters for non-Linear providers",
+                        ));
+                    }
                     // Keep PartialList as an error so cache refreshes never persist it as complete.
                     match b.inner.list_issues(filter).await {
                         Ok(issues) => {

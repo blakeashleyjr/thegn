@@ -870,12 +870,15 @@ impl ControlApi for FakeApi {
 }
 
 #[tokio::test]
-async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
+async fn issues_list_http_decodes_team_state_and_label_filters_with_cursor() {
     let r = rig(false);
     let read = token(&r, "read");
     let request = Request::builder()
         .method("GET")
-        .uri("/v1/issues?status=todo&limit=2&project=project-1&query=needle&cursor=page-2")
+        .uri(concat!(
+            "/v1/issues?state=todo&limit=2&project=project-1&query=needle&",
+            "team=THE&label=Dogfood,triage&cursor=page-2"
+        ))
         .header("authorization", format!("Bearer {read}"))
         .body(Body::empty())
         .unwrap();
@@ -888,6 +891,11 @@ async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
     assert_eq!(filters[0].limit, 2);
     assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
     assert_eq!(filters[0].query.as_deref(), Some("needle"));
+    assert_eq!(filters[0].team.as_deref(), Some("THE"));
+    assert_eq!(
+        filters[0].labels,
+        vec!["Dogfood".to_string(), "triage".to_string()]
+    );
     assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
 }
 
@@ -895,7 +903,13 @@ async fn issues_list_http_decodes_cursor_with_the_existing_filters() {
 async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope() {
     let r = rig(false);
     let read = token(&r, "read");
-    for query in ["unknown=value", "limit=abc", "cursor="] {
+    for query in [
+        "unknown=value",
+        "limit=abc",
+        "cursor=",
+        "state=todo&status=backlog",
+        "label=Dogfood,,triage",
+    ] {
         let request = Request::builder()
             .method("GET")
             .uri(format!("/v1/issues?{query}"))

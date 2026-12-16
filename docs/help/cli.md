@@ -239,6 +239,13 @@ read is also reported as a partial account and keeps those rows (reason
 `Jira listing response byte cap reached` or
 `Jira search response byte cap reached`); if the cap is crossed before any
 rows have been read, the operation returns an error.
+Linear accepts `team` to override the configured team, `state` (an alias for
+`status`, such as `backlog,todo`), and `label` (comma-separated label names),
+alongside `limit`, `project` and `query`. The list follows provider pages up
+to the requested limit; a provider safety cap is reported in `incomplete`.
+For example, `thegn api call issues.list --params
+'{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
+lists matching issues from the THE team.
 The `issues.get`, `issues.update` and `issues.comment` control API operations
 also accept `account` (HTTP `?account=<name>`) and `repo` (HTTP
 `?repo=<path>`) to route an issue to the named
