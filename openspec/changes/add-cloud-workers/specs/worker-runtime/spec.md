@@ -133,3 +133,24 @@ provider call, no event or transcript body, no provider reference).
 - **WHEN** a worker's create has not returned a provider reference
 - **THEN** its status entry reports `unresolved_intent: true` and its stable
   state spelling
+
+### Requirement: Codex Cloud follow-ups resume one registered thread
+
+The Codex Cloud transport SHALL invoke `codex exec --cloud --json resume`
+with the already-validated thread UUID and send the follow-up message through
+stdin. It SHALL stream the JSONL bytes to a new durable per-turn output file,
+preserving partial output when the CLI fails. Approval or user-input requests,
+interruption, malformed output, and other failed invocations SHALL be returned
+as outcomes without retrying the invocation or creating another task.
+
+#### Scenario: A Codex Cloud follow-up succeeds
+
+- **WHEN** the CLI completes one resume invocation with valid JSONL events
+- **THEN** the transport persists the exact streamed bytes and reports completion
+
+#### Scenario: A Codex Cloud follow-up needs interaction or fails
+
+- **WHEN** the CLI reports approval or user input, is interrupted, or returns
+  malformed output or an ambiguous failure
+- **THEN** the transport preserves all streamed bytes, returns the matching
+  non-success outcome, and invokes the CLI exactly once
