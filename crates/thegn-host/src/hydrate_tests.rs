@@ -4,6 +4,27 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn active_or_live_agent_worktrees_are_the_fresh_git_scope() {
+    let live_agents = std::collections::HashSet::from(["/repo/agent".to_string()]);
+
+    assert!(is_active_or_live_agent(
+        "/repo/active",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(is_active_or_live_agent(
+        "/repo/agent",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(!is_active_or_live_agent(
+        "/repo/dormant",
+        Some("/repo/active"),
+        &live_agents
+    ));
+}
+
+#[test]
 fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
     assert_eq!(
         parse_review_issue_id("pr:ghe@example-host|acme/widget#22"),

@@ -51,6 +51,38 @@ pub(crate) fn glyph_cache()
     CACHE.get_or_init(|| std::sync::Mutex::new(crate::warmcache::load_glyphs()))
 }
 
+/// Last resolved environment badges by worktree. Resolving a dormant row can
+/// probe its Git branch when `[sandbox] main_env` is configured, so only rows
+/// with live activity are refreshed; dormant rows keep their last values.
+type SidebarEnvironmentStatus = (
+    Option<crate::sidebar::RemoteDeletePlacement>,
+    Option<String>,
+);
+
+fn sidebar_environment_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_active_or_live_agent(
+    path: &str,
+    active: Option<&str>,
+    live_agents: &std::collections::HashSet<String>,
+) -> bool {
+    active == Some(path) || live_agents.contains(path)
+}
+
+fn stale_row_git_listing_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), bool>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// THE-999: the diff-watch print at which the active glyph row last completed a clean scan.
 static GLYPHS_SEEN: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
@@ -1553,6 +1585,19 @@ pub(crate) fn db_worktree_list_with_snapshot(
     Vec<crate::sidebar::DbWorktree>,
     std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
 ) {
+    db_worktree_list_with_snapshot_scoped(db, cfg, None, &std::collections::HashSet::new(), true)
+}
+
+fn db_worktree_list_with_snapshot_scoped(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    active_worktree: Option<&str>,
+    live_agents: &std::collections::HashSet<String>,
+    refresh_all_stale_rows: bool,
+) -> (
+    Vec<crate::sidebar::DbWorktree>,
+    std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
+) {
     let mut out = Vec::new();
     let mut ambient_cache = std::collections::HashMap::new();
     let mut git_cache = std::collections::HashMap::new();
@@ -1636,9 +1681,41 @@ pub(crate) fn db_worktree_list_with_snapshot(
         );
         let has_checkout = is_remote || checkout_present(&w.worktree, &w.repo_root);
         let path_exists = is_remote || Path::new(&w.worktree).try_exists().unwrap_or(true);
-        let git_listed = is_remote
-            || has_checkout
-            || row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+        let git_listed = if is_remote || has_checkout {
+            stale_row_git_listing_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(w.repo_root.clone(), w.worktree.clone()));
+            true
+        } else {
+            let key = (w.repo_root.clone(), w.worktree.clone());
+            let refresh = refresh_all_stale_rows
+                || is_active_or_live_agent(&w.worktree, active_worktree, live_agents);
+            if refresh {
+                let listed = row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+                stale_row_git_listing_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(key, listed);
+                listed
+            } else {
+                let cached = stale_row_git_listing_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&key)
+                    .copied();
+                if let Some(listed) = cached {
+                    listed
+                } else {
+                    let listed = row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+                    stale_row_git_listing_cache()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(key, listed);
+                    listed
+                }
+            }
+        };
         let folder_gone = is_folder_gone(is_remote, has_checkout, path_exists, git_listed);
         if !is_remote && !has_checkout && git_listed {
             // An unreadable dir is not proof of deletion (THE-73): a
@@ -1904,9 +1981,37 @@ fn collect_sidebar_status(
     let db_worktrees_ok = db_worktrees_result.is_ok();
     let db_worktrees = db_worktrees_result.unwrap_or_default();
     let locations = thegn_core::remote::WorktreeLocations::from_rows(&db_worktrees);
+    let active_worktree = session.active_group().map(|group| group.path.clone());
+    let live_agent_worktrees: std::collections::HashSet<String> =
+        crate::agent_output::snapshot_live_agents().into_iter().collect();
+    let mut environment_cache = sidebar_environment_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for wt in &db_worktrees {
+        if let Some((placement, devcontainer)) = environment_cache.get(&wt.worktree) {
+            if let Some(placement) = placement {
+                status
+                    .delete_placements
+                    .insert(wt.worktree.clone(), placement.clone());
+            }
+            if let Some(devcontainer) = devcontainer {
+                status
+                    .devcontainer_status
+                    .insert(wt.worktree.clone(), devcontainer.clone());
+            }
+        }
+    }
     let mut devcontainer_probe = None;
     for wt in &db_worktrees {
         if wt.worktree.is_empty() || wt.repo_root.is_empty() {
+            continue;
+        }
+        if !is_active_or_live_agent(
+            &wt.worktree,
+            active_worktree.as_deref(),
+            &live_agent_worktrees,
+        ) {
             continue;
         }
         let approvals = crate::handlers::repo_trust::approvals_for(db, &wt.repo_root);
@@ -1929,6 +2034,8 @@ fn collect_sidebar_status(
                 continue;
             }
         };
+        status.delete_placements.remove(&wt.worktree);
+        status.devcontainer_status.remove(&wt.worktree);
         let git_loc = thegn_core::remote::GitLoc::from_db(
             &wt.worktree,
             (!wt.location.is_empty()).then_some(wt.location.as_str()),
@@ -1990,6 +2097,23 @@ fn collect_sidebar_status(
                 .devcontainer_status
                 .insert(wt.worktree.clone(), devcontainer.token());
         }
+        environment_cache.insert(
+            wt.worktree.clone(),
+            (
+                status.delete_placements.get(&wt.worktree).cloned(),
+                status.devcontainer_status.get(&wt.worktree).cloned(),
+            ),
+        );
+    }
+    if db_worktrees_ok {
+        let registered_worktrees: std::collections::HashSet<&str> = db_worktrees
+            .iter()
+            .map(|wt| wt.worktree.as_str())
+            .collect();
+        environment_cache.retain(|worktree, _| registered_worktrees.contains(worktree.as_str()));
+        *sidebar_environment_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = environment_cache;
     }
     for wt in &db_worktrees {
         if !wt.worktree.is_empty() {
@@ -3320,7 +3444,16 @@ pub(crate) fn build_model(
 
     let sidebar_t0 = crate::perf::enabled().then(std::time::Instant::now);
     let mut sidebar_workspaces = workspace_list(session, Some(db));
-    let (sidebar_db_worktrees, branch_observations) = db_worktree_list_with_snapshot(db, &app_cfg);
+    let active_sidebar_worktree = session.active_group().map(|group| group.path.clone());
+    let live_sidebar_agents: std::collections::HashSet<String> =
+        crate::agent_output::snapshot_live_agents().into_iter().collect();
+    let (sidebar_db_worktrees, branch_observations) = db_worktree_list_with_snapshot_scoped(
+        db,
+        &app_cfg,
+        active_sidebar_worktree.as_deref(),
+        &live_sidebar_agents,
+        false,
+    );
     // Recover lost repo paths before querying folders: folder rows are keyed by
     // the same repo root and otherwise remain hidden for this pass.
     heal_workspace_paths(&mut sidebar_workspaces, &sidebar_db_worktrees, session);
