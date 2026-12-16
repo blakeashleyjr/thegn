@@ -366,7 +366,9 @@ impl UnitFmt {
             Unit::Ratio if v.abs() < 100_000.0 => format!("{v:.0}"),
             Unit::Ratio => si(v, 1000.0, &["", "k", "M", "G"]),
             Unit::Megahertz => self.fmt_freq(v),
-            Unit::Watts if v.abs() < 1000.0 => format!("{v:.0}W"),
+            Unit::Watts if v.abs() < if v < 0.0 { 999.5 } else { 1000.0 } => {
+                format!("{v:.0}W")
+            }
             Unit::Watts => si(v, 1000.0, &["W", "kW", "MW"]),
         }
     }
@@ -438,13 +440,23 @@ impl UnitFmt {
             FreqMode::Auto => si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"]),
             // Past 9999 MHz the plain form is 6 cells; fall back rather than
             // overflow the gutter.
-            FreqMode::Mhz if mhz.abs() < 10_000.0 => format!("{mhz:.0}M"),
+            // A negative reading spends one digit on its sign.
+            FreqMode::Mhz if mhz.abs() < if mhz < 0.0 { 999.5 } else { 9_999.5 } => {
+                format!("{mhz:.0}M")
+            }
             FreqMode::Mhz => si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"]),
             FreqMode::Ghz => {
-                let g = (mhz / 1000.0).abs();
-                if g < 10.0 {
+                let g = mhz / 1000.0;
+                // A negative reading spends one integer digit on its sign, so
+                // the whole-gigahertz form tops out one magnitude lower.
+                let (tenth_cap, whole_cap) = if g < 0.0 {
+                    (9.95, 1000.0)
+                } else {
+                    (10.0, 10_000.0)
+                };
+                if g.abs() < tenth_cap {
                     format!("{g:.1}G")
-                } else if g < 10_000.0 {
+                } else if g.abs() < whole_cap - 0.5 {
                     format!("{g:.0}G")
                 } else {
                     si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"])
@@ -474,28 +486,51 @@ impl ByteBase {
 /// what caps the post-loop mantissa at three digits, so a two-character suffix
 /// still fits the five-cell budget. Raising it to the divisor would admit
 /// `1023Kb`.
+///
+/// A **negative** value keeps its sign and pays for it with one mantissa cell
+/// wherever the suffix leaves no slack: `-1500 W` is `-2kW`, not `1.5kW` (which
+/// would read as a positive reading) nor `-1.5kW` (six cells).
 fn si(v: f32, step: f32, suffixes: &[&str]) -> String {
-    let mut v = v.abs();
+    let neg = v < 0.0;
+    // Mantissa cells available at suffix `i`: three, as always, unless the sign
+    // plus the suffix leave fewer inside the five-cell budget.
+    let cells = |i: usize| -> i32 {
+        let sfx = suffixes[i].chars().count() as i32;
+        3.min(5 - i32::from(neg) - sfx)
+    };
+    // Largest value whose `{:.0}` rendering fits `c` cells (999.5 for three).
+    let cap = |c: i32| 10f32.powi(c) - 0.5;
+    let mut m = v.abs();
     let mut i = 0;
-    // Every threshold here is the ROUNDED boundary, not the arithmetic one:
-    // `{:.0}` turns 999.6 into "1000" and `{:.1}` turns 9.999 into "10.0", each
-    // one cell wider than a naive `>= 1000` / `< 10` test assumes. That is how
-    // `Watts.fmt(9999.0)` used to render "10.0kW" — six cells, one past the
-    // gutter budget the doc comment promises.
-    while v >= 999.5 && i + 1 < suffixes.len() {
-        v /= step;
+    // The cutoff is the rounded boundary for the mantissa width left by the
+    // sign and suffix. `{:.0}` turns 99.5 into "100" and `{:.1}` turns 9.95
+    // into "10.0", each one cell wider than its available space. A naive
+    // `>= 1000` check also lets `Watts.fmt(9999.0)` render "10.0kW" — six cells.
+    while m >= cap(cells(i)) && i + 1 < suffixes.len() {
+        m /= step;
         i += 1;
     }
-    if i == 0 {
-        format!("{v:.0}{}", suffixes[0])
-    } else if v < 9.95 {
-        format!("{v:.1}{}", suffixes[i])
-    } else if v < 999.5 {
-        format!("{v:.0}{}", suffixes[i])
+    let sign = if neg { "-" } else { "" };
+    let c = cells(i);
+    let body = if i > 0 && c >= 3 && m < 9.95 {
+        format!("{m:.1}")
+    } else if i > 0 && m < 0.95 {
+        // Two cells after the sign: `-100 kW` steps to 0.1 MW, which `{:.0}`
+        // would flatten to "0". Keep the tenths and drop the leading zero.
+        format!("{m:.1}").trim_start_matches('0').to_string()
+    } else if m < cap(c) {
+        format!("{m:.0}")
     } else {
         // Past the largest suffix — clamp rather than overflow the gutter.
-        format!("999{}", suffixes[suffixes.len() - 1])
-    }
+        "9".repeat(c.max(1) as usize)
+    };
+    // A value that rounds to zero carries no sign: `-0W` would be noise.
+    let sign = if body.bytes().all(|b| b == b'0' || b == b'.') {
+        ""
+    } else {
+        sign
+    };
+    format!("{sign}{body}{}", suffixes[i])
 }
 
 /// Axis tick labels for a `rows`-tall plot spanning `min..=max`, top → bottom,
@@ -895,8 +930,70 @@ mod tests {
         assert_eq!(mk(FreqMode::Ghz).fmt(Unit::Megahertz, 800.0), "0.8G");
         // Past the cell budget, `mhz` falls back rather than overflowing.
         assert_eq!(mk(FreqMode::Mhz).fmt(Unit::Megahertz, 12_000.0), "12G");
+        assert_eq!(mk(FreqMode::Mhz).fmt(Unit::Megahertz, 9_999.5), "10.0G");
         assert_eq!(mk(FreqMode::Ghz).note(Unit::Megahertz), "GHz");
         assert_eq!(mk(FreqMode::Mhz).note(Unit::Megahertz), "MHz");
+    }
+
+    #[test]
+    fn negative_readings_keep_their_sign_within_five_cells() {
+        // `si` used to start from `v.abs()`, so a large negative reading read
+        // as a positive one: `-1500 W` rendered "1.5kW".
+        assert_eq!(Unit::Watts.fmt(-1500.0), "-2kW");
+        assert_eq!(Unit::Watts.fmt(-15_000.0), "-15kW");
+        assert_eq!(Unit::Watts.fmt(-100_000.0), "-.1MW");
+        assert_eq!(Unit::Watts.fmt(-999.0), "-999W");
+        assert_eq!(Unit::Watts.fmt(-999.5), "-1kW");
+        // A one-cell suffix leaves room for the tenths digit after the sign.
+        assert_eq!(Unit::Bytes.fmt(-1.5 * 1024.0 * 1024.0), "-1.5M");
+        assert_eq!(Unit::Bytes.fmt(-512.0), "-512B");
+        assert_eq!(Unit::Ratio.fmt(-2.5e6), "-2.5M");
+        // Positive output is untouched.
+        assert_eq!(Unit::Watts.fmt(1500.0), "1.5kW");
+        assert_eq!(Unit::Bytes.fmt(1.5 * 1024.0 * 1024.0), "1.5M");
+        // A value that rounds to zero carries no sign.
+        assert_eq!(si(-0.2, 1000.0, &["W", "kW"]), "0W");
+        // GHz mode used to take `abs()` of every reading.
+        let ghz = UnitFmt {
+            freq: FreqMode::Ghz,
+            ..UnitFmt::RAW
+        };
+        assert_eq!(ghz.fmt(Unit::Megahertz, -800.0), "-0.8G");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -12_000.0), "-12G");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -9_970.0), "-10G");
+        assert!(ghz.fmt(Unit::Megahertz, -2e6).starts_with('-'));
+        // Every unit and context stays inside the budget for large negatives
+        // through the `si` and GHz paths.
+        for uf in every_context() {
+            for u in [
+                Unit::Bytes,
+                Unit::BytesPerSec,
+                Unit::BitsPerSec,
+                Unit::Watts,
+                Unit::Megahertz,
+            ] {
+                for v in [
+                    -1.0_f32,
+                    -999.0,
+                    -999.5,
+                    -1000.0,
+                    -9999.0,
+                    -1e5,
+                    -1e6,
+                    -1e9,
+                    -1e15,
+                    f32::MIN,
+                ] {
+                    let s = uf.fmt(u, v);
+                    assert!(
+                        s.chars().count() <= 5,
+                        "{uf:?} {u:?} {v} -> {s:?} ({} cells)",
+                        s.chars().count()
+                    );
+                    assert!(s.starts_with('-'), "{uf:?} {u:?} {v} lost its sign: {s:?}");
+                }
+            }
+        }
     }
 
     #[test]
