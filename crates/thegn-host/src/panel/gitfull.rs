@@ -289,7 +289,7 @@ fn status_rows(model: &FrameModel, ui: &PanelUi, _focused: bool) -> Vec<PanelRow
 /// continuation lines — the display width of the fixed prefix (gutter, status
 /// glyph / head marker / stash index) before the primary text, so wrapped text
 /// aligns under the name rather than the gutter. No tint/hit — the caller
-/// attaches those and wraps via `item_block`.
+/// attaches those and wraps via [`item_block`].
 fn item_segs(data: &PanelData, view: GitView, src: usize) -> (Vec<Seg>, usize) {
     match view {
         GitView::Files => {
@@ -443,7 +443,7 @@ fn allocate_side(needs: &[usize; 4], focus: usize, body: usize) -> [usize; 4] {
 
 /// The four stacked side lists: `[n] NAME` headers (accent when focused),
 /// items with `PanelHit::Row(section, display_idx)`, cursor/range tints on
-/// the focused list, and `allocate_side` spreading the column's full
+/// the focused list, and [`allocate_side`] spreading the column's full
 /// height across them.
 fn side_rows(
     model: &FrameModel,
@@ -761,14 +761,6 @@ fn staging_region(
                         g2(),
                         "enter to stage lines",
                     )])));
-                    if rows.len() > avail {
-                        if avail == 0 {
-                            rows.clear();
-                        } else if let Some(hint) = rows.pop() {
-                            rows.truncate(avail - 1);
-                            rows.push(hint);
-                        }
-                    }
                     rows
                 }
                 // A clean tree has no Files detail; the commit selection stays
@@ -862,12 +854,10 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
                 files.push(file);
             }
             let path = rest
-                .rsplit_once(" \"b/")
-                .and_then(|(_, path)| path.strip_suffix('\"'))
-                .map(unquote_git_path)
-                .or_else(|| rest.rsplit_once(" b/").map(|(_, path)| path.to_string()))
-                .unwrap_or_else(|| rest.to_string());
-            let path = visible_terminal_path(&path);
+                .rsplit_once(" b/")
+                .map(|(_, path)| path)
+                .unwrap_or(rest)
+                .to_string();
             current = Some((path, 0, 0));
         } else if let Some((_, added, deleted)) = current.as_mut() {
             if line.starts_with('+') && !line.starts_with("+++") {
@@ -896,51 +886,6 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
     }
     rows.truncate(avail);
     rows
-}
-
-/// Decode the escaped bytes in a Git C-quoted path token without its quotes.
-fn unquote_git_path(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
-            decoded.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let byte = match bytes[i] {
-            b'a' => b'\x07',
-            b'b' => b'\x08',
-            b't' => b'\t',
-            b'n' => b'\n',
-            b'v' => b'\x0b',
-            b'f' => b'\x0c',
-            b'r' => b'\r',
-            b'\\' => b'\\',
-            b'"' => b'"',
-            digit @ b'0'..=b'7' => {
-                let mut value = u16::from(digit - b'0');
-                let mut count = 1;
-                while count < 3 && i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1]) {
-                    i += 1;
-                    value = value * 8 + u16::from(bytes[i] - b'0');
-                    count += 1;
-                }
-                u8::try_from(value).unwrap_or(b'?')
-            }
-            other => other,
-        };
-        decoded.push(byte);
-        i += 1;
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
-/// Escape terminal-sensitive characters before a path reaches the chrome sanitizer.
-fn visible_terminal_path(path: &str) -> String {
-    path.chars().flat_map(|ch| ch.escape_default()).collect()
 }
 
 /// Half-width commit view: full-width single-line history followed by the
@@ -1033,7 +978,7 @@ fn half_commits_rows(data: &PanelData, ui: &PanelUi, focused: bool, body: usize)
 }
 
 /// The selected stash's display index and stable SHA (filter-aware) — this
-/// MUST mirror `stash_region`'s selection exactly.
+/// MUST mirror [`stash_region`]'s selection exactly.
 pub(crate) fn selected_stash(ui: &PanelUi, data: &PanelData) -> Option<(usize, String)> {
     let ix = list_indices(ui, data, GitView::Stash);
     let cur = ui
@@ -1132,9 +1077,6 @@ fn branches_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow
 /// (`stash show -p -u`, fetched off-loop by the demand check; a spinner
 /// while the read is out).
 fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
-    if avail == 0 {
-        return Vec::new();
-    }
     let ix = list_indices(ui, data, GitView::Stash);
     let cur = ui
         .git
@@ -1167,13 +1109,11 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
     ];
     match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
         Some((_, text)) => {
-            let body = avail.saturating_sub(out.len());
+            let body = avail.saturating_sub(out.len()).max(1);
             out.extend(diff_text_rows(text, ui.scroll, body));
         }
-        None if out.len() < avail => out.push(spinner(ui.docs.tick, "stash diff")),
-        None => {}
+        None => out.push(spinner(ui.docs.tick, "stash diff")),
     }
-    out.truncate(avail);
     out
 }
 
@@ -1618,7 +1558,7 @@ fn help_row(view: GitView) -> PanelRow {
     PanelRow::plain(Line::Segs(segs))
 }
 
-/// `help_row` with the panel-width word right-aligned when it fits (these
+/// [`help_row`] with the panel-width word right-aligned when it fits (these
 /// frames have no tab bar). The returned `ColHit` sits on `row` and resolves
 /// to `Expand`, the same as the tab-row chip.
 fn help_row_with_chip(
@@ -2285,76 +2225,6 @@ mod tests {
         );
         // Only the "selected file diff" heading: no "file diff" loading spinner.
         assert_eq!(rendered.matches("file diff").count(), 1, "{rendered}");
-    }
-
-    #[test]
-    fn full_files_summary_respects_budget_and_keeps_stage_hint() {
-        let m = model();
-        let mut ui = ui(GitView::Files);
-        ui.hunks.insert(
-            "src/a.rs".into(),
-            vec![thegn_svc::git::Hunk {
-                header: "@@ -1,20 +1,20 @@".into(),
-                func: String::new(),
-                lines: (0..20).map(|i| ('+', format!("line {i}"))).collect(),
-                truncated: false,
-            }],
-        );
-
-        let rows = staging_region(&m.panel, &ui, true, 120, 5);
-        assert_eq!(rows.len(), 5, "the Files detail stays within its region budget");
-        assert_eq!(
-            text_of(&rows[4].line),
-            "enter to stage lines",
-            "the stage hint remains visible at the end of a clipped summary"
-        );
-    }
-
-    #[test]
-    fn commit_stat_rows_decode_git_quoted_paths() {
-        let patch = concat!(
-            "diff --git \"a/src/caf\\303\\251 file.rs\" \"b/src/caf\\303\\251 file.rs\"\n",
-            "--- \"a/src/caf\\303\\251 file.rs\"\n",
-            "+++ \"b/src/caf\\303\\251 file.rs\"\n",
-            "@@ -1 +1 @@\n-old\n+new\n",
-            "diff --git \"a/src/with\\ttab.rs\" \"b/src/with\\ttab.rs\"\n",
-            "--- \"a/src/with\\ttab.rs\"\n",
-            "+++ \"b/src/with\\ttab.rs\"\n",
-            "@@ -1 +1 @@\n-old\n+new\n",
-        );
-
-        let rendered = commit_stat_rows(patch, 4)
-            .iter()
-            .map(|row| text_of(&row.line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(rendered.contains("src/café file.rs"), "{rendered}");
-        assert!(rendered.contains(r"src/with\ttab.rs"), "{rendered}");
-        assert!(
-            !rendered.contains("\"a/"),
-            "the diff pair is not shown as a path: {rendered}"
-        );
-    }
-
-    #[test]
-    fn stash_region_does_not_force_a_diff_row_past_its_budget() {
-        let m = model();
-        let mut ui = ui(GitView::Stash);
-        ui.git.stash_diff = Some((
-            m.panel.stashes[0].sha.clone(),
-            "diff --git a/src/a.rs b/src/a.rs\n+change".into(),
-        ));
-
-        let rows = stash_region(&m.panel, &ui, 3);
-        assert_eq!(rows.len(), 3, "the three header rows consume the full budget");
-        assert!(!rows.iter().any(|row| text_of(&row.line).contains("diff --git")));
-
-        let loaded_rows = stash_region(&m.panel, &ui, 2);
-        assert_eq!(loaded_rows.len(), 2, "loaded stash header respects a short budget");
-
-        ui.git.stash_diff = None;
-        let pending_rows = stash_region(&m.panel, &ui, 3);
-        assert_eq!(pending_rows.len(), 3, "pending stash does not append a fourth row");
     }
 
     #[test]
