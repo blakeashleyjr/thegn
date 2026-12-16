@@ -25394,6 +25394,29 @@ async fn event_loop<T: Terminal>(
                                     palette = None;
                                     dirty = true;
                                     continue;
+                                } else if let Some(branch) = key.strip_prefix("git-remote-branch:")
+                                {
+                                    let wt_path = active_tab_path(&session);
+                                    let queued =
+                                        if let Some(focused_pane) = panes.table.get_mut(&focused) {
+                                            let cmd = format!(
+                                                "git -C {} checkout --detach {}\n",
+                                                thegn_core::util::sh_quote(
+                                                    &wt_path.display().to_string()
+                                                ),
+                                                thegn_core::util::sh_quote(branch),
+                                            );
+                                            focused_pane.write_input(cmd.as_bytes()).is_ok()
+                                        } else {
+                                            false
+                                        };
+                                    model.status = injected_command_status(
+                                        queued,
+                                        format!("Checked out remote ref {branch}"),
+                                    );
+                                    palette = None;
+                                    dirty = true;
+                                    continue;
                                 } else if let Some(tag) = key.strip_prefix("git-tag:") {
                                     model.status = format!("At tag {tag}");
                                     palette = None;
