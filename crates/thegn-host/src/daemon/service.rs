@@ -2626,7 +2626,6 @@ impl DaemonService {
                     cols,
                     worktree: worktree.clone(),
                     program,
-                    agent_launch: spec.agent.is_some(),
                     recipe,
                     forked_from: None,
                     handoff: None,
@@ -7272,7 +7271,6 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
-                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -10675,7 +10673,6 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "claude".into(),
-                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -10731,7 +10728,6 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "/bin/cat".into(),
-                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
@@ -10748,49 +10744,6 @@ mod tests {
         let json = serde_json::to_value(row).expect("serialize row");
         assert!(json.get("agent").is_none());
         assert!(json.get("state").is_none());
-        svc.shutdown_sessions().await;
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn raw_program_matching_agent_entry_name_is_not_classified_as_agent() {
-        let mut cfg = thegn_core::config::Config::default();
-        cfg.agents.push(thegn_core::config::NamedCommand {
-            backends: Vec::new(),
-            drawer_scope: Default::default(),
-            drawer_cwd: Default::default(),
-            name: "cat".into(),
-            command: "claude --model opus".into(),
-            hints: Vec::new(),
-            provider: Some("claude".into()),
-            harness: None,
-            resume: false,
-            route_via_proxy: false,
-            model: None,
-            env: Default::default(),
-            permissions: Vec::new(),
-            failover: Default::default(),
-            params: Default::default(),
-        });
-        let (svc, _events) = service_with_config(0, cfg);
-        let session = svc
-            .open(OpenSpec {
-                argv: vec!["/bin/cat".into()],
-                rows: 24,
-                cols: 80,
-                already_capped: true,
-                ..Default::default()
-            })
-            .await
-            .expect("open raw cat command");
-
-        let rows = svc.list_sessions().await.expect("roster");
-        let row = rows
-            .iter()
-            .find(|row| row.id == session.id)
-            .expect("live row");
-        assert!(!row.agent);
-        assert!(row.state.is_none());
         svc.shutdown_sessions().await;
     }
 
@@ -14411,65 +14364,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn sessions_open_classifies_named_agent_from_fresh_config() {
-        let state = crate::testenv::IsolatedState::new();
-        let worktree = tempfile::tempdir().expect("isolated worktree");
-        let config_dir = state.config_home().join("thegn");
-        std::fs::create_dir_all(&config_dir).expect("config directory");
-        std::fs::write(
-            config_dir.join("config.toml"),
-            r#"[sandbox]
-enabled = false
-
-[[agents]]
-name = "claude-opus"
-command = "sh"
-harness = "claude"
-"#,
-        )
-        .expect("fresh config");
-        crate::config_source::install(Vec::new(), None);
-
-        let mut boot = thegn_core::config::Config::default();
-        boot.sandbox.enabled = false;
-        let (svc, _events) = service_with_config(0, boot);
-        let session = svc
-            .open(OpenSpec {
-                cwd: Some(worktree.path().to_string_lossy().into_owned()),
-                worktree: Some(worktree.path().to_string_lossy().into_owned()),
-                rows: 24,
-                cols: 80,
-                agent: Some(thegn_svc::control::AgentLaunch {
-                    agent: "claude-opus".into(),
-                    backend: None,
-                    prompt: String::new(),
-                    headless: Some(false),
-                    bind_worktree: false,
-                    resume: None,
-                    continue_last: false,
-                    stage: None,
-                    permissions: Vec::new(),
-                    widen_permissions: false,
-                    fork: false,
-                    native_session_id: None,
-                }),
-                ..Default::default()
-            })
-            .await
-            .expect("freshly configured agent opens");
-
-        let rows = svc.list_sessions().await.expect("roster");
-        let row = rows
-            .iter()
-            .find(|row| row.id == session.id)
-            .expect("live row");
-        assert!(row.agent);
-        assert_eq!(row.state.as_deref(), Some("idle"));
-        svc.shutdown_sessions().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
     #[expect(
         clippy::disallowed_methods,
         reason = "synchronous Git fixture in a test"
@@ -15142,7 +15036,6 @@ harness = "claude"
                     cols: 80,
                     worktree: None,
                     program: "true".into(),
-                    agent_launch: false,
                     recipe: None,
                     forked_from: None,
                     handoff: None,
@@ -15190,7 +15083,6 @@ harness = "claude"
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
-                agent_launch: false,
                 recipe: None,
                 forked_from: None,
                 handoff: None,
