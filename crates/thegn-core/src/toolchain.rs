@@ -94,10 +94,8 @@ const SYNTH_IDENTITY_SCHEMA: &[u8] = b"thegn-synth-identity-v4";
 const SYNTH_POLICY: &[u8] = b"nix-attr-path-v2;stable-first-seen-package-order;max-list=256;\
     max-packages=256;max-input-bytes=32768;max-flake-bytes=40000";
 const SYNTH_NIXPKGS_REFERENCE: &[u8] = b"github:NixOS/nixpkgs/nixos-unstable";
-const SYNTH_SYSTEM_MATRIX: &[u8] =
-    b"x86_64-linux,aarch64-linux,x86_64-darwin,aarch64-darwin";
-const SYNTH_NIX_INVOCATION: &[u8] =
-    b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
+const SYNTH_SYSTEM_MATRIX: &[u8] = b"x86_64-linux,aarch64-linux,x86_64-darwin,aarch64-darwin";
+const SYNTH_NIX_INVOCATION: &[u8] = b"nix;flake-lock;develop-path-command-true;flakes+nix-command";
 const SYNTH_NIX_FEATURE_SCHEMA: &[u8] = b"flakes+nix-command;schema=1";
 
 /// A validated, bounded nixpkgs attribute path that is safe to render after `pkgs.`.
@@ -491,8 +489,8 @@ pub fn synth_dir_script(packages: &[String]) -> String {
          done; \
          [ \"$acquired\" = 1 ] || fail 'thegn-synth: lease busy'; \
          lease_identity=$(thegn_owner_identity 2>/dev/null || true); \
-         lease_owner="$$|$lease_identity"; \
-         printf '%s\\n' "$lease_owner" > "$lk/owner" || fail 'thegn-synth: lease owner write failed'; \
+         lease_owner=\"$$|$lease_identity\"; \
+         printf '%s\\n' \"$lease_owner\" > \"$lk/owner\" || fail 'thegn-synth: lease owner write failed'; \
          trap 'thegn_release_lease' 0; \
          trap 'exit 1' HUP INT TERM; \
          ready=\"$d/.thegn-ready\"; \
@@ -625,7 +623,10 @@ mod tests {
             packages_for(&[Language::Python], &tc).unwrap(),
             v(&["python3", "uv"])
         );
-        assert_eq!(packages_for(&[Language::Node], &tc).unwrap(), v(&["nodejs_22"]));
+        assert_eq!(
+            packages_for(&[Language::Node], &tc).unwrap(),
+            v(&["nodejs_22"])
+        );
         assert_eq!(packages_for(&[Language::Deno], &tc).unwrap(), v(&["deno"]));
         assert_eq!(
             packages_for(&[Language::Jvm], &tc).unwrap(),
@@ -675,15 +676,23 @@ mod tests {
     #[test]
     fn nix_attr_path_accepts_bounded_package_identifiers_and_dotted_sets() {
         assert_eq!(
-            parse_nix_attr_path("nodePackages.typescript").unwrap().as_str(),
+            parse_nix_attr_path("nodePackages.typescript")
+                .unwrap()
+                .as_str(),
             "nodePackages.typescript"
         );
         assert_eq!(
             parse_nix_attr_path("python3Packages.pip").unwrap().as_str(),
             "python3Packages.pip"
         );
-        assert_eq!(parse_nix_attr_path("scala-cli").unwrap().as_str(), "scala-cli");
-        assert_eq!(parse_nix_attr_path("foo'bar_2").unwrap().as_str(), "foo'bar_2");
+        assert_eq!(
+            parse_nix_attr_path("scala-cli").unwrap().as_str(),
+            "scala-cli"
+        );
+        assert_eq!(
+            parse_nix_attr_path("foo'bar_2").unwrap().as_str(),
+            "foo'bar_2"
+        );
         assert!(parse_nix_attr_path("").is_err());
         assert!(parse_nix_attr_path(".a").is_err());
         assert!(parse_nix_attr_path("a.").is_err());
@@ -749,7 +758,10 @@ mod tests {
             extra: items.clone(),
             ..Default::default()
         };
-        assert_eq!(packages_for(&[], &config).unwrap().len(), MAX_SYNTH_PACKAGES);
+        assert_eq!(
+            packages_for(&[], &config).unwrap().len(),
+            MAX_SYNTH_PACKAGES
+        );
         items.push("one_too_many".to_string());
         let config = ToolchainConfig {
             extra: items.clone(),
@@ -816,7 +828,10 @@ mod tests {
         let admitted = v(&["safe.path"]);
         assert!(synth_dir(&raw).is_err());
         assert!(synth_flake(&raw).is_err());
-        assert_eq!(synth_flake(&admitted).unwrap(), render_synth_flake(&admitted));
+        assert_eq!(
+            synth_flake(&admitted).unwrap(),
+            render_synth_flake(&admitted)
+        );
     }
 
     #[test]
@@ -1078,7 +1093,11 @@ mod tests {
             .env("HOME", home.path())
             .output()
             .expect("run interrupted-reclaimer recovery");
-        assert!(recovered.status.success(), "{}", String::from_utf8_lossy(&recovered.stderr));
+        assert!(
+            recovered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
         assert!(!lease.exists());
     }
 
@@ -1157,7 +1176,10 @@ mod tests {
             format!("{} {forged_hash} {lock_hash}", synth_hash(&packages)),
         )
         .expect("forged marker");
-        assert!(!run(), "matching hashes cannot authorize unexpected flake bytes");
+        assert!(
+            !run(),
+            "matching hashes cannot authorize unexpected flake bytes"
+        );
 
         std::fs::write(dir.join("flake.nix"), &flake).expect("restore flake");
         std::fs::write(
