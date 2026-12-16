@@ -10,6 +10,7 @@ use thegn_core::util;
 use thegn_proc::{End, Leader, Limits, Stream};
 
 const MAX_CACHE_STATUS_DIRENTS: usize = 16_384;
+const MAX_RERERE_CACHE_ENTRIES: usize = 1024;
 
 pub(super) struct Cache {
     _directory: Directory,
@@ -236,6 +237,13 @@ impl Cache {
     }
 
     fn gc(&self) -> anyhow::Result<()> {
+        self.gc_with_remover(remove_rerere_entry)
+    }
+
+    fn gc_with_remover(
+        &self,
+        remove_entry: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
         let stamp = self.gitdir.join("thegn-gc");
         let due = std::fs::metadata(&stamp)
             .and_then(|meta| meta.modified())
@@ -261,22 +269,53 @@ impl Cache {
             std::fs::write(stamp, b"gc\n")?;
         }
         let rr_cache = self.gitdir.join("rr-cache");
-        let mut entries = std::fs::read_dir(&rr_cache)
-            .map(|items| items.filter_map(Result::ok).collect::<Vec<_>>())
-            .unwrap_or_default();
-        if entries.len() > 1024 {
-            let excess = entries.len() - 1024;
-            entries.sort_by_key(|entry| {
-                entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH)
-            });
-            for entry in entries.into_iter().take(excess) {
-                Directory::open(&entry.path(), None)?.remove_tree()?;
+        prune_rerere_entries_with(&rr_cache, remove_entry);
+        Ok(())
+    }
+}
+
+fn remove_rerere_entry(path: &Path) -> std::io::Result<()> {
+    Directory::open(path, None)?.remove_tree()
+}
+
+fn prune_rerere_entries_with(
+    rr_cache: &Path,
+    remove_entry: impl Fn(&Path) -> std::io::Result<()>,
+) {
+    let Ok(items) = std::fs::read_dir(rr_cache) else {
+        return;
+    };
+    let mut entries = items
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .collect::<Vec<_>>();
+    if entries.len() <= MAX_RERERE_CACHE_ENTRIES {
+        return;
+    }
+    let excess = entries.len() - MAX_RERERE_CACHE_ENTRIES;
+    entries.sort_by_key(|entry| {
+        entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
+    let mut removed = 0;
+    for entry in entries {
+        if removed == excess {
+            break;
+        }
+        let path = entry.path();
+        match remove_entry(&path) {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                tracing::debug!(
+                    target: "thegn::integrate",
+                    path = %path.display(),
+                    %error,
+                    "could not prune queue rerere cache entry"
+                );
             }
         }
-        Ok(())
     }
 }
 
@@ -600,7 +639,10 @@ pub(super) fn train_merge(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CACHE_STATUS_DIRENTS, cache_status_items};
+    use super::{Cache, MAX_CACHE_STATUS_DIRENTS, MAX_RERERE_CACHE_ENTRIES, cache_status_items};
+    use crate::platform::gate_path::{Directory, Lock};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn cache_status_caps_total_dirents() {
@@ -611,6 +653,57 @@ mod tests {
         assert_eq!(
             dirents[MAX_CACHE_STATUS_DIRENTS - 1],
             MAX_CACHE_STATUS_DIRENTS - 1
+        );
+    }
+
+    #[test]
+    fn gc_continues_after_oldest_removal_failure_and_ignores_stray_files() {
+        if !crate::platform::gate_path::verified_workspace_supported() {
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("thegn-rerere-gc-test-")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root_path = std::fs::canonicalize(root.path()).unwrap();
+        let gitdir = root_path.join("git");
+        std::fs::create_dir(&gitdir).unwrap();
+        let rr_cache = gitdir.join("rr-cache");
+        std::fs::create_dir(&rr_cache).unwrap();
+        std::fs::write(rr_cache.join("stray"), b"not a cache directory").unwrap();
+        for index in 0..=MAX_RERERE_CACHE_ENTRIES {
+            std::fs::create_dir(rr_cache.join(format!("entry-{index}"))).unwrap();
+        }
+        std::fs::write(gitdir.join("thegn-gc"), b"gc\n").unwrap();
+        let cache = Cache {
+            _directory: Directory::open(&root_path, Some(&root_path)).unwrap(),
+            _lock: Lock::acquire(&root_path.join("rerere.lock")).unwrap(),
+            gitdir,
+        };
+        let failed_path = Arc::new(Mutex::new(None::<PathBuf>));
+        let first_path = failed_path.clone();
+
+        cache
+            .gc_with_remover(move |path| {
+                let mut failed_path = first_path.lock().unwrap();
+                if failed_path.is_none() {
+                    *failed_path = Some(path.to_owned());
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected oldest-entry removal failure",
+                    ));
+                }
+                drop(failed_path);
+                super::remove_rerere_entry(path)
+            })
+            .unwrap();
+
+        let failed_path = failed_path.lock().unwrap().clone().unwrap();
+        assert!(failed_path.is_dir(), "failed oldest candidate must remain");
+        assert!(rr_cache.join("stray").is_file(), "stray file must remain");
+        assert_eq!(
+            std::fs::read_dir(rr_cache).unwrap().count(),
+            MAX_RERERE_CACHE_ENTRIES + 1
         );
     }
 }

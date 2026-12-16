@@ -2,10 +2,10 @@
 //!
 //! Owns the process-global home [`IrohHome`] endpoint (a stable EndpointId whose
 //! secret key is persisted in the OS keyring) and the per-sandbox token mint.
-//! Provisioning injects `THEGN_HOME_NODE` (from [`home_node_id`]) +
-//! `THEGN_SANDBOX_AUTH` (from [`mint_token`]) into a machine; the machine's
+//! Provisioning injects `THEGN_HOME_NODE` (from `home_node_id`) +
+//! `THEGN_SANDBOX_AUTH` (from `mint_token`) into a machine; the machine's
 //! baked `tg-agent` dials home; and the pane path routes a connected sandbox's
-//! exec through [`current`] (see `pane::relay_exec`).
+//! exec through `current` (see `pane::relay_exec`).
 //!
 //! Opt-in via `THEGN_IROH=1` until a config field lands (config.rs is at its
 //! god-file ratchet ceiling).
@@ -24,6 +24,18 @@ const SECRET_ACCOUNT: &str = "iroh-home-node";
 static HOME: OnceLock<Arc<IrohHome>> = OnceLock::new();
 static STARTING: AtomicBool = AtomicBool::new(false);
 static WARNED_NOT_BUILT: AtomicBool = AtomicBool::new(false);
+
+fn token_verifier_with(
+    open: impl Fn() -> Option<thegn_core::db::Db> + Send + Sync + 'static,
+) -> Arc<dyn TokenVerifier> {
+    Arc::new(FnVerifier(move |hello: &thegn_core::iroh_wire::Hello| {
+        open()?.verify_iroh_token(&hello.token).ok().flatten()
+    }))
+}
+
+fn token_verifier() -> Arc<dyn TokenVerifier> {
+    token_verifier_with(|| thegn_core::db::Db::open().ok())
+}
 
 /// Whether the iroh call-home reach is enabled. Opt-in (`THEGN_IROH=1`) until
 /// a config field replaces the env toggle.
@@ -88,12 +100,7 @@ pub(crate) fn ensure_started() {
         return;
     };
     handle.spawn(async {
-        let verifier: Arc<dyn TokenVerifier> =
-            Arc::new(FnVerifier(|h: &thegn_core::iroh_wire::Hello| {
-                thegn_core::db::Db::open()
-                    .ok()
-                    .and_then(|db| db.verify_iroh_token(&h.token).ok().flatten())
-            }));
+        let verifier = token_verifier();
         match IrohHome::bind(Some(secret_key()), verifier).await {
             Ok((home, _registered)) => {
                 let _ = HOME.set(Arc::new(home)); // best-effort: first-set-wins: the first bound home serves for the process
@@ -156,6 +163,8 @@ pub(crate) fn injection_for(sandbox: &str) -> Option<thegn_svc::fly::IrohInject>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thegn_core::iroh_wire::Hello;
 
     #[test]
     fn hex_round_trips_32_bytes() {
@@ -175,5 +184,34 @@ mod tests {
         let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_IROH", "1")]);
         assert!(injection_for("wt").is_none());
         assert!(WARNED_NOT_BUILT.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn verifier_reopens_after_an_initial_database_open_failure() {
+        let root = tempfile::Builder::new()
+            .prefix("thegn-iroh-verifier-")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let path = root.path().join("state.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.mint_iroh_token("sandbox-a", "token-a", 1).unwrap();
+        drop(db);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let open_attempts = attempts.clone();
+        let verifier = token_verifier_with(move || {
+            if open_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                None
+            } else {
+                thegn_core::db::Db::open_at(&path).ok()
+            }
+        });
+        let hello = Hello {
+            token: "token-a".into(),
+            sandbox: "sandbox-a".into(),
+        };
+
+        assert_eq!(verifier.verify(&hello), None);
+        assert_eq!(verifier.verify(&hello), Some("sandbox-a".into()));
     }
 }
