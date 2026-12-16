@@ -72,6 +72,9 @@ const DAEMON_RUNTIME_WORKERS: usize = 4;
 /// of idle Tokio blocking threads.
 const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
 
+/// Keep an unresponsive control peer from holding the daemon past shutdown.
+const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
 
@@ -2251,7 +2254,17 @@ async fn run(
             app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
         )
         .with_graceful_shutdown(shutdown.cancelled_owned());
-        serve.await.context("daemon serve")
+        match tokio::time::timeout(CONTROL_DRAIN_DEADLINE, serve).await {
+            Ok(result) => result.context("daemon serve"),
+            Err(_) => {
+                tracing::warn!(
+                    target: "thegn::daemon",
+                    deadline = ?CONTROL_DRAIN_DEADLINE,
+                    "control connections did not drain before shutdown deadline"
+                );
+                Ok(())
+            }
+        }
     };
     with_daemon_teardown(body, &svc, &sock, socket_identity).await
 }

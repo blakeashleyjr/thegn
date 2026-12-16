@@ -656,6 +656,8 @@ TCP callers MUST present an admin-scoped token.
   streams are open
 - **THEN** those streams terminate so graceful serving can finish and daemon
   teardown stops all owned sessions
+- **AND** the daemon proceeds to session teardown after a bounded connection
+  drain even if a peer stops reading before the stream can observe cancellation
 
 #### Scenario: An operator stops a daemon while an upgrade is waiting on its schema lease
 
