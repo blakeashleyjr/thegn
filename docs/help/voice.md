@@ -101,7 +101,8 @@ recording. Silence and low-level steady noise are skipped before transcription;
 the final embedded pass keeps 200 ms of context around detected speech. Previews
 use their full rolling windows so their offsets remain aligned. Only the final
 full-recording transcript reaches a pane. Stopping closes the device before
-finalization. Cancellation, config replacement, or pane closure during capture
+finalization, and terminal results wait for worker shutdown to be confirmed.
+Cancellation, config replacement, or pane closure during capture
 discards the current preview. A completed final transcript that loses focus is
 held for explicit insertion as described above.
 
