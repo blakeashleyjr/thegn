@@ -242,11 +242,13 @@ mod tests {
             }
         });
         assert!(first.is_empty());
+        assert!(!fail_once);
 
-        let retry = reader.poll_with_open(Active::open);
+        let retry = reader.poll();
         assert!(retry.is_empty());
         append(&path, b"later\n");
         assert_eq!(reader.poll(), ["later"]);
+        assert!(reader.poll().is_empty());
     }
 
     #[test]
