@@ -8,7 +8,6 @@ pub(super) struct Fixture {
     root: PathBuf,
     repo: PathBuf,
     remote_home: PathBuf,
-    ssh_log: PathBuf,
     dtach_log: PathBuf,
 }
 
@@ -106,7 +105,6 @@ impl Fixture {
             root,
             repo,
             remote_home,
-            ssh_log,
             dtach_log,
         };
         fixture.wait_ready();
