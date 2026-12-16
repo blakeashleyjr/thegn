@@ -1555,6 +1555,14 @@ with a fresh probe MUST perform zero transfers and zero installs.
 - **THEN** provisioning resumes from the last durable checkpoint (a partial
   image transfer continues from its recorded byte offset)
 
+#### Scenario: A stalled cat transfer retains its partial
+
+- **WHEN** the SSH cat transfer stops making byte progress and its stall
+  deadline expires, including after stdin has closed
+- **THEN** the transfer returns a transient error, reaps its child, and keeps
+  the remote partial so the next provisioning attempt resumes at its byte
+  offset
+
 ### Requirement: Concurrent provisioning of one host is single-flight
 
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)

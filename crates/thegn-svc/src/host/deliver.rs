@@ -10,8 +10,8 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use thegn_core::image::{Digest, ImageRef, managed_tag};
@@ -333,7 +333,15 @@ fn cat_append(
     total: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
-    cat_append_with_limit(runner, tar, remote_partial, offset, total, progress, STALL_LIMIT)
+    cat_append_with_limit(
+        runner,
+        tar,
+        remote_partial,
+        offset,
+        total,
+        progress,
+        STALL_LIMIT,
+    )
 }
 
 fn cat_append_with_limit(
@@ -348,125 +356,271 @@ fn cat_append_with_limit(
     use std::process::{Command, Stdio};
     let argv =
         runner.control_shell_argv(&format!("cat -- >> {}", remote_path_expr(remote_partial)));
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ClassifiedErr::permanent(format!("transfer: spawn: {e}")))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ClassifiedErr::permanent("transfer: no stdin"))?;
-
-    let stderr = child.stderr.take().ok_or_else(|| ClassifiedErr::permanent("transfer: no stderr"))?;
-    let stderr_thread = thegn_core::thread_name::spawn_named("thegn-dlv-stderr", move || {
-        let mut reader = stderr;
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => kept.extend_from_slice(&buf[..n.min(8192usize.saturating_sub(kept.len()))]),
-            }
-        }
-        String::from_utf8_lossy(&kept).into_owned()
-    });
-    let child = Arc::new(Mutex::new(child));
-    // Stall watchdog: a side thread kills the child when the byte counter
-    // hasn't moved for STALL_LIMIT (a blocked write can't time itself out).
-    let sent = Arc::new(AtomicU64::new(offset));
-    // Set by the watchdog when it kills the child, so the resulting broken
-    // pipe / signal exit is reported as the retryable stall it is.
-    let stalled = Arc::new(AtomicBool::new(false));
-    let watchdog = {
-        let sent = Arc::clone(&sent);
-        let child = Arc::clone(&child);
-        let stalled = Arc::clone(&stalled);
-        thegn_core::thread_name::spawn_named("thegn-dlv-wdog", move || {
-            let mut last = sent.load(Ordering::Relaxed);
-            let mut last_change = Instant::now();
+        .stderr(Stdio::piped());
+    supervise_transfer_command(
+        &mut command,
+        stall_limit,
+        offset,
+        total,
+        progress,
+        "transfer: remote append",
+        move |mut stdin, _stdout, sent, cancelled| {
+            let mut f = std::fs::File::open(tar)
+                .map_err(|e| ClassifiedErr::permanent(format!("transfer: open: {e}")))?;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| ClassifiedErr::permanent(format!("transfer: seek: {e}")))?;
+            let mut buf = vec![0u8; CHUNK];
             loop {
-                std::thread::sleep(Duration::from_millis(10));
-                let Ok(mut child) = child.lock() else { return };
-                if child.try_wait().ok().flatten().is_some() { return; }
-                let now = sent.load(Ordering::Relaxed);
-                if now != last {
-                    last = now;
-                    last_change = Instant::now();
-                } else if last_change.elapsed() >= stall_limit {
-                    stalled.store(true, Ordering::Relaxed);
-                    // best-effort: kill the stalled ssh child; the write side
-                    // then errors out and reports the stall.
-                    let _ = child.kill();
-                    return;
+                let n = f
+                    .read(&mut buf)
+                    .map_err(|e| ClassifiedErr::permanent(format!("transfer: read: {e}")))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let mut written = 0;
+                while written < n {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(ClassifiedErr::transient("transfer stopped"));
+                    }
+                    match stdin.write(&buf[written..n]) {
+                        Ok(0) => {
+                            return Err(ClassifiedErr::transient("transfer: child closed stdin"));
+                        }
+                        Ok(count) => {
+                            written += count;
+                            sent.fetch_add(count as u64, Ordering::Relaxed);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => {
+                            return Err(ClassifiedErr::transient(format!(
+                                "transfer: write: {error}"
+                            )));
+                        }
+                    }
                 }
             }
-        })
-    };
+        },
+    )
+}
 
-    let stream = (|| -> Result<(), ClassifiedErr> {
-        let mut f = std::fs::File::open(tar)
-            .map_err(|e| ClassifiedErr::permanent(format!("transfer: open: {e}")))?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| ClassifiedErr::permanent(format!("transfer: seek: {e}")))?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut cursor = offset;
-        loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| ClassifiedErr::permanent(format!("transfer: read: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            // A mid-stream write failure IS the flaky-link case (channel died,
-            // stall-watchdog kill): transient — the partial resumes next try.
-            stdin.write_all(&buf[..n]).map_err(|e| {
-                ClassifiedErr::transient(format!(
-                    "transfer stalled or channel died at {cursor}/{total} bytes: {e}"
-                ))
-            })?;
-            cursor += n as u64;
-            sent.store(cursor, Ordering::Relaxed);
-            progress(cursor, Some(total));
-        }
-        stdin
-            .flush()
-            .map_err(|e| ClassifiedErr::transient(format!("transfer: flush: {e}")))?;
-        Ok(())
-    })();
-    drop(stdin); // close the pipe so the remote cat finishes
+/// Run a configured child with a cancellable input/progress source. Child
+/// polling, timeout, and reaping have one owner; the I/O worker reports each
+/// successful byte write so slow but continuing transfers refresh the limit.
+fn supervise_transfer_command<F>(
+    command: &mut std::process::Command,
+    stall_limit: Duration,
+    offset: u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    label: &'static str,
+    transfer: F,
+) -> Result<(), ClassifiedErr>
+where
+    F: FnOnce(
+            std::process::ChildStdin,
+            Option<std::process::ChildStdout>,
+            Arc<AtomicU64>,
+            Arc<AtomicBool>,
+        ) -> Result<(), ClassifiedErr>
+        + Send
+        + 'static,
+{
+    supervise_transfer_command_with_deadline_hook(
+        command,
+        stall_limit,
+        offset,
+        total,
+        progress,
+        label,
+        transfer,
+        || {},
+    )
+}
+
+fn supervise_transfer_command_with_deadline_hook<F, H>(
+    command: &mut std::process::Command,
+    stall_limit: Duration,
+    offset: u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    label: &'static str,
+    transfer: F,
+    mut deadline_hook: H,
+) -> Result<(), ClassifiedErr>
+where
+    F: FnOnce(
+            std::process::ChildStdin,
+            Option<std::process::ChildStdout>,
+            Arc<AtomicU64>,
+            Arc<AtomicBool>,
+        ) -> Result<(), ClassifiedErr>
+        + Send
+        + 'static,
+    H: FnMut(),
+{
+    use std::process::Stdio;
+
+    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    crate::plugin::proc::set_process_group(command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| ClassifiedErr::permanent(format!("transfer: spawn: {error}")))?;
+    let stderr = TransferStderr::spawn(child.stderr.take());
+    let Some(stdin) = child.stdin.take() else {
+        crate::plugin::proc::kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr.finish_by(Instant::now() + Duration::from_secs(2));
+        return Err(ClassifiedErr::permanent("transfer: no stdin"));
+    };
+    let stdout = child.stdout.take();
+    // Nonblocking writes make cancellation independent of whether a wrapper
+    // or one of its descendants still holds the read end open.
+    if let Err(error) = set_pipe_nonblocking(&stdin) {
+        crate::plugin::proc::kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr.finish_by(Instant::now() + Duration::from_secs(2));
+        return Err(ClassifiedErr::permanent(format!(
+            "transfer: configure nonblocking stdin: {error}"
+        )));
+    }
+    let sent = Arc::new(AtomicU64::new(offset));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_sent = Arc::clone(&sent);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker = thegn_core::thread_name::spawn_named("thegn-dlv-write", move || {
+        transfer(stdin, stdout, worker_sent, worker_cancelled)
+    });
+    let mut last_sent = offset;
+    let mut last_progress = Instant::now();
+    let mut timed_out = false;
     let status = loop {
         let status = child
-            .lock()
-            .map_err(|_| ClassifiedErr::permanent("transfer: child lock poisoned"))?
             .try_wait()
-            .map_err(|e| ClassifiedErr::permanent(format!("transfer: wait: {e}")))?;
+            .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?;
         if let Some(status) = status {
+            cancelled.store(true, Ordering::Relaxed);
             break status;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let current = sent.load(Ordering::Relaxed);
+        if current != last_sent {
+            last_sent = current;
+            last_progress = Instant::now();
+            progress(current, Some(total));
+        } else if last_progress.elapsed() >= stall_limit {
+            // Recheck at the deadline boundary: if exit and expiry became
+            // ready together, a completed child wins over the timeout kill.
+            deadline_hook();
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                break status;
+            }
+            timed_out = true;
+            cancelled.store(true, Ordering::Relaxed);
+            crate::plugin::proc::kill_group(child.id());
+            let _ = child.kill();
+            break child
+                .wait()
+                .map_err(|error| ClassifiedErr::permanent(format!("transfer: wait: {error}")))?;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let _ = watchdog.join(); // best-effort: join failure (thread panic) must not mask the transfer error
-    if stalled.load(Ordering::Relaxed) {
+    cancelled.store(true, Ordering::Relaxed);
+    let transfer_result = worker
+        .join()
+        .unwrap_or_else(|_| Err(ClassifiedErr::permanent("transfer: I/O worker panicked")));
+    let err = stderr.finish_by(Instant::now() + Duration::from_secs(2));
+    if timed_out {
         return Err(ClassifiedErr::transient(format!(
             "transfer stalled: no progress for {}s at {}/{total} bytes",
             stall_limit.as_secs(),
             sent.load(Ordering::Relaxed)
         )));
     }
-    // A remote append that exited on its own (unwritable path, disk full,
-    // ssh refusal) is the real cause of any broken pipe on our side: report
-    // its exit and stderr, not a generic transient "channel died".
-    let err = stderr_thread.join().unwrap_or_default();
     if !status.success() {
         return Err(ClassifiedErr {
             class: classify_exec(status.code(), false, &err),
-            msg: describe_exec_failure("transfer: remote append", status.code(), false, &err),
+            msg: describe_exec_failure(label, status.code(), false, &err),
         });
     }
-    stream
+    transfer_result
+}
+
+#[cfg(unix)]
+fn set_pipe_nonblocking(pipe: &std::process::ChildStdin) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fcntl only reads and updates flags for this live pipe descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn set_pipe_nonblocking(_pipe: &std::process::ChildStdin) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A continuously drained stderr tail. Its finish deadline prevents a child
+/// descendant that inherited stderr from holding transfer completion open.
+struct TransferStderr {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl TransferStderr {
+    fn spawn(pipe: Option<std::process::ChildStderr>) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&bytes);
+        let reader = thegn_core::thread_name::spawn_named("thegn-dlv-err", move || {
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(mut tail) = kept.lock() else { break };
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > 8192 {
+                            let excess = tail.len() - 8192;
+                            tail.drain(..excess);
+                        }
+                    }
+                }
+            }
+        });
+        Self { bytes, reader }
+    }
+
+    fn finish_by(self, until: Instant) -> String {
+        while !self.reader.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let captured = self
+            .bytes
+            .lock()
+            .map(|bytes| bytes.clone())
+            .unwrap_or_default();
+        if self.reader.is_finished() {
+            let _ = self.reader.join();
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    }
 }
 
 /// rsync `--partial --inplace` variant: sturdier resume; progress scraped from
@@ -656,6 +810,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d); // best-effort: test tmp cleanup
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn fake_input(
+        payload: Vec<u8>,
+    ) -> impl FnOnce(
+        std::process::ChildStdin,
+        Option<std::process::ChildStdout>,
+        Arc<AtomicU64>,
+        Arc<AtomicBool>,
+    ) -> Result<(), ClassifiedErr>
+    + Send
+    + 'static {
+        move |mut stdin, _stdout, sent, cancelled| {
+            let mut offset = 0;
+            while offset < payload.len() {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(ClassifiedErr::transient("fake transfer cancelled"));
+                }
+                match stdin.write(&payload[offset..]) {
+                    Ok(0) => return Err(ClassifiedErr::transient("fake child closed stdin")),
+                    Ok(count) => {
+                        offset += count;
+                        sent.fetch_add(count as u64, Ordering::Relaxed);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => return Err(ClassifiedErr::transient(error.to_string())),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_command(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        command
     }
 
     fn run_staging_command(cmd: &str, functions: &str) -> bool {
@@ -1128,6 +1321,133 @@ mod tests {
             first_progress.unwrap() > cut as u64,
             "streaming started FROM the offset (remainder only), got {first_progress:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_supervisor_bounds_a_blocked_write_and_preserves_partial() {
+        let dir = tmpdir("blocked-write");
+        let partial = dir.join("dst.partial");
+        std::fs::write(&partial, b"already received").unwrap();
+        let command_script = format!(
+            "head -c 4096 >> {}; sleep 5",
+            thegn_core::util::sh_quote(&partial.to_string_lossy())
+        );
+        let mut command = fake_command(&command_script);
+        let start = Instant::now();
+        let result = supervise_transfer_command(
+            &mut command,
+            Duration::from_millis(100),
+            16,
+            16 + 8 * 1024 * 1024,
+            &mut |_, _| {},
+            "fake transfer",
+            fake_input(vec![7; 8 * 1024 * 1024]),
+        );
+        assert!(result.as_ref().is_err_and(|error| error.is_transient()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let retained = std::fs::read(partial).unwrap();
+        assert!(retained.starts_with(b"already received"));
+        assert!(retained.len() > b"already received".len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_supervisor_times_out_after_stdin_eof_and_reaps_child() {
+        let mut command = fake_command("cat >/dev/null; sleep 5");
+        let start = Instant::now();
+        let result = supervise_transfer_command(
+            &mut command,
+            Duration::from_millis(100),
+            700,
+            703,
+            &mut |_, _| {},
+            "fake transfer",
+            fake_input(b"xyz".to_vec()),
+        );
+        assert!(result.as_ref().is_err_and(|error| error.is_transient()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // The supervisor returns only after wait() reaps the child.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_supervisor_refreshes_stall_limit_for_each_byte_progress() {
+        let mut command = fake_command("cat >/dev/null");
+        let mut seen = Vec::new();
+        let slow_input = |mut stdin: std::process::ChildStdin,
+                          _stdout: Option<std::process::ChildStdout>,
+                          sent: Arc<AtomicU64>,
+                          cancelled: Arc<AtomicBool>| {
+            for byte in b"abc" {
+                std::thread::sleep(Duration::from_millis(100));
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(ClassifiedErr::transient("slow transfer cancelled"));
+                }
+                stdin
+                    .write_all(&[*byte])
+                    .map_err(|error| ClassifiedErr::transient(error.to_string()))?;
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        supervise_transfer_command(
+            &mut command,
+            Duration::from_millis(200),
+            0,
+            3,
+            &mut |done, _| seen.push(done),
+            "fake transfer",
+            slow_input,
+        )
+        .expect("ongoing byte progress refreshes the stall limit");
+        assert_eq!(seen.last(), Some(&3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_supervisor_keeps_the_final_diagnostic_after_noisy_stderr() {
+        let mut command = fake_command(
+            "i=0; while [ $i -lt 20000 ]; do printf x >&2; i=$((i + 1)); done; \
+             printf 'Permission denied\\n' >&2; exit 255",
+        );
+        let result = supervise_transfer_command(
+            &mut command,
+            Duration::from_secs(2),
+            0,
+            0,
+            &mut |_, _| {},
+            "fake transfer",
+            fake_input(Vec::new()),
+        );
+        let error = result.expect_err("fake child exits with an error");
+        assert!(error.msg.contains("Permission denied"), "{}", error.msg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_supervisor_prefers_reap_when_exit_and_expiry_are_ready_together() {
+        let dir = tmpdir("exit-expiry-race");
+        let ready = dir.join("exit-now");
+        let script = format!(
+            "while [ ! -e {} ]; do sleep 0.001; done; exit 0",
+            thegn_core::util::sh_quote(&ready.to_string_lossy())
+        );
+        let mut command = fake_command(&script);
+        let result = supervise_transfer_command_with_deadline_hook(
+            &mut command,
+            Duration::ZERO,
+            0,
+            0,
+            &mut |_, _| {},
+            "fake transfer",
+            fake_input(Vec::new()),
+            || {
+                std::fs::write(&ready, b"exit").unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            },
+        );
+        assert!(result.is_ok(), "reaped success must win over deadline kill");
     }
 
     #[test]
