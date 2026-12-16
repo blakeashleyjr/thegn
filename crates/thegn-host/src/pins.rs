@@ -504,7 +504,7 @@ pub(crate) fn spawn_pin(
     supervisor: &mut PinSupervisor,
     active_dir: Option<std::path::PathBuf>,
     center: Rect,
-) -> Option<u32> {
+) -> anyhow::Result<u32> {
     let argv = PinSupervisor::argv(pin);
     let env: Vec<(String, String)> = PinSupervisor::spawn_env(pin).into_iter().collect();
     let cwd = pin_cwd(pin, active_dir);
@@ -512,9 +512,9 @@ pub(crate) fn spawn_pin(
     match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, center) {
         Ok(id) => {
             supervisor.attach(pin, id);
-            Some(id)
+            Ok(id)
         }
-        Err(_) => None,
+        Err(error) => Err(error),
     }
 }
 
@@ -542,6 +542,36 @@ mod tests {
             corner_width: None,
             corner_height: None,
         }
+    }
+
+    #[test]
+    fn spawn_pin_returns_the_spawn_error_for_a_missing_working_directory() {
+        let workdir = tempfile::tempdir().unwrap();
+        let missing = workdir.path().join("removed-cwd");
+        std::fs::create_dir(&missing).unwrap();
+        std::fs::remove_dir(&missing).unwrap();
+
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut supervisor = PinSupervisor::new(true, 0.2);
+        let mut configured = pin("broken-cwd", PinLocation::Strip);
+        configured.cwd = Some(missing.to_string_lossy().into_owned());
+
+        let result = spawn_pin(
+            &configured,
+            &mut panes,
+            &mut supervisor,
+            None,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        assert!(result.is_err(), "the caller must receive the PTY spawn cause");
+        assert!(supervisor.instances().is_empty(), "failed spawns are not attached");
     }
 
     #[test]

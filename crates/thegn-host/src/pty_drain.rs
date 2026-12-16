@@ -1313,16 +1313,27 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .into_iter()
                     .collect();
                 let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) = ctx
+                match ctx
                     .panes
                     .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
                 {
-                    ctx.supervisor.reattach(&name, fresh);
-                    *ctx.corner = Some(fresh);
-                    *ctx.corner_name = Some(name);
-                    // Corner panes parse on the loop (kitty relay feeds
-                    // text pieces at exact cursor positions).
-                    ctx.panes.enter_corner_role(fresh);
+                    Ok(fresh) => {
+                        ctx.supervisor.reattach(&name, fresh);
+                        *ctx.corner = Some(fresh);
+                        *ctx.corner_name = Some(name);
+                        // Corner panes parse on the loop (kitty relay feeds
+                        // text pieces at exact cursor positions).
+                        ctx.panes.enter_corner_role(fresh);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "thegn::pins",
+                            pin = %name,
+                            error = %error,
+                            "pin respawn failed"
+                        );
+                        ctx.model.status = pin_respawn_failure_notice(&name, &error);
+                    }
                 }
             }
         }
@@ -1352,11 +1363,20 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         .into_iter()
                         .collect();
                     let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) =
-                        ctx.panes
-                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
+                    match ctx
+                        .panes
+                        .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
                     {
-                        ctx.supervisor.reattach(&name, fresh);
+                        Ok(fresh) => ctx.supervisor.reattach(&name, fresh),
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "thegn::pins",
+                                pin = %name,
+                                error = %error,
+                                "pin respawn failed"
+                            );
+                            ctx.model.status = pin_respawn_failure_notice(&name, &error);
+                        }
                     }
                 }
             }
@@ -1939,6 +1959,10 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     left_for_materialize
 }
 
+fn pin_respawn_failure_notice(name: &str, error: &anyhow::Error) -> String {
+    format!("Pin '{name}' failed to respawn: {error:#}")
+}
+
 /// A standalone terminal's last shell exited: tear the terminal down instead of
 /// respawning. Mirrors `handlers::sidebar_actions::close_terminal` for the drain
 /// context — a multi-tab terminal loses just the dead tab, and when its last tab
@@ -2135,6 +2159,15 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn pin_respawn_failure_notice_names_pin_and_spawn_cause() {
+        let error = anyhow::anyhow!("working directory missing");
+        assert_eq!(
+            pin_respawn_failure_notice("watcher", &error),
+            "Pin 'watcher' failed to respawn: working directory missing"
+        );
+    }
 
     #[test]
     fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {
