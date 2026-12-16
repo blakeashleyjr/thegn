@@ -186,7 +186,7 @@ pub(crate) fn retarget_active(sb: &mut SidebarState, model: &mut FrameModel, ses
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cycle_tab(
     next: bool,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     model: &mut FrameModel,
     sb: &mut SidebarState,
     panes: &mut Panes,
@@ -194,11 +194,7 @@ pub(crate) fn cycle_tab(
     cfg: &thegn_core::config::Config,
     center: Rect,
 ) {
-    if next {
-        session.next_tab();
-    } else {
-        session.prev_tab();
-    }
+    crate::session_handle::SessionHandle::cycle_tab(session, next);
     finish_switch(session, model, sb, panes, drawer_runtime, cfg, center);
 }
 
@@ -211,7 +207,7 @@ pub(crate) fn cycle_tab(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cycle_worktree(
     next: bool,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     model: &mut FrameModel,
     sb: &mut SidebarState,
     panes: &mut Panes,
@@ -238,7 +234,7 @@ pub(crate) fn cycle_worktree(
         && n > 1
     {
         let step = if next { (p + 1) % n } else { (p + n - 1) % n };
-        session.switch_to(order[step]);
+        crate::session_handle::SessionHandle::switch_to_group(session, order[step]);
     }
     finish_switch(session, model, sb, panes, drawer_runtime, cfg, center);
     session.active

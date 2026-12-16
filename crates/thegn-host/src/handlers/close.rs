@@ -7,6 +7,7 @@
 //! git is the source of truth).
 
 use crate::run::{SidebarState, persist_session_layout_cached, refresh_tab_model};
+use crate::session_handle::SessionHandle as _;
 
 fn close_target(session: &crate::session::Session) -> Option<(String, String, usize, usize, bool)> {
     let gi = session
@@ -25,7 +26,7 @@ fn close_target(session: &crate::session::Session) -> Option<(String, String, us
 
 /// The loop-scope state the close helpers touch, borrowed for the call.
 pub(crate) struct CloseCtx<'a> {
-    pub session: &'a mut crate::session::Session,
+    pub session: &'a mut crate::session_handle::LocalSession,
     pub panes: &'a mut crate::panes::Panes,
     pub model: &'a mut crate::chrome::FrameModel,
     pub sb: &'a mut SidebarState,
@@ -52,11 +53,7 @@ pub(crate) fn close_pane(cx: &mut CloseCtx<'_>) {
     if pane_count <= 1 {
         cx.model.status = "Only one pane — use Close tab to close the tab".into();
     } else {
-        let removed = cx
-            .session
-            .active_tab_mut()
-            .map(|t| t.remove_pane_and_refocus(focused))
-            .unwrap_or(false);
+        let removed = cx.session.close_pane(focused);
         if removed {
             cx.panes.table.remove(&focused);
             cx.panes.forget_pane_metadata(focused);
@@ -108,7 +105,7 @@ pub(crate) fn close_tab(
     // the re-key names the group that actually loses a tab.
     let target = close_target(cx.session);
     let mut session_end_error = None;
-    match cx.session.close_active_tab() {
+    match cx.session.close_tab() {
         crate::session::CloseResult::Tab(tab) => {
             for id in tab.center.pane_ids() {
                 cx.panes.table.remove(&id);
