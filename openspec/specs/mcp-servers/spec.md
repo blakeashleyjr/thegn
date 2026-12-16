@@ -187,3 +187,30 @@ SHALL return JSON-RPC `-32601`; known tools hidden by policy SHALL return
 
 - **WHEN** a caller names a tool not advertised by the server
 - **THEN** the server returns JSON-RPC error code `-32601`
+
+### Requirement: MCP tool coverage and safety categories are explicit
+
+Every capability-catalog row whose surface set includes MCP SHALL either be
+served as a `thegn mcp serve` state tool or be excluded with a typed
+`GapDisposition` and a written reason in `SURFACE_GAPS`. Each advertised state
+tool SHALL carry an explicit category (`read`, `write` or `destructive`) in its
+`tools/list` `_meta["thegn/category"]`, consistent with the standard
+`readOnlyHint` and `destructiveHint` annotations; a write tool not deliberately
+marked non-destructive SHALL be advertised `destructive`. The `_meta` SHALL
+also carry the catalog id (`thegn/capability`), the enabling scope
+(`thegn/scope`) — the same scope a refused call names — the introducing
+version (`thegn/since`) and the tool contract version (`thegn/contract`). The
+generated ledger `docs/api/mcp-tools.md` SHALL list every applicable row with
+its tool or exclusion and SHALL match the catalog.
+
+#### Scenario: Discovery names the category and scope
+
+- **WHEN** an agent lists the tools of a server granted `--scopes write`
+- **THEN** each entry's `_meta` names its category and enabling scope, and
+  read tools are the only ones with `readOnlyHint: true`
+
+#### Scenario: An applicable row is never silently missing
+
+- **WHEN** a catalog row lists the MCP surface but no state tool serves it
+- **THEN** the build fails unless the row has a typed disposition and reason,
+  and the generated ledger shows it as excluded
