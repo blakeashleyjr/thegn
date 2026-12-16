@@ -3363,6 +3363,71 @@ fn rows_with_empty_repo_root_or_tab_name_are_never_ambiguous() {
     assert!(super::ambiguous_registry_tabs(&rows).is_empty());
 }
 
+/// Minimal pipeline rows have no legacy tab identity and must not produce a
+/// quarantine warning or stamp during the hydrate registry pass.
+#[test]
+fn empty_pipeline_registry_rows_do_not_warn_or_write_quarantine() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for (index, path) in ["/pipeline/one", "/pipeline/two", "/pipeline/three"]
+        .iter()
+        .enumerate()
+    {
+        db.set_worktree_env(path, "pipeline").unwrap();
+        assert_eq!(index + 1, db.worktrees().unwrap().len());
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (listed, _) = super::db_worktree_list_with_snapshot(
+            &db,
+            &thegn_core::config::Config::default(),
+        );
+        assert!(listed.is_empty(), "empty tab names are not sidebar tabs");
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("quarantined ambiguous legacy tab"),
+        "empty pipeline rows must not be reported as ambiguous: {log}"
+    );
+    assert!(
+        db.quarantined_worktree_rows().unwrap().is_empty(),
+        "empty pipeline rows must not receive quarantine stamps"
+    );
+}
+
 /// THE-516: `db_worktree_list` omits EXACTLY the contested rows (so nothing
 /// routes to an arbitrary claimant), keeps every other row, deletes nothing,
 /// and stamps the contested rows so the startup notice and `thegn doctor` can
