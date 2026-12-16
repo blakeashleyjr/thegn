@@ -52,7 +52,10 @@ provider) appear in the panel's **system → environments** section — `↵`
 token (the outcome pops as a toast and is logged), `n` opens the add
 wizard (on the stable channel it offers `local`, `ssh`, `sprites` and `vercel`;
 the other kinds appear on the dev channel), and `x`
-removes it after a confirm (removal also forgets the stored token). The
+removes it after a confirm (removal also attempts to forget the stored token;
+if the keyring or secrets file refuses or times out, a toast says the token may
+remain and shows a quoted retry command such as
+`thegn secret rm -- 'team dev'`; backend details are in System ▸ Logs). The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or
@@ -571,7 +574,9 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
 - **Status for this worktree.** `thegn env status [--watch] [--interval SECS]
 [--json]` reports the current worktree's remote sandbox on any exec-capable
   provider: provider state, size and region, time left before
-  `max_lifetime_secs`, estimated cost (hourly burn and accrued), and the same
+  `max_lifetime_secs` (for a sprite, counted from the later of its creation
+  and its ledger record, so an adopted sprite counts from adoption, as
+  `env reap` does), estimated cost (hourly burn and accrued), and the same
   health probe. A sandbox the provider reports cold, stopped or suspended is
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
@@ -1164,10 +1169,17 @@ count toward `max_instances`. If the create outcome is unknown, such as after a
 lost response, the reservation remains; retrying the create, or reopening the
 worktree once machine0 lists the VM, adopts it (waits for it, applies
 provisioning, and records its SSH key) instead of creating a duplicate. The
-reservation is retired only after adoption is ready. The error says to retry
+reservation is retired only after provisioning and SSH custody publication
+succeed, including after restore. A custody-ledger lock wait is bounded and
+runs off the async runtime. The error says to retry
 later or destroy the sandbox to retire the reservation. A VM with that name
-and no pending create from this machine is refused. The Sprites list follows
-every page and refuses results over its page or row limit, or an ambiguous
+and no pending create from this machine is refused. A machine0 destroy
+treats only an explicit VM absence from a machine0 business response as an
+already-gone VM; a JSON-RPC "Method not found" or an HTTP error status from the
+MCP endpoint itself, such as a 404 for an expired session or a wrong endpoint
+path, fails the destroy and keeps local state and SSH custody. A machine0
+restore records SSH custody for the recreated VM. The
+Sprites list follows every page and refuses results over its page or row limit, or an ambiguous
 continuation, rather than treating a partial list as complete. Configured
 provider ids at `env.<name>.provider.id` must be lowercase for Sprites,
 Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.

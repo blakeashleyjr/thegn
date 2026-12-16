@@ -101,7 +101,24 @@ pub struct Hello {
     /// Human-readable server identity (hostname + version).
     pub server: String,
     /// The scopes the presented token holds (what this stream may see/do).
+    /// Unknown scope names from a newer server are dropped on decode (never an
+    /// escalation, matching `ScopeSet::parse` and the gRPC projection) rather
+    /// than failing the whole greeting and tearing the stream down.
+    #[serde(deserialize_with = "deserialize_known_scopes")]
     pub scopes: Vec<Scope>,
+}
+
+fn deserialize_known_scopes<'de, D>(deserializer: D) -> Result<Vec<Scope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(names
+        .iter()
+        .filter_map(|name| {
+            serde_json::from_value::<Scope>(serde_json::Value::String(name.clone())).ok()
+        })
+        .collect())
 }
 
 /// Header of a byte-carrying pane frame (rides length-prefixed before the raw
@@ -249,22 +266,19 @@ pub enum FeedFilterError {
 
 impl std::fmt::Display for FeedFilterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Name every kind the filter accepts: the opt-in notice kinds are valid
+        // filter values too, so omitting them would misreport the vocabulary.
+        let supported = format!(
+            "supported observer kinds: {}; opt-in notice kinds: {}",
+            OBSERVER_KINDS.join(", "),
+            NOTICE_KINDS.join(", ")
+        );
         match self {
-            Self::EmptyKind => write!(
-                f,
-                "observer event kind must not be empty; supported observer kinds: {}",
-                OBSERVER_KINDS.join(", ")
-            ),
-            Self::UnknownKind(kind) => write!(
-                f,
-                "unknown observer event kind {kind:?}; supported observer kinds: {}",
-                OBSERVER_KINDS.join(", ")
-            ),
-            Self::TooManyKinds => write!(
-                f,
-                "too many observer event kinds; supported observer kinds: {}",
-                OBSERVER_KINDS.join(", ")
-            ),
+            Self::EmptyKind => write!(f, "observer event kind must not be empty; {supported}"),
+            Self::UnknownKind(kind) => {
+                write!(f, "unknown observer event kind {kind:?}; {supported}")
+            }
+            Self::TooManyKinds => write!(f, "too many observer event kinds; {supported}"),
             Self::EmptySession => write!(f, "session filter must not be empty"),
             Self::SessionTooLong => write!(
                 f,
@@ -1588,6 +1602,51 @@ mod tests {
             WireError::BadPayload(T_SNAPSHOT).to_string(),
             "malformed control wire payload for tag 1"
         );
+    }
+
+    #[test]
+    fn hello_from_newer_server_drops_unknown_scopes_instead_of_failing() {
+        // A newer daemon advertising a scope this build doesn't know must not
+        // make the greeting undecodable (BadPayload is fatal to the stream).
+        let payload =
+            br#"{"proto":1,"server":"build-host-1","scopes":["read","future_scope","git"]}"#;
+        let mut framed = vec![T_HELLO];
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(payload);
+        assert_eq!(
+            EventDecoder::decode_message(&framed),
+            Ok(EventFrame::Hello(Hello {
+                proto: 1,
+                server: "build-host-1".into(),
+                scopes: vec![Scope::Read, Scope::Git],
+            }))
+        );
+        // A non-list scopes field is still malformed.
+        let bad = br#"{"proto":1,"server":"s","scopes":"read"}"#;
+        let mut framed = vec![T_HELLO];
+        framed.extend_from_slice(&(bad.len() as u32).to_be_bytes());
+        framed.extend_from_slice(bad);
+        assert_eq!(
+            EventDecoder::decode_message(&framed),
+            Err(WireError::BadPayload(T_HELLO))
+        );
+    }
+
+    #[test]
+    fn filter_errors_name_the_opt_in_notice_kinds_they_accept() {
+        // `notification` etc. are accepted filter values, so a typo's error
+        // must list them alongside the observer kinds.
+        let error = FeedFilter::parse(Some("notifcation"), None, false).unwrap_err();
+        let message = error.to_string();
+        for kind in NOTICE_KINDS {
+            assert!(message.contains(kind), "{message:?}");
+        }
+        for error in [FeedFilterError::EmptyKind, FeedFilterError::TooManyKinds] {
+            let message = error.to_string();
+            for kind in OBSERVER_KINDS.iter().chain(NOTICE_KINDS) {
+                assert!(message.contains(kind), "{message:?}");
+            }
+        }
     }
 
     #[test]

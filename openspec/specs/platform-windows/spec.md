@@ -145,15 +145,25 @@ Local daemon IPC (the pane daemon's listener, the control client's requests,
 and the warm-attach WebSocket) SHALL go through `thegn_svc::ipc`: unix-domain
 sockets on unix, named pipes on Windows. The pipe name MUST be derived
 deterministically from the per-state-dir socket path
-(`\\.\pipe\thegn-<hex(sha256(path))[..16]>`) so per-`$XDG_STATE_HOME` daemon
-isolation is preserved, and a stored `\\.\pipe\…` endpoint string MUST be
+(`\\.\pipe\thegn-v2-<hex(sha256("thegn/daemon-pipe/v2\0" || identity))[..32]>`,
+where valid UTF-8 Windows paths fold `/` to `\`, case, repeated separators,
+`.` and `..` components in ordinary paths, the `\\.\` prefix for drive-absolute
+and UNC paths, and the `\\?\` prefix for drive-absolute and UNC paths written
+with backslash separators and no repeated separators, trailing separator,
+`.` or `..` components. Drive-relative paths,
+single-rooted paths,
+unmatched device prefixes, and verbatim paths with dot components retain
+distinct path identities. For
+non-UTF-8 encoded paths, identity is the raw encoded byte sequence with no
+normalization. Per-`$XDG_STATE_HOME` daemon isolation is preserved, and a
+stored `\\.\pipe\…` endpoint string MUST be
 recognized as-is by classification (discovery round-trips with no schema
 change).
 
 #### Scenario: Daemon serves over a named pipe
 
 - **WHEN** `thegn daemon` starts on native Windows
-- **THEN** it binds `\\.\pipe\thegn-…` derived from its state dir, registers
+- **THEN** it binds `\\.\pipe\thegn-v2-…` derived from its state dir, registers
   that name as its `DaemonRow.endpoint`, and control-client verbs and
   daemon-backed pane attaches connect through it
 
@@ -175,12 +185,36 @@ change).
 - **AND** daemon pipe instances set the daemon SID as owner and use a
   protected DACL limited to that owner and SYSTEM
 
+#### Scenario: Spellings of one socket path share one pipe
+
+- **WHEN** two processes spell the same socket path differently (for example
+  `C:\thegn\daemon.sock`, `C:/thegn//run/../daemon.sock` when both resolve to
+  the same location, `\\.\C:\thegn\daemon.sock`, or
+  `\\?\C:\thegn\daemon.sock`)
+- **THEN** they derive the same pipe name, so the second sees the first
+  daemon as already running instead of starting another one on the same
+  state dir
+
+#### Scenario: Distinct path types retain distinct pipe names
+
+- **WHEN** socket paths differ by drive-relative versus drive-rooted form,
+  volume-device versus relative namespace, or ordinary versus verbatim
+  dot-component semantics
+- **THEN** they derive different pipe names, and non-UTF-8 paths are keyed by
+  their raw encoded bytes
+
 #### Scenario: Pipe names isolate state dirs
 
 - **WHEN** two daemons start with different `XDG_STATE_HOME`s (e.g. a dev
   instance under `just start` beside the daily driver)
 - **THEN** their pipe names differ and neither sees the other as
   "already running"
+
+#### Scenario: Upgrade retains the previous path identity lock
+
+- **WHEN** a new daemon starts for a path whose previous v2 spelling derives a
+  different pipe name, and a pre-normalization daemon still owns that name
+- **THEN** startup returns `AlreadyRunning` and does not bind a second pipe
 
 ### Requirement: The IPC endpoint is the single-daemon lock on both platforms
 

@@ -206,6 +206,11 @@ implemented-or-reserved diagnostic for anything else. Upstream dispatch SHALL
 be an object-safe seam trait with capability bits, and vendor-specific request
 shaping MUST live only inside the adapter implementation files.
 
+Recognized reserved provider kinds SHALL remain available through config
+admission so the proxy can omit their lanes while routing implemented providers.
+Unknown provider kinds SHALL still fail admission, and strict config validation
+SHALL retain the named reserved-kind diagnostic.
+
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
 - **WHEN** a provider entry declares `kind = "gemini"` and `gemini` is reserved
@@ -268,6 +273,14 @@ accounting.
 - **THEN** lookup by the receipt's revision still returns the old immutable
   tariff and its estimate/local billed amount remain unchanged
 
+#### Scenario: Explicit zero usage does not require a tariff rate
+
+- **WHEN** a provider reports a usage category as zero and the tariff has no
+  rate for that category
+- **THEN** that category adds no cost and does not make the receipt estimate
+  unknown; absent required counters and nonzero usage without a rate still make
+  the estimate unknown
+
 #### Scenario: Unknown usage is not free
 
 - **WHEN** a rated counter is missing, a required rate is absent, counters
@@ -323,7 +336,7 @@ or silently replace it.
 
 ### Requirement: Requests route through named tiers with aliasing and a deterministic auto tier
 
-`[[model_proxy.routes]]` SHALL define named tiers, each a priority list of
+`[[model_proxy.routes]]` SHALL define uniquely named tiers, each a priority list of
 (provider, model) backends; the client's requested model id selects a route
 directly (`model-proxy/<route>`) or through the `[model_proxy.aliases]` map. A
 reserved `auto` target SHALL select a tier via a pure, deterministic classifier
@@ -332,7 +345,8 @@ flag, optional client mode header) — it MUST NOT issue model calls, and an
 explicit route or alias match MUST take precedence over `auto`. The routing
 strategy SHALL be configurable: `sequential` (declared order), `load_balanced`
 (rotating first choice), or `cost_aware` (cheapest lane first by the price
-table).
+table). Duplicate route names SHALL fail validation because route lookup would
+otherwise depend on declaration order.
 
 #### Scenario: Alias beats auto
 
@@ -357,13 +371,17 @@ The proxy SHALL attempt a route's lanes in strategy order, classifying each
 response: a usable success is served; a request-specific failure falls through
 with no penalty; an availability failure (rate limit, auth/credit exhaustion,
 upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
-and reset-window hints, with recovery probing after cooldown. For streaming
-requests the proxy SHALL wait a bounded first-byte window before falling
-through to the next lane, and MUST kill and account a committed stream that
-goes silent past the idle timeout. When every lane of a route is exhausted and
-a `last_resort` tier is configured, the proxy SHALL borrow other routes' lanes
-as a final tier; otherwise it MUST return a classified error to the client
-rather than hanging.
+and reset-window hints, with recovery probing after cooldown. Absolute reset
+hints in provider response bodies in the past SHALL be ignored and future hints
+SHALL be capped to the maximum supported duration from the current time. For
+streaming requests the proxy SHALL wait a bounded first-byte window before
+falling through to the next lane, cap each buffered SSE line at 1 MiB, and
+enforce the total stream deadline while sending to the client. Anthropic
+translation SHALL emit tool argument deltas only while the matching content
+block is open. It MUST kill and account a committed stream that goes silent past
+the idle timeout. When every lane of a route is exhausted and a `last_resort`
+tier is configured, the proxy SHALL borrow other routes' lanes as a final tier;
+otherwise it MUST return a classified error to the client rather than hanging.
 
 #### Scenario: Provider outage fails over
 
@@ -383,6 +401,13 @@ rather than hanging.
   window
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
+
+#### Scenario: Oversized SSE lines and blocked clients stay bounded
+
+- **WHEN** an upstream sends an SSE line longer than 1 MiB or the client stops
+  reading until the relay channel fills
+- **THEN** the oversized line is discarded or the stream terminates, and the
+  total deadline still ends the relay without retaining unbounded line data
 
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
@@ -708,6 +733,12 @@ and hourly refresh interval SHALL remain unchanged.
 
 - **WHEN** at least 60 seconds have passed after the first usage gather
 - **THEN** the transcript rollup may run if the hourly refresh interval is due
+
+#### Scenario: A failed transcript scan can retry
+
+- **WHEN** a due transcript scan returns no rollup
+- **THEN** the hourly interval is not consumed and a later usage gather may
+  retry the scan
 
 ### Requirement: Budget rolls up through the worktree's zone
 

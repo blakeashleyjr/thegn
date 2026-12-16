@@ -24,6 +24,10 @@ Supplied names are checked in their raw form before trimming, slugification,
 prefixing, or other normalization; omitted optional names remain distinct from
 malformed supplied values.
 
+For hierarchical names, each slash-separated component MUST be non-empty and
+MUST NOT be exactly `.`; normalization MUST NOT collapse empty or dot
+components into a different path identity.
+
 #### Scenario: Option-like branch is refused
 
 - **WHEN** a CLI, control API, or MCP worktree-create request supplies a
@@ -48,6 +52,13 @@ malformed supplied values.
 - **WHEN** a CLI, control API, or MCP request supplies a name that becomes
   acceptable only after trimming, slugification, or prefixing
 - **THEN** the raw supplied value is rejected before normalization
+
+#### Scenario: Dot and empty path components are refused
+
+- **WHEN** a worktree, branch, environment, or agent name contains a `.`
+  component or an empty component, such as `a/./b`, `a//b`, or `feature/`
+- **THEN** the raw name is rejected before it is joined to a path or passed to
+  a process
 
 #### Scenario: Path fields remain paths
 
@@ -272,6 +283,18 @@ unchanged, and recovery MUST read the journal without following a symlink.
 - **THEN** the common directory mode remains unchanged and the journal is
   published and recovered through the private owner-only directory
 
+### Requirement: Failed creation placeholders restore a nearby focus
+
+When a focused worktree creation placeholder is removed after failure, thegn
+SHALL focus the preceding worktree group when one exists, rather than the
+unrelated group shifted into the removed placeholder's index.
+
+#### Scenario: Failed focused placeholder has a preceding group
+
+- **WHEN** a focused creation placeholder between its home group and a sibling
+  fails
+- **THEN** focus returns to the preceding home group
+
 ### Requirement: Worktree lifecycle hooks run at defined points
 
 thegn SHALL run configured `[hooks]` command lists at worktree lifecycle
@@ -302,6 +325,14 @@ completes.
 - **THEN** the global entries run first, then the workspace entries, before
   `git worktree remove`
 
+#### Scenario: Failed isolation pin rollback preserves a concurrent retry
+
+- **WHEN** worktree registration fails while persisting its explicit isolation
+  pin and another create registers the same deterministic checkout path during
+  rollback hooks
+- **THEN** the failed registration does not remove the retry's registry row or
+  isolation pin
+
 ### Requirement: Remote checkout cleanup is bounded and best-effort
 
 After removing a local worktree registered at a remote or provider location,
@@ -311,6 +342,10 @@ worktree removal successful, including when `--yes --discard-sandbox` is used.
 That forced-removal combination MUST NOT require a live remote branch read to
 resolve a registered worktree; it MAY use the recorded branch when the caller
 supplied a branch name. Deprecated `--force` has the same behavior.
+Cleanup MUST validate the recorded remote path before invoking `rm -rf` and
+pass that exact path as a quoted operand after `--`. Paths that lexically name
+the remote root or login directory MUST be skipped, including alternate
+spellings such as `//`, `/a/..`, and `.`.
 
 #### Scenario: An unreachable remote does not hold up forced removal
 
@@ -325,6 +360,12 @@ supplied a branch name. Deprecated `--force` has the same behavior.
   worktree whose host cannot be reached
 - **THEN** the command uses the recorded branch to identify the worktree and
   completes local removal without a live branch probe
+
+#### Scenario: Cleanup skips alternate spellings of protected paths
+
+- **WHEN** remote cleanup is asked to remove a recorded path that resolves
+  lexically to the remote root or login directory, such as `//` or `/a/..`
+- **THEN** it skips the remote removal command
 
 ### Requirement: Hook failure semantics are per-event with safe defaults
 
@@ -362,9 +403,10 @@ environment plus `THEGN_EVENT`, `THEGN_REPO_ROOT`, `THEGN_WORKTREE`,
 environment. Each hook has a timeout (default 120 s, `timeout_secs` per
 entry); on timeout the process group is killed and the hook counts as failed.
 Output MUST be captured to a per-worktree state-dir log and a failure
-notification MUST include its tail. Completion is delivered over the existing
-refresh channel with a `TerminalWaker` pulse — no polling, preserving the
-idle invariant — and hook processes join the shared resource slice so they
+notification MUST include its tail, with credential-shaped output lines
+redacted before the tail is shortened. Completion is delivered over the
+existing refresh channel with a `TerminalWaker` pulse — no polling, preserving
+the idle invariant — and hook processes join the shared resource slice so they
 cannot escape `[sandbox.limits]`.
 
 #### Scenario: A hung hook is bounded
@@ -587,6 +629,25 @@ upstream SHALL be not measured only when no upstream is configured.
 - **THEN** upstream and ahead-of-upstream are unknown rather than unset and not
   measured
 
+### Requirement: Program assignment requires a repository path
+
+`thegn program assign <name> [repo]` SHALL resolve an omitted path from the
+current directory and SHALL refuse an explicitly empty path instead of
+interpreting it as the current directory. `thegn program assign none [repo]`
+SHALL continue to unassign by the stored path when Git metadata for that
+checkout is unavailable.
+
+#### Scenario: Empty explicit path is refused
+
+- **WHEN** `thegn program assign <name> ""` runs from inside a checkout
+- **THEN** it refuses without assigning the current checkout
+
+#### Scenario: Removed checkout metadata does not prevent unassignment
+
+- **WHEN** `thegn program assign none` runs from a previously assigned
+  directory whose `.git` metadata has been removed
+- **THEN** it clears membership using the starting directory path
+
 ### Requirement: Merged worktree pruning skips missing or broken worktrees
 
 `thegn wt prune --merged` SHALL continue when a Git-registered worktree's
@@ -723,6 +784,19 @@ cleanup holds. Any surviving Git worktree registration and its branch remain.
 
 - **WHEN** `--wip --stale-days N --apply` prunes an old dirty worktree
 - **THEN** its uncommitted changes are committed before the folder is removed
+
+### Requirement: Release preparation pins and validates its source
+
+`thegn release prepare` SHALL resolve `--from` to a commit before reading
+release files. Reads, the current-branch check, and any release branch creation
+SHALL use that same resolved commit. If the target is the current branch,
+preparation SHALL refuse unless the resolved commit is the checked-out commit.
+
+#### Scenario: A different source commit cannot overwrite the current branch
+
+- **WHEN** `release prepare` targets the current branch and `--from` resolves
+  to another commit
+- **THEN** it refuses without changing the checkout, including in dry-run mode
 
 ### Requirement: Worktree pruning protects active fleet rows and owns metadata dirt
 

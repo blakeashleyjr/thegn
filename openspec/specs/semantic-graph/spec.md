@@ -198,15 +198,24 @@ directory.
 thegn SHALL treat the blast-radius as strictly additive: when `[lsp]` is
 disabled, no server is available for the diff's language, or the language is
 unrecognized, the subsystem MUST write no edges and every surface MUST fall back
-without error — the footer to today's intra-diff summary, the `blast_radius` MCP
-tool to a "graph unavailable" result, and the review signal to absent. The
-AI-free shell MUST NOT hard-depend on the graph or the language server.
+without error. For local worktrees with readable source, the footer falls back
+to today's intra-diff summary, the `blast_radius` MCP tool returns a "graph
+unavailable" result, and the review signal is absent. SSH and managed-provider
+worktrees have no local source tree to read, so their intra-diff summary is
+omitted; the MCP tool still reports the graph as unavailable. The AI-free shell
+MUST NOT hard-depend on the graph or the language server.
 
-#### Scenario: LSP disabled falls back to the intra-diff footer
+#### Scenario: LSP disabled on a local worktree falls back to the intra-diff footer
 
-- **WHEN** `[lsp].enabled` is false and a diff is hydrated
+- **WHEN** `[lsp].enabled` is false and a local diff with readable source is hydrated
 - **THEN** no edges are queried and the footer renders exactly today's
   intra-diff entity summary
+
+#### Scenario: Remote worktree has no local intra-diff summary
+
+- **WHEN** a diff from an SSH or managed-provider worktree is hydrated
+- **THEN** no local source is read for its diff and the intra-diff entity
+  summary is omitted; the `blast_radius` MCP tool reports the graph unavailable
 
 #### Scenario: Unserved language yields no blast-radius
 

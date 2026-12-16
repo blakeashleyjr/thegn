@@ -342,9 +342,11 @@ impl AutomationStore for Db {
         // lane (it still counts as a spawn below for the full 24 h).
         let in_flight_since = (now_ms / 1000).saturating_sub(IN_FLIGHT_WINDOW_SECS);
         let lanes_in_flight: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM automation_runs \
-             WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-               AND COALESCE(autonomy,'') <> 'propose' AND started_at > ?1",
+            &format!(
+                "SELECT COUNT(*) FROM automation_runs \
+                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
+                   AND NOT {PROPOSE_ONLY} AND started_at > ?1"
+            ),
             params![in_flight_since],
             |row| row.get(0),
         )?;
@@ -360,7 +362,7 @@ impl AutomationStore for Db {
                 "SELECT COUNT(*) FROM automation_runs \
                  WHERE action_cap IN ({}) \
                    AND outcome IN ('started','succeeded','failed','timed_out') \
-                   AND COALESCE(autonomy,'') <> 'propose' AND started_at >= ?1",
+                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1",
                 sql_list(&SPAWN_CAPS)
             ),
             params![since_secs],
@@ -617,6 +619,12 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
 pub(crate) const ACTIVE_DISPATCH_TOKENS: [&str; 5] =
     ["queued", "spawning", "running", "waiting_human", "pr_open"];
 
+/// SQL predicate for the one run shape that is not a spawn: a
+/// `pipeline.start` at `propose` stores a proposal and starts nothing. Every
+/// other spawn cap (`sessions.open`, `lead.wake`, `autopilot.run`) ignores the
+/// autonomy ceiling and spawns at `propose` too, so it must still count.
+const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy,'') = 'propose')";
+
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
 /// an autopilot pickup as `autopilot.run` (THE-2196).
@@ -836,6 +844,35 @@ mod tests {
     }
 
     #[test]
+    fn budget_usage_exempts_only_a_proposed_pipeline_start() {
+        // `propose` gates `pipeline.start` alone; `autopilot.run`,
+        // `sessions.open` and `lead.wake` run regardless, so their `propose`
+        // rows must still hold spawns (and an in-flight pickup a lane).
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut pickup = run("auto", "pickup", now - 30);
+        pickup.action_cap = "autopilot.run".into();
+        pickup.autonomy = Some("propose".into());
+        db.start_automation_run(&pickup).unwrap();
+        for cap in ["sessions.open", "lead.wake"] {
+            let mut r = run("auto", &format!("done-{cap}"), now - 60);
+            r.action_cap = cap.into();
+            r.autonomy = Some("propose".into());
+            let id = db.start_automation_run(&r).unwrap();
+            db.finish_automation_run(id, "succeeded", None, None, now)
+                .unwrap();
+        }
+        let mut proposed = run("auto", "proposed-start", now - 30);
+        proposed.action_cap = "pipeline.start".into();
+        proposed.autonomy = Some("propose".into());
+        db.start_automation_run(&proposed).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1, "the in-flight autopilot pickup");
+        assert_eq!(usage.spawns_24h, 3, "all but the proposed pipeline.start");
+    }
+
+    #[test]
     fn active_dispatch_tokens_match_is_active() {
         use crate::issue::AgentDispatchStatus as S;
         let all = [
@@ -956,6 +993,14 @@ mod tests {
                 false,
             ),
             ("pipeline.start", "failed", Some("review"), now - 60, true),
+            // Only pipeline.start is free at propose: a session cap spawns.
+            (
+                "sessions.open",
+                "succeeded",
+                Some("propose"),
+                now - 60,
+                true,
+            ),
             ("sessions.open", "timed_out", None, now - 60, true),
             ("notify.push", "succeeded", None, now - 60, false),
             ("sessions.open", "succeeded", None, now - 86_401, false),
@@ -970,9 +1015,9 @@ mod tests {
         }
         let usage = db.automation_budget_usage(now_ms).unwrap();
         assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
-        // 5 counted runs + 2 parent-linked advances inside 24 h.
-        assert_eq!(counted, 5);
-        assert_eq!(usage.spawns_24h, 7);
+        // 6 counted runs + 2 parent-linked advances inside 24 h.
+        assert_eq!(counted, 6);
+        assert_eq!(usage.spawns_24h, 8);
     }
 
     #[test]
@@ -980,10 +1025,16 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let now_ms: i64 = 10 * 86_400_000;
         let now = now_ms / 1000;
-        // A started (in-flight) pipeline.start holds a spawn and a lane slot;
-        // a started sessions.open holds a spawn only.
-        for (cap, autonomy) in [("pipeline.start", Some("review")), ("sessions.open", None)] {
-            let mut r = run("r", &format!("inflight-{cap}"), now - 30);
+        // Autopilot starts work even at propose; pipeline.start at propose
+        // only raises an approval. Both other actions hold a spawn and the
+        // review pipeline also holds a lane slot.
+        for (cap, autonomy, suffix) in [
+            ("pipeline.start", Some("review"), "pipeline-review"),
+            ("pipeline.start", Some("propose"), "pipeline-propose"),
+            ("autopilot.run", Some("propose"), "autopilot-propose"),
+            ("sessions.open", None, "session"),
+        ] {
+            let mut r = run("r", &format!("inflight-{suffix}"), now - 30);
             r.action_cap = cap.into();
             r.autonomy = autonomy.map(str::to_string);
             db.start_automation_run(&r).unwrap();
@@ -1005,8 +1056,8 @@ mod tests {
             )
             .unwrap();
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 2, "THE-9 plus the in-flight lane");
-        assert_eq!(usage.spawns_24h, 2, "both in-flight runs");
+        assert_eq!(usage.active_lanes, 3, "THE-9 plus both in-flight lanes");
+        assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
     }
 
     #[test]

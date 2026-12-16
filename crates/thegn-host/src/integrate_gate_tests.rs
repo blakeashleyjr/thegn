@@ -1,5 +1,6 @@
 use super::*;
 use crate::integrate::{gate_tip, run_fold};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use thegn_core::fold::Branch;
 
@@ -457,6 +458,29 @@ fn native_gate_command_rewriting_tracked_file_is_rejected_by_snapshot() {
 }
 
 #[test]
+fn native_isolated_snapshot_error_records_quarantine_for_retained_workspace() {
+    let f = Fixture::new();
+    if !posix_shell_gate_only() {
+        return;
+    }
+    let mut config = f.config.clone();
+    config.gate_setup_command = String::new();
+    config.gate_command = "printf rewritten > value".into();
+    let error = run_native_isolated(&f.repo, &f.first, &config, GateExec::Host)
+        .unwrap_err()
+        .to_string();
+    let quarantines = poisoned_gate_workspaces();
+    let (workspace, reason) = quarantines
+        .iter()
+        .find(|(_, reason)| reason.contains("tracked file(s) under test"))
+        .unwrap_or_else(|| panic!("retained native gate was not quarantined: {quarantines:?}"));
+    f.own_temp_parent(workspace.parent().unwrap());
+    assert!(error.contains("tracked file(s) under test"), "{error}");
+    assert!(workspace.ends_with("wt"), "{}", workspace.display());
+    assert!(workspace.exists(), "{reason}");
+}
+
+#[test]
 fn native_gate_unchanged_tracked_tree_passes_snapshot() {
     let f = Fixture::new();
     if !posix_shell_gate_only() {
@@ -793,6 +817,7 @@ fn oversized_configuration_probe_holds_without_echoing_values_or_mutating_checko
 struct Fixture {
     _env: crate::testenv::EnvVarGuard,
     root: tempfile::TempDir,
+    owned_temp_parents: RefCell<Vec<PathBuf>>,
     repo: PathBuf,
     first: String,
     second: String,
@@ -868,11 +893,16 @@ impl Fixture {
         Self {
             _env,
             root,
+            owned_temp_parents: RefCell::new(Vec::new()),
             repo,
             first,
             second,
             config,
         }
+    }
+
+    fn own_temp_parent(&self, path: &Path) {
+        self.owned_temp_parents.borrow_mut().push(path.to_owned());
     }
 
     fn supported_or_refused(&self) -> bool {
@@ -907,6 +937,22 @@ impl Fixture {
         match gate_tip(&self.repo, oid, &self.config).unwrap() {
             GateVerdict::Error { log, .. } => log,
             other => panic!("expected infrastructure refusal: {other:?}"),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for path in self.owned_temp_parents.get_mut().drain(..) {
+            if let Err(error) = std::fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "failed to clean retained native gate fixture"
+                );
+            }
         }
     }
 }

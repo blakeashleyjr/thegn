@@ -37,6 +37,9 @@ pub trait ZoneStore {
     /// Rename a zone.
     fn rename_zone(&self, zone_id: i64, new_name: &str) -> Result<()>;
 
+    /// Rename the zone currently identified by its name.
+    fn rename_zone_by_name(&self, name: &str, new_name: &str) -> Result<()>;
+
     /// Delete a zone. Refuses when members exist unless `force` (which first
     /// unassigns every member).
     fn delete_zone(&self, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome>;
@@ -46,6 +49,9 @@ pub trait ZoneStore {
 
     /// Assign (or, with `None`, unassign) a workspace's zone.
     fn assign_workspace_zone(&self, repo_path: &str, zone: Option<i64>) -> Result<()>;
+
+    /// Assign a workspace by zone name, resolving and writing under one lock.
+    fn assign_workspace_zone_by_name(&self, repo_path: &str, zone_name: &str) -> Result<()>;
 
     /// The zone a workspace belongs to (by repo path), or `None` if unzoned.
     fn zone_of_workspace(&self, repo_path: &str) -> Result<Option<ZoneRow>>;

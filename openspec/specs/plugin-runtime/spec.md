@@ -30,6 +30,12 @@ warning.
 
 The host SHALL discover plugins from `[[plugins]]` config entries and from `<config_dir>/plugins/<dir>/plugin.toml` files (directory plugins defaulting `cwd` to their own directory and resolving a relative `cwd` against that directory, never against the host's working directory), skip disabled entries, and validate each spec against the host contract (`HostContract::negotiate`): api compatibility, command presence, and contribution acceptance. `thegn plugin list` SHALL print the discovered set with mode/enabled/negotiation status, and `thegn plugin check` SHALL exit non-zero when any enabled spec fails validation, naming the problems.
 
+Plugin IDs SHALL be 1 to 64 ASCII bytes using `[A-Za-z0-9._-]` and SHALL NOT
+be `.` or `..`. `thegn plugin check` SHALL report these invalid IDs, while
+runtime admission refuses only the invalid plugin and permits valid siblings
+to start. Untrusted plugins SHALL receive allowlisted ambient environment
+values as OS strings, preserving non-UTF-8 values.
+
 An enabled plugin is capability-gated when its manifest declares any
 non-surface capability or any scope. The host SHALL refuse to run an enabled
 gated plugin unless its user-config `[[plugins]]` entry sets
@@ -99,10 +105,21 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** the run deadline expires before the plugin's exit status is observed
 - **THEN** the run is reported as a timeout, including when the exit status is unavailable at that deadline
 
+One-shot stdout framing SHALL accept payloads up to and including 1 MiB per
+record. LF and CRLF delimiters SHALL not count toward that limit, including
+when the delimiter is split across reads. A record whose payload exceeds the
+limit SHALL be discarded through its delimiter, and framing SHALL resume at
+the next record.
+
 #### Scenario: Resident output wakes the loop
 
 - **WHEN** a resident plugin writes an `update` message while the loop is blocked
 - **THEN** the reader thread's channel send + waker pulse wake the loop and the handler applies the verb
+
+#### Scenario: One-shot line limit excludes LF and CRLF delimiters
+
+- **WHEN** a one-shot plugin writes a 1 MiB record followed by LF or CRLF, including a delimiter split across reads
+- **THEN** the record is accepted, while a record with a payload one byte larger is discarded and the next record is parsed
 
 #### Scenario: A crashed resident restarts with backoff
 
@@ -249,7 +266,7 @@ Accepted `PaletteAction` contributions SHALL appear as command-palette rows keye
 
 ### Requirement: A plugin can be an issue provider
 
-A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` SHALL be accepted and adapted to the CI seam, but remain non-selectable by `[ci] provider` until dynamic provider selection is implemented. `ForgeProvider` SHALL remain negotiated unsupported until its seam and selection path are implemented.
+A resident plugin with an accepted `IssueProvider` contribution SHALL be bridged onto the issue seam: each `IssueBackend` operation is sent as a `provider.call` request (`{"seam":"issues","op":…,"args":…}`) and the plugin's `RpcResponse` is the operation's result, with `unsupported` errors mapping to the seam's optional-op fall-through and unanswered calls timing out at the plugin's `timeout_secs`. Replies to `get_issue` and `update_issue` SHALL carry the exact issue ID from the corresponding request; the host SHALL reject a reply whose ID differs. Live plugin providers SHALL join every `IssueRouter` composed in the process that owns their resident session, labeled by the contribution's display label. Daemon processes SHALL route only providers enrolled in that daemon process; a UI-owned provider is not implicitly shared across the process boundary. Repo account restrictions SHALL filter plugin providers as well as configured accounts. Daemon reads for an unavailable plugin provider SHALL return bounded `FailedPrecondition`; account-qualified routing SHALL use a routable account key while retaining the contribution label for display. Plugin `issues.update` and `issues.comment` remain refused by the daemon until their write authority is explicitly owned. `CiProvider` SHALL be accepted and adapted to the CI seam, but remain non-selectable by `[ci] provider` until dynamic provider selection is implemented. `ForgeProvider` SHALL remain negotiated unsupported until its seam and selection path are implemented.
 
 Plugin CI adapters SHALL refuse local worktree paths that are not UTF-8 before
 sending a provider call. Workflow rows SHALL be exposed only when their ids
@@ -356,6 +373,14 @@ SHALL report the same classification without starting resident plugins.
   section
 - **THEN** negotiation reports each contribution's real state and does not
   silently activate the reserved section
+
+#### Scenario: An unsupported mode or cadence does not claim a contribution slot
+
+- **WHEN** a contribution is rejected for its mode or cadence before a later
+  contribution with the same id, surface, or IssueProvider slot is negotiated
+- **THEN** the rejected contribution does not claim that id, surface, or slot,
+  so the later contribution is negotiated on its own merits; the loader still
+  refuses the plugin spec because it contains a rejected contribution
 
 ### Requirement: Contract inspection is side-effect free
 

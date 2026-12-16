@@ -134,13 +134,30 @@ elapsed-time counter.
 Every snapshot field SHALL be optional (or an empty collection), and a metric
 the current platform, hardware, or permissions cannot supply MUST render as an
 absent widget, hidden tab, or omitted row — never as zero, a placeholder
-value, or an error. Threshold alerts on an absent metric MUST never fire and
-MUST never report recovery.
+value, or an error. Failed reads of AMD GPU busy and memory-usage values MUST
+clear those values so stale data is not presented as a fresh sample.
+Threshold alerts on an absent metric MUST never fire and MUST never report
+recovery.
 
 #### Scenario: No load average on Windows
 
 - **WHEN** thegn runs on a platform without a load average
 - **THEN** the load widget does not render and the load alert rule stays inert
+
+### Requirement: Resource alert latches follow live threshold configuration
+
+A standing alert whose fired level is disabled by a live configuration reload
+SHALL be invalidated even when that metric has no reading in the current sample.
+An absent reading for a still-enabled level SHALL remain no observation and
+MUST NOT fire or report recovery. Re-enabling a disabled level SHALL begin a
+fresh sustain interval.
+
+#### Scenario: Disk ETA is disabled while its reading is absent
+
+- **WHEN** a disk ETA alert is standing, both ETA thresholds are disabled, and
+  the host omits ETA readings before the thresholds are re-enabled
+- **THEN** the old latch and repeat schedule are cleared, and a renewed breach
+  must satisfy a fresh sustain interval
 
 #### Scenario: A metric disappears while displayed
 
@@ -253,6 +270,49 @@ card.
 - **THEN** the collector skips the `gpu_metrics` read and reports its readings
   as unavailable
 
+### Requirement: Linux filesystem and interrupt samples preserve available data
+
+Eligible Linux mount rows SHALL remain available when `/proc/self/mountinfo`
+reports an empty source, and filesystem usage SHALL be read using the mount
+point. When `/proc/interrupts` or `/proc/softirqs` contains more CPU columns
+than the model supports, rates for retained per-CPU samples SHALL remain
+available, while aggregate rates that omit out-of-model columns SHALL be
+absent.
+
+#### Scenario: Eligible mount has no source name
+
+- **WHEN** mountinfo reports an otherwise eligible filesystem with an empty
+  source field
+- **THEN** the filesystem row remains present with an empty source and usage
+  is queried by its mount point
+
+#### Scenario: Interrupt capture exceeds the CPU model limit
+
+- **WHEN** the Linux interrupt or softirq capture has CPU columns beyond the
+  model limit
+- **THEN** retained per-CPU rates remain available and aggregate rates are
+  absent because they cannot include the discarded columns
+
+#### Scenario: An AMD GPU metric read fails
+
+- **WHEN** a non-terminal read error prevents sampling an AMD GPU busy or
+  memory-usage value
+- **THEN** that value is absent in the next snapshot instead of retaining its
+  previous sample
+
+#### Scenario: A local mount has a non-UTF-8 path
+
+- **WHEN** the mount table reports a local mount path containing non-UTF-8 bytes
+- **THEN** the collector samples that mount using the original path bytes and
+  publishes its available size values
+
+#### Scenario: GPU clients remain visible during a partial rescan
+
+- **WHEN** a process has more file descriptors than the per-tick scan budget
+  and a still-open DRM client has already been discovered
+- **THEN** the collector continues publishing that client's row while the
+  remaining descriptors are scanned
+
 ### Requirement: Doctor reports per-platform metric coverage
 
 `thegn doctor` SHALL report, for each metric family the sampler models (cpu,
@@ -340,7 +400,11 @@ The monitor's Disk tab SHALL list per-worktree usage from the existing disk
 scanner cache — total size, build-artifact (`target/`) share, and measurement
 age — sorted by size, offering the existing clean action per row; opening the
 tab MUST NOT trigger a filesystem walk, and a stale measurement SHALL show its
-age rather than block on a rescan. The tab SHALL show a time-to-full
+age rather than block on a rescan. Displayed byte sizes SHALL use binary units
+and promote to the next unit when one-decimal rounding would display 1024 of
+the current unit. Aggregate worktree totals SHALL count nested in-repo checkouts
+once while retaining each registered checkout's reclaimable `target/` bytes.
+The tab SHALL show a time-to-full
 projection for the worktrees filesystem derived from recorded free-space
 history, shown only when the trend is downward and the history span supports
 it. An optional `disk_eta` alert rule (off by default) SHALL fire through the
@@ -352,6 +416,19 @@ its configured hours.
 - **WHEN** the user opens the Disk tab
 - **THEN** worktrees are listed with cached sizes and `target/` share, and no
   `du` walk starts as a consequence of opening it
+
+#### Scenario: Nested registered worktrees contribute their target bytes
+
+- **WHEN** a workspace root contains a registered in-repo worktree and the
+  nested checkout has reclaimable `target/` output
+- **THEN** aggregate usage counts the shared physical bytes once and includes
+  the nested checkout's target bytes in the reclaimable total
+
+#### Scenario: Human-readable byte sizes roll over after rounding
+
+- **WHEN** a size is just below a binary unit boundary and would round to 1024
+  of its current unit
+- **THEN** it is displayed as 1 of the next unit
 
 #### Scenario: Projection is honest about thin history
 

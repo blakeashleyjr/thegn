@@ -103,6 +103,13 @@ Git operations SHALL go through the `GitBackend` trait; the read engine SHALL be
 - **WHEN** `[git] backend = "cli"` is configured
 - **THEN** every read, including the glyph scan, runs through the git CLI and doctor reports `git: cli`
 
+#### Scenario: HEAD reattaches at the same commit
+
+- **WHEN** ahead/behind metadata is read with HEAD detached and then checked
+  out on a branch pointing to the same commit
+- **THEN** the attached read computes and returns the branch's ahead/behind
+  counts instead of reusing the detached result
+
 #### Scenario: Host constructs the engine directly
 
 - **WHEN** host code calls `GixGit::new()` instead of `git_handle::get()`
@@ -178,6 +185,19 @@ remote-tracking and tag rows.
 - **WHEN** a remote-tracking ref or tag is selected
 - **THEN** local branch write actions such as checkout, delete, push, and
   fast-forward are not dispatched
+
+#### Scenario: Branch and tag names collide
+
+- **WHEN** a local branch and tag share a name during push, or a remote tag
+  name can be mistaken for a deleted branch ref
+- **THEN** the operation selects the intended namespace exactly or refuses
+  before mutation, and never updates or deletes the other ref
+
+#### Scenario: Configured push destination is present
+
+- **WHEN** a branch is pushed with `remote.<name>.push` configured
+- **THEN** Git's configured destination mapping is preserved and the reported
+  upstream names that mapped destination
 
 ### Requirement: Git panel offers a keep-index stash
 
@@ -321,6 +341,48 @@ automatically continuing or aborting uncertain state.
   while an apply-backend or `git am` marker is present
 - **THEN** it reports an error with manual recovery guidance instead of
   reporting `Done`
+
+### Requirement: Git history rewrites preserve unrelated sequencer and ref state
+
+Old-commit amend SHALL refuse before creating a fixup commit when merge,
+cherry-pick, or revert markers own the index. If the amend rebase fails to
+start, the fixup SHALL be removed only with a compare-and-swap against the
+captured branch tip and verified fixup commit; concurrent ref updates SHALL
+survive. Reword SHALL leave its staged stash parked when either rebase backend
+is still active, with recovery instructions.
+
+#### Scenario: A merge owns the index during amend
+
+- **WHEN** old-commit amend is requested with an in-progress merge
+- **THEN** HEAD, staged merge changes, and `MERGE_HEAD` remain unchanged
+
+#### Scenario: Another writer advances the branch before amend rollback
+
+- **WHEN** the amend rebase fails to start after another writer advances the
+  branch
+- **THEN** rollback leaves the writer's branch tip intact
+
+#### Scenario: Reword encounters an apply-backend rebase
+
+- **WHEN** reword cannot start because an apply-backend rebase is active
+- **THEN** the staged changes remain in the stash with manual recovery guidance
+
+### Requirement: Git probes distinguish marker absence from probe failure
+
+Unstaged-only stash SHALL inspect the exact per-worktree operation marker paths,
+not resolve marker names as arbitrary Git revisions. It SHALL refuse when a
+marker exists or cannot be read, and SHALL distinguish an unborn HEAD from an
+unreadable or failed HEAD probe.
+
+#### Scenario: A ref has the same name as an absent marker
+
+- **WHEN** an ordinary ref named `MERGE_HEAD` exists without a merge marker
+- **THEN** unstaged-only stash proceeds
+
+#### Scenario: An operation marker cannot be probed
+
+- **WHEN** a marker path is unreadable or is not a regular marker file
+- **THEN** unstaged-only stash refuses before changing HEAD or the index
 
 #### Scenario: A slow push does not block local mutations
 

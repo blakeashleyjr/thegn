@@ -286,6 +286,23 @@ pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
     matches!(bin, Some("npx" | "uvx" | "bunx" | "pnpx" | "dlx"))
 }
 
+/// Config errors for source-backed `[mcp_servers.<name>]` keys. The name is
+/// used as the managed tool name and install directory, so it must follow the
+/// managed installer name policy.
+pub fn validate_server_names(servers: &BTreeMap<String, McpServerConfig>) -> Vec<String> {
+    servers
+        .iter()
+        .filter(|(name, server)| {
+            server.source.is_some() && !crate::managed_tool::valid_tool_name(name)
+        })
+        .map(|(name, _)| {
+            format!(
+                "mcp_servers.{name:?} is not a valid install name; use 1-64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit"
+            )
+        })
+        .collect()
+}
+
 /// The full launch argv (`command` then `args`).
 pub fn launch_argv(cfg: &McpServerConfig) -> Vec<String> {
     let mut argv = cfg.command.clone();
@@ -455,6 +472,47 @@ mod tests {
     }
 
     #[test]
+    fn source_names_follow_installer_policy_but_direct_launch_labels_remain_keys() {
+        let source = Some(McpSource::Npm {
+            package: "example-package".into(),
+            version: "1.0.0".into(),
+            bin: None,
+        });
+        let servers: BTreeMap<String, McpServerConfig> = [
+            ("-worker", source.clone()),
+            ("worker/ops", source),
+            ("ops/docs", None),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            (
+                name.to_string(),
+                McpServerConfig {
+                    command: vec!["worker".into()],
+                    source,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+        let errs = validate_server_names(&servers);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(
+            errs.iter().any(|error| error.contains("-worker")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|error| error.contains("worker/ops")),
+            "{errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|error| error.contains("ops/docs")),
+            "{errs:?}"
+        );
+        assert!(settings_block(&servers).get("ops/docs").is_some());
+    }
+
+    #[test]
     fn source_maps_to_tool_and_action() {
         let npm = McpSource::Npm {
             package: "@scope/srv".into(),
@@ -513,7 +571,13 @@ bin = "mcp-server-git"
 
     #[test]
     fn source_rejects_bin_values_that_are_not_single_filenames() {
-        let invalid = ["/tmp/elsewhere", "../outside", "nested/bin", "..", "C:\\outside"];
+        let invalid = [
+            "/tmp/elsewhere",
+            "../outside",
+            "nested/bin",
+            "..",
+            "C:\\outside",
+        ];
         let sources = [
             McpSource::Npm {
                 package: "@scope/server".into(),
@@ -534,7 +598,10 @@ bin = "mcp-server-git"
                         *value = Some(bin.into());
                     }
                 }
-                assert!(source.validate_bin_name("server").is_err(), "accepted {bin:?}");
+                assert!(
+                    source.validate_bin_name("server").is_err(),
+                    "accepted {bin:?}"
+                );
             }
             assert!(source.validate_bin_name("server").is_ok());
         }

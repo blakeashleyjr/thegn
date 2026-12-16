@@ -1166,6 +1166,12 @@ impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
 /// torn-down tty, or a broken pipe). That is the user closing the terminal
 /// that hosts thegn, not a failure to report.
 fn is_terminal_hangup(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<cmd::session_fork::ForkControlRequest>()
+        .is_some()
+    {
+        return false;
+    }
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -1322,7 +1328,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod user_error_tests {
-    use super::user_error_message;
+    use super::{is_terminal_hangup, user_error_message};
 
     #[test]
     fn command_error_hides_internal_error_details() {
@@ -1465,6 +1471,23 @@ mod user_error_tests {
     fn hidden_lead_netbridge_entry_dispatches_to_the_platform_runner() {
         let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
         assert!(error.to_string().contains("needs -- before its command"));
+    }
+
+    #[test]
+    fn broken_pipe_from_fork_control_is_not_a_clean_terminal_hangup() {
+        let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context(crate::cmd::session_fork::ForkControlRequest)
+            .context(crate::PublicRefusal(
+                "session fork failed; fork worktree survives at /wt/fork-s1".into(),
+            ));
+        assert!(!is_terminal_hangup(&error));
+        assert!(user_error_message(&error).contains("/wt/fork-s1"));
+    }
+
+    #[test]
+    fn broken_pipe_from_terminal_output_remains_a_clean_hangup() {
+        let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(is_terminal_hangup(&error));
     }
 
     #[cfg(unix)]
@@ -1954,6 +1977,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // whether it is read-only or taking the maintenance lease.
     if let Command::Db {
         action: cmd::db::Action::Tidy { .. },
+    } = &command
+    {
+        return cmd::db::run(match &command {
+            Command::Db { action } => action.clone(),
+            _ => unreachable!(),
+        });
+    }
+    // Vacuum previews are read-only by contract. Writable configuration
+    // admission opens the state DB and prunes expired notifications, so route
+    // the preview before that startup path just like tidy's preview.
+    if let Command::Db {
+        action: cmd::db::Action::Vacuum { dry_run: true, .. },
     } = &command
     {
         return cmd::db::run(match &command {

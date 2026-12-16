@@ -96,7 +96,15 @@ pub fn parse_log(line: &str) -> ParsedLog {
         } else {
             LogLevel::Info
         };
-        (ts, lvl, parts[2..].join(" "))
+        // Only a Brand-shaped line has ts + level columns to drop; any other
+        // text (a continuation line of a multi-line event, foreign output)
+        // keeps every word of its body.
+        let body = if is_brand {
+            parts[2..].join(" ")
+        } else {
+            original.clone()
+        };
+        (ts, lvl, body)
     } else {
         (Local::now().to_rfc3339(), LogLevel::Info, original.clone())
     };
@@ -106,7 +114,7 @@ pub fn parse_log(line: &str) -> ParsedLog {
     // message, so it filters/displays as structure, not free text. Only lines
     // with the three-part formatter shape are trusted; `wt=` text further into
     // the message is quoted content and must neither re-attribute nor vanish.
-    let (worktree, message) = if parts.len() >= 3 {
+    let (worktree, message) = if is_brand {
         match message.split_once(' ') {
             Some((head, rest)) => {
                 let (worktree, rest) = strip_wt_token(rest);
@@ -315,6 +323,28 @@ mod spec {
     }
 
     #[test]
+    fn ambiguous_local_timestamp_keeps_brand_attribution() {
+        use chrono::{NaiveDateTime, TimeZone};
+
+        let naive =
+            NaiveDateTime::parse_from_str("2026-10-25T02:30:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        assert!(
+            chrono_tz::Europe::Rome
+                .from_local_datetime(&naive)
+                .single()
+                .is_none()
+        );
+
+        let parsed = parse_log(
+            "2026-10-25T02:30:00  WARN  thegn::git  proc=host run=r1 wt=target-tab panic",
+        );
+        assert_eq!(parsed.target.as_deref(), Some("thegn::git"));
+        assert_eq!(parsed.worktree.as_deref(), Some("target-tab"));
+        // Text lines keep the target as the message head (text_line_carries_target).
+        assert_eq!(parsed.message, "thegn::git panic");
+    }
+
+    #[test]
     fn text_line_non_timestamp_first_token_falls_back_to_now() {
         // A line whose first token isn't a timestamp still parses but gets a
         // fresh `now` stamp rather than garbage. It is not Brand-shaped, so its
@@ -344,15 +374,14 @@ mod spec {
     fn ambiguous_local_brand_timestamp_keeps_error_level_and_target() {
         use chrono::NaiveDateTime;
 
-        let naive = NaiveDateTime::parse_from_str(
-            "2026-10-25T02:30:00",
-            "%Y-%m-%dT%H:%M:%S",
-        )
-        .unwrap();
-        assert!(naive
-            .and_local_timezone(chrono_tz::Europe::Rome)
-            .single()
-            .is_none());
+        let naive =
+            NaiveDateTime::parse_from_str("2026-10-25T02:30:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        assert!(
+            naive
+                .and_local_timezone(chrono_tz::Europe::Rome)
+                .single()
+                .is_none()
+        );
         assert!(is_text_timestamp("2026-10-25T02:30:00"));
 
         let parsed = parse_log("2026-10-25T02:30:00  ERROR  thegn::host  failed");
@@ -365,6 +394,19 @@ mod spec {
         let parsed = parse_log("2026-07-03T10:00:00 error_count stayed flat");
         assert_eq!(parsed.level, LogLevel::Info);
         assert_eq!(parsed.target, None);
+    }
+
+    #[test]
+    fn non_brand_text_line_keeps_its_whole_message() {
+        // A continuation line of a multi-line event (a panic payload, say) is
+        // not Brand-shaped; its first two words are content, not ts + level.
+        let p = parse_log("called `Option::unwrap()` on a `None` value");
+        assert_eq!(p.message, "called `Option::unwrap()` on a `None` value");
+        assert_eq!(p.worktree, None);
+        // And a later `wt=` there is quoted content, not attribution.
+        let p = parse_log("  panic\tpayload  with wt=other-tab yesterday");
+        assert_eq!(p.message, "  panic\tpayload  with wt=other-tab yesterday");
+        assert_eq!(p.worktree, None);
     }
 
     #[test]

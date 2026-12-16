@@ -361,8 +361,15 @@ impl ItemSink {
                 proc::MAX_RUN_BYTES
             )));
         }
-        self.items
-            .extend(params.items.into_iter().map(InboxItem::from));
+        // A missing or empty id is dropped; a non-string id already failed
+        // the message at deserialization.
+        self.items.extend(
+            params
+                .items
+                .into_iter()
+                .filter(|item| !item.id.is_empty())
+                .map(InboxItem::from),
+        );
         self.removed.extend(params.removed);
         Ok(())
     }
@@ -468,9 +475,16 @@ pub struct CommandBackend {
 
 impl CommandBackend {
     pub fn new(acct: &InboxAccount) -> Self {
+        // The program gets the same `~/` expansion `availability` checks, so a
+        // probe that reports Ready runs the same file. Arguments stay verbatim
+        // (no shell).
+        let mut argv = acct.command.clone();
+        if let Some(program) = argv.first_mut() {
+            *program = normalize_program_path(program);
+        }
         CommandBackend {
             account: acct.name.clone(),
-            argv: acct.command.clone(),
+            argv,
             cwd: thegn_core::util::expand_tilde(&acct.cwd),
             env: acct.env.clone(),
             timeout: Duration::from_secs(acct.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
@@ -553,6 +567,29 @@ impl CommandBackend {
         let run = run.map_err(|e| map_run_error(&scrub, e))?;
         finish(run, !cursor.is_empty())
     }
+}
+
+/// Expand `~/` for a program path only when the home directory can be
+/// represented without loss in the command's UTF-8 argv configuration.
+fn normalize_program_path(program: &str) -> String {
+    normalize_program_path_in(program, &thegn_core::util::home())
+}
+
+fn normalize_program_path_in(program: &str, home: &Path) -> String {
+    let Some(rest) = program.strip_prefix("~/") else {
+        return program.to_string();
+    };
+    let Some(home) = home.to_str() else {
+        return program.to_string();
+    };
+    if rest.is_empty() {
+        return home.to_string();
+    }
+    let expanded = std::path::Path::new(home).join(rest);
+    expanded
+        .to_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| program.to_string())
 }
 
 /// A `proc` failure as an [`InboxError`], every text scrubbed once.
@@ -673,7 +710,7 @@ pub fn availability(acct: &InboxAccount) -> Availability {
         }
     }
     if bin.contains('/') {
-        let expanded = thegn_core::util::expand_tilde(bin);
+        let expanded = normalize_program_path(bin);
         let path = Path::new(&expanded);
         let path = if path.is_absolute() || acct.cwd.trim().is_empty() {
             path.to_path_buf()

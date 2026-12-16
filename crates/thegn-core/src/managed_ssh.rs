@@ -111,6 +111,7 @@ pub fn dir() -> PathBuf {
 const GENERATION_FILE: &str = ".custody.generation";
 const MAX_CUSTODY_ROW_BYTES: u64 = 64 * 1024;
 const MAX_CUSTODY_ROWS: usize = 1024;
+const CUSTODY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_ledger_dir(dir: &Path) -> Result<Option<crate::fsperm::PrivateDir>> {
     match crate::fsperm::open_private_dir(dir) {
@@ -558,8 +559,24 @@ fn lock_ledger(dir: &Path) -> Result<LockedLedger> {
     let file = held
         .open_or_create_regular_nofollow(".custody.lock")
         .with_context(|| format!("open managed SSH custody ledger lock {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock managed SSH custody ledger {}", path.display()))?;
+    let deadline = std::time::Instant::now() + CUSTODY_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "timed out waiting for managed SSH custody ledger lock {}",
+                path.display()
+            ),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| {
+                    format!("lock managed SSH custody ledger {}", path.display())
+                });
+            }
+        }
+    }
     Ok(LockedLedger {
         dir: held,
         _lock: file,

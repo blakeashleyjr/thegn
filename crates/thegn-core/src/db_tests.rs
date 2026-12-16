@@ -2649,6 +2649,31 @@ fn worktree_disk_roundtrip_upsert_bulk_and_delete() {
 }
 
 #[test]
+fn worktree_disk_unchanged_sizes_still_refresh_the_measurement_stamp() {
+    // The disk lane re-stamps a quiet row from cache with the same sizes so the
+    // scheduler treats it as fresh; a no-op write left it due for ever.
+    let db = db();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    db.conn()
+        .execute(
+            "UPDATE worktree_disk SET fetched_at=1 WHERE worktree='/wt/a'",
+            [],
+        )
+        .unwrap();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    let (size, target, at) = db.get_worktree_disk("/wt/a").unwrap().unwrap();
+    assert_eq!((size, target), (5_000, 4_200));
+    assert!(
+        at > 1,
+        "an unchanged re-measure must move fetched_at forward"
+    );
+    assert_eq!(
+        db.all_worktree_disk_stamps().unwrap().get("/wt/a"),
+        Some(&at)
+    );
+}
+
+#[test]
 fn open_pr_counts_by_branch_counts_only_open_prs() {
     let db = db();
     // No cache yet → empty map.
@@ -2819,6 +2844,30 @@ fn ensure_folder_creates_then_reuses() {
     // A different name creates a second folder.
     let c = db.ensure_folder("/x/app", "PRing", "app", "repo").unwrap();
     assert_ne!(a, c);
+    assert_eq!(db.folders_for_workspace("/x/app").unwrap().len(), 2);
+}
+
+#[test]
+fn folder_writes_recheck_names_after_sidebar_hydration() {
+    let db = db();
+    let first = db
+        .ensure_folder_with_outcome("/x/app", "Ready", "app", "repo")
+        .unwrap();
+    assert!(first.1, "the first persistence call created the folder");
+
+    // Model a competing write after the sidebar hydrated but before its
+    // deferred create reaches the database.
+    let concurrent = db
+        .ensure_folder_with_outcome("/x/app", " READY ", "app", "repo")
+        .unwrap();
+    assert_eq!(concurrent.0, first.0);
+    assert!(!concurrent.1, "the deferred write reports the existing row");
+
+    let other = db.ensure_folder("/x/app", "Done", "app", "repo").unwrap();
+    assert!(
+        !db.rename_folder_if_available(other, " ready ").unwrap(),
+        "the deferred rename refuses a name claimed after hydration"
+    );
     assert_eq!(db.folders_for_workspace("/x/app").unwrap().len(), 2);
 }
 
@@ -3699,6 +3748,48 @@ fn notifications_query_pushes_limit_into_sql() {
     assert_eq!(db.get_all_notifications(100).unwrap().len(), 5);
     // The unread feed (usize::MAX) is uncapped.
     assert_eq!(db.get_unread_notifications().unwrap().len(), 5);
+}
+
+/// Regression: a limit above `i64::MAX` (reachable from
+/// `thegn notify list --limit 9223372036854775808`) was formatted into the
+/// SQL as-is; SQLite parses that literal as a REAL and failed the whole list
+/// with "datatype mismatch". It now means "no cap", like `usize::MAX`.
+#[test]
+fn notifications_query_treats_a_limit_above_i64_max_as_uncapped() {
+    let db = db();
+    for i in 0..3 {
+        db.put_notification("status_changed", &format!("id-{i}"), "m", "/wt")
+            .unwrap();
+    }
+    let huge = usize::try_from(i64::MAX).unwrap() + 1;
+    assert_eq!(db.get_all_notifications(huge).unwrap().len(), 3);
+    assert_eq!(db.get_inbox_notifications(huge).unwrap().len(), 3);
+    assert_eq!(
+        db.get_all_notifications(usize::try_from(i64::MAX).unwrap())
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+/// Regression: `Display` for a `NewerSchema` whose versions are not ordered
+/// (the variant is publicly constructible) panicked on an `expect`.
+#[test]
+fn newer_schema_display_never_panics_on_unordered_versions() {
+    let error = MigrationAccessError::NewerSchema {
+        observed: 3,
+        supported: 7,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("v3") && message.contains("v7"),
+        "{message}"
+    );
+    let ordered = MigrationAccessError::NewerSchema {
+        observed: 8,
+        supported: 7,
+    };
+    assert!(ordered.to_string().contains("Refusing to run"));
 }
 
 #[test]

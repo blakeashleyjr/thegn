@@ -235,7 +235,8 @@ pub fn recyclable(
 /// - `max_idle_secs`: under `AgeOut`, release a spare idle longer than this
 ///   (`0` ⇒ never). Ignored under `ParkIdle`.
 ///
-/// Keeps the `target` freshest ready spares; destroys the rest (over-target). A
+/// Keeps the `target` freshest ready spares, ranking lock-current spares ahead
+/// of `lock_stale` ones; destroys the rest (over-target). A
 /// within-target spare is released (tagged `Stale`, a recycle candidate) when its
 /// base is `lock_stale` (flake.lock drift — always, both policies) or — only under
 /// `AgeOut` — it is idle past `max_idle_secs`. `create` fills toward the target,
@@ -251,7 +252,10 @@ pub fn decide_pool(
 ) -> PoolAction {
     let create = target.saturating_sub(ready.len().saturating_add(provisioning));
     let mut by_fresh: Vec<&ReadySpare> = ready.iter().collect();
-    by_fresh.sort_by_key(|s| s.idle_secs); // freshest (smallest idle) first
+    // Usable (lock-current) spares first, then freshest (smallest idle): a
+    // lock-stale spare must never take a kept slot from a usable one, or both
+    // are released (the stale one as Stale, the usable one as OverTarget).
+    by_fresh.sort_by_key(|s| (s.lock_stale, s.idle_secs));
     let age_out = matches!(policy, PoolPolicy::AgeOut) && max_idle_secs > 0;
     let destroy = by_fresh
         .iter()
@@ -529,6 +533,33 @@ mod tests {
                 "{policy:?}"
             );
             assert!(!d.destroy.iter().any(|(n, _)| n == "fresh"), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn decide_pool_keeps_a_usable_spare_over_a_fresher_lock_stale_one() {
+        // Target 1: a fresher lock-stale spare used to win the kept slot, so it
+        // was released as Stale AND the usable spare was destroyed as surplus,
+        // emptying the pool. The usable one must be kept.
+        let spares = vec![
+            ReadySpare {
+                name: "drifted".into(),
+                idle_secs: 1,
+                lock_stale: true,
+            },
+            ReadySpare {
+                name: "good".into(),
+                idle_secs: 50,
+                lock_stale: false,
+            },
+        ];
+        for policy in [PoolPolicy::AgeOut, PoolPolicy::ParkIdle] {
+            let d = decide_pool(1, 0, &spares, policy, 600);
+            assert_eq!(
+                d.destroy,
+                vec![("drifted".to_string(), DestroyReason::OverTarget)],
+                "{policy:?}"
+            );
         }
     }
 

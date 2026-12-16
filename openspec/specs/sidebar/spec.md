@@ -259,13 +259,23 @@ urgent worktree needing the user (tiers blocked/failure/waiting), cycling
 through that set on repeat with wrap-around. It MUST work regardless of the
 active sort mode and MUST cross workspaces (switching workspace when the
 target lives in a dormant one). When nothing needs the user it MUST be a
-harmless no-op with a status message.
+harmless no-op with a status message. By default, the cycle SHALL include only
+worktrees in the active worktree's repository; a terminal tab uses its session
+repository. The System ▸ Notifications `g` toggle SHALL widen the cycle to all
+worktrees, and toggling it back SHALL restore the repository scope.
 
 #### Scenario: Jump cycles the needs-you set
 
 - **WHEN** the user presses the jump key repeatedly with three worktrees
   needing attention
 - **THEN** focus visits them most-urgent-first and wraps back to the first
+
+#### Scenario: Jump defaults to the active repo and the all-worktrees toggle widens it
+
+- **WHEN** the user presses `Alt a` while a worktree in repo A is active and a
+  sibling repo B also has a worktree needing attention
+- **THEN** the cycle stays within repo A by default, and includes repo B only
+  while the System ▸ Notifications `g` toggle is enabled
 
 ### Requirement: Statusbar needs-you chip with drill-down
 
@@ -793,6 +803,13 @@ MUST say that it skips the pull-back.
 - **THEN** the workspace is forgotten but every worktree directory stays on
   disk
 
+#### Scenario: Palette project removal follows the focused sidebar selection
+
+- **WHEN** the sidebar is focused and the cursor is on a terminal banner or
+  empty hint
+- **THEN** removing a project is consumed with a status message and does not
+  target the active project
+
 ### Requirement: The context menu is the canonical action catalog
 
 Every sidebar action SHALL be reachable from the row context menu (`m` or
@@ -860,6 +877,9 @@ than blind-cycling.
 
 - **WHEN** the user presses F2 on a non-home worktree row
 - **THEN** the rename prompt opens seeded with the current branch name
+- **AND** when a completed move arrives after the user switches workspaces,
+  the registry is re-keyed from the old path to the new path even though the
+  worktree is no longer in the live session
 
 ### Requirement: The sidebar documents itself
 
@@ -894,6 +914,9 @@ MUST reuse the keyboard reorder/file machinery (persisted positions,
 computed-sort→Manual flip, home anchoring; cross-workspace drops are
 invalid). Mouse reporting MUST be enabled only when the outer terminal
 supports it, and every mouse gesture MUST have a keyboard equivalent.
+Clicking the full-mode chip or rail glyph SHALL cycle full → rail → hidden
+like the keyboard toggle, while preserving the pre-click focus zone except
+that hiding a sidebar that owned focus SHALL return focus to the center.
 
 #### Scenario: Mouse selection repaints a quiet terminal
 
@@ -975,6 +998,13 @@ still render at the workspace root, never vanish from the tree.
   negative id
 - **THEN** the folder remains visible until its persisted id is available and
   the user can retry the deletion
+
+#### Scenario: Folder names stay unique after concurrent sidebar changes
+
+- **WHEN** another write creates a case-insensitive, trimmed duplicate name
+  after the sidebar hydrated and before a folder create or rename is persisted
+- **THEN** creation reuses the existing folder and reports that it already
+  exists, while rename is refused and the existing folder names remain intact
 
 ### Requirement: Manual ordering is scoped to a sibling run
 

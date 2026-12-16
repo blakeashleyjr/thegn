@@ -119,8 +119,14 @@ pub fn parse_fs_target(target: &str) -> Result<FsGrant, String> {
         None => (false, target),
     };
     let path = Path::new(raw);
+    // `Path::components()` normalizes away interior `.` components, so inspect
+    // the spelling too. Parent components remain rejected by the check below.
+    let has_dot_component = raw
+        .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+        .any(|component| component == "." || component == "..");
     let normal = path.is_absolute()
         && path.components().count() > 1
+        && !has_dot_component
         && path
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
@@ -282,6 +288,20 @@ fn existing(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// Resolve the directory entry for `path`, even when its final component is
+/// missing or is itself a symlink. The deepest existing parent is canonicalized
+/// so missing components below a symlinked parent are checked at their target.
+fn protected_entry_path(path: &Path) -> Option<PathBuf> {
+    let mut parent = path.parent()?;
+    loop {
+        if let Some(resolved_parent) = existing(parent) {
+            let suffix = path.strip_prefix(parent).ok()?;
+            return Some(resolved_parent.join(suffix));
+        }
+        parent = parent.parent()?;
+    }
+}
+
 fn existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = paths
         .iter()
@@ -375,10 +395,28 @@ pub fn mount_plan(
                 grant.path.display()
             ));
         };
-        let hidden = control
+        // The protected dirs as configured, too: one that does not exist yet
+        // (or whose configured path is a symlink) has no canonical form to
+        // compare, yet a writable grant over its parent could create or
+        // replace it on the host.
+        let mut protected: Vec<PathBuf> = control.iter().chain(&private).cloned().collect();
+        for configured in host.control.iter().chain(&host.private) {
+            if configured.is_absolute() {
+                // Keep both the configured spelling and resolved directory
+                // entry. The full canonical target is covered by `control` / `private`
+                // when it exists; the entry path also protects a symlink leaf.
+                protected.push(configured.clone());
+                if let Some(entry) = protected_entry_path(configured) {
+                    protected.push(entry);
+                }
+                if let Some(target) = existing(configured) {
+                    protected.push(target);
+                }
+            }
+        }
+        let hidden = protected
             .iter()
-            .chain(&private)
-            .find(|c| overlaps(&path, c))
+            .find(|c| overlaps(&path, c) || overlaps(&grant.path, c))
             .or_else(|| home.starts_with(&path).then_some(&home));
         if let Some(hidden) = hidden {
             return Err(format!(

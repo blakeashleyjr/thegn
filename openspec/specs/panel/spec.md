@@ -209,6 +209,14 @@ The panel SHALL expose content tabs (e.g. DIFF, FILES, PR, CHECKS, TESTS) and re
 - **THEN** it renders in the panel via in-process highlighting, without spawning a
   pager subprocess
 
+#### Scenario: Diff file boundaries and prefixless blank context
+
+- **WHEN** a multi-file unified diff has a prefixless blank context line at the
+  end of one hunk
+- **THEN** the line remains an aligned blank row with both side line numbers
+  advanced, only added and removed lines count as edits, and the next file's
+  headers remain unhighlighted metadata
+
 #### Scenario: Auto-expand on drill
 
 - **WHEN** the user drills into a diff or preview
@@ -226,6 +234,17 @@ request-changes / comment reviews (each with a body), post a PR-level comment,
 reply to a review thread, re-run failed checks, and post an inline review
 comment anchored to a diff line. Opening the PR in the browser MUST remain
 available (`o`) as an escape hatch.
+
+#### Scenario: Open PRs from the home checkout
+
+- **WHEN** the user views Open PRs from a home checkout and a PR branch has an
+  available linked worktree in that repository
+- **THEN** the PR row shows the linked marker (`◈`) and Enter or `w` jumps to
+  that worktree
+- **WHEN** no matching linked checkout is available, including when its
+  registry row records a deleted checkout
+- **THEN** the row has no linked marker, Enter opens the read-only PR view, and
+  `w` can create a worktree from the home checkout
 
 The Files tab MUST render each expanded file's review threads inline at their
 exact rendered new-side anchor lines. Unresolved threads MUST render by default;
@@ -364,6 +383,11 @@ the existing off-loop `PrReview` runner and sandbox/isolation-floor policy. With
 no target, or on a fail-closed isolation-floor miss, the action SHALL report why
 and do nothing. Remote text entering a PTY SHALL have terminal controls stripped
 and embedded bracketed-paste terminators neutralized.
+Review metadata such as paths SHALL use the shared single-line terminal text
+policy; ordinary line breaks in framed comment and diff bodies SHALL remain
+readable. Feedback SHALL be bounded to 32 KiB of UTF-8 bytes, report both
+aggregate and per-field clipping with a truncation marker, and close any open
+data frames before that marker.
 
 #### Scenario: Selected thread is pasted to a live agent
 
@@ -384,6 +408,19 @@ and embedded bracketed-paste terminators neutralized.
 
 - **WHEN** a comment contains terminal controls or an embedded bracketed-paste terminator
 - **THEN** the controls are stripped and the marker is neutralized before one non-submitting paste is written
+
+#### Scenario: Review feedback is clipped safely
+
+- **WHEN** a comment field or the aggregate handoff exceeds its bound, including
+  with multibyte UTF-8 text
+- **THEN** the handoff stays within 32 KiB, ends with a truncation marker, and
+  keeps every emitted data frame balanced
+
+#### Scenario: Review metadata contains a line break
+
+- **WHEN** a review path contains a newline
+- **THEN** the path remains on its metadata line while ordinary body newlines
+  remain inside their framed body
 
 ### Requirement: The panel separator drag grabs a two-column band
 

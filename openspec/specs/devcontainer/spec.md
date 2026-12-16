@@ -6,6 +6,25 @@ TBD - created by archiving change cache-demanded-devcontainer-probes. Update Pur
 
 ## Requirements
 
+### Requirement: OCI devcontainer builds require placement transport before provisioning
+
+When a devcontainer requests an OCI image build, thegn SHALL refuse a placement
+without control transport before inspecting, removing, or creating containers.
+The standalone image-build operation SHALL enforce the same transport
+requirement before spawning a runtime command.
+
+#### Scenario: Build requested for a transport-less placement
+
+- **WHEN** an OCI build is requested for an agent-only placement or a provider
+  placement without control transport
+- **THEN** provisioning is refused before any runner call or container change
+
+#### Scenario: Build requested for a placement with control transport
+
+- **WHEN** an OCI build is requested for a placement with control transport
+- **THEN** provisioning proceeds and the image build runs through that control
+  transport
+
 ### Requirement: Diagnostic CLI probes follow eligible demand
 
 Model hydration SHALL avoid discovering or executing the devcontainer CLI when its existing selected-config status classifier determines that no selected config is eligible for that provider. Trust and source precedence SHALL remain authoritative.
@@ -38,6 +57,22 @@ Version probes SHALL have a fixed two-second deadline and a 16 KiB bound per out
 
 - **WHEN** a selected executable is replaced with a FIFO before identity opening
 - **THEN** the diagnostic refuses the nonregular identity without waiting for a FIFO writer.
+
+### Requirement: Provider digest and startup paths are representable
+
+The provider SHALL read digest inputs through a read-capable regular-file opener
+and refuse nonregular inputs promptly. It SHALL refuse executable, workspace,
+and snapshot paths that cannot be represented as UTF-8 before starting `up`.
+
+#### Scenario: Digest input becomes a special file
+
+- **WHEN** a config or referenced digest input is nonregular, including a FIFO
+- **THEN** the provider refuses it promptly without blocking for a writer.
+
+#### Scenario: CLI paths cannot be represented as UTF-8
+
+- **WHEN** the executable, workspace, or provider snapshot path is not valid UTF-8
+- **THEN** preparation refuses startup before the `up` child can start.
 
 ### Requirement: Startup capture preserves bounded operation custody
 
@@ -80,7 +115,9 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
 container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. A read or parse
+mount polymorphic forms SHALL be normalized for later phases. For shorthand
+mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
+explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
 the worktree from opening.
 
@@ -270,7 +307,9 @@ implemented behavior. A scalar string feature value SHALL map to the feature's
 `version` option. Provision step IDs MUST be unique across the whole plan,
 including collisions between positional suffixes and another feature's short
 name; step labels SHALL retain the short name. A feature without a declared
-`version` option may ignore the runner's exported `VERSION` value.
+`version` option may ignore the runner's exported `VERSION` value. A feature step SHALL fail when fetching or extraction
+fails, or the fetched artifact lacks `install.sh`; remaining best-effort
+provisioning steps SHALL continue.
 
 #### Scenario: Explicit feature override order takes priority
 
@@ -283,6 +322,13 @@ name; step labels SHALL retain the short name. A feature without a declared
 - **WHEN** a feature artifact's fetched metadata declares `installsAfter`
 - **THEN** thegn makes no dependency-order guarantee beyond explicit override
   order and its deterministic fallback
+
+#### Scenario: Failed feature installation does not stop provisioning
+
+- **WHEN** a native feature fetch or extraction fails, or its artifact has no
+  `install.sh`
+- **THEN** that feature step is reported failed and later provisioning steps
+  still run
 
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes
 
@@ -404,3 +450,13 @@ OCI fallback for the supported subset.
 - **WHEN** a selected devcontainer has an unapproved category
 - **THEN** doctor reports the pending request and chrome shows a `pending`
   devcontainer token derived from current approvals
+
+## Findings
+
+### Snapshot replacement can hand unapproved bytes to the CLI
+
+**Severity:** high. During an established session, replacing the regular file at the snapshot path while leaving the approved original config unchanged passes containment checks; the digest still covers the original, while the CLI can read the replacement. Bind the provider read to the verified snapshot file identity and add a regular-file replacement regression.
+
+### In-tree symlink references violate the reference policy
+
+**Severity:** medium. An in-tree symlink used as a Dockerfile reference passes the resolver and Unix digest opener, although the requirement above refuses symlink components; the Compose resolver also accepts in-tree symlinks. Reconcile both resolvers with the shared path policy and add Dockerfile and Compose reference regressions.

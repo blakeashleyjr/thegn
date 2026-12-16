@@ -421,6 +421,12 @@ fn retry_message(
         MergeRetryOutcome::Claimed => Err(format!(
             "{wt} is being worked by a drain; retry it after the drain finishes"
         )),
+        MergeRetryOutcome::Stale => Err(format!(
+            "{wt} changed while retry was being requested; refresh the merge queue and try again"
+        )),
+        MergeRetryOutcome::MissingTarget => Err(format!(
+            "{wt} has no saved target branch; repair its merge-queue record before retrying"
+        )),
     }
 }
 
@@ -718,7 +724,7 @@ fn claim_suffix(claim: Option<&ClaimJson>, now_ms: i64) -> String {
     let Some(claim) = claim else {
         return String::new();
     };
-    let owner = claim.owner_hint.as_deref().unwrap_or("unknown owner");
+    let owner = terminal_row_text(claim.owner_hint.as_deref().unwrap_or("unknown owner"));
     if claim.live {
         let seconds = claim
             .lease_until_ms
@@ -800,28 +806,42 @@ fn list(json: bool) -> Result<()> {
         outln!("Merge queue empty.");
         return Ok(());
     }
-    for (r, listed_row) in rows.iter().zip(&listed) {
-        let detail_text = if let Some(paths) = r.conflict_paths.as_deref() {
-            Some(paths.to_string())
-        } else {
-            r.error_detail.as_deref().map(|detail| {
-                thegn_core::merge_sweep::describe_reserved_detail(detail, thegn_core::util::now())
-                    .unwrap_or_else(|| detail.to_string())
-            })
-        };
-        let detail = detail_text
-            .map(|d| format!("  — {}", d.replace('\n', ", ")))
-            .unwrap_or_default();
-        let claim = claim_suffix(listed_row.claim.as_ref(), now_ms);
-        let landed = landed_suffix(listed_row.landed.as_ref());
-        outln!(
-            "  {} {} → {}{detail}{claim}{landed}",
-            r.status,
-            r.branch,
-            r.target_branch
-        );
+    for listed_row in &listed {
+        outln!("{}", list_line(listed_row, now_ms, thegn_core::util::now()));
     }
     Ok(())
+}
+
+/// Untrusted queue text (conflict paths, gate/agent detail) as one inert
+/// terminal row: newlines become `, ` and remaining controls are neutralised.
+fn terminal_row_text(text: &str) -> String {
+    thegn_core::terminal_text::display_text(&text.replace('\n', ", ")).into_owned()
+}
+
+/// One human `merge list` row. Conflict paths are arbitrary filenames and
+/// `error_detail` carries gate/agent output, so neither may reach the terminal
+/// raw (an ESC in either could rewrite the operator's screen).
+fn list_line(listed_row: &ListedRow<'_>, now_ms: i64, now_s: i64) -> String {
+    let r = listed_row.row;
+    let detail_text = if let Some(paths) = r.conflict_paths.as_deref() {
+        Some(paths.to_string())
+    } else {
+        r.error_detail.as_deref().map(|detail| {
+            thegn_core::merge_sweep::describe_reserved_detail(detail, now_s)
+                .unwrap_or_else(|| detail.to_string())
+        })
+    };
+    let detail = detail_text
+        .map(|d| format!("  — {}", terminal_row_text(&d)))
+        .unwrap_or_default();
+    let claim = claim_suffix(listed_row.claim.as_ref(), now_ms);
+    let landed = landed_suffix(listed_row.landed.as_ref());
+    format!(
+        "  {} {} → {}{detail}{claim}{landed}",
+        terminal_row_text(&r.status),
+        terminal_row_text(&r.branch),
+        terminal_row_text(&r.target_branch)
+    )
 }
 
 /// The host control endpoint + merge-scoped token injected into a sprite at
@@ -1499,13 +1519,7 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             );
         }
         for verdict in &out.gate_verdicts {
-            outln!(
-                "  {}: {}/{} — {}",
-                verdict.branch,
-                verdict.phase,
-                verdict.class,
-                verdict.reason
-            );
+            outln!("{}", gate_verdict_summary(verdict));
         }
     }
     if let Some(e) = push_err {
@@ -1584,6 +1598,16 @@ fn drain_json(
     })
 }
 
+fn gate_verdict_summary(verdict: &merge_driver::GateVerdictReport) -> String {
+    format!(
+        "  {}: {}/{} — {}",
+        terminal_row_text(&verdict.branch),
+        terminal_row_text(&verdict.phase),
+        terminal_row_text(&verdict.class),
+        terminal_row_text(&verdict.reason)
+    )
+}
+
 fn gate_result_isolated(
     gate_on: bool,
     gate_command: &str,
@@ -1607,22 +1631,25 @@ fn first_line(detail: &str) -> &str {
 }
 
 fn progress_line(status: MqStatus, branch: &str, detail: &str) -> Option<String> {
+    // `detail` is gate/agent output; keep it (and the branch) terminal-inert.
+    let branch = terminal_row_text(branch);
+    let head = terminal_row_text(first_line(detail));
+    let detail = terminal_row_text(detail);
     Some(match status {
         MqStatus::Landed => format!("  ✓ landed {branch} ({detail})"),
         MqStatus::Ready => format!("  ◆ ready  {branch} ({detail})"),
         MqStatus::Deferred | MqStatus::GateFailed => {
-            format!("  ✗ {branch} deferred — {}", first_line(detail))
+            format!("  ✗ {branch} deferred — {head}")
         }
         // Not a verdict about the branch — worded so it can't be misread.
         MqStatus::GateError => {
-            format!("  ! {branch} was NOT gated — {}", first_line(detail))
+            format!("  ! {branch} was NOT gated — {head}")
         }
-        MqStatus::AgentBlocked => format!(
-            "  ! {branch} agent dispatch blocked by environment/isolation policy — {}",
-            first_line(detail)
-        ),
+        MqStatus::AgentBlocked => {
+            format!("  ! {branch} agent dispatch blocked by environment/isolation policy — {head}")
+        }
         MqStatus::NeedsHuman => {
-            format!("  ⚑ {branch} needs a human — {}", first_line(detail))
+            format!("  ⚑ {branch} needs a human — {head}")
         }
         MqStatus::AgentRunning => format!("  … {branch} — {detail}"),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
@@ -2082,11 +2109,28 @@ mod progress_tests {
             );
         }
     }
+
+    #[test]
+    fn progress_neutralises_escape_sequences_in_branch_and_detail() {
+        for status in MqStatus::ALL {
+            let Some(line) = progress_line(
+                status,
+                "feat\u{1b}[2J",
+                "gate \u{1b}]52;c;cHduZWQ=\u{7}red\nlog tail",
+            ) else {
+                continue;
+            };
+            assert!(!line.chars().any(char::is_control), "{status:?}: {line:?}");
+            assert!(line.contains("gate"), "{status:?}: {line:?}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod gate_verdict_tests {
-    use super::{MqStatus, drain_json, gate_result_isolated, integrate, progress_line};
+    use super::{
+        MqStatus, drain_json, gate_result_isolated, gate_verdict_summary, integrate, progress_line,
+    };
     use crate::merge_driver::{DriveOutcome, GateVerdictReport};
 
     #[test]
@@ -2108,6 +2152,30 @@ mod gate_verdict_tests {
         assert_eq!(json["gate_verdicts"][0]["verdict"], "error");
         assert_eq!(json["gate_verdicts"][0]["phase"], "setup");
         assert_eq!(json["gate_verdicts"][0]["class"], "timeout");
+    }
+
+    #[test]
+    fn human_gate_verdict_summary_neutralises_controls_and_json_keeps_original_reason() {
+        let reason = "gate failed\u{1b}]52;c;cHduZWQ=\u{7}";
+        let verdict = GateVerdictReport {
+            branch: "feature".into(),
+            verdict: "failed".into(),
+            phase: "gate".into(),
+            class: "failure".into(),
+            reason: reason.into(),
+        };
+        let summary = gate_verdict_summary(&verdict);
+        assert!(!summary.chars().any(char::is_control), "{summary:?}");
+        assert!(summary.contains("gate failed"));
+
+        let outcome = DriveOutcome {
+            gate_verdicts: vec![verdict],
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_json("main", &outcome, None)["gate_verdicts"][0]["reason"],
+            reason
+        );
     }
 
     #[test]
@@ -2390,6 +2458,45 @@ mod list_claim_tests {
 
         let value = serde_json::to_value(listed).unwrap();
         assert_eq!(value["cleanup_class"], "removal");
+    }
+
+    #[test]
+    fn list_line_neutralises_hostile_conflict_paths_detail_and_owner() {
+        let mut conflicted = row();
+        conflicted.status = "deferred".to_owned();
+        conflicted.conflict_paths =
+            Some("src/a.rs\nevil\u{1b}[2J\u{1b}]0;pwned\u{7}.rs".to_owned());
+        let claim = ClaimJson {
+            phase: "claimed_no_child".to_owned(),
+            generation: 1,
+            lease_until_ms: Some(61_000),
+            owner_hint: Some("drain\u{1b}[31m".to_owned()),
+            live: true,
+        };
+        let listed = ListedRow {
+            row: &conflicted,
+            claim: Some(claim),
+            landed: None,
+            cleanup_class: None,
+        };
+        let line = super::list_line(&listed, 1_000, 1);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(
+            line.starts_with("  deferred feature → main  — src/a.rs, evil"),
+            "{line:?}"
+        );
+
+        let mut failed = row();
+        failed.error_detail = Some("gate red\n\u{1b}]52;c;Y2xpcA==\u{7}tail".to_owned());
+        let listed = ListedRow {
+            row: &failed,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+        let line = super::list_line(&listed, 1_000, 1);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("— gate red, "), "{line:?}");
     }
 
     #[test]

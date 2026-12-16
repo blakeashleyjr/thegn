@@ -395,7 +395,7 @@ impl Machine0Provider {
             .await
         {
             Ok(v) => Ok(parse_vm(&v)),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -408,7 +408,7 @@ impl Machine0Provider {
             .await
         {
             Ok(v) => vm_for_destroy_response(&v, name),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -692,18 +692,30 @@ impl Machine0Provider {
     async fn finish_ready(&self, name: &str, vm: Machine0Vm) -> Result<SandboxHandle> {
         self.ensure_provisioned(name).await?;
         let host = vm.address.unwrap_or_default();
-        thegn_core::managed_ssh::record_authorized(
-            "machine0",
-            &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-            name,
-            &self.spec.key_path,
-            &self.spec.pubkey,
-        )
-        .context("machine0: record managed SSH key custody")?;
+        self.record_ssh_custody(name).await?;
         Ok(SandboxHandle {
             id: name.to_string(),
             exec: ExecKind::Ssh(SshTarget::plain(host, 22, false)),
         })
+    }
+
+    async fn record_ssh_custody(&self, name: &str) -> Result<()> {
+        let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+        let key_path = self.spec.key_path.clone();
+        let public_key = self.spec.pubkey.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            thegn_core::managed_ssh::record_authorized(
+                "machine0",
+                &account,
+                &name,
+                &key_path,
+                &public_key,
+            )
+        })
+        .await
+        .context("machine0: managed SSH custody worker failed")?
+        .context("machine0: record managed SSH key custody")
     }
 
     pub(crate) async fn adopt_listed_pending(&self, name: &str) -> Result<()> {
@@ -1785,16 +1797,32 @@ fn restore_checkpoint_present(available: &[CheckpointInfo], checkpoint: &str) ->
     !want.is_empty() && available.iter().any(|c| c.id.trim() == want)
 }
 
+/// Whether a control-plane error says the named VM does not exist. A
+/// non-success HTTP status of the MCP endpoint itself never does: a stateful
+/// server answers an expired session with 404 Not Found, and so does a wrong
+/// endpoint path, while the VM may still be live and billing.
+fn names_absent_vm(error: &anyhow::Error) -> bool {
+    mcp::is_vm_absence(error)
+}
+
 /// Whether an error string names a "does not exist" condition (idempotent
 /// destroy / existence checks). Pure.
 fn is_not_found(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
+    // A transport-level `HTTP 404 Not Found` is a session/route miss, not a
+    // provider statement that the machine is absent.
+    let m = msg.to_ascii_lowercase().replace("http 404 not found", "");
     m.contains("not found")
-        || m.contains("http 404")
         || m.contains("does not exist")
         || m.contains("no such")
         || m.contains("no machine")
         || m.contains("unknown machine")
+        || m.contains("unknown vm")
+}
+
+fn explicit_vm_absence(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    let names_vm = m.contains("vm") || m.contains("machine") || m.contains("instance");
+    names_vm && is_not_found(&m)
 }
 
 /// Pull a usable address out of a VM object, tolerating the many field names a
@@ -1902,7 +1930,7 @@ fn vm_for_destroy(v: &Value, name: &str) -> Result<Machine0Vm> {
 /// unrecognized response fail-closed for destroy.
 fn vm_for_destroy_response(v: &Value, name: &str) -> Result<Option<Machine0Vm>> {
     if let Value::String(message) = v
-        && is_not_found(message)
+        && explicit_vm_absence(message)
     {
         return Ok(None);
     }
@@ -3349,9 +3377,192 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn destroy_keeps_local_state_when_the_mcp_endpoint_answers_404() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        // A stateful MCP server answers an expired session with HTTP 404 Not
+        // Found; that says nothing about whether the VM still exists.
+        let (endpoint, _server) = mcp::tests::fault_server(|_| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired"
+                .to_vec()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-session";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("a transport 404 must not read as an already-destroyed VM");
+
+        assert!(format!("{error:#}").contains("404"), "{error:#}");
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some(),
+            "SSH custody must survive a refused destroy"
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_does_not_treat_json_rpc_method_not_found_as_vm_absence() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let (endpoint, _server) = mcp::tests::fault_server(|_| {
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-rpc-error";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("JSON-RPC Method not found is not proof the VM is absent");
+
+        assert!(format!("{error:#}").contains("Method not found"));
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name]
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_keeps_local_state_when_vm_destroy_transport_is_404() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            if request.contains("vm_get_by_name") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired".to_vec()
+            }
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-destroy-404";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("transport 404 after a successful lookup is not VM absence");
+
+        assert!(format!("{error:#}").contains("404"));
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name]
+        );
+    }
+
     #[test]
     fn not_found_detection() {
-        assert!(is_not_found(
+        assert!(!is_not_found(
             "machine0 mcp vm_get_by_name: HTTP 404 Not Found"
         ));
         assert!(is_not_found("machine not found"));
@@ -3791,6 +4002,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn vm_for_destroy_only_accepts_explicit_vm_absence_messages() {
+        assert!(
+            vm_for_destroy_response(&Value::String("VM not found".into()), "dev")
+                .unwrap()
+                .is_none()
+        );
+        assert!(vm_for_destroy_response(&Value::String("Method not found".into()), "dev").is_err());
+        let business: anyhow::Error =
+            mcp::DefiniteRefusal::new("machine0 vm_get_by_name: not_found: VM not found".into())
+                .into();
+        assert!(names_absent_vm(&business));
     }
 
     #[test]

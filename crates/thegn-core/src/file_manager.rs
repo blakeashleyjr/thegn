@@ -665,7 +665,10 @@ mod tests {
     fn drawer_editor_path_round_trips_non_utf8_and_terminator_bytes() {
         let got = scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/caf%E9%07x%1B%5Cy.rs\x07");
         if !cfg!(unix) {
-            assert_eq!(got, None, "non-Unix native path decoding rejects invalid UTF-8");
+            assert_eq!(
+                got, None,
+                "non-Unix native path decoding rejects invalid UTF-8"
+            );
             return;
         }
         let Some(DrawerCmd::Editor(path)) = got else {
@@ -680,14 +683,32 @@ mod tests {
     #[test]
     fn drawer_editor_rejects_relative_malformed_or_raw_control_paths() {
         // Relative paths are refused (the plugin always sends absolute ones).
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;src/a.rs\x07"), None);
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;/tmp/a%20b\x07"), None);
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;v1;src/a.rs\x07"),
+            None
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;/tmp/a%20b\x07"),
+            None
+        );
         // Malformed escapes and embedded NULs are refused, not guessed at.
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%G1\x07"), None);
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%2\x07"), None);
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%00b\x07"), None);
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%G1\x07"),
+            None
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%2\x07"),
+            None
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a%00b\x07"),
+            None
+        );
         // A raw control byte means the payload was not encoded.
-        assert_eq!(scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a\tb\x07"), None);
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;v1;/tmp/a\tb\x07"),
+            None
+        );
     }
 
     // THE-3377: a control OSC split across two PTY reads still fires once.
@@ -707,11 +728,7 @@ mod tests {
             let first = s.feed(&cfg, &msg[..cut]);
             let second = s.feed(&cfg, &msg[cut..]);
             let fired: Vec<_> = first.into_iter().chain(second).collect();
-            assert_eq!(
-                fired,
-                vec![DrawerCmd::Editor(path.clone())],
-                "cut at {cut}"
-            );
+            assert_eq!(fired, vec![DrawerCmd::Editor(path.clone())], "cut at {cut}");
             assert_eq!(s.carried(), 0, "cut at {cut}");
         }
         // Three-way split of close.
@@ -785,6 +802,18 @@ mod tests {
         assert_eq!(scan_drawer_control(b"\x1b]5379;bogus\x07"), None);
         assert_eq!(scan_drawer_control(b"\x1b]5379;editor;\x07"), None);
         assert_eq!(scan_drawer_control(b"just some text\r\n"), None);
+    }
+
+    #[test]
+    fn drawer_control_skips_a_malformed_message_before_a_valid_one() {
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;editor;\x07\x1b]5379;close\x07"),
+            Some(DrawerCmd::Close)
+        );
+        assert_eq!(
+            scan_drawer_control(b"\x1b]5379;bogus\x1b\\x\x1b]5379;editor;v1;/a\x07"),
+            Some(DrawerCmd::Editor("/a".into()))
+        );
     }
 
     #[test]

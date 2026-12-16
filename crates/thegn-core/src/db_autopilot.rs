@@ -61,6 +61,11 @@ impl AutopilotStore for Db {
                     ClaimOutcome::AlreadyClaimed
                 });
             }
+            // A fresh claim is attempt 1: a zero attempt budget admits none
+            // (the pure `can_claim` policy agrees: `attempt < max_attempts`).
+            if max_attempts == 0 {
+                return Ok(ClaimOutcome::AttemptsExhausted);
+            }
             let active_states = if pr_opened_holds_slot {
                 ACTIVE_STATES
             } else {
@@ -338,6 +343,17 @@ mod tests {
             .unwrap(),
             ClaimOutcome::AtCapacity
         ));
+    }
+
+    #[test]
+    fn zero_attempt_budget_admits_no_fresh_claim() {
+        let db = Db::open_memory().unwrap();
+        let key = AutopilotIssueKey::new("linear", "work", "THE-56");
+        assert!(matches!(
+            db.claim_autopilot(&key, "/repo", 1, 0, 42).unwrap(),
+            ClaimOutcome::AttemptsExhausted
+        ));
+        assert!(db.list_autopilot_runs("/repo", 10).unwrap().is_empty());
     }
 
     #[test]

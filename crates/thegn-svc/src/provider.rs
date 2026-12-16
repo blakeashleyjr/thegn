@@ -528,6 +528,9 @@ impl DaytonaProvider {
     }
 
     fn sandbox_id_url(&self, id: &str) -> Result<String> {
+        // One URL path segment only: an id carrying `/`, `..`, `?` or `#`
+        // would aim the authenticated DELETE at another endpoint.
+        let id = checked_exec_session(id).map_err(|_| anyhow!("daytona: invalid sandbox id"))?;
         Ok(format!("{}/sandbox/{id}", self.base()?))
     }
 
@@ -625,10 +628,12 @@ impl RemoteProvider for DaytonaProvider {
                 .await
                 .context("daytona: POST /sandbox")?;
             let status = resp.status();
-            let body = response_json(resp, "daytona", "POST /sandbox").await?;
+            // Status first: an error answer is often an HTML or plain-text
+            // page, and decoding it as JSON would hide the HTTP status.
             if !status.is_success() {
                 return Err(anyhow!("daytona create failed ({status})"));
             }
+            let body = response_json(resp, "daytona", "POST /sandbox").await?;
             let id = Self::parse_id(&body)
                 .ok_or_else(|| anyhow!("daytona create: response did not contain a sandbox id"))?;
             let exec = Self::exec_for(&id);
@@ -2622,13 +2627,20 @@ fn collect_walked(
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(rel) = entry.path().strip_prefix(root)
         {
-            let rel = rel.to_str().with_context(|| {
+            rel.to_str().with_context(|| {
                 format!(
                     "refusing to sync {}: the path is not valid UTF-8",
                     entry.path().display()
                 )
             })?;
-            out.push((entry.path().to_path_buf(), rel.replace('\\', "/")));
+            // Join the path's own components with `/`: a blanket `\` → `/`
+            // rewrite would split a Unix file named `a\b` into `a/b`.
+            let rel = rel
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((entry.path().to_path_buf(), rel));
         }
     }
     Ok(out)
@@ -2859,6 +2871,18 @@ where
     let selected = tokio::task::spawn_blocking(move || walk(root))
         .await
         .context("sync: file walk worker failed")??;
+    // Validate the complete upload before the first provider write. Some local
+    // names (notably `\\` on Unix) cannot be represented as safe remote
+    // components and would make pull-back reject the very baseline we create.
+    for (abs, rel) in &selected {
+        for component in rel.split('/') {
+            anyhow::ensure!(
+                valid_remote_component(component),
+                "unsupported local path component {component:?} in {}",
+                abs.display()
+            );
+        }
+    }
     let read_file = Arc::new(read_file);
     for (abs, rel) in selected {
         let path = abs.clone();
@@ -3292,6 +3316,30 @@ impl SpritesProvider {
         let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         Some(FileEntry { name, is_dir, size })
     }
+
+    /// Parse a whole `/fs/list` answer: `{ "entries": [...] }` (a `null`
+    /// array is an empty directory) or a bare array. An unrecognised envelope
+    /// or a nameless entry is an error, never a shorter listing: a sync pull
+    /// would otherwise silently skip the sandbox's files.
+    fn parse_list_dir(v: &serde_json::Value) -> Result<Vec<FileEntry>> {
+        let entries = match v.get("entries") {
+            Some(serde_json::Value::Null) => return Ok(Vec::new()),
+            Some(entries) => entries.as_array(),
+            None => v.as_array(),
+        }
+        .ok_or_else(|| {
+            anyhow!("sprites: GET /fs/list returned an unrecognised listing envelope")
+        })?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                Self::parse_entry(entry).ok_or_else(|| {
+                    anyhow!("sprites: GET /fs/list entry {index} has no string name")
+                })
+            })
+            .collect()
+    }
 }
 
 impl SpritesProvider {
@@ -3377,13 +3425,7 @@ impl ProviderFiles for SpritesProvider {
                 return Err(anyhow!("sprites list {path} failed ({})", resp.status()));
             }
             let v = response_json(resp, "sprites", "GET /fs/list").await?;
-            let arr = v
-                .get("entries")
-                .and_then(|e| e.as_array())
-                .cloned()
-                .or_else(|| v.as_array().cloned())
-                .unwrap_or_default();
-            Ok(arr.iter().filter_map(Self::parse_entry).collect())
+            Self::parse_list_dir(&v)
         })
     }
 
@@ -5373,7 +5415,7 @@ pub(crate) fn inventory_time_ms(obj: &serde_json::Value, keys: &[&str]) -> Optio
     // 1e11 seconds is ~year 5138; any real epoch above it is milliseconds.
     const SECONDS_CEILING: i64 = 100_000_000_000;
     let epoch = |n: i64| {
-        if n.abs() >= SECONDS_CEILING {
+        if n.unsigned_abs() >= SECONDS_CEILING as u64 {
             Some(n)
         } else {
             n.checked_mul(1000)
@@ -9993,6 +10035,95 @@ mod tests {
     }
 
     #[test]
+    fn sprites_parse_list_dir_refuses_unrecognised_listings() {
+        assert_eq!(
+            SpritesProvider::parse_list_dir(&serde_json::json!({
+                "entries": [{"name": "a.rs", "isDir": false, "size": 3}]
+            }))
+            .unwrap(),
+            vec![FileEntry {
+                name: "a.rs".into(),
+                is_dir: false,
+                size: 3
+            }]
+        );
+        assert_eq!(
+            SpritesProvider::parse_list_dir(&serde_json::json!([{"name": "src", "isDir": true}]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            SpritesProvider::parse_list_dir(&serde_json::json!({"entries": null}))
+                .unwrap()
+                .is_empty()
+        );
+        // An error object, a wrong-typed `entries` or a nameless entry used to
+        // read as an empty (or shorter) directory, so a sync pull dropped files.
+        for body in [
+            serde_json::json!({"error": "fs service unavailable"}),
+            serde_json::json!({"entries": "a.rs"}),
+            serde_json::json!({"entries": [{"name": "a.rs"}, {"path": "/b.rs"}]}),
+            serde_json::Value::Null,
+        ] {
+            assert!(
+                SpritesProvider::parse_list_dir(&body).is_err(),
+                "{body} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_files_keeps_a_backslash_inside_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // Windows treats `\` as a path separator, so this fixture only applies
+        // on platforms where it is a legal filename character.
+        if cfg!(windows) {
+            return;
+        }
+        std::fs::write(dir.path().join("a\\b.txt"), b"x").unwrap();
+        let rels: Vec<String> = collect_files(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .collect();
+        let expected = if dir.path().join("a").is_dir() {
+            "a/b.txt"
+        } else {
+            "a\\b.txt"
+        };
+        assert_eq!(rels, vec![expected.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sync_upload_rejects_backslash_name_before_provider_writes() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        if cfg!(windows) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("a\\b.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let files = TreeFiles::new();
+
+        let error = upload_tree(&files, "id", temp.path(), "/w")
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported local path component")
+        );
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(
+            files.files.lock().unwrap().is_empty(),
+            "invalid local names must be rejected before any provider write"
+        );
+    }
+
+    #[test]
     fn collect_files_skips_git_and_relativizes() {
         let dir = std::env::temp_dir().join(format!("tg-prov-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test tmp cleanup
@@ -10120,6 +10251,60 @@ mod tests {
             p.sandbox_id_url("sb-1").unwrap(),
             "https://app.daytona.io/api/sandbox/sb-1"
         );
+    }
+
+    #[test]
+    fn daytona_sandbox_id_url_refuses_ids_that_leave_one_path_segment() {
+        let p = provider();
+        for id in [
+            "",
+            ".",
+            "..",
+            "../snapshots",
+            "a/b",
+            "a?force=true",
+            "a#b",
+            "a b",
+        ] {
+            assert!(p.sandbox_id_url(id).is_err(), "{id:?} must be refused");
+        }
+        assert_eq!(
+            p.sandbox_id_url("3f2c1a9e-0b7d-4c55-9f00-1234abcd5678")
+                .unwrap(),
+            "https://app.daytona.io/api/sandbox/3f2c1a9e-0b7d-4c55-9f00-1234abcd5678"
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_sends_no_request_for_a_traversing_id() {
+        let (base, server) = http_sequence_server(vec![], None).await;
+        let error = DaytonaProvider::new(&base, "tok", "snap")
+            .destroy("../snapshot/base")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid sandbox id"),
+            "{error:#}"
+        );
+        assert!(server.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daytona_create_reports_the_status_of_a_non_json_error_page() {
+        let (base, server) = http_sequence_server(
+            vec![(
+                "502 Bad Gateway".into(),
+                "<html>upstream unavailable</html>".into(),
+            )],
+            None,
+        )
+        .await;
+        let error = DaytonaProvider::new(&base, "tok", "snap")
+            .create()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("502"), "{error:#}");
+        assert_eq!(server.await.unwrap(), vec!["POST /sandbox HTTP/1.1"]);
     }
 
     #[test]
@@ -11947,6 +12132,7 @@ mod tests {
             ),
             (serde_json::json!("1700000000"), Some(1_700_000_000_000)),
             (serde_json::json!(1_700_000_000.9), Some(1_700_000_000_000)),
+            (serde_json::json!(i64::MIN), Some(i64::MIN)),
             (serde_json::json!("not a time"), None),
             (serde_json::json!(true), None),
             (serde_json::json!({"seconds": 1}), None),

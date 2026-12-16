@@ -71,10 +71,13 @@ setup verifies the installed model's size and SHA-256, or offers to download it.
 Setup shows download size
 and asks before downloading a missing Whisper model. Use
 `--language auto` for detection, `--model tiny.en` for speed, or `--model small.en`
-for accuracy. Non-English languages use multilingual `tiny`, `base`, or `small`.
-Use `--model-path /path/to/model.bin` for a local GGML model. Downloads finish
-before capture; recordings remain in memory. On first use, Alt v reports setup
-or build requirements if the provider is unavailable.
+for accuracy. Non-English languages use multilingual `tiny`, `base`, or `small`;
+setup refuses a catalogue `.en` model for any language other than `en` or its
+`english` alias, including `auto`. Use `--model-path /path/to/model.bin` for a
+local GGML model; a relative path is saved as an absolute one. A quoted
+`~/...` path is expanded against your home directory when resolved. Downloads
+finish before capture; recordings remain in memory. On first use, Alt v reports
+setup or build requirements if the provider is unavailable.
 
 Native dictation is the default `voice-native` Cargo feature on Linux glibc
 (CPU Whisper, ALSA via cpal; needs `libasound.so.2` at runtime, which the Nix

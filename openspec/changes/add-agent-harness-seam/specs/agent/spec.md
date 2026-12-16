@@ -48,6 +48,15 @@ bodies in results. Sessions in worktrees thegn does not track SHALL still be
 listed, marked as unlinked. Each record's session id MUST be the native id the
 harness uses when callers resume or fork it; for Codex this is the thread UUID,
 including when a revised rollout filename also carries a distinct rollout UUID.
+Discovery SHALL traverse directories but count only
+regular, non-symlink files matching the harness layout as transcripts. It SHALL
+consider at most the 500 newest matching files (a worktree-filtered pass may
+read up to 5000) and read at most 256 KiB from
+each transcript. If that per-transcript budget ends inside a record, parsers
+SHALL use complete records in the prefix; Claude discovery SHALL retain a
+complete `cwd` prefix before an oversized message so the session remains
+attributable, while summary or attribution data outside the bounded prefix may
+be absent.
 
 #### Scenario: Listing a worktree's sessions
 

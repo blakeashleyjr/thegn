@@ -1692,6 +1692,8 @@ command = "git diff"
 # precedence (never overrides a bundle value), only after you allow-list it (the
 # switcher prompts), and credential-shaped keys (*_TOKEN/*_KEY/*_SECRET/
 # *_PASSWORD) are always dropped — a repo `.env` can never inject a token.
+# Only regular files up to 1 MiB are read; FIFOs, devices, and final symlinks
+# are refused.
 
 # ── Zones ───────────────────────────────────────────────────────────────────
 # A zone is a named group of workspaces INSIDE one profile that provides a soft,
@@ -3718,6 +3720,7 @@ ready_timeout_secs = 20
 # subdomain_host = "share.example.com"  # the server's subDomainHost (for the URL)
 # subdomain = ""                     # "" = a stable per-worktree slug <name>-<port>
 # remote_port = 0                    # tcp/udp only; 0 = server chooses
+# vhost_http_port = 80               # server HTTP vhost port (for the URL suffix)
 # vhost_https_port = 443             # server HTTPS vhost port (for the URL suffix)
 # extra = []                         # extra frpc.toml lines (appended to [[proxies]])
 
@@ -4504,9 +4507,10 @@ enabled = false
 # preset = "none"             # preference bundle: cost_optimized (pack hard,
 #                             #   queue on exhaustion) | latency_optimized
 #                             #   (spread, reject) | isolated (dedicated only,
-#                             #   halt) | balanced. Fills only keys still at
-#                             #   their built-in defaults — anything you set
-#                             #   explicitly wins; never touches constraints.
+#                             #   halt) | balanced. Fills only omitted
+#                             #   preferences — anything you set explicitly,
+#                             #   including its built-in default, wins; never
+#                             #   touches constraints.
 # mode = "auto"               # auto (broker chooses; packed when trust+capacity
 #                             #   allow, else an empty host) | packed | dedicated.
 #                             #   Per-env override: `[env.<n>] placement_mode`.

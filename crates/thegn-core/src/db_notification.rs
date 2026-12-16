@@ -297,6 +297,18 @@ impl NotificationStore for Db {
         )
     }
 
+    /// Unread notifications, newest first, capped at `limit`.
+    fn get_unread_notifications_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>> {
+        self.notifications_query(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications WHERE read=0 ORDER BY created_at_ms DESC, id DESC",
+            limit,
+        )
+    }
+
     /// All notifications (read and unread), newest first, capped at `limit`.
     fn get_all_notifications(
         &self,
@@ -319,6 +331,89 @@ impl NotificationStore for Db {
              ORDER BY created_at_ms DESC, id DESC",
             limit,
         )
+    }
+
+    fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        since: Option<i64>,
+        worktree: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::notification::Notification>, usize)> {
+        let tx = self.conn().unchecked_transaction()?;
+        let unread_total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE read=0",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+             FROM notifications \
+             WHERE (?1 IS NULL OR kind=?1) \
+               AND (?2=0 OR read=0) \
+               AND (?3 IS NULL OR created_at_ms>=?3) \
+               AND (?4 IS NULL OR worktree_path=?4) \
+             ORDER BY created_at_ms DESC, id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                kind,
+                unread_only,
+                since,
+                worktree,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok(crate::notification::Notification {
+                    id: row.get(0)?,
+                    kind: serde_json::from_str(&format!("\"{}\"", row.get::<_, String>(1)?))
+                        .unwrap_or(crate::notification::NotificationKind::StatusChanged),
+                    source_ref: row.get(2)?,
+                    message: row.get(3)?,
+                    created_at_ms: row.get(4)?,
+                    read: row.get::<_, i64>(5)? != 0,
+                    worktree_path: row.get(6)?,
+                })
+            },
+        )?;
+        let notifications = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.commit()?;
+        Ok((
+            notifications,
+            usize::try_from(unread_total).unwrap_or(usize::MAX),
+        ))
+    }
+
+    fn get_latest_notification_by_source(
+        &self,
+        source_ref: &str,
+    ) -> Result<Option<crate::notification::Notification>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT id,kind,issue_id,message,created_at_ms,read,worktree_path \
+                 FROM notifications WHERE issue_id=?1 \
+                 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                [source_ref],
+                |row| {
+                    let kind_name = row.get::<_, String>(1)?;
+                    let kind = serde_json::from_str(&format!("\"{kind_name}\""))
+                        .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+                    Ok(crate::notification::Notification {
+                        id: row.get(0)?,
+                        kind,
+                        source_ref: row.get(2)?,
+                        message: row.get(3)?,
+                        created_at_ms: row.get(4)?,
+                        read: row.get::<_, i64>(5)? != 0,
+                        worktree_path: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Inbox ordering keeps every unread row ahead of read history.
@@ -1508,7 +1603,14 @@ impl Db {
         }
         self.conn().execute(
             "UPDATE notifications SET message=?2, created_at_ms=?3 WHERE id=?1",
-            params![id, with_repeat_count(base, count + 1), util::now()],
+            // Saturating: the count is parsed from stored text, so a message
+            // already reading `(×4294967295)` must not overflow (a debug panic,
+            // and in release a wrap to 0 that silently drops the count).
+            params![
+                id,
+                with_repeat_count(base, count.saturating_add(1)),
+                util::now()
+            ],
         )?;
         Ok(Some(id))
     }
@@ -1644,6 +1746,22 @@ mod tests {
         );
         assert_eq!(split_repeat_count("a (\u{d7}4)"), ("a", 4));
         assert_eq!(split_repeat_count("a"), ("a", 1));
+    }
+
+    #[test]
+    fn repeat_count_at_u32_max_saturates_instead_of_overflowing() {
+        let db = Db::open_memory().unwrap();
+        let full = format!("boom (\u{d7}{})", u32::MAX);
+        let id = db
+            .put_notification("process_failed", "p", &full, "/wt")
+            .unwrap();
+        assert_eq!(
+            db.collapse_repeat_notification("process_failed", "/wt", "boom")
+                .unwrap(),
+            Some(id)
+        );
+        let rows = db.get_all_notifications(10).unwrap();
+        assert_eq!(rows[0].message, full, "the count stays pinned at the max");
     }
 
     #[test]

@@ -310,7 +310,16 @@ fn fs_targets_parse_read_only_and_rw_absolute_paths() {
             writable: true
         }
     );
-    for bad in ["/", "rw:/", "notes", "rw:notes", "/srv/../etc", "./srv"] {
+    for bad in [
+        "/",
+        "rw:/",
+        "notes",
+        "rw:notes",
+        "/srv/../etc",
+        "/srv/./notes",
+        "rw:/srv/./out",
+        "./srv",
+    ] {
         assert!(parse_fs_target(bad).is_err(), "{bad}");
     }
 }
@@ -541,6 +550,93 @@ fn sandbox_exec_keeps_relative_cwd_out_of_its_path_grants() {
         "relative cwd unexpectedly received a Seatbelt path grant: {}",
         launch.argv[2]
     );
+}
+
+#[test]
+fn plan_refuses_fs_grants_over_a_protected_dir_that_does_not_exist_yet() {
+    // A writable grant over the parent of a not-yet-created thegn dir would
+    // let the plugin create that dir (config, state) on the host.
+    let fx = fixture();
+    let parent = fx.home.join(".config");
+    std::fs::create_dir_all(&parent).unwrap();
+    let mut host = fx.host.clone();
+    host.private.push(parent.join("thegn"));
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: parent.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{why}");
+    // A sibling grant stays allowed.
+    let sibling = fx.home.join("work");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: sibling,
+            writable: true,
+        }],
+        network: false,
+    };
+    mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap();
+}
+
+#[test]
+fn plan_refuses_grants_over_symlinked_protected_entries_and_targets() {
+    let fx = fixture();
+    let real = fx.home.join("real");
+    let alias = fx.home.join("alias");
+    std::fs::create_dir_all(&real).unwrap();
+    if let Err(error) = thegn_core::fsperm::create_symlink(&real, &alias, true) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+        ) {
+            return;
+        }
+        panic!("could not create parent symlink fixture: {error}");
+    }
+
+    let protected = alias.join("thegn");
+    let mut host = fx.host.clone();
+    host.private.push(protected.clone());
+    let needs = SandboxNeeds {
+        fs: vec![FsGrant {
+            path: real.clone(),
+            writable: true,
+        }],
+        network: false,
+    };
+    let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+    assert!(why.contains("always hides"), "{why}");
+
+    let target = fx.home.join("protected-target");
+    std::fs::create_dir_all(&target).unwrap();
+    if let Err(error) = thegn_core::fsperm::create_symlink(&target, &protected, true) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+        ) {
+            return;
+        }
+        panic!("could not create protected leaf symlink fixture: {error}");
+    }
+
+    // The target's contents and the symlink's directory entry are distinct
+    // host paths, and each can be changed through a different grant.
+    for path in [real, target] {
+        let needs = SandboxNeeds {
+            fs: vec![FsGrant {
+                path,
+                writable: true,
+            }],
+            network: false,
+        };
+        let why = mount_plan(&host, &needs, &[], &fx.state, &fx.state).unwrap_err();
+        assert!(why.contains("always hides"), "{why}");
+    }
 }
 
 #[test]

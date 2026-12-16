@@ -161,6 +161,9 @@ pub enum DetailAction {
         month: u32,
         from: chrono::NaiveDate,
         to: chrono::NaiveDate,
+        /// The popup's `r` key: bypass the `[calendar] ttl_secs` freshness
+        /// guard so the accounts are really re-fetched, not just re-read.
+        force: bool,
     },
     /// Drill the notification overlay into the log viewer *in place*, carrying a
     /// snapshot of the log tail so no model re-borrow / loop round-trip is needed
@@ -2484,11 +2487,11 @@ fn badge_detail(
                 }
             };
             // Worktree usage on this fs + the regenerable `target/` share.
-            // Summed through `grand_total` rather than a plain fold: workspace
-            // MAIN checkouts are measured too, and under `worktree_mode =
-            // "in_repo"` a repo's worktrees sit at `<root>/.worktrees/<slug>` —
-            // inside the root's own `du`. A naive sum counts those bytes twice
-            // and can trip the warning threshold on a repo nowhere near it.
+            // `grand_total` sums the cache's net-of-known-children totals and
+            // each registered worktree's own target share. Under
+            // `worktree_mode = "in_repo"`, the root's worktrees sit at
+            // `<root>/.worktrees/<slug>` and otherwise disappear from the
+            // aggregate when their parent row is present.
             let owned: Vec<(std::path::PathBuf, u64, u64)> = model
                 .sidebar_status
                 .disk_sizes

@@ -15,8 +15,11 @@ path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `.thegn.yml`, or `.thegn.json` is a separate untrusted overlay for
 `[sandbox]` (trust-clamped), `[keybinds]`, `[notifications]`, `[issues]`, the
 `env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
-and JSON; if multiple readable candidates exist, thegn warns which path won
-and which paths were ignored.
+and JSON; discovery selects the first readable regular file and warns about
+lower-priority readable candidates. Repo overlays are limited to 4 MiB; an
+oversized candidate is reported unreadable and skipped during tolerant config
+loading. Queue-agent admission refuses to proceed when that rejection hides a
+higher-priority overlay, because it may contain sandbox policy.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
@@ -341,9 +344,11 @@ overlay, so code in a worktree cannot grant itself authority.
 ## Quit confirmation: `[ui] confirm_quit`
 
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.
-Press `Ctrl-q` again to confirm; any other key cancels. Daemon-backed panes
-survive a quit either way. Set it to `false` to quit at once. A change applies
-the next time you press `Ctrl-q` (no restart needed).
+The prompt defaults to Confirm. Press `Ctrl-q` again or `y` to confirm; `Down`
+or `j` selects Cancel, and `Enter` accepts the highlighted row. `n`, `q`,
+`Esc`, `Ctrl-c` or `Ctrl-g` cancels. Daemon-backed panes survive a quit either
+way. Set it to `false` to quit at once. A change applies the next time you
+press `Ctrl-q` (no restart needed).
 
 ## Interface language: `[ui] language`
 
@@ -675,9 +680,11 @@ without printing its value, and what each mode does for a local worktree and
 for an SSH or provider worktree:
 
 - CLI-managed (no token, or the default `env:GITLAB_TOKEN` is unset): a local
-  worktree uses the local `glab auth login` with inherited `GITLAB_TOKEN`
-  cleared; an SSH or provider worktree uses remote glab auth whose account is
-  not verified by the local probe.
+  worktree uses the local `glab auth login` with inherited token aliases
+  (`GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and GitLab CI
+  auto-login inputs (`GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`,
+  `CI_SERVER_FQDN`, `CI_JOB_TOKEN`) cleared. An SSH or provider worktree uses
+  remote glab auth whose account is not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
   local glab; an SSH or provider worktree
   uses remote glab auth whose account is not verified by the local probe.
@@ -702,9 +709,11 @@ program as `***redacted***`. The MCP config view uses the same redaction.
 Some provider `kind` values are **reserved**: the name is accepted so a
 config stays forward-compatible (for example `[ci] provider = "drone"`,
 `[[forges]] kind = "forgejo"`, `[media] backend = "jellyfin"`), but this build
-has no implementation behind it. A reserved value loads with a warning and
-falls back to the default; `thegn config validate` rejects it by name, and
-`thegn doctor` lists it as unavailable with the reason.
+has no implementation behind it. Most reserved values load with a warning and
+fall back to the default. Reserved `[model_proxy.providers].kind` values are
+retained so the proxy can omit those lanes while routing implemented providers.
+`thegn config validate` rejects reserved values by name, and `thegn doctor`
+lists them as unavailable with the reason.
 
 ## Layers, env vars, unknown keys
 
@@ -714,6 +723,13 @@ the active profile overlay → `THEGN_<SECTION>_<KEY>` environment variables →
 `[sandbox]`, `[keybinds]`, `[notifications]`, `[issues]`, the `env` selector,
 and trust-gated `[hooks]`; a metrics table is recognized for the existing
 refusal diagnostic.
+
+`--set` infers booleans and numbers for fields that accept those types. Text
+fields keep unquoted values such as `1.5`, `-1` or `true` as strings, including
+optional string fields that are currently unset. In the tolerant config view,
+an override that cannot be represented is skipped without preventing later
+valid overrides from applying. An existing profile overlay that cannot be read
+is reported with its path and reason.
 
 Those trusted layers are **admitted** before anything authority-bearing
 starts: a config file that exists but cannot be read, decoded, parsed or

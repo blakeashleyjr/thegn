@@ -67,6 +67,9 @@ id = "my-sprite"
 api_key_env = "env:SPRITES_TOKEN"
 ```
 
+Literal provider IDs up to 50 bytes keep their configured name. Longer
+token-free IDs resolve to one shared, DNS-safe name derived from the literal.
+
 Bind the worktree to `sprite-sync`. Sync pushes the local worktree when a
 session starts and pulls changes back when the worktree closes. The push stops
 with an error, naming the path, if part of the worktree cannot be read or a
@@ -75,6 +78,9 @@ you, and it does not upload them under a changed name. This pull-back
 is separate from `env down`, which pulls Git commits before attempting to
 destroy the sprite. If a sync pull-back fails, thegn keeps a journal entry and
 the sprite; it does not discard the failed result.
+Before upload, sync checks that every local path component can be represented
+safely by the provider filesystem; an unsupported name fails before any files
+are written.
 
 Retry retained pull-backs with:
 
@@ -84,6 +90,9 @@ thegn env sync-retry
 
 The command retries each failed pull-back once and never destroys a sandbox.
 Use `thegn env sync-retry --json` for machine-readable output.
+JSON rows preserve the full journal identifiers. Human output neutralizes
+terminal-sensitive path characters; teardown hints quote paths with spaces,
+and direct paths containing terminal-sensitive characters to the JSON output.
 The Environments panel also has **Retry failed pull-backs**. Check the result
 in its summary; failures remain available for another retry.
 

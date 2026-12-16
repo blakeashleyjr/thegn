@@ -1,4 +1,4 @@
-//! Process-local memo for successful current-schema verification of a shared DB.
+//! Process-local memo for schema-shape verification of a shared DB.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,8 +52,8 @@ pub(super) fn verify_once(
     key: VerificationKey,
     verify: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    // An in-place malformation by another process on this inode is not
-    // re-detected until restart; replacement files get a different identity.
+    // Page integrity is checked separately on every open. This memo avoids
+    // repeating only the schema-shape probes for the same Unix file identity.
     if is_verified(&key) {
         return Ok(());
     }
@@ -81,9 +81,102 @@ fn verification_count() -> usize {
 }
 
 #[cfg(test)]
+thread_local! {
+    static INTEGRITY_CHECK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_integrity_check() {
+    INTEGRITY_CHECK_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn integrity_check_count() -> usize {
+    INTEGRITY_CHECK_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{VerificationKey, verification_count, verify_once};
+    use super::verification_count;
+    use super::{VerificationKey, integrity_check_count, verify_once};
     use crate::db::Db;
+
+    /// Integrity is checked on every current-schema open so in-place
+    /// corruption cannot bypass recovery guidance.
+    #[test]
+    fn fast_open_rechecks_integrity_on_every_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.db");
+        ready_db(&path); // bootstrap
+        ready_db(&path); // first fast open: checks and memoizes
+        let before = integrity_check_count();
+        ready_db(&path);
+        ready_db(&path);
+        assert_eq!(
+            integrity_check_count(),
+            before + 2,
+            "every open must recheck database integrity"
+        );
+
+        let replacement = dir.path().join("replacement.db");
+        ready_db(&replacement);
+        std::fs::rename(&replacement, &path).unwrap();
+        let before = integrity_check_count();
+        ready_db(&path);
+        assert_eq!(
+            integrity_check_count(),
+            before + 1,
+            "a replacement inode is checked again"
+        );
+    }
+
+    #[test]
+    fn same_inode_data_page_corruption_returns_recovery_guidance() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.db");
+        ready_db(&path);
+        ready_db(&path); // Establish the schema verification memo.
+
+        let conn = Db::open_connection(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE corruption_probe (payload BLOB); \
+             INSERT INTO corruption_probe VALUES (zeroblob(20000)); \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA journal_mode=DELETE;",
+        )
+        .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'corruption_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page_size * (root_page - 1)) as u64))
+            .unwrap();
+        file.write_all(&[0; 100]).unwrap();
+        drop(file);
+
+        let error = match Db::open_connection(&path)
+            .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path)))
+        {
+            Ok(_) => panic!("corrupt data page was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("corrupt"), "unexpected error: {error}");
+        assert!(
+            error.contains("upgrading-and-uninstalling.md"),
+            "missing recovery guidance: {error}"
+        );
+    }
 
     fn ready_db(path: &Path) {
         // This is the same canonical shared-path branch used by `open_at` for

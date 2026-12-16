@@ -369,7 +369,7 @@ pub fn anthropic_to_openai_completion(
         "usage": {
             "prompt_tokens": prompt,
             "completion_tokens": output,
-            "total_tokens": prompt + output,
+            "total_tokens": prompt.saturating_add(output),
         },
     }))
 }
@@ -379,7 +379,9 @@ pub fn anthropic_to_openai_completion(
 fn anthropic_prompt_tokens(usage: Option<&Value>) -> u64 {
     let Some(u) = usage else { return 0 };
     let f = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    f("input_tokens") + f("cache_creation_input_tokens") + f("cache_read_input_tokens")
+    f("input_tokens")
+        .saturating_add(f("cache_creation_input_tokens"))
+        .saturating_add(f("cache_read_input_tokens"))
 }
 
 /// Maps an Anthropic `stop_reason` to an OpenAI `finish_reason`. Mirrors
@@ -625,7 +627,9 @@ pub fn anthropic_content_blocks(completion: &Value) -> Vec<Value> {
                 .and_then(|f| f.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let input = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
+            // Anthropic requires `input` to be an object; `null`, arrays and
+            // scalars from a sloppy upstream collapse to `{}`.
+            let input = openai_tool_input(args);
             blocks.push(json!({
                 "type": "tool_use",
                 "id": tc.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -754,19 +758,19 @@ pub fn openai_completion_to_stream(
     if let Some(usage) = resp.get("usage") {
         let prompt = usage
             .get("prompt_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let completion = usage
             .get("completion_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut total = usage
             .get("total_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         if total > 0 || prompt > 0 || completion > 0 {
             if total == 0 {
-                total = prompt + completion;
+                total = prompt.saturating_add(completion);
             }
             let usage_chunk = json!({
                 "id": id,
@@ -1227,6 +1231,40 @@ mod tests {
     fn request_without_stream_passthrough_on_nonobject() {
         // A non-object body is returned unchanged.
         assert_eq!(openai_request_without_stream(b"[1,2]"), b"[1,2]");
+    }
+
+    #[test]
+    fn anthropic_content_blocks_coerce_non_object_arguments() {
+        for args in ["null", "[1,2]", "\"x\"", "42", "not json", ""] {
+            let c = json!({
+                "choices": [{"message": {"tool_calls": [
+                    {"id": "x", "function": {"name": "f", "arguments": args}}
+                ]}}]
+            });
+            let blocks = anthropic_content_blocks(&c);
+            assert_eq!(blocks[0]["input"], json!({}), "arguments {args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_token_sums_saturate_instead_of_overflowing() {
+        let raw = format!(
+            r#"{{"id":"m","content":[],"usage":{{"input_tokens":{max},"cache_read_input_tokens":{max},"output_tokens":{max}}}}}"#,
+            max = u64::MAX
+        );
+        let out = anthropic_to_openai_completion(raw.as_bytes(), "x", 0).unwrap();
+        assert_eq!(out["usage"]["prompt_tokens"], json!(u64::MAX));
+        assert_eq!(out["usage"]["total_tokens"], json!(u64::MAX));
+
+        let raw = format!(
+            r#"{{"choices":[{{"index":0,"message":{{"content":"hi"}}}}],"usage":{{"prompt_tokens":{max},"completion_tokens":1}}}}"#,
+            max = u64::MAX
+        );
+        let sse = String::from_utf8(openai_completion_to_stream(raw.as_bytes(), 1, "f").unwrap())
+            .unwrap();
+        assert!(sse.contains(&format!("\"prompt_tokens\":{}", u64::MAX)), "{sse}");
+        assert!(sse.contains("\"completion_tokens\":1"), "{sse}");
+        assert!(sse.contains(&format!("\"total_tokens\":{}", u64::MAX)), "{sse}");
     }
 
     #[test]

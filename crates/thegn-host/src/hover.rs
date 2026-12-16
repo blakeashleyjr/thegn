@@ -122,14 +122,16 @@ pub fn markdown_to_lines(md: &str, width: usize) -> Vec<Line> {
             continue;
         }
         let (prefix, body) = strip_markers(trimmed);
-        for (i, chunk) in wrap(&body, width.saturating_sub(prefix.len()))
+        // Columns, not bytes: the bullet / quote glyphs are multi-byte.
+        let indent = prefix.chars().count();
+        for (i, chunk) in wrap(&body, width.saturating_sub(indent))
             .into_iter()
             .enumerate()
         {
             let lead = if i == 0 {
                 prefix.clone()
             } else {
-                " ".repeat(prefix.len())
+                " ".repeat(indent)
             };
             out.push(Line::segs(vec![seg(
                 Tok::Slot(S::Text),
@@ -161,15 +163,41 @@ fn strip_markers(line: &str) -> (String, String) {
     (prefix, cleaned)
 }
 
-/// Greedy word-wrap to `width` columns (never narrower than 8).
+/// Greedy word-wrap to `width` columns (never narrower than 8). A word longer
+/// than the width (a URL, a long path) is hard-split so no line overflows the
+/// popup, whose fixed width would otherwise clip the tail away.
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    use finl_unicode::grapheme_clusters::Graphemes;
+    use unicode_width::UnicodeWidthStr;
+
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut cur = String::new();
+    let mut pieces: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
+        let mut piece = String::new();
+        for grapheme in Graphemes::new(word) {
+            if !piece.is_empty()
+                && UnicodeWidthStr::width(piece.as_str()) + UnicodeWidthStr::width(grapheme)
+                    > width
+            {
+                pieces.push(std::mem::take(&mut piece));
+            }
+            piece.push_str(grapheme);
+        }
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
+    }
+    for word in &pieces {
+        let word = word.as_str();
         if cur.is_empty() {
             cur.push_str(word);
-        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+        } else if UnicodeWidthStr::width(cur.as_str())
+            + 1
+            + UnicodeWidthStr::width(word)
+            <= width
+        {
             cur.push(' ');
             cur.push_str(word);
         } else {
@@ -232,6 +260,62 @@ mod tests {
         for l in texts(&lines) {
             assert!(l.chars().count() <= 20, "line too wide: {l:?}");
         }
+    }
+
+    #[test]
+    fn bullet_continuation_lines_align_under_the_text() {
+        let lines = markdown_to_lines("- alpha beta gamma delta", 12);
+        let t = texts(&lines);
+        assert_eq!(t[0], "• alpha beta");
+        // "• " is two columns wide (four bytes): continuation indents by two.
+        assert_eq!(t[1], "  gamma");
+        assert_eq!(t[2], "  delta");
+        for l in &t {
+            assert!(l.chars().count() <= 12, "line too wide: {l:?}");
+        }
+    }
+
+    #[test]
+    fn overlong_words_are_split_to_the_wrap_width() {
+        use unicode_width::UnicodeWidthStr;
+
+        let url = format!("https://example.com/{}", "a".repeat(100));
+        let lines = markdown_to_lines(&format!("see {url} here"), 20);
+        let t = texts(&lines);
+        for l in &t {
+            assert!(UnicodeWidthStr::width(l.as_str()) <= 20, "line too wide: {l:?}");
+        }
+        // Nothing is lost: the pieces reassemble into the original word.
+        assert!(t.concat().replace(' ', "").contains(&url), "{t:?}");
+    }
+
+    #[test]
+    fn cjk_overlong_word_splits_by_terminal_cells() {
+        use unicode_width::UnicodeWidthStr;
+
+        let lines = texts(&markdown_to_lines(&"界".repeat(72), 72));
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 72)
+        );
+        assert_eq!(lines.concat(), "界".repeat(72));
+    }
+
+    #[test]
+    fn combining_grapheme_stays_together_at_wrap_boundary() {
+        use unicode_width::UnicodeWidthStr;
+
+        let text = format!("{}e\u{301}", "a".repeat(71));
+        let lines = texts(&markdown_to_lines(&text, 72));
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 72)
+        );
+        assert_eq!(lines.concat(), text);
     }
 
     #[test]

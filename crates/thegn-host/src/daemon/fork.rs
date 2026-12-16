@@ -78,6 +78,13 @@ impl HandoffOwner {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn owning(path: PathBuf) -> Self {
+        let owner = Self::new();
+        let _ = Self::publish(&owner.state, path);
+        owner
+    }
+
     fn path(&self) -> Option<PathBuf> {
         self.state
             .lock()
@@ -204,6 +211,9 @@ pub(crate) async fn spawn_session(
         {
             tracing::warn!(session_id = %request.id, "refused PTY child was not reaped");
         }
+        // Dropping `request` (its HandoffOwner) removes the handoff off the
+        // runtime; release the registry lock before reporting.
+        drop(actor_tasks);
         super::pty_diagnostics::record(
             &service.daemon_id,
             &request.id,

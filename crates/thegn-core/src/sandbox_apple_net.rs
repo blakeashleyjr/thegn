@@ -29,7 +29,7 @@ pub const INTERNAL_NETWORK: &str = "thegn-none";
 /// `container network create --internal thegn-none`.
 ///
 /// Apple's `network create` fails when the network already exists, so callers
-/// list first ([`ensure_internal_network`]) rather than use this argv alone.
+/// list first (`ensure_internal_network`) rather than use this argv alone.
 pub fn ensure_internal_network_argv() -> [&'static str; 5] {
     [
         "container",
@@ -159,8 +159,8 @@ mod tests {
     fn network_ls_parser_golden() {
         // `name` is accepted for other runtimes; Apple's structured output uses `id`.
         let objects = r#"[
-            {"name": "default", "id": "default"},
-            {"name": "thegn-none", "id": "thegn-none"}
+            {"id": "default", "state": "created", "config": {}, "status": null},
+            {"id": "thegn-none", "state": "created", "config": {}, "status": null}
         ]"#;
         assert_eq!(
             parse_network_ls(objects),
@@ -182,6 +182,10 @@ mod tests {
         assert!(parse_network_ls("not json").is_empty());
         assert!(parse_network_ls(r#"{"networks": ["thegn-none"]}"#).is_empty());
         assert!(parse_network_ls(r#"[{"id": 2222}]"#).is_empty());
+        assert_eq!(
+            parse_network_ls(r#"[{"id": "thegn-none"}]"#),
+            vec!["thegn-none".to_string()]
+        );
     }
 
     #[test]
@@ -189,7 +193,12 @@ mod tests {
         let mut calls: Vec<Vec<String>> = Vec::new();
         let mut run = |args: &[&'static str]| {
             calls.push(args.iter().map(|arg| (*arg).to_string()).collect());
-            Some(r#"[{"name": "thegn-none"}]"#.to_string())
+            Some(
+                r#"[
+                    {"id": "thegn-none", "state": "created", "config": {}, "status": null}
+                ]"#
+                .to_string(),
+            )
         };
         assert!(!ensure_internal_network(&mut run).expect("listing succeeds"));
         assert_eq!(

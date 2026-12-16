@@ -285,18 +285,22 @@ fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
         .worktrees()?
         .into_iter()
         .filter(|row| {
-            std::fs::canonicalize(&row.worktree)
-                .is_ok_and(|path| path == requested)
-                && std::fs::canonicalize(&row.repo_root)
-                    .is_ok_and(|path| path == repo_root)
+            std::fs::canonicalize(&row.worktree).is_ok_and(|path| path == requested)
+                && std::fs::canonicalize(&row.repo_root).is_ok_and(|path| path == repo_root)
         })
         .map(|row| PathBuf::from(row.worktree))
         .take(2)
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [key] => Ok(key.clone()),
-        [] => bail!("could not find a worktree registry row for {}", wt.display()),
-        _ => bail!("worktree path {} matches multiple registry rows", wt.display()),
+        [] => bail!(
+            "could not find a worktree registry row for {}",
+            wt.display()
+        ),
+        _ => bail!(
+            "worktree path {} matches multiple registry rows",
+            wt.display()
+        ),
     }
 }
 
@@ -431,27 +435,17 @@ pub fn run(
         .err()
         .map(|error| format!("sidebar lifecycle bookkeeping unavailable: {error}"))
     };
-    let record_landed = |commit: &str| -> Option<String> {
-        if !non_root {
-            return None;
-        }
-        let Some(observed) = observed.as_ref() else {
-            return Some("landed row observation unavailable".into());
-        };
-        persist_landed_row(
+    let record_landed = |commit: &str| {
+        record_manual_landed_row(
+            &wt,
+            &root,
             db.db(),
-            observed,
-            LandedRowFacts {
-                worktree: &wt,
-                branch: &branch,
-                repo_root: &root,
-                target_branch: &target,
-                result_oid: commit,
-                trusted_audit: trusted_audit.as_ref(),
-            },
+            observed.as_ref(),
+            &branch,
+            &target,
+            commit,
+            trusted_audit.as_ref(),
         )
-        .err()
-        .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
     };
     match outcome {
         AttemptOutcome::Landed {
@@ -547,6 +541,52 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Whether `worktree` names the main checkout `root`. `--worktree .`, a
+/// symlinked path or a non-canonical `$THEGN_WORKTREE` spells the main checkout
+/// differently from `git worktree list`; a raw path comparison treated such a
+/// root land as a linked worktree (pulling, writing a landed queue row for the
+/// main checkout and filing it into the Merged folder). Compared canonically,
+/// as `land_branch_pinned_with_options` already does for the trust gate.
+fn is_main_checkout(worktree: &Path, root: &Path) -> bool {
+    let canon = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    worktree == root || canon(worktree) == canon(root)
+}
+
+/// Persist the manual-land queue projection only for linked worktrees. A
+/// symlink or other alias of the main checkout must stay on the no-row path.
+#[allow(clippy::too_many_arguments)]
+fn record_manual_landed_row(
+    worktree: &Path,
+    root: &Path,
+    db: &Db,
+    observed: Option<&MergeOutcomeObservation>,
+    branch: &str,
+    target: &str,
+    commit: &str,
+    trusted_audit: Option<&TrustedGateAudit>,
+) -> Option<String> {
+    if is_main_checkout(worktree, root) {
+        return None;
+    }
+    let Some(observed) = observed else {
+        return Some("landed row observation unavailable".into());
+    };
+    persist_landed_row(
+        db,
+        observed,
+        LandedRowFacts {
+            worktree,
+            branch,
+            repo_root: root,
+            target_branch: target,
+            result_oid: commit,
+            trusted_audit,
+        },
+    )
+    .err()
+    .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
 }
 
 /// Print the pre-land pull and decide how to land. `None` = not a provider
@@ -1232,6 +1272,35 @@ mod landed_row_tests {
         assert_eq!(class, crate::integrate::GateErrorClass::SetupFailed);
         assert!(reason.contains("merge gate is disabled"), "{reason}");
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
+    }
+
+    /// The production bookkeeping boundary must not file an aliased main
+    /// checkout after a successful land.
+    #[test]
+    fn a_symlinked_main_checkout_success_creates_no_landed_queue_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let root = repo.canonicalize().unwrap();
+        let link = temp.path().join("link");
+        let target = repo.to_str().unwrap();
+        if crate::platform::private_fs::symlink_for_test(target, &link).unwrap() {
+            assert_ne!(link, root, "the fixture spells the root differently");
+            assert!(super::is_main_checkout(&link, &root));
+            let db = Db::open_memory().unwrap();
+            let result = super::record_manual_landed_row(
+                &link,
+                &root,
+                &db,
+                None,
+                "main",
+                "main",
+                "successful-land-commit",
+                None,
+            );
+            assert!(result.is_none());
+            assert!(db.list_merge_queue().unwrap().is_empty());
+        }
     }
 
     #[test]

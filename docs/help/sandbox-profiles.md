@@ -48,9 +48,9 @@ port mappings, GPU access, or `[sandbox] volumes`. Compose remains an explicit
 lower-trust option only when the resolved spec requests none of those controls.
 
 A sealed container provisioned by an older thegn is scrubbed once on its next
-open: the stale atuin key, session and config, and any carried dotfile that
-still matches the host file, are removed. A mount point or a symlink target is
-never touched, and a failed scrub is retried on the next open.
+open: the stale atuin key and session, and any carried dotfile that still
+matches the host file, are removed. A mount point or a symlink target is never
+touched, and a failed scrub is retried on the next open.
 
 Profile precedence is worktree pin, `[env.<name>]` sandbox profile, repository
 and workspace configuration, global `[sandbox] profile`, then the built-in
@@ -62,7 +62,11 @@ effective profile for locally resolved launches.
 
 A zone groups workspaces under one egress ceiling, sandbox floor and credential
 sub-vault. Zones only tighten: egress is intersected down and the sandbox floor
-only rises. Create zones with `thegn zone create <name>`.
+only rises. Create zones with `thegn zone create <name>`. When any zone is
+configured and thegn cannot read a worktree's zone membership from its state
+database, the launch is refused rather than run without the zone's limits;
+without `[zone.*]` policy, membership does not affect launch. `thegn doctor`
+checks the database.
 
 The command palette action **Assign workspace to zone…** (`zone-assign`) lists
 the zones for the active repository workspace. The current zone is marked

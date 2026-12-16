@@ -59,8 +59,6 @@ impl PathExpansionContext {
     }
 }
 
-#[cfg(test)]
-pub(crate) use crate::config_repo::lenient_env_selector;
 pub(crate) use crate::config_repo::{RepoConfigFile, reject_overlay_command_collectors};
 pub use crate::hooks::HooksConfig;
 fn is_false(value: &bool) -> bool {
@@ -145,7 +143,10 @@ pub fn strftime_seconds_directive(fmt: &str) -> Option<&'static str> {
     let (Some(base), Some(later)) = (at(0, 0), at(30, 500_000_000)) else {
         return None;
     };
-    (base.format(fmt).to_string() != later.format(fmt).to_string()).then_some("%f")
+    // Use a timezone-aware value so otherwise minute-safe directives such as
+    // `%z` can be rendered during this behavioral probe.
+    (base.and_utc().format(fmt).to_string() != later.and_utc().format(fmt).to_string())
+        .then_some("%f")
 }
 
 /// Maximum bytes read from a file-backed SecretRef by the config resolvers.
@@ -4454,7 +4455,9 @@ pub struct FrpConfig {
     /// Remote port for `tcp`/`udp`. Must be nonzero because Thegn publishes a
     /// fixed address and does not implement server-assigned-port discovery.
     pub remote_port: u16,
-    /// HTTPS vhost port on the server (for the derived URL when not 443).
+    /// Match the server's `vhostHTTPPort` (default 80) for the derived HTTP URL.
+    pub vhost_http_port: u16,
+    /// Match the server's `vhostHTTPSPort` (default 443) for the derived HTTPS URL.
     pub vhost_https_port: u16,
     /// Reserved for forward compatibility. Nonempty values are rejected until
     /// each field has a typed, audited representation.
@@ -4471,6 +4474,7 @@ impl Default for FrpConfig {
             subdomain_host: String::new(),
             subdomain: String::new(),
             remote_port: 0,
+            vhost_http_port: 80,
             vhost_https_port: 443,
             extra: Vec::new(),
         }
@@ -6911,14 +6915,21 @@ impl Config {
         // Config-shaped overlay) merges over the shared base, from the REAL
         // config home — `XDG_CONFIG_HOME` is deliberately NOT rerooted, so the
         // shared base still loads while the profile refines it. Below env/`--set`.
-        if let Some(pfile) = Self::profile_overlay_path(env)
-            && let Ok(Some(ps)) = read_tolerant_config_source(&pfile)
-            && let Err(e) = {
-                let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
-                Self::apply_toml_overlay(&mut cfg, &ps)
+        if let Some(pfile) = Self::profile_overlay_path(env) {
+            // Only an absent profile file is optional. An existing one that
+            // cannot be read (a directory, FIFO, oversized, EACCES, invalid
+            // UTF-8) must say so rather than silently dropping the profile.
+            let applied = match read_tolerant_config_source(&pfile) {
+                Ok(Some(ps)) => {
+                    let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
+                    Self::apply_toml_overlay(&mut cfg, &ps)
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = applied {
+                config_warn(&format!("profile config {}: {e}", pfile.display()));
             }
-        {
-            config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
         let update_check_env = apply_env_duration_checked(&mut cfg, env);
@@ -7040,7 +7051,69 @@ impl Config {
         if let Ok(n) = val.parse::<u64>() {
             return serde_json::Value::Number(n.into());
         }
+        if let Ok(n) = val.parse::<i64>() {
+            return serde_json::Value::Number(n.into());
+        }
+        if let Some(n) = val
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+        {
+            return serde_json::Value::Number(n);
+        }
         serde_json::Value::String(val.to_string())
+    }
+
+    /// `coerce_override_value` guided by the current config tree: a
+    /// string-typed field keeps an unquoted `2024`/`true`/`1.5` as a string,
+    /// including optional string fields whose current value is `None`.
+    pub(crate) fn coerce_override_value_for(
+        tree: &serde_json::Value,
+        key: &str,
+        val: &str,
+    ) -> serde_json::Value {
+        let value = Self::coerce_override_value(val);
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut existing = tree;
+        for part in &parts {
+            let Some(next) = existing.get(*part) else {
+                return value;
+            };
+            existing = next;
+        }
+        if matches!(existing, serde_json::Value::String(_))
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
+        {
+            return serde_json::Value::String(val.to_string());
+        }
+        if existing.is_null()
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
+        {
+            let mut candidate = tree.clone();
+            let mut current = &mut candidate;
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                let Some(next) = current.get_mut(*part) else {
+                    return value;
+                };
+                current = next;
+            }
+            if let Some(leaf) = parts.last() {
+                current[*leaf] = value.clone();
+            }
+            if !crate::config_validate::validate_config_layer_schema_value(&candidate)
+                .0
+                .is_empty()
+            {
+                return serde_json::Value::String(val.to_string());
+            }
+        }
+        value
     }
 
     pub(crate) fn apply_override_str(cfg: &mut Config, key: &str, val: &str) -> Result<(), String> {
@@ -7064,17 +7137,17 @@ impl Config {
         let mut tree = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
 
         let parts: Vec<&str> = key.split('.').collect();
+        let value = Self::coerce_override_value_for(&tree, &key, val);
         let mut current = &mut tree;
         for (i, part) in parts.iter().enumerate() {
             if i == parts.len() - 1 {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
                 }
-                let value = Self::coerce_override_value(val);
                 if current.get(*part) != Some(&value) {
                     crate::config_duration::validate_override(&key, &value)?;
                 }
-                current[*part] = value;
+                current[*part] = value.clone();
             } else {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
@@ -7087,6 +7160,7 @@ impl Config {
             }
         }
 
+        let assigned_tree = tree.clone();
         let new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
@@ -7096,11 +7170,21 @@ impl Config {
         // segments were already validated against the pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
+        let mut assigned = &assigned_tree;
         for part in &parts {
+            assigned = assigned
+                .get(part)
+                .ok_or_else(|| format!("Invalid path: {}", key))?;
             match cur.get(part) {
                 Some(v) => cur = v,
                 None => return Err(format!("Invalid path: {}", key)),
             }
+        }
+        if !assigned.is_null() && cur.is_null() {
+            return Err(format!(
+                "Invalid value for {}: it cannot be represented by the config field",
+                key
+            ));
         }
         *cfg = new_cfg;
         for name in explicit_model_credentials {
@@ -8124,6 +8208,9 @@ impl Config {
                     "shadow_bg" => &c.shadow_bg,
                     "shadow_fg" => &c.shadow_fg,
                     "chip_fg" => &c.chip_fg,
+                    "activity_active" => &c.activity_active,
+                    "activity_waiting" => &c.activity_waiting,
+                    "activity_done" => &c.activity_done,
                     _ => return None,
                 };
                 slot.clone().unwrap_or_default()
@@ -8184,7 +8271,7 @@ impl Config {
     pub fn value_at(&self, key: &str) -> Option<serde_json::Value> {
         let key = crate::config_compat::canonical_key(key);
         let ptr = crate::config_resolve::dotted_to_pointer(&key);
-        let value = serde_json::to_value(self).ok()?;
+        let value = self.inspection_tree()?;
         if let Some(value) = value.pointer(&ptr) {
             return Some(value.clone());
         }
@@ -8203,6 +8290,41 @@ impl Config {
             "object" => Some(serde_json::Value::Object(serde_json::Map::new())),
             _ => None,
         }
+    }
+
+    /// Serialize effective values used by config inspection and key completion.
+    /// Placement preferences stay absent in the layer model until resolution,
+    /// but inspection should expose the values a placement preset supplies.
+    pub(crate) fn inspection_tree(&self) -> Option<serde_json::Value> {
+        let mut value = serde_json::to_value(self).ok()?;
+        let mut placement = self.placement.clone();
+        placement.preset.expand_into(&mut placement);
+        let preferences = value.get_mut("placement")?.as_object_mut()?;
+        preferences.insert(
+            "mode".to_string(),
+            serde_json::Value::String(placement.mode.unwrap_or_default().as_str().to_string()),
+        );
+        preferences.insert(
+            "pack_strategy".to_string(),
+            serde_json::Value::String(
+                placement
+                    .pack_strategy
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        preferences.insert(
+            "on_exhaustion".to_string(),
+            serde_json::Value::String(
+                placement
+                    .on_exhaustion
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        Some(value)
     }
 }
 
@@ -8280,30 +8402,18 @@ pub use crate::config_validate::validate_str;
 /// Return the first repo overlay that contains a top-level `automations` key.
 /// Parsing into a generic value is detection-only; the content is never
 /// deserialized as [`AutomationsConfig`] or merged into [`Config`].
+///
+/// Uses the same discovery as every other repo-overlay reader, so the
+/// untrusted repo cannot point a `.thegn.*` symlink outside the checkout or
+/// make it a FIFO/device that blocks the caller in `read_to_string`.
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
-    for (ext, kind) in [
-        ("toml", "toml"),
-        ("yaml", "yaml"),
-        ("yml", "yaml"),
-        ("json", "json"),
-    ] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let value = match kind {
-            "toml" => toml::from_str::<toml::Value>(&text)
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok()),
-            "yaml" => serde_saphyr::from_str::<serde_json::Value>(&text).ok(),
-            _ => serde_json::from_str::<serde_json::Value>(&text).ok(),
-        };
-        return value
-            .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
-            .filter(|present| *present)
-            .map(|_| path);
-    }
-    None
+    let discovery = discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    parse_overlay_value(&candidate.body, candidate.format)
+        .ok()?
+        .as_object()?
+        .contains_key("automations")
+        .then(|| candidate.path.clone())
 }
 
 /// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,

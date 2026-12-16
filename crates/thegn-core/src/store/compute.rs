@@ -40,6 +40,9 @@ pub struct ComputeMeterRow {
 
 pub trait ComputeLedgerStore {
     fn compute_budget(&self, scope: &str) -> Result<Option<ComputeBudgetRow>>;
+    /// Backfill a monthly reset for legacy rows that have spend but no window.
+    /// Existing spend and kill-switch state are preserved.
+    fn recover_compute_budget_window(&self, scope: &str, now_ms: i64) -> Result<()>;
     /// Set caps only — spend is never clobbered (the `sync_budget_caps`
     /// contract).
     fn set_compute_budget_limits(

@@ -24,10 +24,35 @@ The plugin API contract (`plugin_api`) SHALL carry `API_VERSION`, and a committe
 
 Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message. `Frame::parse_line` MUST reject a response line that carries both or neither of `result` and `error` (a present `"result": null` counts as a result; `"error": null` does not count as an error).
 
+The native SDK's frame writer SHALL emit each validated frame and its newline
+with one `write_all` call and become unusable after any output error. Encoding
+errors caused by invalid JSON data SHALL be distinguishable from its size
+budget. A late response SHALL leave its request pending until `expire` reports
+the request ID. Stopped sessions SHALL receive a distinct denial from a
+different-session denial. The SDK's private-state names SHALL reject its
+filesystem helper's temporary-file prefix and Windows-invalid filename
+characters and device names. Browser opener reaping SHALL log wait failures,
+and failure to start the reaper SHALL be returned without launching an opener.
+
+#### Scenario: A partial frame write cannot corrupt the next frame
+
+- **WHEN** the output stream fails after writing part of a frame
+- **THEN** the SDK reports the write error and refuses later frames on that writer
+
+#### Scenario: An expired response remains observable
+
+- **WHEN** a response arrives at or after its request deadline before `expire`
+- **THEN** completion ignores the response and `expire` later reports the request ID
+
 #### Scenario: Response line decodes
 
 - **WHEN** the line `{"id":7,"result":{"ok":true}}` is decoded as a `Frame`
 - **THEN** it is a `Response` with id 7 and the given result
+
+#### Scenario: Null result decodes as a successful response
+
+- **WHEN** the line `{"id":7,"result":null}` is decoded as a `Frame`
+- **THEN** it is a successful `Response` with id 7 and a present null result
 
 #### Scenario: Legacy message line decodes
 
@@ -172,7 +197,12 @@ process execution only under the plugin's own paths, its state directory,
 declared `fs:` paths and read-only system paths that hold no user data; file
 writes only under its state directory and `fs:rw:` paths; signals only within
 the sandbox; and no sockets unless `network:any`, which grants IP traffic and
-name resolution but never Unix-domain sockets. On Linux bwrap presents the
+name resolution but never Unix-domain sockets. Filesystem capability paths
+SHALL be absolute, SHALL NOT be the root path, and SHALL reject explicit `.`
+or `..` components. A filesystem grant SHALL NOT overlap a protected directory,
+including when that directory does not yet exist; checks SHALL account for
+symlinked parents and for both a protected symlink's target and its directory
+entry. On Linux bwrap presents the
 host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
 control-socket dirs hidden; only the plugin's own directory and program
@@ -228,7 +258,9 @@ delivery SHALL be coalesced per plugin and worktree in the bounded resident
 writer queue, and queue-full or closed delivery SHALL drop the event. The host
 SHALL refuse plugin-to-host `emit` with a typed `unsupported` error until a
 host consumer exists. This direction boundary prevents a plugin event from
-being fed back as a host event.
+being fed back as a host event. A `thegn.worktree_scanned` subscription SHALL
+belong to the resident session that created it; replacing that session after a
+crash SHALL clear its subscriptions.
 
 #### Scenario: An eligible plugin subscribes to a scan event
 
@@ -243,3 +275,12 @@ being fed back as a host event.
   or sends `emit`
 - **THEN** the host returns `unsupported` or `denied` and creates no event
   effect
+
+#### Scenario: A respawned session must subscribe again
+
+- **WHEN** a resident session subscribed to `thegn.worktree_scanned` crashes
+  and the host replaces it
+- **AND** a scan changes a worktree before the replacement subscribes
+- **THEN** the replacement receives no event for that scan
+- **AND** after the replacement subscribes to `thegn.worktree_scanned`, changed
+  scans are delivered to it

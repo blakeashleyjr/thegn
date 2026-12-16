@@ -85,6 +85,13 @@ operation.
   shown as reserved) and, per configured secret field, its backend and a
   presence-only resolves/missing status — never a value
 
+#### Scenario: Doctor continues scanning hard-linked files after an entry vanishes
+
+- **WHEN** a file disappears after Doctor lists its directory but before its
+  metadata is read, and a later entry remains hard-linked
+- **THEN** the vanished entry is skipped and Doctor still reports the
+  surviving hard-linked file
+
 #### Scenario: Headless host degrades instead of wedging
 
 - **WHEN** a `keyring:` ref is resolved on a host with no usable credential
@@ -92,6 +99,12 @@ operation.
 - **THEN** the broker reports it unavailable within the bounded probe deadline
   and the caller surfaces an actionable error, without hanging or resolving a
   different backend than the configured ref
+
+#### Scenario: A file reference reports a symlink-loop path resolution failure
+
+- **WHEN** a `file:` reference resolves through a symlink loop
+- **THEN** resolution is refused with a path-resolution diagnostic and does
+  not claim that the reference's leaf path itself is a symlink
 
 #### Scenario: A timed-out keyring read remains explicitly uncertain
 
@@ -299,6 +312,13 @@ tier's effective config would expose to a pane.
   setting, and GPG home mount, while also showing that `/run/user` is not
   mounted and agent forwarding defaults off
 
+#### Scenario: Runtime exposure follows accepted mount semantics
+
+- **WHEN** `thegn doctor` checks configured mounts for `/run/user` exposure
+- **THEN** it applies launch validation and tilde expansion before resolving
+  symlinks, ignores mount specs launch would reject, and sanitizes the warning
+  paths before terminal output
+
 ### Requirement: Credential-broker operations are operator-surface catalog rows
 
 Every externally invokable broker operation (set, remove, list, migrate,
@@ -313,3 +333,28 @@ secret-value read operation.
 - **WHEN** the MCP surface projects the capability catalog
 - **THEN** no `secret.*` capability appears in its tool list, and the pinned
   surface-set test covers the rows
+
+### Requirement: Kaneo logout removes only its recorded device-token reference
+
+Kaneo login and logout mutations for one instance SHALL be serialized across
+processes across both broker and DB updates. Logout SHALL remove the backend
+entry named by the persisted SecretRef, using broker ownership checks, before
+deleting the DB row. A cleanup failure SHALL be returned and SHALL preserve the
+DB reference; an absent DB row SHALL NOT delete a broker entry by account name.
+
+#### Scenario: Logout removes the recorded device token
+
+- **WHEN** a Kaneo instance has a persisted device-token SecretRef and logout
+  succeeds
+- **THEN** the referenced broker entry and DB row are both removed
+
+#### Scenario: Logout preserves a reference after refused cleanup
+
+- **WHEN** the broker refuses to remove a referenced device token
+- **THEN** logout reports the failure and retains the DB row for retry
+
+#### Scenario: Logout without a row leaves an independent broker secret alone
+
+- **WHEN** a Kaneo instance has no DB token row
+- **THEN** logout does not remove any broker secret under the corresponding
+  account name

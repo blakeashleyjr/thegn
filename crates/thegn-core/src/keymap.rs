@@ -139,7 +139,8 @@ pub struct Chord(String);
 
 impl Chord {
     pub fn parse(s: &str) -> Result<Chord, String> {
-        let toks: Vec<&str> = s.split_whitespace().collect();
+        let normalized = normalize_dash_separators(s);
+        let toks: Vec<&str> = normalized.split_whitespace().collect();
         let Some((key, mods)) = toks.split_last() else {
             return Err("empty key chord".into());
         };
@@ -199,56 +200,8 @@ impl Chord {
         const MODS: &[&str] = &[
             "ctrl", "control", "alt", "opt", "option", "super", "cmd", "mod", "win", "shift",
         ];
-        // A token that legitimately ends a key-group: a single character, the
-        // leader/space alias, or a recognized named key. Anything else (e.g. a
-        // typo'd modifier like "Wat") is NOT a group boundary, so the value
-        // falls back to strict single-chord parsing, which reports the error.
-        fn is_key_token(tok: &str) -> bool {
-            if tok.chars().count() == 1 {
-                return true;
-            }
-            let lower = tok.to_ascii_lowercase();
-            // Function keys (F1..F12) close a key-group like any other named key,
-            // so a leader sequence ending in an F-key (e.g. "Space F1") parses
-            // instead of bailing to strict single-chord parsing (which would
-            // mis-report the leader as an "unknown modifier").
-            if let Some(n) = lower.strip_prefix('f')
-                && let Ok(n) = n.parse::<u8>()
-            {
-                return (1..=12).contains(&n);
-            }
-            matches!(
-                lower.as_str(),
-                "space"
-                    | "leader"
-                    | "enter"
-                    | "return"
-                    | "escape"
-                    | "esc"
-                    | "backspace"
-                    | "bs"
-                    | "tab"
-                    | "left"
-                    | "leftarrow"
-                    | "right"
-                    | "rightarrow"
-                    | "up"
-                    | "uparrow"
-                    | "down"
-                    | "downarrow"
-                    | "delete"
-                    | "del"
-                    | "insert"
-                    | "ins"
-                    | "pageup"
-                    | "pgup"
-                    | "pagedown"
-                    | "pgdn"
-                    | "home"
-                    | "end"
-            )
-        }
-        let toks: Vec<&str> = s.split_whitespace().collect();
+        let normalized = normalize_dash_separators(s);
+        let toks: Vec<&str> = normalized.split_whitespace().collect();
         if toks.is_empty() {
             return Err("empty key chord".into());
         }
@@ -260,7 +213,7 @@ impl Chord {
             let lower = tok.to_ascii_lowercase();
             if MODS.contains(&lower.as_str()) {
                 cur.push(tok);
-            } else if is_key_token(tok) {
+            } else if is_supported_key(tok) {
                 cur.push(tok);
                 groups.push(cur.join(" "));
                 cur.clear();
@@ -306,11 +259,52 @@ fn is_supported_key(key: &str) -> bool {
     }
     matches!(
         lower.as_str(),
-        "space" | "leader" | "enter" | "return" | "escape" | "esc" | "backspace" | "bs"
-            | "tab" | "left" | "leftarrow" | "right" | "rightarrow" | "up" | "uparrow"
-            | "down" | "downarrow" | "delete" | "del" | "insert" | "ins" | "pageup"
-            | "pgup" | "pagedown" | "pgdn" | "home" | "end"
+        "space"
+            | "leader"
+            | "enter"
+            | "return"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "bs"
+            | "tab"
+            | "left"
+            | "leftarrow"
+            | "right"
+            | "rightarrow"
+            | "up"
+            | "uparrow"
+            | "down"
+            | "downarrow"
+            | "delete"
+            | "del"
+            | "insert"
+            | "ins"
+            | "pageup"
+            | "pgup"
+            | "pagedown"
+            | "pgdn"
+            | "home"
+            | "end"
     )
+}
+
+/// `-` doubles as a modifier separator (`"Ctrl-Alt-x"`) between word
+/// characters, exactly as the native host's chord parser reads it, so a literal
+/// `-` key (`"Ctrl Alt -"`) stays a key.
+fn normalize_dash_separators(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let separator = c == '-'
+                && i > 0
+                && chars[i - 1].is_ascii_alphanumeric()
+                && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            if separator { ' ' } else { c }
+        })
+        .collect()
 }
 
 // ─── The builtin action table ───────────────────────────────────────────────
@@ -878,7 +872,9 @@ pub fn effective_with_keybind_layers(
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding")),
+                    Err(e) => {
+                        crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding"))
+                    }
                 }
             }
         }
@@ -1008,10 +1004,17 @@ fn render_block_bind(chord: &str, head: &str, children: &[String]) -> String {
     s
 }
 
+/// Escape a value for a KDL quoted string.
+fn kdl_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Render a single `bind "<chord>" { … }` block. Actions carrying a nested child
 /// block (`Run … { floating … }`, `MessagePlugin … { name … }`) are emitted
 /// multi-line (see [`render_block_bind`]); bare actions stay on one line.
 fn render_bind(chord: &str, inv: &Invocation) -> String {
+    // A chord's key may itself be `"` or `\\` (a single-character key).
+    let chord = &kdl_escape(chord);
     match inv {
         Invocation::Native { body } => format!("        bind \"{chord}\" {{ {body} }}\n"),
         Invocation::Run {
@@ -1037,7 +1040,7 @@ fn render_bind(chord: &str, inv: &Invocation) -> String {
             floating,
             close_on_exit,
         } => {
-            let esc = run.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc = kdl_escape(run);
             let opts = run_opt_lines(*floating, *close_on_exit, None);
             if opts.is_empty() {
                 format!("        bind \"{chord}\" {{ Run \"sh\" \"-c\" \"{esc}\"; }}\n")
@@ -1122,13 +1125,23 @@ pub fn render_keybinds_kdl(actions: &[Resolved]) -> String {
 /// everything outside it. A legacy file (no markers) has its top-level
 /// `keybinds { … }` block replaced; if there's none, the region is prepended.
 pub fn splice_managed_region(existing: &str, generated: &str) -> String {
-    if let (Some(b), Some(e)) = (existing.find(BEGIN), existing.find(END)) {
+    // END must be searched for after BEGIN: a stray END earlier in the file
+    // would otherwise keep the old region and splice the new one beside it.
+    if let Some(b) = existing.find(BEGIN)
+        && let Some(e) = existing[b..].find(END).map(|e| b + e)
+    {
         let end = e + END.len();
         // Drop a single trailing newline after END so we don't accrete blanks.
         let after = existing[end..]
             .strip_prefix('\n')
             .unwrap_or(&existing[end..]);
         return format!("{}{}\n{}", &existing[..b], generated.trim_end(), after);
+    }
+    // A lone marker makes the file ambiguous: do not let the legacy substring
+    // search mistake the marker comment for a `keybinds` node. Preserve the
+    // existing document and prepend a fresh managed region instead.
+    if existing.contains(BEGIN) || existing.contains(END) {
+        return format!("{}\n\n{}", generated.trim_end(), existing);
     }
     // Legacy: replace the first top-level `keybinds { … }` block (brace-matched).
     if let Some(start) = find_top_level_keybinds(existing)
@@ -1149,9 +1162,28 @@ pub fn splice_managed_region(existing: &str, generated: &str) -> String {
 
 /// If a KDL string or comment starts at `i`, the index just past it. Covers
 /// `// line` comments (ends AT the newline), nested `/* block */` comments,
-/// `"…"` strings with backslash escapes, and `r"…"` / `r#"…"#` raw strings.
+/// `"…"` strings with backslash escapes, `r"…"` / `r#"…"#` raw strings, and
+/// KDL v2 `#"…"#` raw strings (no escapes, so a trailing `\` is literal).
 fn skip_kdl_trivia(b: &[u8], i: usize) -> Option<usize> {
     match b.get(i)? {
+        b'#' if i == 0 || b[i - 1] != b'#' => {
+            let mut j = i;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                return None;
+            }
+            let hashes = j - i;
+            j += 1;
+            while j < b.len() {
+                if b[j] == b'"' && b[j + 1..].iter().take_while(|c| **c == b'#').count() >= hashes {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(b.len())
+        }
         b'/' if b.get(i + 1) == Some(&b'/') => {
             let mut j = i;
             while j < b.len() && b[j] != b'\n' {
@@ -1903,10 +1935,19 @@ mod tests {
             &format!("{disabled}keybinds \\\n{{ bind y {{ Quit; }} }}\ntail {{ z }}\n"),
             &generated,
         );
-        assert!(out.contains(disabled), "disabled node must remain intact: {out}");
+        assert!(
+            out.contains(disabled),
+            "disabled node must remain intact: {out}"
+        );
         assert!(out.contains("tail { z }"), "following node survives: {out}");
-        assert!(out.contains(BEGIN), "generated region replaces the continued node");
-        assert!(!out.contains("bind y"), "continued keybinds node was replaced");
+        assert!(
+            out.contains(BEGIN),
+            "generated region replaces the continued node"
+        );
+        assert!(
+            !out.contains("bind y"),
+            "continued keybinds node was replaced"
+        );
     }
 
     #[test]
@@ -2026,6 +2067,114 @@ mod tests {
             kdl.contains("        bind \"Alt P\" { Run \"sh\" \"-c\" \"ls\"; }\n"),
             "{kdl}"
         );
+    }
+
+    /// Regression: the native host rejects an unnamed multi-character key and
+    /// keeps the default; the registry used to accept it as an opaque key, so
+    /// hints and `keys validate` showed a binding that never fires.
+    #[test]
+    fn chord_parse_rejects_unknown_key_names_and_keeps_the_default() {
+        assert!(Chord::parse("Alt foo").is_err());
+        assert!(Chord::parse("Ctrl Plus").is_err());
+        assert!(Chord::parse_loose("Alt foo").is_err());
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("new-worktree".into(), "Alt foo".into());
+        let acts = effective(&cfg);
+        let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
+        assert_eq!(nw.chords[0].to_kdl(), "Alt w");
+    }
+
+    /// Regression: the host reads `-` between word characters as a modifier
+    /// separator. The registry kept `"Alt-g"` as one opaque key, so a dashed
+    /// rebind onto a taken or reserved chord passed `keys validate`.
+    #[test]
+    fn dashed_chords_canonicalize_like_the_host_and_collide() {
+        assert_eq!(Chord::parse("Ctrl-Alt-x").unwrap().to_kdl(), "Ctrl Alt x");
+        assert_eq!(Chord::parse("shift-alt-x").unwrap().to_kdl(), "Alt X");
+        // A literal `-` key stays a key.
+        assert_eq!(Chord::parse("Ctrl Alt -").unwrap().to_kdl(), "Ctrl Alt -");
+        assert_eq!(Chord::parse("Alt -").unwrap().to_kdl(), "Alt -");
+        assert_eq!(
+            Chord::parse_loose("ctrl-x ctrl-c").unwrap().to_kdl(),
+            "Ctrl x Ctrl c"
+        );
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("toggle-sidebar".into(), "Alt-g".into());
+        cfg.keybinds
+            .insert("switch-workspace".into(), "Ctrl-c".into());
+        let cols = detect_collisions(&effective(&cfg));
+        assert!(
+            cols.contains(&Collision::Duplicate {
+                chord: "Alt g".into(),
+                ids: vec!["toggle-sidebar".into(), "lazygit".into()],
+            }),
+            "{cols:?}"
+        );
+        assert!(
+            cols.contains(&Collision::Reserved {
+                chord: "Ctrl c".into(),
+                id: "switch-workspace".into(),
+            }),
+            "{cols:?}"
+        );
+    }
+
+    /// Regression: an escaped quote inside a KDL string ended the string, so
+    /// the brace inside it closed the legacy block early.
+    #[test]
+    fn match_brace_skips_escaped_quotes_in_strings() {
+        let s = r#"{ bind "a" { Run "sh" "-c" "echo \"}\""; } }"#;
+        assert_eq!(match_brace(s), Some(s.len() - 1));
+        let legacy = format!(
+            "{}\ntheme \"x\"\n",
+            r#"keybinds { bind "a" { Run "sh" "-c" "echo \"}\""; } }"#
+        );
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let out = splice_managed_region(&legacy, &gen1);
+        assert!(out.ends_with("theme \"x\"\n"), "{out}");
+        assert!(!out.contains("echo"), "{out}");
+    }
+
+    /// Regression: an END marker before BEGIN (a stray copy) made the splice
+    /// keep the old region and add the new one beside it, growing every run.
+    #[test]
+    fn splice_matches_the_end_marker_after_begin() {
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let existing = format!("// {END}\n{gen1}theme \"x\"\n");
+        let out = splice_managed_region(&existing, &gen1);
+        assert_eq!(out.matches(BEGIN).count(), 1, "{out}");
+        assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn splice_preserves_user_options_after_orphaned_end_marker() {
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let existing = format!("{END}\noptions {{ x true; }}\n{BEGIN}\nkeybinds {{}}\n");
+        let out = splice_managed_region(&existing, &gen1);
+        assert!(out.contains("options { x true; }"), "{out}");
+        assert!(out.ends_with(&existing), "{out}");
+    }
+
+    #[test]
+    fn splice_handles_legacy_raw_string_ending_in_backslash() {
+        let existing = r##"keybinds { bind "a" { Run "thegn" #"C:\tmp\"#; } }
+options { x true }
+"##;
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let out = splice_managed_region(existing, &gen1);
+        assert_eq!(out.matches("keybinds {").count(), 1, "{out}");
+        assert!(out.ends_with("options { x true }\n"), "{out}");
+    }
+
+    /// Regression: a `"` or `\` key was rendered unescaped into the KDL.
+    #[test]
+    fn render_escapes_quote_and_backslash_keys() {
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("new-worktree".into(), "Alt \"".into());
+        cfg.keybinds.insert("yazi".into(), "Alt \\".into());
+        let kdl = render_keybinds_kdl(&effective(&cfg));
+        assert!(kdl.contains("bind \"Alt \\\"\" {"), "{kdl}");
+        assert!(kdl.contains("bind \"Alt \\\\\" {"), "{kdl}");
     }
 
     #[test]

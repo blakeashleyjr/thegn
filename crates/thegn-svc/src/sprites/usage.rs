@@ -168,7 +168,10 @@ impl crate::provider::SpritesProvider {
         start_rfc3339: &str,
     ) -> Result<Option<UsageReading>> {
         let http = self.sprites_http()?;
-        anyhow::ensure!(!name.is_empty(), "sprites: empty sprite name");
+        // `.` and `..` would be dropped as path segments below, turning the
+        // per-sprite request into the organization total.
+        crate::vps::registry::checked_name(name)
+            .map_err(|_| anyhow!("sprites: invalid sprite name"))?;
         let mut url = reqwest::Url::parse(http.base)?;
         url.path_segments_mut()
             .map_err(|_| anyhow!("sprites: invalid usage URL"))?
@@ -345,6 +348,52 @@ mod tests {
         .unwrap();
 
         assert!(reading.reported);
+    }
+
+    #[tokio::test]
+    async fn usage_reading_since_refuses_dot_segment_names() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Answers every request with an organization-style usage total.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                sock.read(&mut buf).await.unwrap_or_default(); // best-effort: drain the request
+                let body = r#"{"usage":[{"cpu_time_sec":99.0}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes())
+                    .await
+                    .unwrap_or_default(); // best-effort: the client may have gone
+            }
+        });
+        let provider =
+            crate::provider::SpritesProvider::new(&format!("http://{addr}"), "tok-secret", "owned");
+        for name in [".", "..", "a/b"] {
+            let result = provider
+                .usage_reading_since(name, "2026-01-01T00:00:00Z")
+                .await;
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("invalid sprite name")),
+                "{name:?} must not read another URL's usage: {result:?}"
+            );
+        }
+        assert!(
+            provider
+                .usage_reading_since("valid-name", "2026-01-01T00:00:00Z")
+                .await
+                .is_ok(),
+            "the mock API should accept a valid name"
+        );
+        server.abort();
     }
 
     #[test]

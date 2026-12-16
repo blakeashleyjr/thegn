@@ -27,24 +27,86 @@ use thegn_core::mcp::protocol::JsonRpcResponse;
 use crate::provider::{CONTROL_TIMEOUT, transient_status};
 
 #[derive(Debug)]
-pub(super) struct DefiniteRefusal(String);
+pub(super) struct DefiniteRefusal {
+    message: String,
+    /// The refusal is a non-success HTTP status from the MCP transport itself.
+    transport: bool,
+}
 
 impl DefiniteRefusal {
     pub(super) fn new(message: String) -> Self {
-        Self(message)
+        Self {
+            message,
+            transport: false,
+        }
+    }
+
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            transport: true,
+        }
     }
 }
 
 impl std::fmt::Display for DefiniteRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for DefiniteRefusal {}
 
+/// A non-refusal (5xx, 408, 429) HTTP status from the MCP transport.
+#[derive(Debug)]
+struct TransportStatus(String);
+
+impl std::fmt::Display for TransportStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransportStatus {}
+
+#[derive(Debug)]
+struct JsonRpcError(String);
+
+impl std::fmt::Display for JsonRpcError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonRpcError {}
+
 pub(super) fn is_definite_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DefiniteRefusal>().is_some()
+}
+
+/// Whether the error came from a machine0 business refusal inside a successful
+/// MCP tool response. JSON-RPC and transport errors are deliberately excluded.
+pub(super) fn is_vm_absence(error: &anyhow::Error) -> bool {
+    let Some(refusal) = error.downcast_ref::<DefiniteRefusal>() else {
+        return false;
+    };
+    if refusal.transport {
+        return false;
+    }
+    let Some((_, payload)) = refusal.message.split_once(": ") else {
+        return false;
+    };
+    let payload = payload.to_ascii_lowercase();
+    let names_vm =
+        payload.contains("vm") || payload.contains("machine") || payload.contains("instance");
+    let indicates_absence = payload.contains("not found")
+        || payload.contains("does not exist")
+        || payload.contains("no such")
+        || payload.contains("no machine")
+        || payload.contains("unknown machine");
+    let indicates_method_error =
+        payload.contains("method not found") || payload.contains("no such method");
+    names_vm && indicates_absence && !indicates_method_error
 }
 
 fn definite_refusal_status(status: reqwest::StatusCode) -> bool {
@@ -366,9 +428,9 @@ impl Mcp0Client {
                             continue;
                         }
                         if definite_refusal_status(status) {
-                            return Err(DefiniteRefusal::new(last).into());
+                            return Err(DefiniteRefusal::transport(last).into());
                         }
-                        return Err(anyhow!(last));
+                        return Err(TransportStatus(last).into());
                     }
                     let text =
                         crate::provider::response_text(resp, "machine0", &format!("mcp {name}"))
@@ -384,11 +446,11 @@ impl Mcp0Client {
                         ));
                     }
                     if let Some(err) = rpc.error {
-                        return Err(anyhow!(
+                        return Err(JsonRpcError(format!(
                             "machine0 mcp {name}: rpc error {}: {}",
-                            err.code,
-                            err.message
-                        ));
+                            err.code, err.message
+                        ))
+                        .into());
                     }
                     let result = rpc
                         .result
@@ -455,7 +517,11 @@ pub fn tools_call_body(id: u64, name: &str, arguments: Value) -> Value {
 /// decoded and the one whose `id` equals `request_id` and that carries a
 /// `result` or `error` is chosen; anything else on the stream is ignored.
 pub fn parse_rpc_body(content_type: &str, body: &str, request_id: u64) -> Result<JsonRpcResponse> {
-    if !content_type.contains("text/event-stream") {
+    // Compare only the media type; parameters can contain arbitrary text.
+    let media_type = content_type
+        .split_once(';')
+        .map_or(content_type, |(media_type, _)| media_type);
+    if !media_type.trim().eq_ignore_ascii_case("text/event-stream") {
         return serde_json::from_str::<JsonRpcResponse>(body.trim()).context("json-rpc decode");
     }
     let events = sse_data_events(body);
@@ -584,11 +650,11 @@ fn first_text_content(result: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn fault_server(
+    pub(in crate::machine0) async fn fault_server(
         reply: impl Fn(&str) -> Vec<u8> + Send + 'static,
     ) -> (String, tokio::task::JoinHandle<usize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1041,6 +1107,26 @@ mod tests {
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n";
         let e = parse_rpc_body("text/event-stream", only_notifications, 1).unwrap_err();
         assert!(e.to_string().contains("no response for request id 1"));
+    }
+
+    #[test]
+    fn parse_rpc_body_matches_the_sse_media_type_case_insensitively() {
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+        let r = parse_rpc_body("Text/Event-Stream; charset=UTF-8", sse, 1).unwrap();
+        assert_eq!(r.result.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn parse_rpc_body_json_ignores_sse_text_in_a_parameter() {
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let r = parse_rpc_body(
+            "application/json; profile=\"https://example.test/Text/Event-Stream\"",
+            json_body,
+            1,
+        )
+        .unwrap();
+        assert_eq!(r.result.unwrap()["ok"], true);
     }
 
     #[test]

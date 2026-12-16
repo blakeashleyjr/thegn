@@ -84,19 +84,17 @@ pub fn run(
         Ok(())
     };
 
-    if let Some(fp) = file_path {
-        return emit_highlighted(&["diff", "--no-color", &target, "--", &fp], Some(&fp));
-    }
-
+    let git_args = diff_git_args(&target, stat, file_path.as_deref());
+    let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
     if !stat {
-        return emit_highlighted(&["diff", "--no-color", &target], None);
+        return emit_highlighted(&git_args, file_path.as_deref());
     }
 
     // --stat: stream straight through (colors / large diffs).
     // CLI path: `thegn diff` runs synchronously, no event loop.
     #[expect(clippy::disallowed_methods)]
     let status = loc
-        .git_command(&["-c", "color.ui=always", "diff", "--stat", &target])
+        .git_command(&git_args)
         .status()
         .context("failed to run git diff --stat")?;
     // Propagate git's failure: exit non-zero so scripts/CI notice.
@@ -104,6 +102,23 @@ pub fn run(
         bail!("git diff --stat failed");
     }
     Ok(())
+}
+
+/// The `git` argv for the diff: a colored `--stat` summary or the plain diff the
+/// highlighter reads, limited to `file` when one is given. `--stat` stays a
+/// summary even with `--file`, so the pair asks for that file's stat line.
+fn diff_git_args(target: &str, stat: bool, file: Option<&str>) -> Vec<String> {
+    let head: &[&str] = if stat {
+        &["-c", "color.ui=always", "diff", "--stat"]
+    } else {
+        &["diff", "--no-color"]
+    };
+    let mut args: Vec<String> = head.iter().map(|arg| (*arg).to_string()).collect();
+    args.push(target.to_string());
+    if let Some(file) = file {
+        args.extend(["--".to_string(), file.to_string()]);
+    }
+    args
 }
 
 pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
@@ -168,11 +183,7 @@ fn git_exit_is_one(error: &GitTextError) -> bool {
 /// The repo's default branch (origin/HEAD, else main/master, else HEAD),
 /// preserving failures from Git probes. Shared with the in-app diff viewer.
 pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
-    match loc.git_text(&[
-        "symbolic-ref",
-        "--quiet",
-        "refs/remotes/origin/HEAD",
-    ]) {
+    match loc.git_text(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
         Ok(ref_name) if !ref_name.is_empty() => {
             return match ref_name.strip_prefix("refs/remotes/origin/") {
                 Some(branch) => remote_default_base(loc, branch, &ref_name),
@@ -251,7 +262,7 @@ fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::{
-        default_branch_checked, fetch_worktree_comparison, git_exit_is_one,
+        default_branch_checked, diff_git_args, fetch_worktree_comparison, git_exit_is_one,
         resolve_comparison_ref, resolve_target,
     };
     use std::path::Path;
@@ -285,8 +296,7 @@ mod tests {
         std::fs::write(dir.join("staged"), "staged original\n").expect("write staged");
         std::fs::write(dir.join("unstaged"), "unstaged original\n").expect("write unstaged");
         std::fs::write(dir.join("unchanged"), "unchanged\n").expect("write unchanged");
-        std::fs::write(dir.join(".gitattributes"), "* diff=hostile\n")
-            .expect("write attributes");
+        std::fs::write(dir.join(".gitattributes"), "* diff=hostile\n").expect("write attributes");
         git(dir, &["add", "."]);
         git(dir, &["commit", "-q", "-m", "initial"]);
     }
@@ -395,6 +405,34 @@ mod tests {
     }
 
     #[test]
+    fn stat_with_a_file_stays_a_summary_of_that_file() {
+        assert_eq!(
+            diff_git_args("abc123", true, Some("src/lib.rs")),
+            [
+                "-c",
+                "color.ui=always",
+                "diff",
+                "--stat",
+                "abc123",
+                "--",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            diff_git_args("abc123", true, None),
+            ["-c", "color.ui=always", "diff", "--stat", "abc123"]
+        );
+        assert_eq!(
+            diff_git_args("abc123", false, Some("-odd name")),
+            ["diff", "--no-color", "abc123", "--", "-odd name"]
+        );
+        assert_eq!(
+            diff_git_args("HEAD", false, None),
+            ["diff", "--no-color", "HEAD"]
+        );
+    }
+
+    #[test]
     fn unknown_base_is_reported() {
         let repo = tempfile::tempdir().expect("local repo");
         committed_repo(repo.path());
@@ -425,7 +463,10 @@ mod tests {
         let remote_location = GitLoc::Local(repo.path().to_path_buf());
         let remote_tip = resolve_comparison_ref(&remote_location, "refs/remotes/origin/selected")
             .expect("remote-tracking tip resolves");
-        assert_eq!(remote_tip, selected_tip, "remote row carries its observed tip");
+        assert_eq!(
+            remote_tip, selected_tip,
+            "remote row carries its observed tip"
+        );
         git(repo.path(), &["checkout", "-q", "main"]);
         git(repo.path(), &["checkout", "-q", "-b", "working"]);
         std::fs::write(repo.path().join("head-only"), "working head bytes\n")
@@ -448,25 +489,37 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(stale_mtime))
             .expect("set stale stat data");
         let location = GitLoc::Local(repo.path().to_path_buf());
-        let main_tip = resolve_comparison_ref(&location, "refs/heads/main")
-            .expect("main branch resolves");
-        git(repo.path(), &["update-ref", "refs/tags/selected", &main_tip]);
-        let short_name_target = resolve_comparison_ref(&location, "selected")
-            .expect("competing short ref resolves");
-        assert_ne!(short_name_target, selected_tip, "tag wins short-name lookup in fixture");
+        let main_tip =
+            resolve_comparison_ref(&location, "refs/heads/main").expect("main branch resolves");
+        git(
+            repo.path(),
+            &["update-ref", "refs/tags/selected", &main_tip],
+        );
+        let short_name_target =
+            resolve_comparison_ref(&location, "selected").expect("competing short ref resolves");
+        assert_ne!(
+            short_name_target, selected_tip,
+            "tag wins short-name lookup in fixture"
+        );
         let index = repo.path().join(".git/index");
         let before_index = std::fs::read(&index).expect("read index before comparison");
         let raw = fetch_worktree_comparison(&location, &selected_tip)
             .expect("working-tree comparison succeeds");
         assert!(raw.contains("staged bytes"), "diff: {raw}");
         assert!(raw.contains("unstaged bytes"), "diff: {raw}");
-        assert!(raw.contains("selected branch bytes"), "diff used the selected branch tip: {raw}");
+        assert!(
+            raw.contains("selected branch bytes"),
+            "diff used the selected branch tip: {raw}"
+        );
         assert!(
             raw.contains("working head bytes"),
             "diff compares against selected tip, not merge-base: {raw}"
         );
         let after_index = std::fs::read(&index).expect("read index after comparison");
-        assert_eq!(after_index, before_index, "comparison leaves the actual index bytes untouched");
+        assert_eq!(
+            after_index, before_index,
+            "comparison leaves the actual index bytes untouched"
+        );
     }
 
     #[test]
@@ -626,7 +679,10 @@ mod tests {
         git(&upstream, &["commit", "-q", "-m", "second"]);
         git(&clone, &["fetch", "-q", "origin"]);
         // Local main is now strictly behind origin/main: a stale branch point.
-        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/remotes/origin/main");
+        assert_eq!(
+            default_branch_checked(&loc).unwrap(),
+            "refs/remotes/origin/main"
+        );
 
         // Local main ahead of (diverged from) origin/main is the user's own.
         git(&clone, &["checkout", "-q", "main"]);

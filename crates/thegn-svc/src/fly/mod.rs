@@ -50,6 +50,23 @@ fn may_write_resolve_cache(existing: Option<&registry::VpsRecord>, account: &str
     })
 }
 
+#[derive(Debug)]
+enum FlyGetError {
+    Status(reqwest::StatusCode),
+    Transport(String),
+}
+
+impl fmt::Display for FlyGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "fly GET request failed ({status})"),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for FlyGetError {}
+
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -395,14 +412,23 @@ impl FlyProvider {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| crate::provider::redacted_transport_error("fly", "GET", &error))?;
+            .map_err(|error| {
+                FlyGetError::Transport(
+                    crate::provider::redacted_transport_error("fly", "GET", &error).to_string(),
+                )
+            })?;
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed: it can reflect
             // request values, and allocating it only to discard it is waste.
-            return Err(crate::provider::lifecycle_status_error(
-                "fly", "GET", status,
-            ));
+            // 401 keeps its typed auth-expired error; other statuses stay
+            // typed so the start-wait loop can tell transient from fatal.
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(crate::provider::lifecycle_status_error(
+                    "fly", "GET", status,
+                ));
+            }
+            return Err(FlyGetError::Status(status).into());
         }
         crate::provider::response_json(resp, "fly", "GET").await
     }
@@ -478,7 +504,7 @@ impl FlyProvider {
     /// Ensure the app has a dedicated IPv4 (reuse an existing one, else allocate).
     async fn ensure_ipv4(&self, app: &str) -> Result<String> {
         if let Some(ip) =
-            graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(app)).await?)
+            graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(app)).await?)?
         {
             return Ok(ip);
         }
@@ -595,7 +621,7 @@ impl FlyProvider {
             return Ok(rec.ip.clone());
         }
         let app = app_name(name);
-        let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)
+        let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
             .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))?;
         let account = match self.account() {
             Ok(account) => account,
@@ -666,32 +692,70 @@ impl FlyProvider {
     /// Poll a freshly-created machine to `started`. 2s poll, bounded.
     async fn wait_started(&self, app: &str, id: &str) -> Result<()> {
         const BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+        self.wait_started_within(app, id, BUDGET, std::time::Duration::from_secs(2))
+            .await
+    }
+
+    /// `wait_started` with an explicit budget and poll interval. A
+    /// failed status read is retried within the budget: the caller tears the
+    /// whole app down on error, so one transient 5xx or timeout must not
+    /// destroy a machine that is still booting.
+    async fn wait_started_within(
+        &self,
+        app: &str,
+        id: &str,
+        budget: std::time::Duration,
+        poll: std::time::Duration,
+    ) -> Result<()> {
         let base = self.spec.api_base()?;
-        let start = std::time::Instant::now();
+        let op_budget = crate::op_budget::OpBudget::start(budget);
+        let mut last_error = None;
         loop {
-            let remaining = BUDGET.saturating_sub(start.elapsed());
-            anyhow::ensure!(
-                !remaining.is_zero(),
-                "fly: machine {id} not started after {}s",
-                BUDGET.as_secs()
-            );
-            let body = self
-                .get_json_timeout(
-                    &machines::machine_url(&base, app, id),
-                    remaining.min(crate::provider::CONTROL_TIMEOUT),
-                )
-                .await?;
-            if machines::parse_machine(&body).is_some_and(|m| m.is_started()) {
-                return Ok(());
+            if op_budget.expired() {
+                break;
             }
-            if start.elapsed() >= BUDGET {
-                return Err(anyhow!(
-                    "fly: machine {id} not started after {}s",
-                    BUDGET.as_secs()
-                ));
+            let url = machines::machine_url(&base, app, id);
+            let result = op_budget
+                .within(self.get_json_timeout(
+                    &url,
+                    op_budget.remaining().min(crate::provider::CONTROL_TIMEOUT),
+                ))
+                .await;
+            match result {
+                None => break,
+                Some(Ok(body))
+                    if machines::parse_machine(&body).is_some_and(|m| m.is_started()) =>
+                {
+                    return Ok(());
+                }
+                Some(Ok(_)) => last_error = None,
+                Some(Err(error)) => {
+                    let retry = match error.downcast_ref::<FlyGetError>() {
+                        Some(FlyGetError::Status(status)) => {
+                            crate::provider::transient_status(*status)
+                        }
+                        Some(FlyGetError::Transport(_)) => true,
+                        None => false,
+                    };
+                    if retry {
+                        last_error = Some(error);
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if op_budget.expired() {
+                break;
+            }
+            op_budget.pause(poll).await;
         }
+        let last = last_error
+            .map(|error| format!(" (last status read failed: {error:#})"))
+            .unwrap_or_default();
+        Err(anyhow!(
+            "fly: machine {id} not started after {}s{last}",
+            budget.as_secs()
+        ))
     }
 
     /// Wait until sshd answers over the proxy. The Fly proxy accepts :22 before
@@ -2551,6 +2615,144 @@ mod tests {
             }
             assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 2);
         }
+    }
+
+    /// Serve `script` responses in order (the last one repeats), recording
+    /// each raw request so a test can see which calls were made.
+    async fn scripted_server(
+        script: Vec<(u16, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let handle = tokio::spawn(async move {
+            let mut next = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (code, body) = script[next.min(script.len() - 1)];
+                next += 1;
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await; // best-effort: client may be gone
+                let _ = sock.flush().await; // best-effort: client may be gone
+            }
+        });
+        (base, seen, handle)
+    }
+
+    /// Regression: an errored GraphQL IP lookup (auth, transient) used to read
+    /// as "no IPv4", so `ensure_ipv4` allocated a second billed address.
+    #[tokio::test]
+    async fn errored_ipv4_lookup_does_not_allocate_another_address() {
+        let (base, seen, _srv) = scripted_server(vec![(
+            200,
+            r#"{"data":null,"errors":[{"message":"temporarily unavailable"}]}"#,
+        )])
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            ..spec()
+        });
+        let error = provider.ensure_ipv4("tg-app").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("fly graphql response contained 1 error(s)"),
+            "{error:#}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the lookup is sent");
+    }
+
+    /// Regression: one failed status read used to abort `wait_started`, and
+    /// create then deleted the whole app although the machine was booting.
+    #[tokio::test]
+    async fn wait_started_retries_a_transient_status_failure() {
+        let (base, seen, _srv) =
+            scripted_server(vec![(503, "{}"), (200, r#"{"id":"m1","state":"started"}"#)]).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        provider.wait_started("tg-app", "m1").await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_started_returns_auth_status_without_retrying() {
+        let (base, seen, _srv) = scripted_server(vec![(401, "{}")]).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        let error = provider.wait_started("tg-app", "m1").await.unwrap_err();
+        assert!(error.to_string().contains("401"), "{error:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_started_deadline_includes_control_gate_wait() {
+        let (base, seen, _srv) = scripted_server(vec![(200, r#"{"id":"m1","state":"started"}"#)])
+            .await;
+        let authority = crate::provider::authority_key(&base).unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..crate::provider::CONTROL_PER_AUTHORITY_CONCURRENCY {
+            permits.push(
+                crate::provider::CONTROL_GATE
+                    .try_acquire(&authority)
+                    .unwrap(),
+            );
+        }
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        let error = provider
+            .wait_started_within(
+                "tg-app",
+                "m1",
+                Duration::from_millis(30),
+                Duration::from_millis(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not started"), "{error:#}");
+        assert!(seen.lock().unwrap().is_empty(), "deadline must cancel before GET");
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn wait_started_reports_the_last_failure_at_the_deadline() {
+        let (base, _seen, _srv) = scripted_server(vec![(503, "{}")]).await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base,
+            ..spec()
+        });
+        let error = provider
+            .wait_started_within(
+                "tg-app",
+                "m1",
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not started"), "{error}");
+        assert!(error.contains("503"), "{error}");
     }
 
     /// Regression: a 4xx on machine-create (after the app + dedicated IPv4 have

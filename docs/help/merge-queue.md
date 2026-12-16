@@ -132,7 +132,10 @@ verifies the new commits. Otherwise they refuse with the reason; use
   dispatched for it — `thegn merge retry` re-arms held rows only
   (`deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human`)
   after you've fixed something, and refuses every other state. The section's
-  `r` gesture follows its own retry path.
+  `r` gesture follows its own retry path and only rearms the saved row that is
+  still held as displayed. If the row is only projected while loading or has
+  no saved target branch, it reports that refresh or record repair is needed
+  instead of creating or overwriting a queue row.
 - A local queue row is bound to the branch tip recorded at enqueue. If the
   branch moves or disappears before a fold, or a fixing agent leaves the
   worktree off that branch, the row is held `agent_blocked` with an

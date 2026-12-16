@@ -91,6 +91,12 @@ pub fn handle_app_request(
         event
             .validate()
             .map_err(|e| RpcError::new(RpcErrorCode::Invalid, e))?;
+        if session.stopped {
+            return Err(RpcError::new(
+                RpcErrorCode::Denied,
+                "plugin session is stopped",
+            ));
+        }
         if !session.accepts(&event) {
             return Err(RpcError::new(
                 RpcErrorCode::Denied,
@@ -162,6 +168,22 @@ mod tests {
             ))
             .is_none()
         );
+    }
+    #[test]
+    fn typed_dispatch_reports_stopped_session_separately() {
+        let mut session = SessionContext::default();
+        session.activate(&json!({"session":"current"})).unwrap();
+        session.stop();
+        let request = RpcMessage {
+            id: Some(8),
+            method: "on_event".into(),
+            params: json!({"kind":"App","payload":{"surface":"app.workspace","session":"current","event":"action","data":{"widget":"actions","id":"save"}}}),
+        };
+        let response = handle_app_request(&session, &request, |_, _| {
+            panic!("stopped input reached handler")
+        })
+        .unwrap();
+        assert_eq!(response.error.unwrap().message, "plugin session is stopped");
     }
     #[test]
     fn cancellation_is_shared() {

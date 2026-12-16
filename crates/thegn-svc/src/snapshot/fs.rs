@@ -432,7 +432,14 @@ impl SnapshotStore for FsSnapshotStore {
         };
         for entry in entries {
             let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
-            let meta = fs::symlink_metadata(entry.path())?;
+            let meta = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                // Pruned by a concurrent delete after read_dir saw it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("stat {}", entry.path().display()));
+                }
+            };
             if meta.file_type().is_symlink() {
                 // A symlink could redirect restore outside the private root.
                 anyhow::bail!(
@@ -491,7 +498,12 @@ impl SnapshotStore for FsSnapshotStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
         }
-        fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            // A concurrent delete removed it after the stat above.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("delete {}", dir.display())),
+        }
         sync_directory(dir.parent().unwrap_or(&self.root))
             .context("sync snapshot directory after delete")
     }
@@ -674,6 +686,95 @@ mod tests {
             env: "y".into(),
         };
         assert!(s.list(&other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn configured_absolute_dir_is_kept_verbatim() {
+        // Relative and `~` dirs are anchored at the state dir (see
+        // `resolve_configured_root`); an absolute dir is used as is.
+        let absolute = SnapshotStoreConfig {
+            dir: "/srv/snaps".into(),
+            ..SnapshotStoreConfig::default()
+        };
+        assert_eq!(
+            FsSnapshotStore::new(&absolute).unwrap().root,
+            PathBuf::from("/srv/snaps")
+        );
+    }
+
+    #[test]
+    fn concurrent_deletes_of_one_snapshot_all_succeed() {
+        // `delete` documents that a missing snapshot is not an error because
+        // retention pruning races with itself. Every racer must succeed.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        for round in 0..300 {
+            let id = format!("gen-{round}");
+            for name in ["bundle", "patch", "tar", "manifest.json"] {
+                s.put(&k, &id, name, b"data").unwrap();
+            }
+            let barrier = std::sync::Barrier::new(8);
+            let failures = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let (s, k, id, barrier) = (&s, &k, &id, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            s.delete(k, id).err().map(|error| format!("{error:#}"))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(failures.is_empty(), "round {round}: {failures:?}");
+            assert!(!s.snap_dir(&k, &id).unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn list_concurrent_with_retention_delete_never_fails() {
+        // Retention listing races with pruning; a snapshot that disappears
+        // mid-listing is simply absent, never an error.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        let keeper = manifest(1);
+        s.put_manifest(&k, &keeper).unwrap();
+        for round in 0..300 {
+            let ids: Vec<String> = (0..16).map(|n| format!("gen-{round}-{n:02}")).collect();
+            for id in &ids {
+                s.put(&k, id, "bundle", b"data").unwrap();
+            }
+            let barrier = std::sync::Barrier::new(5);
+            let failures = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in ids.chunks(4) {
+                    let (s, k, barrier) = (&s, &k, &barrier);
+                    handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        chunk
+                            .iter()
+                            .find_map(|id| s.delete(k, id).err())
+                            .map(|error| format!("delete: {error:#}"))
+                    }));
+                }
+                let (s, k, barrier) = (&s, &k, &barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    (0..4).find_map(|_| s.list(k).err().map(|e| format!("list: {e:#}")))
+                }));
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(failures.is_empty(), "round {round}: {failures:?}");
+        }
+        assert_eq!(s.list(&k).unwrap(), vec![keeper]);
     }
 
     #[test]

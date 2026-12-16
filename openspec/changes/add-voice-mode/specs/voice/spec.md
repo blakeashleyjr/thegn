@@ -31,6 +31,7 @@ an optional leaf crate and SHALL be omitted from static remote bridge builds.
 
 Native capture and embedded inference SHALL run in a first-party worker process.
 Capture SHALL normalize to 16 kHz mono PCM in memory, bounded to 300 seconds.
+Capture SHALL preserve incomplete multichannel frames across device callbacks.
 Rolling windows SHALL overlap and at most one request SHALL be in flight, with
 pending work coalesced. Linux SHALL use CPU; macOS MAY use Metal with CPU fallback.
 Preview inference SHALL suppress non-speech and blank tokens, disable temperature
@@ -48,9 +49,13 @@ while retaining the default temperature fallback and full audio context.
 
 Setup SHALL ask language/model and show size before acquiring a missing model.
 Artifacts SHALL use immutable URLs, pinned SHA-256, bounded downloads, and atomic
-installation in the user data directory. Capture SHALL wait until acquisition
-completes. A local path SHALL be supported. CLI SHALL expose setup, status and
-model list/pull/rm.
+installation in the user data directory. An empty or relative `XDG_DATA_HOME`
+SHALL fall back to `$HOME/.local/share`. Capture SHALL wait until acquisition
+completes. A local path SHALL be supported; relative local paths SHALL be saved
+as absolute paths for the worker, and a `~/...` path SHALL be expanded against
+the home directory when resolved. Setup SHALL reject an English-only catalogue
+model when the selected language is not `en` or `english`. CLI SHALL expose
+setup, status and model list/pull/rm.
 
 #### Scenario: Corrupt or cancelled download
 

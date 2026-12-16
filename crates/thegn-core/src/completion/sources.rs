@@ -56,6 +56,8 @@ const MAX_PROFILE_DIRS: usize = 256;
 /// blocks behind a compositor's write transaction should give up and complete
 /// nothing rather than stall the keypress.
 const BUSY_TIMEOUT_MS: u64 = 50;
+/// SQLite virtual-machine steps between deadline checks during query execution.
+const SQLITE_PROGRESS_OPS: i32 = 1_000;
 
 /// A source of candidate values for one [`SourceKind`].
 ///
@@ -160,18 +162,21 @@ impl CompletionSource for DbSource {
         self.kind
     }
 
-    fn candidates(&self, _current: &str, deadline: &Deadline) -> Vec<Candidate> {
+    fn candidates(&self, current: &str, deadline: &Deadline) -> Vec<Candidate> {
         let sql = self.query();
         if sql.is_empty() || deadline.expired() {
             return Vec::new();
         }
-        let Some(conn) = Self::open(&self.path) else {
+        let Some(mut conn) = Self::open(&self.path) else {
             return Vec::new();
         };
         // Every step from here is `ok()?`-shaped: an unrecognised schema (a
         // renamed column, a table this build predates) must complete nothing,
         // not fail the keypress.
+        let deadline = *deadline;
         let rows = (|| -> Option<Vec<Candidate>> {
+            conn.progress_handler(SQLITE_PROGRESS_OPS, Some(move || deadline.expired()))
+                .ok()?;
             let mut stmt = conn.prepare(sql).ok()?;
             let mapped = stmt
                 .query_map([], |r| {
@@ -181,38 +186,67 @@ impl CompletionSource for DbSource {
                     ))
                 })
                 .ok()?;
-            Some(
-                mapped
-                    .filter_map(Result::ok)
-                    .take(super::MAX_CANDIDATES * 4)
-                    .collect(),
-            )
+            Some(collect_db_candidates(mapped, self.kind, current, || {
+                deadline.expired()
+            }))
         })();
-        let mut out = rows.unwrap_or_default();
-        // `wt rm` takes "a worktree path OR a branch name", and the branch is
-        // already in the row we read — so offer it too. This is NOT the
-        // reserved `branch` source: that one is about arbitrary git refs, which
-        // would need a `git` invocation. Nothing here leaves the DB.
-        if self.kind == SourceKind::Worktree {
-            let branches: Vec<Candidate> = out
-                .iter()
-                .filter(|c| c.description.is_some())
-                .map(|c| Candidate::described(c.description.clone().unwrap_or_default(), &c.value))
-                .collect();
-            out.extend(branches);
-        }
-        // Same deal for repos: `thegn open` resolves a bare basename as well as
-        // a path, and the name column can be empty for a path-only row.
-        if self.kind == SourceKind::Repo {
-            let paths: Vec<Candidate> = out
-                .iter()
-                .map(|c| Candidate::described(c.description.clone().unwrap_or_default(), &c.value))
-                .collect();
-            out.retain(|c| !c.value.is_empty());
-            out.extend(paths);
-        }
-        out
+        rows.unwrap_or_default()
     }
+}
+
+/// Expand DB rows to their selectable values before applying the cap. Filtering
+/// and de-duplication here keeps metadata and aliases from spending slots that
+/// cannot survive the host's final candidate refinement.
+fn collect_db_candidates(
+    rows: impl IntoIterator<Item = rusqlite::Result<Candidate>>,
+    kind: SourceKind,
+    current: &str,
+    mut expired: impl FnMut() -> bool,
+) -> Vec<Candidate> {
+    let mut rows = rows.into_iter();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < super::MAX_CANDIDATES && !expired() {
+        let Some(row) = rows.next() else {
+            break;
+        };
+        let Ok(row) = row else {
+            continue;
+        };
+        let aliases = match kind {
+            SourceKind::Worktree => {
+                let mut candidates = vec![row.clone()];
+                if let Some(branch) = row.description.as_deref() {
+                    candidates.push(Candidate::described(branch, &row.value));
+                }
+                candidates
+            }
+            SourceKind::Repo => {
+                let mut candidates = Vec::with_capacity(2);
+                if !row.value.is_empty() {
+                    candidates.push(row.clone());
+                }
+                if let Some(path) = row.description.as_deref() {
+                    candidates.push(Candidate::described(path, &row.value));
+                }
+                candidates
+            }
+            _ => vec![row],
+        };
+        for candidate in aliases {
+            if !super::candidate::sanitize_value(&candidate.value)
+                || !candidate.value.starts_with(current)
+                || !seen.insert(candidate.value.clone())
+            {
+                continue;
+            }
+            out.push(candidate);
+            if out.len() >= super::MAX_CANDIDATES || expired() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 // ── config-derived ───────────────────────────────────────────────────────────
@@ -264,7 +298,7 @@ pub fn config_candidates(kind: SourceKind, cfg: &Config) -> Vec<Candidate> {
 }
 
 /// Every dotted key `thegn config get|set` (and `--set KEY=VALUE`) accepts,
-/// derived from the config's own serialization so it can never drift from the
+/// derived from the config inspection tree so it can never drift from the
 /// struct. Both leaves (`theme.accent`) and the tables above them (`theme`) are
 /// offered — `config get theme` prints the whole table.
 ///
@@ -275,7 +309,7 @@ pub fn config_candidates(kind: SourceKind, cfg: &Config) -> Vec<Candidate> {
 /// sets them.
 pub fn config_key_candidates(cfg: &Config) -> Vec<Candidate> {
     let mut out = Vec::new();
-    if let Ok(value) = serde_json::to_value(cfg) {
+    if let Some(value) = cfg.inspection_tree() {
         flatten_keys(&value, &mut String::new(), &mut out);
     }
     let seen: std::collections::HashSet<String> = out.iter().map(|c| c.value.clone()).collect();
@@ -629,6 +663,19 @@ mod tests {
         let keys =
             ConfigSource::new(SourceKind::ConfigKey, &cfg).candidates("theme.acc", &deadline);
         assert!(keys.iter().any(|key| key.value == "theme.accent"));
+        let placement_keys = config_key_candidates(&cfg);
+        for key in [
+            "placement.mode",
+            "placement.pack_strategy",
+            "placement.on_exhaustion",
+        ] {
+            assert!(
+                placement_keys
+                    .iter()
+                    .any(|candidate| candidate.value == key),
+                "missing effective placement preference completion for {key}"
+            );
+        }
     }
 
     /// A seeded temp DB, built through the real `Db::open_at` path (the
@@ -714,6 +761,88 @@ mod tests {
         // The name-less row still completes by path, and never as "".
         assert!(all.contains(&"/code/beta".to_string()));
         assert!(!all.iter().any(String::is_empty));
+    }
+
+    #[test]
+    fn an_old_matching_row_survives_the_row_cap() {
+        // Regression: rows were capped at MAX_CANDIDATES * 4 BEFORE prefix
+        // filtering, so with enough newer worktrees an older one (or its
+        // branch) could never be completed, whatever the user typed.
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                 VALUES ('/old/target', 's', 'target', '/code/t', 'tg/target', 0)",
+                [],
+            )
+            .unwrap();
+            let n = super::super::MAX_CANDIDATES * 4 + 10;
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO worktrees (worktree, session_name, tab_name, repo_path, branch, created_at) \
+                     VALUES (?1, 's', 'x', '/code/x', NULL, ?2)",
+                    rusqlite::params![format!("/wt/new-{i:05}"), 1000 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            values(SourceKind::Worktree, &path, "/old/"),
+            ["/old/target"]
+        );
+        assert_eq!(values(SourceKind::Worktree, &path, "tg/tar"), ["tg/target"]);
+    }
+
+    #[test]
+    fn repo_alias_duplicates_do_not_consume_the_completion_cap() {
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            conn.execute("DELETE FROM repos", []).unwrap();
+            for index in 0..800 {
+                conn.execute(
+                    "INSERT INTO repos (path, name, last_opened) VALUES (?1, 'shared', ?2)",
+                    rusqlite::params![format!("/code/shared-{index:04}"), 10_000 - index],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO repos (path, name, last_opened) VALUES ('/code/shadow', 'shadow', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(values(SourceKind::Repo, &path, "sha"), ["shared", "shadow"]);
+    }
+
+    #[test]
+    fn host_descriptions_are_metadata_not_selectable_prefix_matches() {
+        let (_d, path) = seeded();
+        assert!(
+            DbSource::at(SourceKind::Host, &path)
+                .candidates("bui", &budget())
+                .is_empty()
+        );
+        assert_eq!(values(SourceKind::Host, &path, "h-"), ["h-1"]);
+    }
+
+    #[test]
+    fn db_candidate_collection_stops_when_its_budget_expires() {
+        let consumed = std::cell::Cell::new(0);
+        let rows = std::iter::from_fn(|| {
+            consumed.set(consumed.get() + 1);
+            Some(Ok(Candidate::new(format!("repo-{}", consumed.get()))))
+        });
+        let checks = std::cell::Cell::new(0);
+        let out = collect_db_candidates(rows, SourceKind::Repo, "", || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(consumed.get(), 1);
     }
 
     #[test]

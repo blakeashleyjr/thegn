@@ -88,7 +88,8 @@ always refuses them and names the reason. Bind mounts that resolve to a
 container-engine socket, or contain one in an ancestor directory, are also
 privilege requests: they are omitted from the generic mounts approval and
 reported as `refused: engine-socket`. Binds of thegn's control or state
-directories are refused the same way. Recognized fields that thegn does not
+directories, or of anything inside them, are refused the same way. A bind
+whose source or target contains `:` is skipped with a warning. Recognized fields that thegn does not
 apply — such as `hostRequirements`, port attributes, `waitFor`,
 `workspaceMount`, `overrideCommand`, `secrets`, remote-user/UID settings, and
 compose overrides — are reported as reserved. Unknown top-level keys are also
@@ -141,10 +142,12 @@ pane shell — thegn has no distinct attach event, so per-pane is its explicit
 per-start/attach analogue.
 
 For a local, fully approved config containing only safely applied fields, an
-installed `devcontainer` CLI may be **CLI-ready**. If that bounded provider
+installed `devcontainer` CLI may be **CLI-ready**. If the bounded provider
 probe is unavailable/degraded, the config is not safe to pass through raw, or
-`devcontainer up` fails, thegn uses its existing native OCI path for the
-supported approved subset. A non-OCI backend cannot honor an
+the CLI is confirmed not to have started, thegn uses its existing native OCI
+path for the supported approved subset. If a started `devcontainer up` exits
+nonzero or has another uncertain outcome, the launch is held and stops without
+OCI fallback. A non-OCI backend cannot honor an
 image/build/compose source; doctor reports that degradation instead of
 silently claiming the container shape was used. While falling back between
 backends, a backend whose launch probe failed is remembered for the same

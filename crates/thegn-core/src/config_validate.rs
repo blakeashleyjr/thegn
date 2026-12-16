@@ -1106,6 +1106,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     if let Some(lead) = &cfg.lead {
         batch!(lead.validate(&cfg.agents));
     }
+    batch!(crate::mcp::config::validate_server_names(&cfg.mcp_servers));
     batch!(cfg.mcp_proxy.validate(&cfg.mcp_servers));
     batch!(crate::mcp::config::validate_grants(&cfg.mcp_servers));
     for (name, profile) in &cfg.profiles {
@@ -1291,10 +1292,15 @@ fn list_value_warnings(cfg: &Config) -> Vec<String> {
                 .to_string(),
         );
     }
-    for (i, value) in cfg.notifications.dnd.windows.iter().enumerate() {
-        if crate::notification_route::parse_window(value).is_none() {
-            warnings.push(format!(
-                "notifications.dnd.windows[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
+    warnings.extend(invalid_dnd_window_warnings(
+        "notifications.dnd.windows",
+        &cfg.notifications.dnd.windows,
+    ));
+    for (profile, profile_cfg) in &cfg.profiles {
+        if let Some(dnd) = &profile_cfg.notifications.dnd {
+            warnings.extend(invalid_dnd_window_warnings(
+                &format!("profiles.{profile}.notifications.dnd.windows"),
+                &dnd.windows,
             ));
         }
     }
@@ -1302,6 +1308,18 @@ fn list_value_warnings(cfg: &Config) -> Vec<String> {
         if id != "antigravity" && crate::account::provider(id).is_none() {
             warnings.push(format!(
                 "usage.providers[{i}] = {id:?} is not a known usage provider; it is ignored"
+            ));
+        }
+    }
+    warnings
+}
+
+pub(crate) fn invalid_dnd_window_warnings(path: &str, windows: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (i, value) in windows.iter().enumerate() {
+        if crate::notification_route::parse_window(value).is_none() {
+            warnings.push(format!(
+                "{path}[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
             ));
         }
     }
@@ -1417,6 +1435,41 @@ pub(crate) fn validate_config_layer_schema_value(
         validate_schema_value_with_root(value, config_schema()),
         UnknownKeys::RejectSecurityRelevant,
     )
+}
+
+/// Validate an admitted config layer while preserving recognized reserved
+/// model-proxy providers for the daemon to exclude from routing. Strict user
+/// validation continues to report those kinds by name through
+/// `validate_config_layer_schema_value`. Unknown kinds remain schema errors.
+pub(crate) fn validate_config_layer_schema_value_for_admission(
+    value: &serde_json::Value,
+) -> (Vec<String>, Vec<String>) {
+    let mut schema_value = value.clone();
+    if let Some(providers) = schema_value
+        .get_mut("model_proxy")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|model_proxy| model_proxy.get_mut("providers"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for provider in providers {
+            let Some(kind) = provider
+                .as_object_mut()
+                .and_then(|provider| provider.get_mut("kind"))
+                .and_then(|kind| kind.as_str())
+                .and_then(crate::config_model_proxy::ModelProviderKind::from_str_any)
+            else {
+                continue;
+            };
+            if crate::seam::Kind::is_reserved(kind)
+                && let Some(kind_value) = provider
+                    .as_object_mut()
+                    .and_then(|provider| provider.get_mut("kind"))
+            {
+                *kind_value = serde_json::Value::String("openai".to_string());
+            }
+        }
+    }
+    validate_config_layer_schema_value(&schema_value)
 }
 
 #[cfg(test)]
@@ -1833,15 +1886,31 @@ fn walk_union(
     errs: &mut Vec<SchemaDiagnostic>,
     check_types: bool,
 ) {
+    let mut enum_error = None;
+    let enum_prefix = format!("{path}: unknown ");
     let matched = branches.iter().any(|branch| match branch {
         Schema::Bool(allowed) => *allowed,
         Schema::Object(_) => {
             let mut branch_errs = Vec::new();
             walk_schema(branch, root, value, path, &mut branch_errs, check_types);
-            branch_errs.is_empty()
+            let branch_matched = branch_errs.is_empty();
+            if enum_error.is_none()
+                && value.is_string()
+                && let Some(error) = branch_errs.into_iter().find(|error| {
+                    error.to_string().starts_with(enum_prefix.as_str())
+                        || error.message.contains(" is reserved:")
+                })
+            {
+                enum_error = Some(error);
+            }
+            branch_matched
         }
     });
     if matched {
+        return;
+    }
+    if let Some(error) = enum_error {
+        errs.push(error);
         return;
     }
 
@@ -2876,6 +2945,14 @@ template = "image:registry.example/dev:1"
             ("[search]\nstructural = \"gritql\"\n", true),
             ("[search]\nstructural = \"ast-grep\"\n", false),
             ("[search]\nstructural = \"none\"\n", false),
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"gemini\"\n",
+                true,
+            ),
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"openai\"\n",
+                false,
+            ),
             // The fixture carries an argv so the reserved error is the only
             // (and first) one whichever way the lenient load lands.
             (
@@ -3272,6 +3349,19 @@ template = "image:registry.example/dev:1"
                 .all(|d| d.severity != ValidationSeverity::Error),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn bad_profile_dnd_window_is_diagnosed() {
+        let diagnostics = validate_diagnostics(
+            "[profiles.work.notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == ValidationSeverity::Warning
+                && diagnostic
+                    .message
+                    .contains("profiles.work.notifications.dnd.windows[0]")
+        }), "{diagnostics:?}");
     }
 
     #[test]

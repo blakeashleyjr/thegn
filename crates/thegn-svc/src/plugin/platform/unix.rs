@@ -27,6 +27,9 @@ thread_local! {
     static PROC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPARENT_AFTER_CHILDREN_READ: std::cell::RefCell<
+        Option<(std::path::PathBuf, std::path::PathBuf, String)>,
+    > = const { std::cell::RefCell::new(None) };
     /// Test-only `/proc` root for `linux_descendants_subtree_only`, so a run
     /// can simulate a failed root walk or a helper orphaned between walks.
     static SUBTREE_PROC_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> =
@@ -46,7 +49,19 @@ fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
 fn proc_read_to_string(path: &Path) -> io::Result<String> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-    std::fs::read_to_string(path)
+    let contents = std::fs::read_to_string(path)?;
+    #[cfg(test)]
+    REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
+        let mut reparent = reparent.borrow_mut();
+        if reparent
+            .as_ref()
+            .is_some_and(|(watched, _, _)| watched == path)
+            && let Some((_, destination, child)) = reparent.take()
+        {
+            std::fs::write(destination, child).expect("fixture reparent write");
+        }
+    });
+    Ok(contents)
 }
 
 #[cfg(target_os = "linux")]
@@ -138,7 +153,7 @@ fn linux_descendants_subtree(
     proc_root: &Path,
     root: libc::pid_t,
 ) -> Result<Vec<(libc::pid_t, u64)>, ()> {
-    let (descendants, capped) = linux_descendants_subtree_walk(proc_root, root)?;
+    let (descendants, capped) = linux_descendants_subtree_walk(proc_root, root, true)?;
     if capped {
         tracing::warn!(
             target: "thegn::plugin",
@@ -156,6 +171,7 @@ fn linux_descendants_subtree(
 fn linux_descendants_subtree_walk(
     proc_root: &Path,
     root: libc::pid_t,
+    shutdown_snapshot: bool,
 ) -> Result<(Vec<(libc::pid_t, u64)>, bool), ()> {
     let mut descendants = Vec::new();
     let mut pending = VecDeque::from([(root, 0_usize)]);
@@ -168,6 +184,8 @@ fn linux_descendants_subtree_walk(
             Err(_) if parent != root => continue,
             Err(_) => return Err(()),
         };
+        let mut tasks = tasks.collect::<Vec<_>>();
+        tasks.sort_by_key(|task| task.as_ref().ok().map(|entry| entry.file_name()));
         for task in tasks {
             let task = match task {
                 Ok(task) => task,
@@ -185,6 +203,11 @@ fn linux_descendants_subtree_walk(
             let children = match proc_read_to_string(&children_path) {
                 Ok(children) => children,
                 Err(_) if parent != root => continue,
+                // During periodic refresh, preserve entries already read and
+                // retry next poll. At shutdown, the failed root-thread read
+                // can hide a child reparented to a sibling after that sibling
+                // was read, so let the caller use the full /proc fallback.
+                Err(_) if parent == root && tid != root && !shutdown_snapshot => continue,
                 Err(_) => return Err(()),
             };
             for child in children.split_whitespace() {
@@ -250,7 +273,7 @@ fn linux_descendants_subtree_only_in(
     proc_root: &Path,
     root: libc::pid_t,
 ) -> Vec<(libc::pid_t, u64)> {
-    linux_descendants_subtree_walk(proc_root, root)
+    linux_descendants_subtree_walk(proc_root, root, false)
         .map(|(descendants, _capped)| descendants)
         .unwrap_or_default()
 }
@@ -344,8 +367,7 @@ pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
         let Ok(stat) = proc_read_to_string(Path::new(&stat_path)) else {
             continue;
         };
-        if proc_stat_ppid_start(&stat)
-            .is_none_or(|(_, current_start)| current_start != start_time)
+        if proc_stat_ppid_start(&stat).is_none_or(|(_, current_start)| current_start != start_time)
         {
             continue;
         }
@@ -1040,12 +1062,12 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use std::fs;
+    use std::future::Future;
     use std::process::Stdio;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use std::future::Future;
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
@@ -1285,6 +1307,55 @@ mod tests {
                 .len(),
             MAX_TRACKED_DESCENDANTS
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descendants_falls_back_after_root_thread_reparents_a_child() {
+        // The main thread and a live sibling are read before the vanished
+        // worker. Its child is then reparented to that sibling, after the
+        // sibling's children file was read. Shutdown must use the full scan.
+        let root = tempfile::tempdir().unwrap();
+        let leader = 661;
+        let sibling_children = root
+            .path()
+            .join(leader.to_string())
+            .join("task")
+            .join("662")
+            .join("children");
+        fake_proc_process(root.path(), leader, &fake_proc_stat(leader, 1, 10), "665");
+        fs::create_dir_all(sibling_children.parent().unwrap()).unwrap();
+        fs::write(&sibling_children, "").unwrap();
+        fake_proc_process(root.path(), 665, &fake_proc_stat(665, leader, 13), "");
+        fs::create_dir_all(
+            root.path()
+                .join(leader.to_string())
+                .join("task")
+                .join("663"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("664")).unwrap();
+        fs::write(
+            root.path().join("664").join("stat"),
+            fake_proc_stat(664, leader, 12),
+        )
+        .unwrap();
+        let sibling_children_read = sibling_children.clone();
+        REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
+            *reparent.borrow_mut() =
+                Some((sibling_children_read, sibling_children, "664".to_owned()));
+        });
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert_eq!(
+            linux_descendants_subtree_only_in(root.path(), leader),
+            vec![(665, 13)]
+        );
+        let mut descendants = linux_descendants_in(root.path(), leader);
+        descendants.sort_unstable();
+        assert_eq!(descendants, vec![(664, 12), (665, 13)]);
+        REPARENT_AFTER_CHILDREN_READ.with(|reparent| assert!(reparent.borrow().is_none()));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
     }
 
     #[cfg(target_os = "linux")]

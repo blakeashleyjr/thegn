@@ -18,3 +18,7 @@ helper.rs
 # mediaremote.rs: macOS Now-Playing via the mediaremote-adapter; its Windows arm
 # is a not-available stub. A per-OS leaf like the other media backends.
 mediaremote.rs
+# applescript.rs (fint-3 integration, THE-3270): only a TEST-ONLY
+# `#[cfg(all(test, unix))]` module that runs a fake `osascript` via
+# PermissionsExt; no production cfg beyond the macOS backend it serves.
+applescript.rs

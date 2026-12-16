@@ -52,6 +52,19 @@ pub struct WinSandboxRequest {
     pub status_path: Option<String>,
 }
 
+impl WinSandboxRequest {
+    /// Check the request's cross-field and numeric policy constraints.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if (self.mode == WinMode::Mxc) != self.mxc.is_some() {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if matches!(self.job.cpu_rate, Some(rate) if !(1..=10_000).contains(&rate)) {
+            return Err(ProtoError::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
 /// Which containment mechanism the helper applies.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -217,22 +230,18 @@ impl<'de> Deserialize<'de> for WinNetPolicy {
             "outbound" => {
                 let deny = serde_json::from_value(take_network_field(&mut fields, "deny")?)
                     .map_err(D::Error::custom)?;
-                let host_loopback = serde_json::from_value(take_network_field(
-                    &mut fields,
-                    "host_loopback",
-                )?)
-                .map_err(D::Error::custom)?;
+                let host_loopback =
+                    serde_json::from_value(take_network_field(&mut fields, "host_loopback")?)
+                        .map_err(D::Error::custom)?;
                 Ok(Self::Outbound {
                     deny,
                     host_loopback,
                 })
             }
             "proxy-only" => {
-                let proxy_url = serde_json::from_value(take_network_field(
-                    &mut fields,
-                    "proxy_url",
-                )?)
-                    .map_err(D::Error::custom)?;
+                let proxy_url =
+                    serde_json::from_value(take_network_field(&mut fields, "proxy_url")?)
+                        .map_err(D::Error::custom)?;
                 let peer = fields
                     .remove("peer")
                     .map(serde_json::from_value)
@@ -339,6 +348,8 @@ pub enum ProtoError {
     ChunkTooLarge(usize),
     /// The reassembled chunks are not a well-formed [`WinSandboxRequest`].
     InvalidJson,
+    /// A decoded request violates a sandbox policy constraint.
+    InvalidRequest,
     /// The request declared a protocol version this build does not speak.
     UnsupportedVersion(u32),
 }
@@ -364,6 +375,7 @@ impl fmt::Display for ProtoError {
                 )
             }
             Self::InvalidJson => write!(f, "sandbox request JSON is invalid"),
+            Self::InvalidRequest => write!(f, "sandbox request policy constraints are invalid"),
             Self::UnsupportedVersion(version) => {
                 write!(f, "sandbox protocol version {version} is unsupported")
             }
@@ -471,7 +483,10 @@ pub fn decode_request_env(
     if probe.version != WIN_PROTO_VERSION {
         return Err(ProtoError::UnsupportedVersion(probe.version));
     }
-    serde_json::from_str(&json).map_err(|_| ProtoError::InvalidJson)
+    let request: WinSandboxRequest =
+        serde_json::from_str(&json).map_err(|_| ProtoError::InvalidJson)?;
+    request.validate()?;
+    Ok(request)
 }
 
 /// The chunk-index suffix of a request-named environment entry, if `name` names
@@ -713,6 +728,56 @@ mod tests {
         let mut env = chunk_json(&json);
         assert_eq!(decode_request_env(&mut env), Err(ProtoError::InvalidJson));
         assert!(env.is_empty());
+    }
+
+    #[test]
+    fn request_rejects_mxc_policy_mode_mismatches() {
+        let mut mxc_without_policy = serde_json::to_value(fixture()).unwrap();
+        mxc_without_policy["mxc"] = serde_json::Value::Null;
+
+        let mut mxc_with_missing_policy = serde_json::to_value(fixture()).unwrap();
+        mxc_with_missing_policy
+            .as_object_mut()
+            .unwrap()
+            .remove("mxc");
+
+        let mut job_with_policy = serde_json::to_value(fixture()).unwrap();
+        job_with_policy["mode"] = serde_json::json!("job");
+
+        for value in [mxc_without_policy, mxc_with_missing_policy, job_with_policy] {
+            let json = serde_json::to_string(&value).unwrap();
+            let mut env = chunk_json(&json);
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_rejects_cpu_rates_outside_the_documented_range() {
+        for cpu_rate in [0, 65_535] {
+            let mut value = serde_json::to_value(fixture()).unwrap();
+            value["job"]["cpu_rate"] = serde_json::json!(cpu_rate);
+            let json = serde_json::to_string(&value).unwrap();
+            let mut env = chunk_json(&json);
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_accepts_cpu_rates_at_the_documented_boundaries() {
+        for cpu_rate in [1, 10_000] {
+            let mut request = fixture();
+            request.job.cpu_rate = Some(cpu_rate);
+            let mut env = encode_request_env(&request).unwrap();
+            assert_eq!(decode_request_env(&mut env), Ok(request));
+        }
     }
 
     #[test]

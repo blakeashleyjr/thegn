@@ -29,6 +29,15 @@ use crate::util;
 /// deduped (dedup would make the names differ across repos).
 pub fn feature_branch_name(feature: &str, branch_prefix: &str) -> Result<String, String> {
     let branch = format!("{branch_prefix}{feature}");
+    // A configured prefix that can never form a branch is a config error, not
+    // the feature's fault: blaming the feature would suggest re-running with
+    // the very name the user typed.
+    if !branch_prefix.is_empty() && !is_valid_branch_name(&format!("{branch_prefix}x")) {
+        return Err(format!(
+            "branch_prefix {branch_prefix:?} cannot start a Git branch name; \
+             fix `branch_prefix` in your config before creating feature {feature:?}"
+        ));
+    }
     if feature.is_empty() || !is_valid_branch_name(&branch) {
         let slug = util::slugify(feature);
         let hint = if slug.is_empty() {
@@ -202,6 +211,20 @@ mod tests {
         }
         // With no prefix, a leading dash would read as a git option.
         assert!(feature_branch_name("-x", "").is_err());
+    }
+
+    #[test]
+    fn invalid_prefix_is_blamed_instead_of_a_valid_feature_name() {
+        // Regression: a bad `branch_prefix` used to be reported as the feature
+        // name being invalid, with a hint to re-run using the same name.
+        for prefix in ["my prefix/", "tg~/", ".tg/", "-"] {
+            let err = feature_branch_name("payments-retry", prefix).unwrap_err();
+            assert!(err.contains("branch_prefix"), "{prefix:?}: {err}");
+            assert!(!err.contains("did you mean"), "{prefix:?}: {err}");
+        }
+        // A valid prefix still blames (and hints for) the feature.
+        let err = feature_branch_name("payments retry", "tg/").unwrap_err();
+        assert!(!err.contains("branch_prefix"), "{err}");
     }
 
     #[test]

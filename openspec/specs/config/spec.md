@@ -13,12 +13,29 @@ Configuration SHALL be resolved from built-in defaults, then
 not the TOML parser), then the active named profile's overlay
 `profiles/<name>/config.toml` (absent for the default profile), then
 `THEGN_<SECTION>_<KEY>` environment value overrides, then `--set key=value`.
+A `--set` value SHALL be coerced to the destination field's type: booleans and
+numbers retain typed input for typed fields, while string fields (including
+unset optional strings) retain unquoted numeric- or boolean-looking text as a
+string. A rejected override SHALL leave the preceding configuration intact,
+so a later valid override can still apply in tolerant loading.
 A repository's selected `.thegn.*` overlay is a separate repo-scoped layer and
 MAY carry `[sandbox]` (resolved through the trust clamp), `[keybinds]`,
 `[notifications]`, `[issues]`, the `env` selector, and the metrics
 detection/refusal table. A malformed trusted file or profile MUST refuse
 admission; a malformed repo overlay remains trust-clamped according to its
 own policy.
+
+#### Scenario: Numeric-looking optional string override
+
+- **WHEN** `default_folder` is unset and `--set default_folder=1.5` is supplied
+- **THEN** admission accepts the value as the string `"1.5"`
+
+#### Scenario: Rejected override does not poison tolerant loading
+
+- **WHEN** tolerant loading receives `--set strip.ratio=1e100` followed by
+  `--set base_branch=release`
+- **THEN** it ignores the unrepresentable ratio override and applies
+  `base_branch = "release"`
 
 #### Scenario: Env beats file
 
@@ -59,6 +76,16 @@ state. Rejection details SHALL compose the base and selected profile layers
 when attributing overrides and SHALL report environment budget refusals without
 echoing values. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
+
+The physical-line budget SHALL be inclusive: exactly 65,536 lines are
+accepted, including when the final line is unterminated. Whitespace-only
+`autopilot.trigger_label` values SHALL be rejected in both global and profile
+configuration. Calendar account capability grants SHALL be validated using the
+calendar plugin capability parser; malformed grants SHALL be rejected with an
+indexed, value-free diagnostic.
+The tolerant display loader SHALL report an existing unreadable profile
+overlay with its path and reason rather than silently treating the profile as
+absent.
 
 #### Scenario: Malformed sandbox policy
 
@@ -182,20 +209,24 @@ reversible worktree suspend path, and selecting a suspended worktree SHALL
 resume that state.
 
 #### Scenario: Default idle deadline suspends an eligible worktree
+
 - **WHEN** an opened worktree has had no input or pane output for 300 seconds,
   is not visible, and has no exclusion condition
 - **THEN** its live shell is suspended reversibly
 
 #### Scenario: Activity resets the idle deadline
+
 - **WHEN** input, pane output, or visibility occurs in an opened worktree
 - **THEN** its idle deadline restarts from that activity
 
 #### Scenario: Busy or attended worktrees remain active
+
 - **WHEN** an opened worktree has foreground work, an agent session, unread
   output, attention, a pending launch, or is visible
 - **THEN** automatic suspension is deferred
 
 #### Scenario: Selecting a suspended worktree resumes its shell
+
 - **WHEN** the user selects a worktree suspended by the idle policy
 - **THEN** the preserved live shell state resumes
 
@@ -285,16 +316,42 @@ type, and `config set` MUST retain its atomic rollback behavior.
   schema rejects where the literal string fits is written as a string, even if
   another field in the existing document has a deserialization error.
 
+### Requirement: In-app config edits preserve inline table content
+
+The in-app config writer SHALL edit inline tables in place when applying
+dotted updates, preserving untouched sibling settings and comments. Removing a
+dotted key SHALL leave valid TOML, including when it removes the final dotted
+entry from an inline table with a trailing comma. This removal is provided by
+the in-app writer; `thegn config` has no `unset` action.
+
+#### Scenario: Dotted update preserves inline siblings and comments
+
+- **WHEN** the writer updates `env.dev.placement` in
+  `env = { dev = { placement = "provider", provider = "fly" }, selected = "other" } # keep local for offline work`
+- **THEN** the new placement is written while `provider`, `selected`, and the
+  trailing comment remain
+
+#### Scenario: Removing the final dotted inline key leaves valid TOML
+
+- **WHEN** the in-app writer removes `sandbox.vpn.provider` from
+  `sandbox = { vpn.provider = "tailscale", }`
+- **THEN** the setting is removed and the resulting file parses as valid TOML
+
 ### Requirement: One configuration format per trust tier
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` — in that precedence order, the first readable
-regular file within the source size limit wins. Existing candidates that
-cannot be read, including oversized files, MUST remain visible to config
-validation and health reporting. When more than one readable `.thegn.*`
-candidate exists in a repo root, the load MUST warn once, naming the file used
-and the file(s) ignored, by path only (never echoing file contents).
+`.thegn.yml`, or `.thegn.json` in that precedence order. The first existing
+readable regular file wins; absent paths, symlinks, special files, and other
+unreadable candidates are skipped and reported as unreadable. A selected
+regular file wins even when its syntax is invalid; it MUST NOT fall through to
+a lower-precedence file. When more than one readable candidate exists, the
+load MUST warn once, naming the file used and the readable file(s) ignored, by
+path only (never echoing file contents). A candidate over the source size
+limit is unreadable, and existing unreadable candidates MUST remain visible to
+config validation and health reporting. Queue agent admission MUST refuse to
+proceed when a higher-priority candidate was rejected for exceeding this
+limit, since the omitted file may contain sandbox policy.
 
 #### Scenario: A shadowed overlay is named
 

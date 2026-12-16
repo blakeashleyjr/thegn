@@ -128,14 +128,16 @@ rejected before parsing.
 
 Plugin declarations are bounded too: a manifest may have up to 64 contributions
 and 64 capabilities. Each contribution allows 32 metadata entries (keys up to
-256 B and values up to 1 KiB); labels and chords can be up to 256 B. The plugin
-ID, name, and version, plus contribution, surface, and capability identifiers,
-are limited to 128 B, and contribution capability data to 4 KiB. `thegn plugin
-check` reports the specific quota reason when an oversized manifest is rejected.
+256 B and values up to 1 KiB); labels and chords can be up to 256 B. The generic
+manifest quota limits the plugin ID, name, and version, plus contribution,
+surface, and capability identifiers, to 128 B, and contribution capability
+data to 4 KiB. The runtime plugin ID rule is stricter: IDs must be 1 to 64 ASCII
+bytes of `[A-Za-z0-9._-]` and may not be `.` or `..`. `thegn plugin check`
+reports the specific quota or ID-rule reason when a declaration is rejected.
 Command arguments, `cwd`, and `env` keys and values may not contain NUL bytes;
 `env` keys must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 128 bytes, all
 launch fields together are limited to 64 KiB, and plugin ids differing only by
-letter case are duplicates.
+letter case are duplicates, because plugin IDs name private state directories.
 An alert source over 128 B is refused; a message longer than 1 KiB is truncated
 for display.
 A plugin may subscribe to 64 event kinds; a 65th subscription is refused.
@@ -208,6 +210,8 @@ third-party code.
 
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
+Text widgets stop scrolling when their content ends, and table sort direction
+restarts when you change the selected column.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
 unknown. Both actions are rebindable. These chords remain available when focus

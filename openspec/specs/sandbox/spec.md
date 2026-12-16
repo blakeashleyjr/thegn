@@ -208,6 +208,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** the sandbox halt reports the remote host as unreachable rather than
   claiming that no runtime is installed
 
+#### Scenario: Doctor bounds ControlMaster and systemd slice checks
+
+- **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
+  `thegn.slice` properties
+- **THEN** each check is bounded and best-effort, a timed-out ControlMaster
+  check reports its status as unknown, and unavailable or incomplete slice
+  properties are reported as unreadable without claiming that no user manager
+  exists or comparing partial values for drift
+
 #### Scenario: SSH env without a usable persistence transport warns before refusing a pane
 
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
@@ -499,6 +508,19 @@ remain outside the fingerprint.
   home root than the current launch
 - **THEN** the policy fingerprint differs and the container is recreated
 
+### Requirement: Fallback subprocess readers distinguish read errors from EOF
+
+The fallback subprocess reader SHALL report a non-interrupted read error as
+terminal completion for that stream without reporting EOF. During reader grace,
+the fallback supervisor SHALL stop counting a failed stream toward the grace
+wait; completion of other piped streams continues to determine the wait.
+
+#### Scenario: A fallback pipe reader fails
+
+- **WHEN** a fallback reader encounters a non-interrupted read error
+- **THEN** that stream stops contributing to the reader-grace wait and its
+  capture does not report EOF
+
 ### Requirement: Projection transports have bounded process ownership
 
 SSHFS mount and unmount commands and remote sync transports SHALL run through
@@ -506,6 +528,19 @@ the shared bounded subprocess runner, with a finite deadline, concurrently
 drained bounded diagnostics, and process-tree termination on timeout or
 cancellation. Projection transport commands SHALL refuse to start on platforms
 where the runner cannot terminate the whole process tree.
+
+### Requirement: Staged sync pulls preserve displaced working copies
+
+When a staged initial sync pull replaces its mountpoint, thegn SHALL remove the
+displaced directory only when it is empty. A displaced nonempty directory SHALL
+remain on disk for recovery and SHALL be identified in a warning.
+
+#### Scenario: A concurrent writer leaves data in the displaced copy
+
+- **WHEN** a staged initial pull promotes its completed tree and the displaced
+  mountpoint contains files written during the pull
+- **THEN** the new tree is published, the nonempty displaced copy remains on
+  disk, and the warning identifies its path for recovery
 
 #### Scenario: A descendant holds a projection pipe open
 
@@ -576,6 +611,15 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
 - **WHEN** two worktrees are open with different sandbox settings
 - **THEN** each worktree's interactive process uses its own configured backend
   independently
+
+#### Scenario: Configured zone membership cannot be read
+
+- **WHEN** at least one `[zone.*]` policy is configured and launch cannot read
+  the worktree's zone membership from the state database
+- **THEN** pane launch and uncontained queue-agent dispatch are held with a
+  zone-membership diagnostic rather than running without the zone policy
+- **AND** when no `[zone.*]` policy is configured, membership need not be read
+  and this guard does not block launch
 
 ### Requirement: Shared .git/config is mounted read-only inside the sandbox
 
@@ -735,6 +779,9 @@ attach SHALL be refused before provider sync or remote worktree transfer.
   Claude profiles
 - **THEN** those paths are invisible while the active profiles stay readable,
   writes outside the worktree fail, and writes inside the worktree succeed
+- **AND** a systemd read-only remap that the unit does not emit SHALL NOT
+  exempt its destination from credential masking; an effective bind reached
+  through a linked home SHALL remain visible
 
 #### Scenario: A backend that cannot hide HOME is refused
 
@@ -759,7 +806,10 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 #### Scenario: Sidecar torn down with the worktree
 
 - **WHEN** the worktree closes
-- **THEN** the `-tgvpn` sidecar is removed and the ephemeral node de-registers
+- **THEN** a configured custom teardown hook runs best-effort with its template
+  variables expanded before removal, or the ephemeral node de-registers
+- **AND** teardown targets the recorded runtime and immutable sidecar identity
+- **AND** the `-tgvpn` sidecar is removed
 
 ### Requirement: Background close reports unreadable environment selections
 
@@ -812,6 +862,13 @@ produce a bounded deprecation diagnostic.
 
 - **WHEN** a worktree pane is spawned in a repo with a previously-created valid cache
 - **THEN** the pane's PATH includes the devShell tool directories
+
+#### Scenario: Invalid cached environment entries are dropped independently
+
+- **WHEN** a usable cached devShell environment contains an entry with a NUL
+  byte alongside valid environment entries
+- **THEN** the invalid entry is dropped, valid entries are preserved, and the
+  pane launches with the cached environment
 
 #### Scenario: Cold repository environment is not evaluated by the host
 
@@ -926,6 +983,33 @@ name `thegn env set <name> --worktree <path>` as the fix.
   cannot disambiguate the matching environments, it refuses and names the
   worktree binding command
 
+#### Scenario: Doctor does not call a same-provider binding unbound
+
+- **WHEN** the remote readiness report lists a provider sandbox ledger across
+  multiple environments of the same provider
+- **THEN** a sandbox bound to a worktree in any of those environments is not
+  reported as unbound in another environment's row
+
+### Requirement: Vercel directory pulls preserve complete UTF-8 listings
+
+Vercel directory listings SHALL encode entry-name bytes losslessly before
+passing through the JSON log stream. Pulls MUST decode and validate those
+bytes as UTF-8, preserve valid replacement characters, and fail when a name
+contains invalid UTF-8. Listings MUST include complete framing so retained
+stdout tails cannot be mistaken for a complete directory.
+
+#### Scenario: A listed name contains invalid UTF-8
+
+- **WHEN** a Vercel directory contains an entry whose name bytes are not valid
+  UTF-8
+- **THEN** the directory pull fails with an invalid UTF-8 listing error
+
+#### Scenario: A listing exceeds the retained output
+
+- **WHEN** a Vercel directory listing is truncated before its opening frame
+- **THEN** the directory pull fails as an incomplete listing instead of
+  silently omitting entries
+
 ### Requirement: VPS instances are leak-safe by construction
 
 thegn SHALL write an intent record to the local instance ledger **before**
@@ -959,6 +1043,13 @@ the shared registry lock so they cannot observe an in-progress migration.
   ledger record, regardless of its age
 - **THEN** a reaper pass quarantines it for reconciliation and does not delete
   it
+
+#### Scenario: Explicit destroy refuses a foreign ledger record
+
+- **WHEN** an explicit VPS destroy targets a name whose readable ledger record
+  belongs to another provider kind or provider account
+- **THEN** the destroy is refused before any vendor deletion, and the ledger
+  record and its managed SSH custody are preserved
 
 #### Scenario: Legacy host labels are quarantined
 
@@ -1090,6 +1181,14 @@ and stop before IPv4 allocation.
   IPv4, the pipeline runs over ssh to the guest sshd, and the pane attaches
   through the self-bridge — with no `flyctl` invocation
 
+#### Scenario: Failed Fly IPv4 lookup does not allocate another address
+
+- **WHEN** the Fly GraphQL IPv4 lookup fails or returns a malformed address
+  list
+- **THEN** provisioning reports the lookup failure without allocating an IPv4;
+  allocation is allowed only after a well-formed address list confirms no
+  dedicated IPv4 exists
+
 #### Scenario: A baked image boots a machine ready
 
 - **WHEN** a Fly env sets `template = "image:<ref>"` for a published sandbox
@@ -1120,6 +1219,14 @@ whose create crashed between the intent write and finalize.
 - **WHEN** a Fly sandbox goes idle under its lifetime ceiling
 - **THEN** its Machine is stopped (near-free), not destroyed, and a later attach
   starts it again after confirming it reached the running state
+
+#### Scenario: Transient Fly startup status failures retry within the deadline
+
+- **WHEN** a newly-created Fly Machine's status request returns a transient
+  failure while its startup budget remains
+- **THEN** startup retries within the original deadline, including time spent
+  waiting for a control-plane permit, and succeeds if a later status reports
+  `started`; a non-transient status failure is returned immediately
 
 #### Scenario: The Fly reaper enforces the spend ceiling
 
@@ -1265,8 +1372,10 @@ back over the refresh channel and pulse the waker (no idle polling).
 
 - **WHEN** the user selects an env row in the System ▸ Environments section
 - **THEN** `enter` binds it to the current worktree, `t` tests it off-loop
-  (status reported via a toast), `x` removes the env and forgets its secret, and
-  `n` opens the wizard
+  (status reported via a toast), `x` removes the env and attempts to forget its
+  secret, and `n` opens the wizard. If secret removal fails or times out, a
+  toast says the secret may remain and shows a retry command; backend details
+  are available in System ▸ Logs.
 
 #### Scenario: Panel token status reflects the secret store
 
@@ -1339,6 +1448,14 @@ message instead of installing.
   needing runtime installation
 - **THEN** no prompt appears and nothing installs; the work is deferred to a
   focused materialize
+
+#### Scenario: Hosts panel grants honor a never policy
+
+- **WHEN** a user presses `c` for a host whose `install_runtime` is `never`,
+  or confirms `host-grant` from its action menu
+- **THEN** the panel reports that the config cannot be overridden, opens no
+  confirmation for the direct key, resolves no pending consent ask, and writes
+  no persisted grant
 
 ### Requirement: Base images are delivered by the best available route and verified by digest before boot
 
@@ -1448,6 +1565,19 @@ retryable). Retrying a failed host resumes from the failed step.
 - **THEN** each step prints progress (including transfer bytes) and the exit
   code distinguishes ready, fatal, and retryable outcomes
 
+#### Scenario: Resetting provisioning cache preserves the host definition
+
+- **WHEN** `thegn host rm-cache <name>` resets a provisioned DB-backed host
+- **THEN** its cached state, inventory, and events are cleared while the stored
+  host definition remains available for the next probe and provision
+
+#### Scenario: Re-probe progress is visible and recovery restarts backoff
+
+- **WHEN** a failed host is manually re-probed and reports progress, then
+  reaches Ready before failing retryably again
+- **THEN** the panel shows the active re-probe progress, and the later failure
+  waits through the first heal backoff interval
+
 ### Requirement: Hosts are addable without editing configuration
 
 thegn SHALL let a user add a host by typing its target (`user@host[:port]`
@@ -1469,6 +1599,25 @@ of the same name.
 - **THEN** the saved host stores the separate port, jump host, and SSH pane
   transport
 - **AND** its SSH command includes `-J user@mac`
+
+#### Scenario: IPv6 host targets
+
+- **WHEN** the user adds `user@fe80::1` or `user@[2001:db8::7]:2222`
+- **THEN** an unbracketed IPv6 literal is the whole host on port 22, and a
+  bracketed literal takes the port after `]:`; bracketed spelling is retained
+  for the SSH destination and file-transfer operands use brackets before
+  appending `:path`
+
+#### Scenario: Empty dumbpipe ticket is rejected before persistence
+
+- **WHEN** the user adds `dumbpipe:` or `dumbpipe:   `
+- **THEN** the add operation fails with a ticket error and persists no host
+
+#### Scenario: Add-host input rejects extra words
+
+- **WHEN** the user submits add-host input with words beyond `user@host[:port]`
+  or `dumbpipe:<ticket> <user>` in the wizard or Hosts panel
+- **THEN** the UI reports an input error and does not persist a host
 
 #### Scenario: Config shadows a DB-added host
 
@@ -1532,6 +1681,17 @@ file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
 setup-script resolution entirely. A resolution failure MUST NOT skip other
 host provisioning steps or record the success marker.
 
+When the host control channel cannot connect or its initial probe fails, the
+provisioning pipeline MUST skip personal-layer work and warn with the concrete
+connect or probe cause.
+
+#### Scenario: Exec-channel failures retain their cause
+
+- **WHEN** the control-channel connect fails, or connect succeeds and the probe
+  fails
+- **THEN** the probe is skipped after a connect failure, and the warning names
+  the failing cause in either case
+
 #### Scenario: Agent logins ride into a host sandbox
 
 - **WHEN** a worktree provisions on a host with agents configured
@@ -1582,10 +1742,17 @@ destroy on any restore failure.
 - **THEN** the spare is restored to its checkpoint and returned to `ready`
   without a from-scratch rebuild
 
-#### Scenario: Stale lockfile forces a rebuild
+#### Scenario: Lock-stale spares do not displace usable pool spares
 
-- **WHEN** the repo's flake.lock changed since the spare's checkpoint
-- **THEN** the spare is destroyed and rebuilt (never restored stale)
+- **WHEN** reconciliation targets one ready spare and finds two: an older
+  spare built against the current `flake.lock` and a newer spare built against
+  an older lockfile
+- **THEN** reconciliation ranks lock-current spares ahead of lock-stale
+  spares, destroys the stale spare as surplus, and keeps the usable spare
+  ready; it replenishes only if the remaining pool is below target
+
+When a lock-stale spare is within the target pool, it is destroyed and
+replenished rather than restored from a stale checkpoint.
 
 ### Requirement: A repo `.thegn.*` overlay is a clamped request, not an override
 
@@ -1593,8 +1760,10 @@ The effective sandbox for a worktree SHALL be resolved by clamping the repo-root
 `.thegn.{toml,yaml,yml,json}` `[sandbox]` overlay against the trusted base
 (global config plus the active profile overlay). The repo layer, being the
 least-trusted authorship layer, MAY only _request within_ the trusted bound: a
-constraint field may tighten but never weaken, and a field the repo may not set
-is dropped. Every sandbox overlay key, including environment passthrough,
+constraint field may tighten but never weaken; a configured trusted ceiling
+that the clamp cannot compare is retained and the repo request is denied. A
+grant is normalized to a value that the sandbox backend can enforce. A field
+the repo may not set is dropped. Every sandbox overlay key, including environment passthrough,
 egress, nested Git policy and placement selectors, MUST have an explicit
 repo-layer classification; adding a key without a classification MUST fail
 the classification audit. Trusted owner configuration such as
@@ -1642,6 +1811,19 @@ the clamped repo base.
 - **WHEN** a repo overlay sets `network_allow = []`
 - **THEN** the effective policy denies all egress (a universal DNS block)
 
+#### Scenario: An uncomparable trusted resource ceiling is retained
+
+- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
+  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **THEN** the trusted value remains effective and each repo request is denied
+
+#### Scenario: A granted resource limit reaches systemd
+
+- **WHEN** the trusted limits are CPU `2` and memory `4g`, and the repo requests
+  CPU `500m` and memory `32b`
+- **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
+  and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
 ### Requirement: Additive repo requests are trust-on-first-use gated
 
 The system SHALL gate additive sandbox requests from a repo overlay (extra
@@ -1656,7 +1838,8 @@ operation it is attached to. Each unapproved sandbox request (mounts, volumes,
 `thegn config explain --repo <path>` shows it. Ports, image and GPU use the
 `Gated` classification; volumes use `AccumulateGated`. Approval is matched by
 the request's canonical form, so a later edit that changes the requested set
-re-prompts.
+re-prompts. Approved repo ports accumulate onto trusted ports; they MUST NOT
+replace the trusted list.
 
 #### Scenario: An unapproved mount is not applied
 
@@ -1675,6 +1858,12 @@ re-prompts.
 
 - **WHEN** the same requested set has been approved
 - **THEN** the request is applied at the next worktree launch
+
+#### Scenario: An approved repo port preserves trusted ports
+
+- **WHEN** trusted ports are `9000:9000` and `9100:9100`, and the repo requests
+  and receives approval for `3000:3000`
+- **THEN** all three ports are effective
 
 #### Scenario: An unapproved repo hook neither runs nor blocks
 
@@ -1982,6 +2171,23 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
 - **THEN** the destroy resolves the VM by name, treats a not-found as success,
   and never leaks or errors
 
+#### Scenario: A transport 404 is not a destroyed VM
+
+- **WHEN** the machine0 MCP endpoint itself answers a destroy's lookup or
+  `vm_destroy` with a non-success HTTP status such as 404 Not Found (an expired
+  MCP session or a wrong endpoint path)
+- **THEN** the destroy fails and keeps the local attestation, known_hosts pin,
+  pending reservation and managed SSH custody, instead of treating the VM as
+  already gone
+
+#### Scenario: Restore retains its reservation until custody is published
+
+- **WHEN** machine0 recreates a VM during restore but the managed SSH custody
+  ledger cannot be written
+- **THEN** restore fails with the pending reservation retained, and a later
+  open adopts the live VM and repairs custody without issuing another
+  `vm_create`
+
 #### Scenario: Machine0 create admission survives an ambiguous reply
 
 - **WHEN** a machine0 create request is admitted
@@ -2064,7 +2270,8 @@ WSS-native exec provider.
 restore <image>` is later invoked
 - **THEN** checkpoint creation first ensures the VM is STOPPED before
   `image_create`, and restore destroys the VM and recreates it from the saved
-  image under the same sandbox name
+  image under the same sandbox name, recording the recreated VM's managed SSH
+  key custody again before retiring its pending reservation
 
 #### Scenario: Checkpoint refuses when a VM cannot be stopped without its id
 
@@ -2317,6 +2524,29 @@ not proven, never as reachable based only on host state.
 - **WHEN** the resolved backend does not support the compiler-cache reachability probe
 - **THEN** doctor reports sandbox cache use as not proven and does not convert host availability into a pass
 
+### Requirement: Shared Cargo target paths match their sandbox lane mounts
+
+When `[disk].shared_target_dir` is configured, the worktree's
+`CARGO_TARGET_DIR` SHALL name its own `worktree-*` lane beneath the configured
+root. Relative paths SHALL resolve from the checkout using filesystem path
+semantics, including symlinks followed by `..`. Under a read-only `$HOME`, the
+sandbox SHALL mount that same resolved lane read-write, never the broader
+configured root; a lane inside the checkout is already writable through the
+checkout mount, and an overlapping lane SHALL not be mounted over the checkout.
+
+#### Scenario: Relative shared target follows a symlink before parent components
+
+- **WHEN** `shared_target_dir` is `link/../../shared-target` and `link` points
+  from the checkout to `$HOME/cache/a/b`
+- **THEN** `CARGO_TARGET_DIR` and the writable sandbox mount destination both
+  use the per-worktree lane under `$HOME/cache/shared-target`
+
+#### Scenario: Shared target lane does not cover the checkout
+
+- **WHEN** the checkout is `$HOME/src/repo` and `shared_target_dir` is `..`
+- **THEN** the sandbox mounts only the per-worktree lane under `$HOME/src`,
+  leaving the checkout mount visible
+
 ### Requirement: Named-volume sources are admitted before execution
 
 Thegn SHALL validate every nonempty `SandboxSpec.volumes` source as a named
@@ -2561,6 +2791,21 @@ whitespace trimming).
 - **WHEN** `thegn env up` runs without a terminal or with `--wait`
 - **THEN** it returns only after every step finished
 
+### Requirement: Eager provisioning failures release the tab splash owner
+
+When eager worktree provisioning fails, thegn SHALL keep a visible failure on
+the tab's splash and make every unfinished step terminal. The failed splash
+MUST NOT continue to own the tab, so shell output can retire it and a focused
+retry can seed a fresh provisioning splash. Error details shown in the splash
+SHALL be sanitized and bounded.
+
+#### Scenario: Host connection fails before queued setup steps run
+
+- **WHEN** eager host provisioning fails while runtime, image, or volume steps
+  remain pending
+- **THEN** the failure remains visible, skipped steps are marked failed, the
+  splash no longer owns the tab, and a focused retry can seed new progress
+
 ### Requirement: Warm-pool claims publish only after setup succeeds
 
 Before publishing a claimed warm-pool spare to a worktree, thegn SHALL require
@@ -2669,6 +2914,18 @@ default ports.
 - **WHEN** a ceiling entry is `github.com:22` and a repo entry is `github.com`
 - **THEN** the name-only clamp match does not admit the repo entry
 
+### Requirement: Retry output preserves journal identifiers safely
+
+`thegn env sync-retry --json` SHALL preserve full journal worktree, environment
+and sandbox identifiers. Human output MUST neutralize terminal-sensitive
+characters; teardown hints MUST quote displayable paths for shell use and omit
+the command form when the path contains terminal-sensitive characters.
+
+#### Scenario: Retry path needs terminal-safe display
+
+- **WHEN** a retained pull-back has a path containing spaces or terminal-sensitive characters
+- **THEN** JSON retains the exact path, human output is terminal-safe, and its hint is safely quoted or directs the operator to the JSON value
+
 ### Requirement: Provider cache diagnostics expose the authentication and reuse scope
 
 When a provider host cache is configured, `thegn doctor` SHALL report the
@@ -2729,3 +2986,24 @@ When `[lead] macos_keychain = false`, it SHALL deny Mach lookup of
 
 - **WHEN** the Lead launches on macOS with `[lead] macos_keychain = false`
 - **THEN** its Seatbelt profile denies both keychain services and the login Keychains directory
+
+### Requirement: Reverse-forward targets have explicit host and port syntax
+
+Reverse-forward specs SHALL accept a nonzero sandbox port with either an
+implicit loopback target port or an explicit `host:port` target. Explicit hosts
+SHALL be syntactically valid DNS names, IPv4 literals, or bracketed IPv6
+literals; target ports SHALL be nonzero `u16` values. Extra separators and
+malformed or unbracketed IPv6 host forms MUST be rejected before registering a
+listener, without performing DNS resolution during parsing.
+
+#### Scenario: Malformed explicit host is rejected
+
+- **WHEN** a reverse-forward target contains an extra separator or malformed
+  address brackets
+- **THEN** parsing rejects it and no listener is registered
+
+#### Scenario: Bracketed IPv6 target is accepted
+
+- **WHEN** an explicit reverse-forward target uses a valid bracketed IPv6
+  literal and nonzero port
+- **THEN** parsing preserves the host and port for the dialer

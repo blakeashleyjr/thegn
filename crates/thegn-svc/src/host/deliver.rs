@@ -11,7 +11,7 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thegn_core::image::{Digest, ImageRef, managed_tag};
@@ -20,6 +20,33 @@ use thegn_core::placement::Placement;
 use thegn_core::transport_error::{ClassifiedErr, classify_exec, describe_exec_failure};
 
 use super::{OciRunner, exec_argv, sha256_file_local};
+
+/// Preserve the staged image path's intended `$HOME` expansion while treating
+/// every other remote path as one literal shell operand.
+fn remote_path_expr(path: &str) -> String {
+    if let Some(relative) = path.strip_prefix("$HOME/") {
+        format!("\"$HOME\"/{}", thegn_core::util::sh_quote(relative))
+    } else {
+        thegn_core::util::sh_quote(path)
+    }
+}
+
+fn remote_parent_expr(path: &str) -> String {
+    let parent = path.rsplit_once('/').map_or(
+        ".",
+        |(parent, _)| {
+            if parent.is_empty() { "/" } else { parent }
+        },
+    );
+    remote_path_expr(parent)
+}
+
+fn checked_offset(stdout: &str) -> Result<u64, String> {
+    let answer = stdout.trim().lines().last().unwrap_or("").trim();
+    answer
+        .parse()
+        .map_err(|_| format!("offset query: unparsable size {answer:?}"))
+}
 
 /// Remote staging directory for in-flight archives.
 const REMOTE_STAGE_DIR: &str = "$HOME/.cache/thegn/oci";
@@ -163,7 +190,8 @@ pub(super) fn ssh_stream(
 
     // Resume offset: how much of the archive the host already holds. A flap
     // here must not burn a whole delivery attempt — retry the cheap query
-    // inline (an unparsable answer already falls back to offset 0 below).
+    // inline. Unknown or malformed sizes are errors: appending from zero could
+    // corrupt an existing partial.
     let out = thegn_core::retry::with_retry(
         "offset query",
         &thegn_core::retry::StepBudget::new(
@@ -180,9 +208,12 @@ pub(super) fn ssh_stream(
                     // || echo 0` turned that rejection into a silent offset of
                     // 0 — which re-appends a file that was already complete.
                     &format!(
-                        "mkdir -p {REMOTE_STAGE_DIR} && \
-                         if [ -f {remote_partial} ]; then wc -c < {remote_partial} | tr -d ' '; \
-                         else echo 0; fi"
+                        "mkdir -p -- {} && \
+                         if [ -f {} ]; then size=$(wc -c < {}) || exit $?; \
+                         printf '%s\\n' \"$size\"; else printf '0\\n'; fi",
+                        remote_parent_expr(&remote_partial),
+                        remote_path_expr(&remote_partial),
+                        remote_path_expr(&remote_partial),
                     ),
                     Duration::from_secs(30),
                 )
@@ -193,18 +224,18 @@ pub(super) fn ssh_stream(
             Ok(o)
         },
     )?;
-    let mut offset: u64 = out
-        .stdout
-        .trim()
-        .lines()
-        .last()
-        .unwrap_or("0")
-        .trim()
-        .parse()
-        .unwrap_or(0);
+    let mut offset = checked_offset(&out.stdout).map_err(ClassifiedErr::permanent)?;
     if offset > total {
         // A stale partial from a different/older archive: restart clean.
-        let _ = runner.exec(&format!("rm -f {remote_partial}"), Duration::from_secs(30)); // best-effort: stale-partial restart; failure retries from zero next time
+        let out = runner
+            .exec(
+                &format!("rm -f -- {}", remote_path_expr(&remote_partial)),
+                Duration::from_secs(30),
+            )
+            .map_err(|f| f.cerr("stale-partial discard"))?;
+        if !out.ok {
+            return Err(out.cerr("stale-partial discard"));
+        }
         offset = 0;
     }
     progress(offset, Some(total));
@@ -220,7 +251,10 @@ pub(super) fn ssh_stream(
     // Verify the assembled archive before anything trusts it.
     let out = runner
         .exec(
-            &format!("sha256sum {remote_partial} | awk '{{print $1}}'"),
+            &format!(
+                "sha256sum -- {} | awk '{{print $1}}'",
+                remote_path_expr(&remote_partial)
+            ),
             Duration::from_secs(300),
         )
         .map_err(|f| f.cerr("verify"))?;
@@ -232,7 +266,10 @@ pub(super) fn ssh_stream(
     if remote_sha != archive_sha {
         // Corrupt assembly: discard so the retry restarts clean — retryable by
         // construction (the next attempt streams a fresh archive).
-        let _ = runner.exec(&format!("rm -f {remote_partial}"), Duration::from_secs(30)); // best-effort: corrupt-assembly discard; next attempt streams a fresh archive
+        let _ = runner.exec(
+            &format!("rm -f -- {}", remote_path_expr(&remote_partial)),
+            Duration::from_secs(30),
+        ); // best-effort: corrupt-assembly discard; next attempt streams a fresh archive
         return Err(ClassifiedErr::transient(format!(
             "transferred archive hash mismatch (want {}, got {}) — partial discarded",
             archive_sha.short(),
@@ -255,7 +292,7 @@ pub(super) fn ssh_stream(
 }
 
 /// Append the archive remainder through a remote `cat >> partial` with a
-/// stall watchdog: no byte progress for [`STALL_LIMIT`] kills the child and
+/// stall watchdog: no byte progress for `STALL_LIMIT` kills the child and
 /// fails retryable — the next run resumes from the new offset.
 fn cat_append(
     runner: &OciRunner,
@@ -266,7 +303,8 @@ fn cat_append(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
     use std::process::{Command, Stdio};
-    let argv = runner.control_shell_argv(&format!("cat >> {remote_partial}"));
+    let argv =
+        runner.control_shell_argv(&format!("cat -- >> {}", remote_path_expr(remote_partial)));
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::piped())
@@ -283,10 +321,14 @@ fn cat_append(
     // hasn't moved for STALL_LIMIT (a blocked write can't time itself out).
     let sent = Arc::new(AtomicU64::new(offset));
     let done = Arc::new(AtomicU64::new(0));
+    // Set by the watchdog when it kills the child, so the resulting broken
+    // pipe / signal exit is reported as the retryable stall it is.
+    let stalled = Arc::new(AtomicBool::new(false));
     let pid = child.id();
     let watchdog = {
         let sent = Arc::clone(&sent);
         let done = Arc::clone(&done);
+        let stalled = Arc::clone(&stalled);
         thegn_core::thread_name::spawn_named("thegn-dlv-wdog", move || {
             let mut last = sent.load(Ordering::Relaxed);
             let mut last_change = Instant::now();
@@ -300,6 +342,7 @@ fn cat_append(
                     last = now;
                     last_change = Instant::now();
                 } else if last_change.elapsed() >= STALL_LIMIT {
+                    stalled.store(true, Ordering::Relaxed);
                     // best-effort: kill the stalled ssh child; the write side
                     // then errors out and reports the stall.
                     let _ = Command::new("kill").arg(pid.to_string()).status(); // best-effort: kill the stalled ssh child (see above)
@@ -345,7 +388,16 @@ fn cat_append(
         .wait()
         .map_err(|e| ClassifiedErr::permanent(format!("transfer: wait: {e}")))?;
     let _ = watchdog.join(); // best-effort: join failure (thread panic) must not mask the transfer error
-    stream?;
+    if stalled.load(Ordering::Relaxed) {
+        return Err(ClassifiedErr::transient(format!(
+            "transfer stalled: no progress for {}s at {}/{total} bytes",
+            STALL_LIMIT.as_secs(),
+            sent.load(Ordering::Relaxed)
+        )));
+    }
+    // A remote append that exited on its own (unwritable path, disk full,
+    // ssh refusal) is the real cause of any broken pipe on our side: report
+    // its exit and stderr, not a generic transient "channel died".
     if !status.success() {
         let mut err = String::new();
         if let Some(mut r) = child.stderr.take() {
@@ -356,7 +408,7 @@ fn cat_append(
             msg: describe_exec_failure("transfer: remote append", status.code(), false, &err),
         });
     }
-    Ok(())
+    stream
 }
 
 /// rsync `--partial --inplace` variant: sturdier resume; progress scraped from
@@ -398,7 +450,7 @@ fn rsync_append(
         .arg("-e")
         .arg(&ssh_cmd)
         .arg(tar)
-        .arg(format!("{}:{}", p.host, remote_rel))
+        .arg(rsync_remote(p, &remote_rel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -440,6 +492,10 @@ fn rsync_append(
     Ok(())
 }
 
+fn rsync_remote(placement: &thegn_core::placement::SshPlacement, path: &str) -> String {
+    format!("{}:{path}", placement.file_transfer_host())
+}
+
 /// Public seam kept for reuse by future volume-tarball delivery: stream any
 /// staged file to the host with offset resume (the image path above).
 pub fn stream_archive_over_ssh(
@@ -449,30 +505,56 @@ pub fn stream_archive_over_ssh(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
     let total = local.metadata().map_err(|e| e.to_string())?.len();
+    let path_expr = remote_path_expr(remote_path);
+    let parent_expr = remote_parent_expr(remote_path);
     let out = runner
         .exec(
-            // Portable size probe — see the `wc -c` note in `pull_and_stage`.
             &format!(
-                "mkdir -p $(dirname {remote_path}) && \
-                 if [ -f {remote_path} ]; then wc -c < {remote_path} | tr -d ' '; \
-                 else echo 0; fi"
+                "mkdir -p -- {parent_expr} && \
+                 if [ -f {path_expr} ]; then size=$(wc -c < {path_expr}) || exit $?; \
+                 printf '%s\\n' \"$size\"; else printf '0\\n'; fi"
             ),
             Duration::from_secs(30),
         )
         .map_err(|f| f.msg("offset query"))?;
-    let offset: u64 = if out.ok {
-        out.stdout
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("0")
-            .trim()
-            .parse()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    if offset >= total {
+    stream_archive_from_probe(runner, local, remote_path, total, out, progress)
+}
+
+fn stream_archive_from_probe(
+    runner: &OciRunner,
+    local: &Path,
+    remote_path: &str,
+    total: u64,
+    out: super::ExecOut,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    // An unknown offset must never read as 0: `cat >>` would then append the
+    // whole file after whatever the remote already holds.
+    if !out.ok {
+        return Err(out.msg("offset query"));
+    }
+    let path_expr = remote_path_expr(remote_path);
+    let mut offset = checked_offset(&out.stdout)?;
+    if offset > total {
+        // A stale, longer file from a different source: it can never become
+        // this file by appending, so restart clean rather than report done.
+        let out = runner
+            .exec(&format!("rm -f -- {path_expr}"), Duration::from_secs(30))
+            .map_err(|f| f.msg("stale remote discard"))?;
+        if !out.ok {
+            return Err(out.msg("stale remote discard"));
+        }
+        offset = 0;
+    }
+    if offset == total {
+        if total == 0 {
+            let out = runner
+                .exec(&format!(": > {path_expr}"), Duration::from_secs(30))
+                .map_err(|f| f.msg("empty destination creation"))?;
+            if !out.ok {
+                return Err(out.msg("empty destination creation"));
+            }
+        }
         progress(total, Some(total));
         return Ok(());
     }
@@ -483,6 +565,20 @@ pub fn stream_archive_over_ssh(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn rsync_append_remote_operand_brackets_ipv6_host() {
+        let placement = thegn_core::placement::SshPlacement::plain(
+            "me@2001:db8::7".into(),
+            2222,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        assert_eq!(
+            rsync_remote(&placement, ".cache/thegn/image.partial"),
+            "me@[2001:db8::7]:.cache/thegn/image.partial"
+        );
+    }
 
     #[test]
     fn local_cache_dir_is_thegn_scoped() {
@@ -705,6 +801,141 @@ mod tests {
             first_progress.unwrap() > cut as u64,
             "streaming started FROM the offset (remainder only), got {first_progress:?}"
         );
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_replaces_a_stale_longer_remote_file() {
+        let dir = tmpdir("stale-longer");
+        let src = dir.join("src.bin");
+        let payload = vec![3u8; 64 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+        // A leftover from an older, larger archive at the same path.
+        std::fs::write(&dst, vec![9u8; payload.len() * 2]).unwrap();
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("stale file is replaced");
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            payload,
+            "a longer stale file must not be reported as the delivered archive"
+        );
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_treats_destination_as_literal_shell_path() {
+        let dir = tmpdir("literal-destination");
+        let src = dir.join("src.bin");
+        let payload = b"replacement archive".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let neighbor = dir.join("neighbor");
+        std::fs::write(&neighbor, b"keep me").unwrap();
+        let dst = format!(
+            "{}; touch {}; #.tar",
+            dir.join("nested dir/dst").display(),
+            neighbor.display()
+        );
+        std::fs::create_dir_all(Path::new(&dst).parent().unwrap()).unwrap();
+        std::fs::write(&dst, vec![9u8; payload.len() + 1]).unwrap();
+
+        stream_archive_over_ssh(&local_runner(), &src, &dst, &mut |_, _| {})
+            .expect("literal destination is replaced");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep me".to_vec());
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_replaces_stale_destination_with_empty_file() {
+        let dir = tmpdir("empty-source");
+        let src = dir.join("empty.bin");
+        std::fs::write(&src, b"").unwrap();
+        let dst = dir.join("dst.tar");
+        std::fs::write(&dst, b"old nonempty archive").unwrap();
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("empty source replaces stale destination");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn checked_offset_rejects_failed_or_malformed_probe_output() {
+        assert!(checked_offset("").is_err());
+        assert!(checked_offset("not a size").is_err());
+        assert_eq!(checked_offset("  12  \n").unwrap(), 12);
+    }
+
+    #[test]
+    fn failed_or_malformed_probe_does_not_append_to_existing_destination() {
+        let dir = tmpdir("invalid-offset");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"new archive bytes").unwrap();
+        let dst = dir.join("existing.partial");
+        let existing = b"existing partial";
+        std::fs::write(&dst, existing).unwrap();
+
+        for probe in [
+            super::super::ExecOut {
+                ok: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "wc failed".into(),
+            },
+            super::super::ExecOut {
+                ok: true,
+                code: Some(0),
+                stdout: "not-a-size\n".into(),
+                stderr: String::new(),
+            },
+        ] {
+            assert!(
+                stream_archive_from_probe(
+                    &local_runner(),
+                    &src,
+                    &dst.to_string_lossy(),
+                    17,
+                    probe,
+                    &mut |_, _| {},
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&dst).unwrap(), existing.to_vec());
+        }
+    }
+
+    #[test]
+    fn cat_append_reports_the_remote_failure_not_a_transient_stall() {
+        let dir = tmpdir("remote-fail");
+        let src = dir.join("src.bin");
+        // Larger than a pipe buffer, so our writes hit the broken pipe.
+        let payload = vec![1u8; 3 * 1024 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("missing-dir/dst.partial");
+        let err = cat_append(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            0,
+            payload.len() as u64,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.class,
+            thegn_core::transport_error::ErrorClass::Permanent,
+            "{err}"
+        );
+        assert!(err.msg.contains("remote append"), "{err}");
     }
 
     #[test]

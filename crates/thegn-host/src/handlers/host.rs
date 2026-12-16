@@ -33,6 +33,8 @@ pub(crate) struct HostDrainOutcome {
     /// A host just reached Ready: clear failed-materialize marks so blocked
     /// tabs re-probe on the next turn.
     pub any_ready: bool,
+    /// Hosts that reached Ready during this drain, preserving event order.
+    pub ready_hosts: Vec<String>,
     /// The per-drain cap left events queued: the loop re-arms its one shared
     /// wake so the rest are applied next turn (lossless, never dropped).
     pub more: bool,
@@ -77,6 +79,11 @@ impl HostRuntime {
                     let v = self.state.entry(host).or_default();
                     v.steps = steps;
                     v.provisioning = true;
+                    // A re-probe/re-provision of a previously-ready host is no
+                    // longer "ready" until its new drive reports `Done(Ok)`;
+                    // a stale flag made `status_line` and `merge_live` show
+                    // "ready" over the live step progress.
+                    v.ready = false;
                     v.failed = None;
                 }
                 HostUiEvent::NeedsConsent { host, runtime } => {
@@ -85,13 +92,14 @@ impl HostRuntime {
                     }
                 }
                 HostUiEvent::Done { host, result } => {
-                    let v = self.state.entry(host).or_default();
+                    let v = self.state.entry(host.clone()).or_default();
                     v.provisioning = false;
                     match result {
                         Ok(()) => {
                             v.ready = true;
                             v.failed = None;
                             out.any_ready = true;
+                            out.ready_hosts.push(host);
                         }
                         Err(f) => {
                             v.ready = false;
@@ -120,6 +128,7 @@ impl HostRuntime {
             let out = self.drain(true, &mut budget, &mut rotation);
             merged.dirty |= out.dirty;
             merged.any_ready |= out.any_ready;
+            merged.ready_hosts.extend(out.ready_hosts);
             if !out.more {
                 break;
             }
@@ -129,6 +138,7 @@ impl HostRuntime {
         let last = self.drain(overlay_open, &mut budget, &mut rotation);
         merged.dirty |= last.dirty;
         merged.any_ready |= last.any_ready;
+        merged.ready_hosts.extend(last.ready_hosts);
         merged.consent = last.consent;
         merged
     }
@@ -198,6 +208,22 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
         .unwrap_or(0)
+}
+
+fn host_grant_choice(
+    arg: &str,
+    pending: &mut Option<String>,
+    cfg: &thegn_core::config::Config,
+    persist: impl FnOnce(),
+) -> String {
+    if let Some(refusal) = crate::host_ui::grant_refusal(cfg, arg) {
+        return refusal;
+    }
+    resolve_consent(arg, true);
+    *pending = None;
+    persist();
+    let name = arg.strip_prefix("host:").unwrap_or(arg);
+    format!("host {name}: install grant recorded")
 }
 
 /// Off-loop removal of a runtime-added host: drop the placement-capacity index,
@@ -328,7 +354,7 @@ pub(crate) fn section_key(
             }
             true
         }
-        _ => crate::host_ui::panel_key(key, cursor, model, cfg, host_ui, active_menu),
+        _ => crate::host_ui::panel_key(key, cursor, model, cfg, Some(host_ui), active_menu),
     }
 }
 
@@ -344,6 +370,39 @@ pub(crate) fn intercept_menu_choice(
     cfg: &thegn_core::config::Config,
     host_ui: Option<&crate::host_flow::HostUiTx>,
     refresh_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>,
+) -> Option<String> {
+    intercept_menu_choice_with_grant(choice, pending, cfg, host_ui, refresh_tx, |host| {
+        spawn_host_db("grant", host, |db, host| {
+            let Some(id) = thegn_core::host::HostId::parse(host) else {
+                return;
+            };
+            // Seed the row when the host was never provisioned, so the
+            // UPDATE-based grant has something to land on.
+            if !matches!(db.host_get(&id), Ok(Some(_))) {
+                let name = id.config_name().unwrap_or("").to_string();
+                let _ = db.host_checkpoint(
+                    &id,
+                    &name,
+                    "",
+                    &thegn_core::host_machine::HostState::Unknown,
+                    None,
+                    unix_now(),
+                );
+            }
+            if let Err(e) = db.host_set_consent(&id, true, unix_now()) {
+                thegn_core::msg::warn(&format!("host grant failed: {e}"));
+            }
+        });
+    })
+}
+
+fn intercept_menu_choice_with_grant(
+    choice: &MenuChoice,
+    pending: &mut Option<String>,
+    cfg: &thegn_core::config::Config,
+    host_ui: Option<&crate::host_flow::HostUiTx>,
+    refresh_tx: Option<&tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>,
+    mut persist_grant: impl FnMut(String),
 ) -> Option<String> {
     match choice {
         // Host action-menu provision / re-probe: spawn the same off-loop drive
@@ -381,34 +440,12 @@ pub(crate) fn intercept_menu_choice(
             tag: "host-grant",
             arg,
         } => {
-            resolve_consent(arg, true);
-            spawn_host_db("grant", arg.clone(), |db, host| {
-                let Some(id) = thegn_core::host::HostId::parse(host) else {
-                    return;
-                };
-                // Seed the row when the host was never provisioned, so the
-                // UPDATE-based grant has something to land on.
-                if !matches!(db.host_get(&id), Ok(Some(_))) {
-                    let name = id.config_name().unwrap_or("").to_string();
-                    let _ = db.host_checkpoint(
-                        // best-effort: cache write: seeds the row so the consent grant below lands
-                        &id,
-                        &name,
-                        "",
-                        &thegn_core::host_machine::HostState::Unknown,
-                        None,
-                        unix_now(),
-                    );
-                }
-                if let Err(e) = db.host_set_consent(&id, true, unix_now()) {
-                    thegn_core::msg::warn(&format!("host grant failed: {e}"));
-                }
-            });
-            let name = arg.strip_prefix("host:").unwrap_or(arg);
-            Some(format!("host {name}: install grant recorded"))
+            Some(host_grant_choice(arg, pending, cfg, || {
+                persist_grant(arg.clone());
+            }))
         }
-        // The panel's rm-cache confirm: drop the row + inventory + events; the
-        // next use re-probes and re-provisions from scratch.
+        // The panel's rm-cache confirm: reset provisioning state and retain the
+        // stored host definition; the next use re-probes and re-provisions.
         MenuChoice::Confirm {
             tag: "host-rm",
             arg,
@@ -417,7 +454,7 @@ pub(crate) fn intercept_menu_choice(
                 let Some(id) = thegn_core::host::HostId::parse(host) else {
                     return;
                 };
-                if let Err(e) = db.host_delete(&id) {
+                if let Err(e) = db.host_forget_state(&id, unix_now()) {
                     thegn_core::msg::warn(&format!("host rm-cache failed: {e}"));
                 }
             });
@@ -609,6 +646,40 @@ mod tests {
     }
 
     #[test]
+    fn host_grant_menu_refuses_never_without_recording_consent() {
+        use thegn_core::host_config::{HostConfig, InstallConsent};
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.host.insert(
+            "ws".into(),
+            HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut pending = Some("host:ws".to_string());
+        let mut persisted = Vec::new();
+        let status = intercept_menu_choice_with_grant(
+            &MenuChoice::Confirm {
+                tag: "host-grant",
+                arg: "host:ws".into(),
+            },
+            &mut pending,
+            &cfg,
+            None,
+            None,
+            |host| persisted.push(host),
+        )
+        .expect("host-grant choice is consumed");
+        assert!(status.contains("install_runtime = \"never\""), "{status}");
+        assert_eq!(pending.as_deref(), Some("host:ws"));
+        assert!(
+            persisted.is_empty(),
+            "refusal must leave persisted consent untouched"
+        );
+    }
+
+    #[test]
     fn progress_status_line_shows_active_step_detail() {
         let (mut rt, _tx) = runtime_with(vec![HostUiEvent::Progress {
             host: "host:a".into(),
@@ -630,6 +701,28 @@ mod tests {
             rt.status_line("host:a").as_deref(),
             Some("transfer image — 412 MiB / 1.9 GiB")
         );
+    }
+
+    #[test]
+    fn reprobe_of_a_ready_host_shows_progress_not_ready() {
+        let (mut rt, tx) = runtime_with(vec![HostUiEvent::Done {
+            host: "host:a".into(),
+            result: Ok(()),
+        }]);
+        rt.drain_all(false);
+        assert_eq!(rt.status_line("host:a").as_deref(), Some("ready"));
+        tx.send(HostUiEvent::Progress {
+            host: "host:a".into(),
+            steps: vec![ProvisionStepView {
+                label: "connect".into(),
+                state: crate::agent::ProvisionState::Active,
+                detail: None,
+            }],
+        })
+        .unwrap();
+        rt.drain_all(false);
+        assert!(!rt.state["host:a"].ready, "a new drive clears ready");
+        assert_eq!(rt.status_line("host:a").as_deref(), Some("connect"));
     }
 
     #[test]

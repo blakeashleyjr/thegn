@@ -243,9 +243,10 @@ impl CommandVoiceProvider {
         let wav = wav.to_vec();
         let write_thread = thegn_core::thread_name::spawn_named("thegn-stt-wav", move || {
             let result = match stdin {
-                Some(mut stdin) if !file_input => {
-                    stdin.write_all(&wav).map_err(|e| format!("write WAV: {e}"))
-                }
+                Some(mut stdin) if !file_input => stdin.write_all(&wav).map_err(|e| WriteFailure {
+                    reason: format!("write WAV: {e}"),
+                    broken_pipe: e.kind() == std::io::ErrorKind::BrokenPipe,
+                }),
                 _ => Ok(()),
             };
             let _ = write_tx.send(result);
@@ -274,8 +275,10 @@ impl CommandVoiceProvider {
             }
             if written.is_none() {
                 written = try_recv(&workers.write_rx);
-                if let Some(Err(reason)) = written.as_ref() {
-                    let reason = reason.clone();
+                if let Some(Err(failure)) = written.as_ref()
+                    && !failure.broken_pipe
+                {
+                    let reason = failure.reason.clone();
                     let terminated = terminate_child(child, &on_reaped);
                     let settled = workers.discard(written, output, error);
                     if !terminated || !settled {
@@ -336,7 +339,7 @@ impl CommandVoiceProvider {
                 "transcriber process tree remained live after termination".into(),
             ));
         }
-        let (out, err) = workers.join(written, output, error)?;
+        let (out, err, write_result) = workers.join(written, output, error)?;
         if !status.success() {
             let detail = String::from_utf8_lossy(&err).trim().to_string();
             return Err(VoiceError::Failed(if detail.is_empty() {
@@ -345,6 +348,7 @@ impl CommandVoiceProvider {
                 detail
             }));
         }
+        write_result.map_err(|failure| VoiceError::Failed(failure.reason))?;
         String::from_utf8(out)
             .map_err(|_| VoiceError::Failed("transcriber output is not UTF-8".into()))
     }
@@ -354,15 +358,24 @@ struct TranscriberWorkers {
     write: thread::JoinHandle<()>,
     out: thread::JoinHandle<()>,
     err: thread::JoinHandle<()>,
-    write_rx: Receiver<Result<(), String>>,
+    write_rx: Receiver<Result<(), WriteFailure>>,
     out_rx: Receiver<Result<Vec<u8>, String>>,
     err_rx: Receiver<Result<Vec<u8>, String>>,
 }
 
+#[derive(Clone)]
+struct WriteFailure {
+    reason: String,
+    broken_pipe: bool,
+}
+
+/// Joined child output: stdout, stderr, and the stdin writer's result.
+type JoinedOutput = (Vec<u8>, Vec<u8>, Result<(), WriteFailure>);
+
 impl TranscriberWorkers {
     fn discard(
         self,
-        written: Option<Result<(), String>>,
+        written: Option<Result<(), WriteFailure>>,
         output: Option<Result<Vec<u8>, String>>,
         error: Option<Result<Vec<u8>, String>>,
     ) -> bool {
@@ -371,10 +384,10 @@ impl TranscriberWorkers {
 
     fn join(
         self,
-        written: Option<Result<(), String>>,
+        written: Option<Result<(), WriteFailure>>,
         output: Option<Result<Vec<u8>, String>>,
         error: Option<Result<Vec<u8>, String>>,
-    ) -> Result<(Vec<u8>, Vec<u8>), VoiceError> {
+    ) -> Result<JoinedOutput, VoiceError> {
         let Self {
             write,
             out,
@@ -413,10 +426,9 @@ impl TranscriberWorkers {
                 "transcriber error reader panicked".into(),
             ));
         }
-        written
+        let write_result = written
             .or_else(|| write_rx.recv().ok())
-            .ok_or_else(|| VoiceError::Failed("transcriber input writer did not report".into()))?
-            .map_err(VoiceError::Failed)?;
+            .ok_or_else(|| VoiceError::Failed("transcriber input writer did not report".into()))?;
         let out = output
             .or_else(|| out_rx.recv().ok())
             .ok_or_else(|| VoiceError::Failed("transcriber output reader did not report".into()))?
@@ -425,11 +437,11 @@ impl TranscriberWorkers {
             .or_else(|| err_rx.recv().ok())
             .ok_or_else(|| VoiceError::Failed("transcriber error reader did not report".into()))?
             .map_err(VoiceError::Failed)?;
-        Ok((out, err))
+        Ok((out, err, write_result))
     }
 }
 
-fn try_recv<T>(rx: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+fn try_recv<T, E>(rx: &Receiver<Result<T, E>>) -> Option<Result<T, E>> {
     rx.try_recv().ok()
 }
 
@@ -636,6 +648,33 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn failing_transcriber_that_skips_stdin_reports_its_stderr_not_epipe() {
+        let provider =
+            CommandVoiceProvider::new(cfg(&["sh", "-c", "echo 'model not found' >&2; exit 3"]));
+        // Larger than a pipe buffer, so the writer hits EPIPE once sh exits.
+        let mut wav = b"RIFF0000WAVE".to_vec();
+        wav.resize(1024 * 1024, 0);
+        let err = provider.transcribe_push_to_talk(&wav).unwrap_err();
+        assert!(
+            matches!(&err, VoiceError::Failed(detail) if detail == "model not found"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn successful_transcriber_that_closes_stdin_does_not_hide_incomplete_wav() {
+        let provider =
+            CommandVoiceProvider::new(cfg(&["sh", "-c", "exec 0<&-; printf transcript"]));
+        let mut wav = b"RIFF0000WAVE".to_vec();
+        wav.resize(1024 * 1024, 0);
+        let err = provider.transcribe_push_to_talk(&wav).unwrap_err();
+        assert!(
+            matches!(&err, VoiceError::Failed(detail) if detail.starts_with("write WAV: ")),
+            "{err:?}"
+        );
     }
 
     #[test]

@@ -16,6 +16,48 @@ use serde::{Deserialize, Serialize};
 use crate::capacity::{HostSpec, ResourceReq, overcommit_pct, parse_cpu_milli, parse_mem_mb};
 use crate::config::{Config, EnvConfig, config_enum, config_warn};
 
+fn de_placement_mode_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PlacementModePref>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(PlacementModePref::from_str_validated(&raw)
+        .map(Some)
+        .unwrap_or_else(|e| {
+            config_warn(&e);
+            None
+        }))
+}
+
+fn de_pack_strategy_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PackStrategy>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(PackStrategy::from_str_validated(&raw)
+        .map(Some)
+        .unwrap_or_else(|e| {
+            config_warn(&e);
+            None
+        }))
+}
+
+fn de_on_exhaustion_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<OnExhaustion>, D::Error> {
+    let Some(raw) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(OnExhaustion::from_str_validated(&raw)
+        .map(Some)
+        .unwrap_or_else(|e| {
+            config_warn(&e);
+            None
+        }))
+}
+
 config_enum! {
     /// What thegn does when a *selected* non-local env (provider/ssh/k8s) can't be
     /// brought up. `halt` blocks the pane with a retry modal (never a silent host
@@ -420,16 +462,34 @@ pub struct PlacementConfig {
     /// Named preference bundle (see [`PlacementPreset`]).
     pub preset: PlacementPreset,
     /// Requested placement class (preference; `[env.<n>] placement_mode`
-    /// overrides per env).
-    pub mode: PlacementModePref,
+    /// overrides per env). Unset ⇒ the preset's value, else `auto`.
+    ///
+    /// The three preference keys are `Option` so "unset" is distinguishable
+    /// from "explicitly set to the built-in default": a preset fills only the
+    /// unset ones, so an explicit `mode = "auto"` beats `preset = "isolated"`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_placement_mode_opt"
+    )]
+    pub mode: Option<PlacementModePref>,
     /// Constraint floor on the mode (trusted layers only): requests may be
     /// stricter, never looser. `auto` = no floor. Production admission rejects
     /// unknown values; tolerant direct loads fail closed to `dedicated` (see
     /// `de_mode_floor`).
     #[serde(deserialize_with = "de_mode_floor")]
     pub strictest_allowed_mode: PlacementModePref,
-    pub pack_strategy: PackStrategy,
-    pub on_exhaustion: OnExhaustion,
+    /// Unset ⇒ the preset's value, else `bin-pack`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_pack_strategy_opt"
+    )]
+    pub pack_strategy: Option<PackStrategy>,
+    /// Unset ⇒ the preset's value, else `queue`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_on_exhaustion_opt"
+    )]
+    pub on_exhaustion: Option<OnExhaustion>,
     /// CPU overcommit ratio for packing ceilings (floors are declared asks,
     /// not real usage — 2.0 is conservative for dev workloads).
     pub overcommit: f64,
@@ -470,10 +530,10 @@ impl Default for PlacementConfig {
         PlacementConfig {
             enabled: false,
             preset: PlacementPreset::None,
-            mode: PlacementModePref::Auto,
+            mode: None,
             strictest_allowed_mode: PlacementModePref::Auto,
-            pack_strategy: PackStrategy::BinPack,
-            on_exhaustion: OnExhaustion::Queue,
+            pack_strategy: None,
+            on_exhaustion: None,
             overcommit: 2.0,
             mem_overcommit: 1.0,
             default_resources: ResourcesDecl::default(),
@@ -538,21 +598,15 @@ impl PlacementConfig {
 }
 
 impl PlacementPreset {
-    /// Expand into the still-at-default preference keys of `pl`. Presets are
-    /// structurally unable to touch constraint keys (they only ever assign
+    /// Expand into the still-unset preference keys of `pl`. A key the config
+    /// set explicitly — even to its built-in default — is left alone. Presets
+    /// are structurally unable to touch constraint keys (they only ever assign
     /// the preference fields below).
     pub fn expand_into(self, pl: &mut PlacementConfig) {
-        let d = PlacementConfig::default();
         let mut set = |mode: PlacementModePref, pack: PackStrategy, on: OnExhaustion| {
-            if pl.mode == d.mode {
-                pl.mode = mode;
-            }
-            if pl.pack_strategy == d.pack_strategy {
-                pl.pack_strategy = pack;
-            }
-            if pl.on_exhaustion == d.on_exhaustion {
-                pl.on_exhaustion = on;
-            }
+            pl.mode.get_or_insert(mode);
+            pl.pack_strategy.get_or_insert(pack);
+            pl.on_exhaustion.get_or_insert(on);
         };
         match self {
             PlacementPreset::None | PlacementPreset::Balanced => {}
@@ -602,7 +656,9 @@ pub fn resolve_placement(
     let mut expanded = cfg.placement.clone();
     expanded.preset.expand_into(&mut expanded);
     let pl = &expanded;
-    let requested = env.and_then(|e| e.placement_mode).unwrap_or(pl.mode);
+    let requested = env
+        .and_then(|e| e.placement_mode)
+        .unwrap_or(pl.mode.unwrap_or_default());
     let floor = match zone_floor {
         Some(zf) if mode_rank(zf) > mode_rank(pl.strictest_allowed_mode) => zf,
         _ => pl.strictest_allowed_mode,
@@ -618,8 +674,8 @@ pub fn resolve_placement(
     ResolvedPlacement {
         enabled: pl.enabled,
         mode,
-        pack_strategy: pl.pack_strategy,
-        on_exhaustion: pl.on_exhaustion,
+        pack_strategy: pl.pack_strategy.unwrap_or_default(),
+        on_exhaustion: pl.on_exhaustion.unwrap_or_default(),
         overcommit_cpu_pct: overcommit_pct(pl.overcommit),
         overcommit_mem_pct: overcommit_pct(pl.mem_overcommit),
         req,
@@ -675,10 +731,14 @@ mod tests {
     fn defaults_are_off_and_safe() {
         let pl = PlacementConfig::default();
         assert!(!pl.enabled);
-        assert_eq!(pl.mode, PlacementModePref::Auto);
+        assert_eq!(pl.mode, None);
         assert_eq!(pl.strictest_allowed_mode, PlacementModePref::Auto);
-        assert_eq!(pl.pack_strategy, PackStrategy::BinPack);
-        assert_eq!(pl.on_exhaustion, OnExhaustion::Queue);
+        assert_eq!(pl.pack_strategy, None);
+        assert_eq!(pl.on_exhaustion, None);
+        let r = resolve_placement(&cfg_from(""), None, None);
+        assert_eq!(r.mode, PlacementModePref::Auto);
+        assert_eq!(r.pack_strategy, PackStrategy::BinPack);
+        assert_eq!(r.on_exhaustion, OnExhaustion::Queue);
         assert_eq!(pl.overcommit, 2.0);
         assert_eq!(pl.mem_overcommit, 1.0);
         assert!(!pl.autoscale.enabled);
@@ -712,8 +772,8 @@ mod tests {
         );
         let pl = &cfg.placement;
         assert!(pl.enabled);
-        assert_eq!(pl.mode, PlacementModePref::Packed, "alias `pack`");
-        assert_eq!(pl.on_exhaustion, OnExhaustion::Error, "alias `halt`");
+        assert_eq!(pl.mode, Some(PlacementModePref::Packed), "alias `pack`");
+        assert_eq!(pl.on_exhaustion, Some(OnExhaustion::Error), "alias `halt`");
         assert_eq!(pl.overcommit, 1.5);
         assert_eq!(pl.autoscale.managed.len(), 1);
         let t = &pl.autoscale.managed[0];
@@ -1006,6 +1066,64 @@ mod tests {
             !clean.iter().any(|d| d.message.contains("fleet_budget")),
             "{clean:?}"
         );
+    }
+
+    #[test]
+    fn explicit_preference_equal_to_the_builtin_default_beats_the_preset() {
+        // Spec: "an explicitly-set key always wins". Writing the built-in
+        // default value explicitly is still an explicit choice — the preset
+        // must not overwrite it just because it equals the default.
+        let cfg = cfg_from(
+            r#"
+            [placement]
+            preset = "isolated"
+            mode = "auto"
+            pack_strategy = "bin-pack"
+            on_exhaustion = "queue"
+            "#,
+        );
+        let r = resolve_placement(&cfg, None, None);
+        assert_eq!(r.mode, PlacementModePref::Auto);
+        assert_eq!(r.pack_strategy, PackStrategy::BinPack);
+        assert_eq!(r.on_exhaustion, OnExhaustion::Queue);
+
+        // An invalid explicit spelling is ignored by tolerant loading, so it
+        // cannot mask the corresponding value supplied by a preset.
+        let cfg = cfg_from(
+            "[placement]\npreset = \"isolated\"\nmode = \"dedciated\"\n\
+             pack_strategy = \"binpak\"\non_exhaustion = \"queu\"\n",
+        );
+        let r = resolve_placement(&cfg, None, None);
+        assert_eq!(r.mode, PlacementModePref::Dedicated);
+        assert_eq!(r.pack_strategy, PackStrategy::Spread);
+        assert_eq!(r.on_exhaustion, OnExhaustion::Error);
+
+        let diagnostics = crate::config_validate::validate_diagnostics(
+            "[placement]\npreset = \"isolated\"\nmode = \"dedciated\"\n",
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("unknown placement mode \"dedciated\"")
+            }),
+            "{diagnostics:?}"
+        );
+
+        // Unset keys still come from the preset.
+        let cfg = cfg_from("[placement]\npreset = \"isolated\"\npack_strategy = \"bin-pack\"\n");
+        let r = resolve_placement(&cfg, None, None);
+        assert_eq!(r.mode, PlacementModePref::Dedicated);
+        assert_eq!(r.pack_strategy, PackStrategy::BinPack);
+        assert_eq!(r.on_exhaustion, OnExhaustion::Error);
+
+        // The spec scenario: cost_optimized + explicit spread.
+        let cfg =
+            cfg_from("[placement]\npreset = \"cost_optimized\"\npack_strategy = \"spread\"\n");
+        let r = resolve_placement(&cfg, None, None);
+        assert_eq!(r.pack_strategy, PackStrategy::Spread);
+        assert_eq!(r.mode, PlacementModePref::Packed);
+        assert_eq!(r.on_exhaustion, OnExhaustion::Queue);
     }
 
     #[test]

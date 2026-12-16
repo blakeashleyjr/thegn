@@ -281,6 +281,25 @@ impl SshPlacement {
         }
     }
 
+    /// Host spelling for file-transfer operands, which use `host:path` and
+    /// therefore need brackets around an IPv6 literal.
+    pub fn file_transfer_host(&self) -> String {
+        let (user, host) = match self.host.rsplit_once('@') {
+            Some((user, host)) => (Some(user), host),
+            None => (None, self.host.as_str()),
+        };
+        if host.starts_with('[') && host.ends_with(']') {
+            return self.host.clone();
+        }
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            return match user {
+                Some(user) => format!("{user}@[{host}]"),
+                None => format!("[{host}]"),
+            };
+        }
+        self.host.clone()
+    }
+
     /// The multiplexed ssh argv prefix (without host). `batch` selects the
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
     /// Extra knobs are appended only when set, so a plain target is unchanged.
@@ -462,7 +481,7 @@ impl SshPlacement {
     pub fn sshfs_mount_argv(&self, remote_path: &str, mountpoint: &str) -> Vec<String> {
         let mut v = vec![
             "sshfs".to_string(),
-            format!("{}:{remote_path}", self.host),
+            format!("{}:{remote_path}", self.file_transfer_host()),
             mountpoint.to_string(),
         ];
         if self.port != 22 {

@@ -441,8 +441,12 @@ impl DiagnosticsSender {
         if state.closed {
             return Err(LspError::NotAvailable);
         }
-        if let Some(previous) = state.stream(root, identity).map(|s| s.generation) {
-            retire_locked(&mut state, root, identity, previous);
+        if let Some(previous) = state.stream(root, identity).map(|s| s.generation)
+            && retire_locked(&mut state, root, identity, previous)
+        {
+            // The host must reconcile its store against the retirement even
+            // if this registration fails below or the new stream stays quiet.
+            state.signal(&self.shared.notify);
         }
         let root_known = state.active.contains_key(root);
         if !root_known && state.active.len() >= limits::MAX_ROOTS {
@@ -1560,6 +1564,25 @@ mod tests {
             rx.shared.lock().unwrap().active.clear();
             assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             assert_eq!(rx.queue_stats().unwrap().counters.stale_rejected, 2);
+        }
+
+        #[test]
+        fn register_over_a_live_stream_wakes_the_host_to_reconcile() {
+            let (tx, rx) = diagnostics_channel();
+            let old = tx.register(Path::new("/r"), "rust").unwrap();
+            tx.publish(pd("/r", "rust", old, 1, "/r/a.rs", vec![diag("old")]));
+            assert!(rx.wait());
+            assert!(!rx.wake_pending());
+
+            let new = tx.register(Path::new("/r"), "rust").unwrap();
+            assert_ne!(old, new);
+            assert!(
+                rx.wake_pending(),
+                "an implicit retirement must wake the host to drop retired data"
+            );
+            let active = rx.take_retirements().expect("retirement recorded");
+            assert!(!active.iter().any(|stream| stream.generation == old));
+            assert_conserved(&rx);
         }
 
         #[test]

@@ -868,7 +868,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         while updates.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(updates.len(), 0, "hidden engine sent a result after the queue drained");
+        assert_eq!(
+            updates.len(),
+            0,
+            "hidden engine sent a result after the queue drained"
+        );
         let query_count = queries.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(queries.lock().unwrap().len(), query_count);
@@ -1451,8 +1455,7 @@ mod tests {
 
     #[tokio::test]
     async fn pause_parks_the_refresh_ticker_until_resume() {
-        let (cmd_tx, mut frames_rx, queries, _, _) =
-            spawn_counting(2, Duration::from_millis(10));
+        let (cmd_tx, mut frames_rx, queries, _, _) = spawn_counting(2, Duration::from_millis(10));
         receive_updates(&mut frames_rx, 2).await;
         cmd_tx.send(EngineCmd::Pause).unwrap();
         cmd_tx.send(EngineCmd::Requery).unwrap();

@@ -301,6 +301,65 @@ fn static_output_precedes_legacy_migration_and_both_profile_selectors() {
 }
 
 #[test]
+fn config_set_redacts_signed_calendar_url_in_array_confirmation() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("calendar.toml");
+    let sentinel = "SIGNED_SUBSCRIPTION_SENTINEL";
+    let value = format!(
+        r#"[{{ name = "work", provider = "ics_url", url = "https://example.test/feed?sig={sentinel}" }}]"#
+    );
+    let output = fixture.run(
+        &["config", "set", "calendar.accounts", &value],
+        Some(&config),
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "config set failed: {}",
+        output.stderr
+    );
+    assert!(config.exists(), "config set did not write the file");
+    assert!(
+        !output.stdout.contains(sentinel),
+        "confirmation leaked the signed URL: {}",
+        output.stdout
+    );
+    fixture.close();
+}
+
+#[test]
+fn config_validate_omits_absent_main_layer_and_reports_admission_refusal() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("missing-config.toml");
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["config", "validate"],
+        Some(&config),
+        false,
+    );
+    command.env("THEGN_SANDBOX_ENABLED", "not-a-bool");
+    let output = fixture.run_command(command);
+    assert!(
+        !output.status.success(),
+        "invalid environment value was accepted"
+    );
+    assert!(
+        output
+            .stderr
+            .contains("startup would refuse this configuration"),
+        "missing admission diagnostic: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stdout.contains("no config file") && !output.stderr.contains("no config file"),
+        "absent main layer was summarized: stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
+    fixture.close();
+}
+
+#[test]
 fn paths_alias_registration_help_and_version_keep_their_output_contract() {
     let mut fixture = Fixture::new();
     fixture.legacy();
@@ -413,6 +472,40 @@ fn logs_tail_run_prints_daemon_record_when_only_daemon_log_exists() {
     let output = fixture.run(&["logs", "tail", "--run", "d-only"], None, false);
     success(&output);
     assert!(output.stdout.contains("daemon up"), "{}", output.stdout);
+    fixture.close();
+}
+
+#[test]
+
+fn config_get_exposes_omitted_placement_preferences_with_and_without_preset() {
+    let mut fixture = Fixture::new();
+    let default_config = fixture.path("placement-default.toml");
+    fs::write(&default_config, "").unwrap();
+    let preset_config = fixture.path("placement-preset.toml");
+    fs::write(&preset_config, "[placement]\npreset = \"isolated\"\n").unwrap();
+
+    for (config, expected) in [
+        (&default_config, ["auto", "bin-pack", "queue"]),
+        (&preset_config, ["dedicated", "spread", "error"]),
+    ] {
+        for (key, value) in [
+            ("placement.mode", expected[0]),
+            ("placement.pack_strategy", expected[1]),
+            ("placement.on_exhaustion", expected[2]),
+        ] {
+            let plain = fixture.run(&["config", "get", key], Some(config), false);
+            success(&plain);
+            assert_eq!(plain.stdout.trim(), value, "plain config get for {key}");
+
+            let json = fixture.run(&["config", "get", key, "--json"], Some(config), false);
+            success(&json);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&json.stdout).unwrap(),
+                serde_json::json!(value),
+                "JSON config get for {key}"
+            );
+        }
+    }
     fixture.close();
 }
 

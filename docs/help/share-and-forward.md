@@ -77,10 +77,16 @@ the tunnel does not come up after the stop request.
 A Tailscale share reports its URL only after `tailscale serve status` in the
 sidecar shows it; if it does not, the serve is turned off and the share fails.
 A share client started by thegn runs in its own process group. Stopping it sends
-TERM to the group, then KILL after a short grace period if processes remain; the
-row stays `stopping…` until the group has exited.
+TERM to the group, then KILL after a short grace period if processes remain.
+That grace period still applies when the group leader exits before a descendant
+finishes its TERM handler; the row stays `stopping…` until the group has exited.
 A Tailscale share cannot restart on a port whose previous share is still
 stopping; wait for teardown to finish first.
+
+For FRP, set `share.frp.vhost_http_port` to match the server's `vhostHTTPPort`
+(default 80), and `share.frp.vhost_https_port` to match `vhostHTTPSPort`
+(default 443). The default listener port is omitted from the URL; a configured
+nondefault port is included.
 
 Each share provider has a different credential channel and limit:
 
@@ -134,6 +140,11 @@ podman) that holds the worktree's container. If more than one runtime has a
 container of that name, forwarding is paused for that worktree and the status
 line says why.
 
+When a local client closes only its request side, the host bridge closes the
+sandbox process's stdin and keeps relaying its response until stdout closes.
+The production `socat` bridge waits 0.5 seconds after EOF by default, so a
+sandbox service that waits longer before replying may still lose that reply.
+
 Reverse tunnels have a per-run connection cap (`forward.reverse_max_connections`,
 default 256, applied on both ends of the tunnel) and a process-wide host cap
 (`forward.reverse_max_connections_total`, default 1024). Zero rejects all
@@ -162,6 +173,13 @@ limited to one per minute per reason across the process. With `THEGN_PERF=1`,
 the perf rollup also reports per-interval rejection counts when any have
 changed.
 
+Reverse-forward targets use `5432` for the same loopback port inside and
+outside the sandbox, `8080:5432` for a different host loopback port, or
+`8080:db.lan:5432` for an explicit host. Explicit targets accept DNS names,
+IPv4 literals, and bracketed IPv6 literals with nonzero ports. Extra separators
+and malformed address brackets are rejected before a listener starts; parsing
+checks syntax without resolving DNS.
+
 ## Frontend preview discovery (`[preview]`)
 
 When `[preview] enabled = true`, thegn discovers a target from explicit
@@ -181,6 +199,7 @@ runtime evidence, `down` means a watched process or forward ended, and
 a failure: `↵` still copies the URL and `o` still opens it in the configured
 external browser (`[forward] browser`: an argv template with `%s` for the URL,
 no shell; an explicit value is final, otherwise `$BROWSER`, then the OS opener;
+an unusable `$BROWSER` value is ignored and the OS opener is tried;
 only http/https URLs are opened; also used by `open_on_detect`). The active
 worktree also gets a compact preview token in the sidebar.
 

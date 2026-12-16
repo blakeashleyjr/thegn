@@ -1364,7 +1364,11 @@ fn launchable_guarded<'a>(
 /// in backend arguments. Host preparation calls this before reusing a cached
 /// runtime failure, because this is a policy decision rather than a probe miss.
 pub fn validate_hidden_paths(spec: &SandboxSpec) -> Result<(), EnterError> {
-    if let Some(path) = spec.hidden_paths.iter().find(|path| path.to_str().is_none()) {
+    if let Some(path) = spec
+        .hidden_paths
+        .iter()
+        .find(|path| path.to_str().is_none())
+    {
         let display = path.to_string_lossy().into_owned();
         return Err(refusal(
             spec,
@@ -4187,9 +4191,9 @@ pub(crate) fn mount_drift_cleanup_error(
 ) -> String {
     let detail = match cleanup {
         RemovalConfirmation::Removed => format!("container '{container}' was removed"),
-        RemovalConfirmation::RemoveFailed => format!(
-            "removal of container '{container}' failed; manual cleanup may be required"
-        ),
+        RemovalConfirmation::RemoveFailed => {
+            format!("removal of container '{container}' failed; manual cleanup may be required")
+        }
         RemovalConfirmation::StillPresent => format!(
             "container '{container}' is still present after a successful remove command; manual cleanup may be required"
         ),
@@ -4463,12 +4467,30 @@ pub fn ensure_attested(
     spec: &SandboxSpec,
     guard: &crate::sandbox_compose::ComposeGuard,
 ) -> anyhow::Result<crate::sandbox_compose::EnsureReport> {
-    let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
-    if let Some(compose) = launchable.compose_spec() {
-        return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+    ensure_build_transport_before_provisioning(spec, || {
+        let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
+        if let Some(compose) = launchable.compose_spec() {
+            return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+        }
+        ensure_noncompose(launchable)?;
+        Ok(crate::sandbox_compose::EnsureReport::default())
+    })
+}
+
+fn ensure_build_transport_before_provisioning<T>(
+    spec: &SandboxSpec,
+    provision: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if spec.build.is_some()
+        && spec.backend.is_oci()
+        && let Some(reason) = spec.placement.transport_refusal()
+    {
+        anyhow::bail!(
+            "{} build refused before provisioning: {reason}",
+            spec.backend.binary()
+        );
     }
-    ensure_noncompose(launchable)?;
-    Ok(crate::sandbox_compose::EnsureReport::default())
+    provision()
 }
 
 fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
@@ -5081,18 +5103,35 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         .strip_prefix("exec ")
         .map(str::trim_start)
         .unwrap_or(inner);
-    if spec.devenv {
+    let compound = inner.contains("&&")
+        || inner.contains("||")
+        || inner.contains('|')
+        || inner.contains(';')
+        || inner.contains('\n');
+    let login_snippet = inner.starts_with("# thegn-oci-login-snippet\n");
+    if spec.devenv && !login_snippet {
         // Prefer the absolute path resolved at spec-build time so OCI containers
         // (which don't inherit the host PATH) can exec devenv without it being on
         // their default PATH.
         let devenv = spec.devenv_path.as_deref().unwrap_or("devenv");
-        write!(s, "exec {devenv} shell -- {bare}").expect("writing to String cannot fail");
-    } else if inner.contains("&&")
-        || inner.contains("||")
-        || inner.contains('|')
-        || inner.contains(';')
-        || inner.contains('\n')
-    {
+        if compound {
+            // `devenv shell -- <argv>` takes ONE command. Splicing a compound
+            // expression after it lets the outer shell parse the operators:
+            // `exec devenv shell -- command -v zsh && exec zsh -l; …` execs
+            // devenv for `command -v zsh` alone and the rest never runs. Hand
+            // the whole expression to a shell inside the devenv environment.
+            let quoted = inner.replace('\'', "'\\''");
+            write!(
+                s,
+                "exec {} shell -- /bin/sh -c '{quoted}'",
+                util::sh_quote(devenv)
+            )
+            .expect("writing to String cannot fail");
+        } else {
+            write!(s, "exec {} shell -- {bare}", util::sh_quote(devenv))
+                .expect("writing to String cannot fail");
+        }
+    } else if compound {
         // Compound expressions (e.g. a shell probe chain like
         // `command -v zsh && exec zsh -l; exec bash -l`, or an `||` fallback
         // like `claude --resume || claude`) must NOT be prefixed with `exec` —
@@ -5215,6 +5254,23 @@ fn systemd_unsafe_mount_path(spec: &SandboxSpec) -> Option<String> {
             .find(|path| crate::sandbox_mounts::systemd_path_refusal(path).is_some())
             .map(str::to_owned)
     })
+}
+
+/// Destinations backed by bind properties in the validated systemd mount
+/// plan. Ordinary read-only remaps have no property and cannot keep a hidden
+/// path accessible.
+fn systemd_bind_destinations(properties: &[String]) -> Vec<std::path::PathBuf> {
+    properties
+        .iter()
+        .filter_map(|property| {
+            let (kind, pair) = property.split_once('=')?;
+            if !matches!(kind, "BindPaths" | "BindReadOnlyPaths") {
+                return None;
+            }
+            let (_, dest) = pair.split_once(':')?;
+            Some(std::path::PathBuf::from(dest))
+        })
+        .collect()
 }
 
 fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
@@ -5906,6 +5962,14 @@ fn backend_enter_argv_guarded_with_env(
             // read-write paths — worktree, git dir, build caches, and the narrow
             // $HOME carve-outs — are carved back from the non-ro `spec.mounts`;
             // PrivateTmp=yes already gives a writable /tmp.
+            let mount_props = systemd_mount_props(spec).map_err(|message| {
+                refusal(
+                    spec,
+                    RefusalClass::SystemdMountPath,
+                    systemd_unsafe_mount_path(spec),
+                    message,
+                )
+            })?;
             if spec.read_only_root {
                 v.extend(["-p".into(), "ProtectSystem=yes".into()]);
                 let sealed_home = spec.seal_home.is_some();
@@ -6010,11 +6074,12 @@ fn backend_enter_argv_guarded_with_env(
                     ]);
                 }
                 // THE-2695: `standard` hides credentials and sibling
-                // repositories; a path holding the worktree or a mount stays.
-                let mount_dests: Vec<&std::path::Path> = spec
-                    .mounts
+                // repositories; only a path backed by a bind in this unit
+                // plan can keep a hidden path accessible.
+                let mount_dests = systemd_bind_destinations(&mount_props);
+                let mount_dests: Vec<&std::path::Path> = mount_dests
                     .iter()
-                    .map(|mount| std::path::Path::new(&mount.dest))
+                    .map(std::path::PathBuf::as_path)
                     .collect();
                 for property in crate::sandbox_hidden::systemd_hidden_props(
                     &spec.hidden_paths,
@@ -6024,14 +6089,7 @@ fn backend_enter_argv_guarded_with_env(
                     v.extend(["-p".into(), property]);
                 }
             }
-            for property in systemd_mount_props(spec).map_err(|message| {
-                refusal(
-                    spec,
-                    RefusalClass::SystemdMountPath,
-                    systemd_unsafe_mount_path(spec),
-                    message,
-                )
-            })? {
+            for property in mount_props {
                 v.extend(["-p".into(), property]);
             }
             if spec.no_new_privileges {
@@ -7633,12 +7691,41 @@ pub fn run_gc(db_worktrees: &[String]) -> Vec<String> {
 }
 
 /// [`run_gc`] results grouped by backend for the on-demand `thegn sandbox gc`
-/// report. Only this profile's labelled orphans are removed; unverified
-/// orphan-looking names are returned for the user to review. The startup sweep
-/// uses the flattened removals and logs the unverified count.
+/// report. Only this profile's labelled orphans are removed; failed removals
+/// and unverified orphan-looking names are returned for the user to review.
+/// The startup sweep uses the flattened successes and logs failures.
 pub struct GcReport {
     pub removed: Vec<(&'static str, Vec<String>)>,
+    pub failed: Vec<(&'static str, Vec<String>)>,
     pub unverified: Vec<(&'static str, Vec<String>)>,
+}
+
+struct GcBackendPlan {
+    backend: Backend,
+    listed: Vec<String>,
+    remove: Vec<String>,
+    unverified: Vec<String>,
+}
+
+/// Force-remove each planned orphan and return only the names the runtime
+/// confirmed removing. A failed or timed-out `rm -f` may leave the container
+/// (and its VPN sidecar staging) in place, so it must not be reported as removed
+/// nor feed the staging sweep, which deletes staging for names gone everywhere.
+fn remove_gc_orphans(orphans: Vec<String>, mut rm: impl FnMut(&str) -> bool) -> Vec<String> {
+    orphans
+        .into_iter()
+        .filter(|orphan| {
+            let ok = rm(orphan);
+            if !ok {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    container = %orphan,
+                    "orphan GC could not remove container; kept"
+                );
+            }
+            ok
+        })
+        .collect()
 }
 
 pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
@@ -7667,10 +7754,8 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             "swept stale Compose adoption records"
         );
     }
-    let mut removed_report = Vec::new();
-    let mut unverified_report = Vec::new();
     let mut listed_names = std::collections::HashSet::new();
-    let mut removed_names = Vec::new();
+    let mut plans = Vec::new();
     let mut listed_any = false;
     for backend in Backend::all_oci() {
         let Some(list) = gc_list_argv(backend) else {
@@ -7741,26 +7826,23 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             plan
         };
 
-        for orphan in &plan.remove {
-            removed_names.push(orphan.clone());
-            let mut rm = backend_prefix(backend);
-            rm.extend(["rm".into(), "-f".into(), orphan.clone()]);
-            let _ = status_with_timeout(&rm, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-        }
-        if !plan.remove.is_empty() {
-            removed_report.push((backend.label(), plan.remove));
-        }
-        if !plan.unverified.is_empty() {
-            unverified_report.push((backend.label(), plan.unverified));
-        }
+        plans.push(GcBackendPlan {
+            backend,
+            listed: containers,
+            remove: plan.remove,
+            unverified: plan.unverified,
+        });
     }
-    let swept_vpn_staging = sweep_orphan_vpn_staging_in(
+    let (removed_report, failed_report, unverified_report, swept_vpn_staging) = gc_remove_and_sweep(
+        plans,
+        listed_any.then_some(listed_names),
         &state_home,
-        std::path::Path::new("thegn/vpn"),
-        listed_any.then_some(&listed_names),
-        &removed_names,
         SystemTime::now(),
-        SECRET_ENV_FILE_MAX_AGE,
+        |backend, orphan| {
+            let mut rm = backend_prefix(backend);
+            rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+        },
     );
     if swept_vpn_staging > 0 {
         tracing::debug!(
@@ -7771,8 +7853,63 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     }
     GcReport {
         removed: removed_report,
+        failed: failed_report,
         unverified: unverified_report,
     }
+}
+
+/// Container names grouped by backend label, as `gc_remove_and_sweep` reports them.
+type GcByBackend = Vec<(&'static str, Vec<String>)>;
+
+fn gc_remove_and_sweep(
+    plans: Vec<GcBackendPlan>,
+    listed_names: Option<std::collections::HashSet<String>>,
+    state_home: &std::path::Path,
+    now: SystemTime,
+    mut rm: impl FnMut(Backend, &str) -> bool,
+) -> (GcByBackend, GcByBackend, GcByBackend, usize) {
+    let mut removed_report = Vec::new();
+    let mut failed_report = Vec::new();
+    let mut unverified_report = Vec::new();
+    let mut remaining_names = std::collections::HashSet::new();
+    let mut removed_names = Vec::new();
+    for plan in plans {
+        let backend = plan.backend;
+        let attempted = plan.remove;
+        let removed = remove_gc_orphans(attempted.clone(), |name| rm(backend, name));
+        let failed: Vec<String> = attempted
+            .into_iter()
+            .filter(|name| !removed.contains(name))
+            .collect();
+        remaining_names.extend(
+            plan.listed
+                .into_iter()
+                .filter(|name| !removed.contains(name)),
+        );
+        removed_names.extend(removed.iter().cloned());
+        if !removed.is_empty() {
+            removed_report.push((backend.label(), removed));
+        }
+        if !failed.is_empty() {
+            failed_report.push((backend.label(), failed));
+        }
+        if !plan.unverified.is_empty() {
+            unverified_report.push((backend.label(), plan.unverified));
+        }
+    }
+    let gone_names: Vec<String> = removed_names
+        .into_iter()
+        .filter(|name| !remaining_names.contains(name))
+        .collect();
+    let swept = sweep_orphan_vpn_staging_in(
+        state_home,
+        std::path::Path::new("thegn/vpn"),
+        listed_names.as_ref(),
+        &gone_names,
+        now,
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    (removed_report, failed_report, unverified_report, swept)
 }
 
 /// Which owned resource kinds a prune touches. Default = all three.
@@ -7888,14 +8025,11 @@ fn prune_with(
             } else {
                 parse_podman_ps(&out)
             };
-            for c in rows
-                .iter()
-                .filter(|c| {
-                    c.ours
-                        && !m::container_running(&c.status)
-                        && m::container_health(&c.status) != m::Health::Paused
-                })
-            {
+            for c in rows.iter().filter(|c| {
+                c.ours
+                    && !m::container_running(&c.status)
+                    && m::container_health(&c.status) != m::Health::Paused
+            }) {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
                     let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);
                     if attempt(&mut rep, backend, sub, format!("container {}", c.name)) {

@@ -805,6 +805,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_of_oldest_id_is_rejected_when_cache_is_full() {
+        // A full cache must not evict an id before checking whether the
+        // incoming message replays it: the oldest fresh id stays protected.
+        let mut g = ReplayGuard::new(100, 2);
+        assert_eq!(g.admit("a", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("b", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("a", 0, 1), Freshness::Replay);
+        assert_eq!(g.admit("b", 0, 1), Freshness::Replay);
+    }
+
+    #[test]
     fn unauthenticated_message_does_not_poison_replay_cache() {
         let mut g = ReplayGuard::default_guard();
         // A forged message with a chosen id and a bad MAC.

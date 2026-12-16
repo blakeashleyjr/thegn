@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use thegn_core::config::Config;
 use thegn_core::store::CacheStore;
 use thegn_core::{msg, outln};
@@ -87,7 +87,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     run_in(cfg, action, std::env::current_dir().ok().as_deref())
 }
 
-/// [`run`] with the directory repo scoping resolves from made explicit.
+/// `run` with the directory repo scoping resolves from made explicit.
 /// `login`/`logout`/`status` stay global (credential management); the
 /// provider-backed project/board/task verbs use the repo-resolved config.
 fn run_in(cfg: &Config, action: Action, dir: Option<&std::path::Path>) -> Result<()> {
@@ -154,11 +154,9 @@ fn projects(cfg: &Config, json: bool) -> Result<()> {
                     .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "slug": p.slug }))
                     .collect();
                 outln!("{}", serde_json::to_string(&rows)?);
-            } else if projects.is_empty() {
-                outln!("No projects");
             } else {
-                for p in &projects {
-                    outln!("{}  {} ({})", p.id, p.name, p.slug);
+                for line in project_lines(&projects) {
+                    outln!("{line}");
                 }
             }
             Ok(())
@@ -190,17 +188,52 @@ fn board(cfg: &Config, project: Option<String>, json: bool) -> Result<()> {
             if json {
                 outln!("{}", serde_json::to_string(&board_json(&cols))?);
             } else {
-                for c in &cols {
-                    outln!("\n▌ {} ({} task(s))", c.name, c.issues.len());
-                    for i in &c.issues {
-                        outln!("  {} #{}  {}", i.status.glyph(), i.number, i.title);
-                    }
+                for line in board_lines(&cols) {
+                    outln!("{line}");
                 }
             }
             Ok(())
         }
         Err(e) => msg::die(&format!("kaneo board failed: {e}")),
     }
+}
+
+/// Provider text made inert for the terminal: a project, column or task name
+/// is server-controlled and must not carry escape sequences to the tty.
+fn safe(value: &str) -> String {
+    msg::terminal_safe(value).into_owned()
+}
+
+/// The text rows of `thegn kaneo projects`.
+fn project_lines(projects: &[thegn_svc::issue::kaneo::KaneoProjectInfo]) -> Vec<String> {
+    if projects.is_empty() {
+        return vec!["No projects".to_owned()];
+    }
+    projects
+        .iter()
+        .map(|p| format!("{}  {} ({})", safe(&p.id), safe(&p.name), safe(&p.slug)))
+        .collect()
+}
+
+/// The text rows of `thegn kaneo board`.
+fn board_lines(cols: &[thegn_svc::issue::kaneo::KaneoColumnInfo]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in cols {
+        lines.push(format!(
+            "\n▌ {} ({} task(s))",
+            safe(&c.name),
+            c.issues.len()
+        ));
+        for i in &c.issues {
+            lines.push(format!(
+                "  {} #{}  {}",
+                i.status.glyph(),
+                safe(&i.number),
+                safe(&i.title)
+            ));
+        }
+    }
+    lines
 }
 
 fn board_json(cols: &[thegn_svc::issue::kaneo::KaneoColumnInfo]) -> serde_json::Value {
@@ -240,11 +273,15 @@ fn create(
         &draft,
     )) {
         Ok(issue) => {
-            outln!("✓ Created {} — {}", issue.number, issue.title);
+            outln!("{}", create_success_line(&issue.number, &issue.title));
             Ok(())
         }
         Err(e) => msg::die(&format!("kaneo create failed: {e}")),
     }
+}
+
+fn create_success_line(number: &str, title: &str) -> String {
+    format!("✓ Created {} — {}", safe(number), safe(title))
 }
 
 fn comment(cfg: &Config, task: String, body: String) -> Result<()> {
@@ -327,13 +364,9 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
     let base = resolve_base(cfg, base_url)?;
     let token = block(async {
         let code = kaneo_auth::request_device_code(&base, &client_id).await?;
-        outln!("Authorize thegn in your browser:\n");
-        outln!("  URL:  {}", code.verification_uri);
-        outln!("  Code: {}", code.user_code);
-        if let Some(complete) = &code.verification_uri_complete {
-            outln!("\n  (or open directly: {complete})");
+        for line in device_prompt_lines(&code) {
+            outln!("{line}");
         }
-        outln!("\nWaiting for approval…");
         let timeout = if code.expires_in > 0 {
             Duration::from_secs(code.expires_in)
         } else {
@@ -363,6 +396,19 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
     }
 }
 
+fn device_prompt_lines(code: &kaneo_auth::DeviceCode) -> Vec<String> {
+    let mut lines = vec![
+        "Authorize thegn in your browser:\n".to_owned(),
+        format!("  URL:  {}", safe(&code.verification_uri)),
+        format!("  Code: {}", safe(&code.user_code)),
+    ];
+    if let Some(complete) = &code.verification_uri_complete {
+        lines.push(format!("\n  (or open directly: {})", safe(complete)));
+    }
+    lines.push("\nWaiting for approval…".to_owned());
+    lines
+}
+
 /// Persist a freshly-obtained device-flow token WITHOUT putting the raw token in
 /// the state DB (THE-66 hard rule: no secret material in the SQLite cache). The
 /// raw token is stored in the broker as a `0600` file — chosen over the keyring
@@ -373,7 +419,7 @@ fn persist_kaneo_token(db: &thegn_core::db::Db, base: &str, token: &str) -> Resu
     persist_kaneo_token_with(db, base, token, crate::secret::store_file)
 }
 
-/// [`persist_kaneo_token`] with the broker store injected, so a test can assert
+/// `persist_kaneo_token` with the broker store injected, so a test can assert
 /// the DB row holds a ref (never the raw token) with no keyring/filesystem.
 fn persist_kaneo_token_with(
     db: &thegn_core::db::Db,
@@ -381,7 +427,8 @@ fn persist_kaneo_token_with(
     token: &str,
     store: impl Fn(&str, &str) -> Result<String>,
 ) -> Result<()> {
-    let account = format!("kaneo-{base}");
+    let _fence = kaneo_instance_fence(base)?;
+    let account = token_account(base);
     let secret_ref = store(&account, token)?;
     // Defensive: the broker must return a REF, never echo the raw value.
     anyhow::ensure!(
@@ -392,17 +439,69 @@ fn persist_kaneo_token_with(
     Ok(())
 }
 
+/// The broker account a device-flow token for `base` is stored under.
+fn token_account(base: &str) -> String {
+    format!("kaneo-{base}")
+}
+
 fn logout(cfg: &Config, base_url: Option<String>) -> Result<()> {
     let base = resolve_base(cfg, base_url)?;
     let db = thegn_core::db::Db::open()?;
-    let had = db.get_kaneo_token(&base)?.is_some();
-    db.delete_kaneo_token(&base)?;
+    let had = logout_with(&db, &base, crate::secret::forget_reference)?;
     if had {
         outln!("✓ Logged out of {base}");
     } else {
         outln!("No stored token for {base}");
     }
     Ok(())
+}
+
+/// Drop the DB ref AND the raw token the broker holds for it. Removing only
+/// the row left the bearer token on disk (or in the keyring) after "Logged
+/// out". Returns whether a ref was stored.
+fn logout_with(
+    db: &thegn_core::db::Db,
+    base: &str,
+    forget: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<bool> {
+    let _fence = kaneo_instance_fence(base)?;
+    let Some((secret_ref, _)) = db.get_kaneo_token(base)? else {
+        return Ok(false);
+    };
+    forget(&secret_ref, &token_account(base))?;
+    db.delete_kaneo_token(base)?;
+    Ok(true)
+}
+
+/// Serialize the broker and DB halves of a Kaneo credential mutation across
+/// processes. The DB row and its broker token describe one instance generation.
+fn kaneo_instance_fence(base: &str) -> Result<std::fs::File> {
+    use std::hash::{Hash, Hasher};
+    let config_path = Config::path();
+    let parent = config_path
+        .parent()
+        .context("config path has no parent for Kaneo mutation lock")?;
+    std::fs::create_dir_all(parent)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut hasher);
+    let path = parent.join(format!("kaneo-auth-{:016x}.lock", hasher.finish()));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open Kaneo credential lock {}", path.display()))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("lock Kaneo credential mutation");
+            }
+        }
+    }
 }
 
 fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
@@ -427,16 +526,14 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
 /// the issue backend's typed secret resolver, including its literal, env, file,
 /// and keyring behavior.
 fn api_key_configured(key: &str) -> bool {
-    thegn_svc::secret::resolve(
-        key,
-        thegn_core::secretref::BareAs::Literal,
-        "issues:kaneo",
-    )
-    .is_some_and(|value| !value.trim().is_empty())
+    thegn_svc::secret::resolve(key, thegn_core::secretref::BareAs::Literal, "issues:kaneo")
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
-fn age_secs(fetched_at_ms: i64) -> i64 {
-    (thegn_core::util::now() - fetched_at_ms).max(0) / 1000
+/// Seconds since `fetched_at`, which `put_kaneo_token` stamps with
+/// `util::now()` (unix seconds, not milliseconds).
+fn age_secs(fetched_at: i64) -> i64 {
+    (thegn_core::util::now() - fetched_at).max(0)
 }
 
 #[cfg(test)]
@@ -496,6 +593,7 @@ mod tests {
     /// keyring or filesystem.
     #[test]
     fn device_flow_token_is_stored_as_a_ref_never_raw_in_the_db() {
+        let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().unwrap();
         let base = "https://kaneo.example";
         let raw = "kaneo_raw_device_flow_secret_do_not_persist";
@@ -516,10 +614,176 @@ mod tests {
         );
     }
 
+    /// `fetched_at` is unix seconds; the age used to be divided by 1000 as if
+    /// it were milliseconds, so an hour-old token read "updated 3s ago".
+    #[test]
+    fn token_age_is_reported_in_seconds() {
+        let an_hour_ago = thegn_core::util::now() - 3600;
+        let age = age_secs(an_hour_ago);
+        assert!((3600..3700).contains(&age), "age {age}");
+        assert_eq!(age_secs(thegn_core::util::now() + 60), 0);
+    }
+
+    /// Logout removes only the broker entry named by the DB ref.
+    #[test]
+    fn logout_removes_the_recorded_broker_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let base = "https://kaneo.example";
+        let account = token_account(base);
+        let reference = crate::secret::store_file(&account, "device-token-secret").unwrap();
+        assert_eq!(
+            crate::secret::resolve(&reference).as_deref(),
+            Some("device-token-secret")
+        );
+        db.put_kaneo_token(base, &reference).unwrap();
+        let had = logout_with(&db, base, crate::secret::forget_reference).unwrap();
+        assert!(had);
+        assert!(db.get_kaneo_token(base).unwrap().is_none());
+        assert_eq!(crate::secret::resolve(&reference), None);
+    }
+
+    #[test]
+    fn refused_broker_deletion_preserves_the_db_reference() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let base = "https://kaneo.example";
+        let reference = crate::secret::store_file(&token_account(base), "secret").unwrap();
+        db.put_kaneo_token(base, &reference).unwrap();
+        let error = logout_with(&db, base, |_, _| anyhow::bail!("deletion refused")).unwrap_err();
+        assert!(error.to_string().contains("deletion refused"));
+        assert_eq!(db.get_kaneo_token(base).unwrap().unwrap().0, reference);
+        assert_eq!(
+            crate::secret::resolve(&reference).as_deref(),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn logout_without_a_row_does_not_touch_a_shared_broker_account() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let called = std::cell::Cell::new(false);
+        assert!(
+            !logout_with(&db, "https://kaneo.example", |_, _| {
+                called.set(true);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn instance_fence_serializes_login_and_logout_mutations() {
+        let _state = crate::testenv::IsolatedState::new();
+        let base = "https://kaneo.example";
+        let db = Db::open().unwrap();
+        let old_ref = "file:old-kaneo-token";
+        db.put_kaneo_token(base, old_ref).unwrap();
+        let broker = std::sync::Arc::new(std::sync::Mutex::new(vec![old_ref.to_owned()]));
+        let mut login_worker = None;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let had = logout_with(&db, base, |reference, _| {
+            broker.lock().unwrap().retain(|stored| stored != reference);
+            let worker_broker = broker.clone();
+            let worker_started = started_tx.clone();
+            login_worker = Some(std::thread::spawn(move || {
+                let db = Db::open().unwrap();
+                worker_started.send(()).unwrap();
+                persist_kaneo_token_with(&db, base, "replacement-token", |_, _| {
+                    worker_broker
+                        .lock()
+                        .unwrap()
+                        .push("file:replacement-kaneo-token".into());
+                    Ok("file:replacement-kaneo-token".into())
+                })
+                .unwrap();
+                done_tx.send(()).unwrap();
+            }));
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("replacement login starts during logout cleanup");
+            assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert!(had);
+        login_worker.unwrap().join().unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("replacement login completes after logout releases the fence");
+        assert_eq!(
+            db.get_kaneo_token(base).unwrap().unwrap().0,
+            "file:replacement-kaneo-token"
+        );
+        assert_eq!(*broker.lock().unwrap(), ["file:replacement-kaneo-token"]);
+    }
+
+    /// Server-controlled names reach the terminal only after escape sequences
+    /// are made inert.
+    #[test]
+    fn board_and_project_rows_sanitise_provider_text() {
+        use thegn_svc::issue::kaneo::{KaneoColumnInfo, KaneoProjectInfo};
+        let projects = [KaneoProjectInfo {
+            id: "p1".into(),
+            name: "\x1b]0;pwned\x07name".into(),
+            slug: "s\x1b[2J".into(),
+        }];
+        let cols = [KaneoColumnInfo {
+            name: "To do\x1b[31m".into(),
+            slug: "todo".into(),
+            is_final: false,
+            issues: vec![thegn_core::issue::Issue {
+                number: "7\x1b[K".into(),
+                title: "\x1b[2Jtitle\u{202e}".into(),
+                ..Default::default()
+            }],
+        }];
+        let lines: Vec<String> = project_lines(&projects)
+            .into_iter()
+            .chain(board_lines(&cols))
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\x07') && !line.contains('\u{202e}'),
+                "{line:?}"
+            );
+        }
+        assert!(lines[2].contains("title"), "{lines:?}");
+    }
+
+    #[test]
+    fn create_success_output_sanitises_provider_text() {
+        let line = create_success_line("7\x1b[K", "title\x1b]0;owned\x07\u{202e}");
+        assert!(!line.contains('\x1b') && !line.contains('\x07') && !line.contains('\u{202e}'));
+        assert!(line.contains("Created 7"));
+        assert!(line.contains("title"));
+    }
+
+    #[test]
+    fn device_auth_prompt_sanitises_server_controlled_values() {
+        let lines = device_prompt_lines(&kaneo_auth::DeviceCode {
+            device_code: "device".into(),
+            user_code: "AB\x1b[K12".into(),
+            verification_uri: "https://kaneo.example/\x1b[2J".into(),
+            verification_uri_complete: Some("https://kaneo.example/?code=\x1b]0;pwned\x07".into()),
+            interval: 1,
+            expires_in: 30,
+        });
+        for line in &lines {
+            assert!(!line.contains('\x1b') && !line.contains('\x07'), "{line:?}");
+        }
+        assert!(lines.iter().any(|line| line.contains("kaneo.example")));
+    }
+
     /// A broker that echoes the raw value back (a misbehaving store) is refused,
     /// so the raw token can never reach the DB via this path.
     #[test]
     fn a_store_that_echoes_the_raw_token_is_rejected() {
+        let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().unwrap();
         let raw = "raw-echoed-token";
         let err = persist_kaneo_token_with(&db, "https://k", raw, |_a, t| Ok(t.to_string()));

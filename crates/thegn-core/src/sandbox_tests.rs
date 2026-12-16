@@ -2,6 +2,41 @@ use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
 #[test]
+fn transportless_build_refuses_before_any_provisioning_runner_call() {
+    let placements = [
+        Placement::AgentOnly {
+            provider: "build-host-1".into(),
+            environment: "env".into(),
+        },
+        Placement::Provider(crate::placement::ProviderPlacement {
+            provider: "build-host-1".into(),
+            id: "thegn-test".into(),
+            interactive_prefix: vec![],
+            control_prefix: vec![],
+            up_command: vec![],
+            down_command: vec![],
+        }),
+    ];
+
+    for placement in placements {
+        let spec = SandboxSpec {
+            backend: Backend::Podman,
+            placement,
+            build: Some(crate::sandbox_build::SandboxBuild::default()),
+            ..SandboxSpec::default()
+        };
+        let mut runner_calls = 0;
+        let result = ensure_build_transport_before_provisioning(&spec, || {
+            runner_calls += 1;
+            Ok(())
+        });
+
+        assert!(result.is_err(), "transportless build must be refused");
+        assert_eq!(runner_calls, 0, "refusal must precede provisioning");
+    }
+}
+
+#[test]
 fn stable_mount_plan_is_reused_and_changed_inputs_rebuild_it() {
     let cache = std::sync::Mutex::new(StableMountPlanCache::default());
     let mut builds = 0;
@@ -113,9 +148,7 @@ fn ambient_container_listing_deduplicates_podman_docker_shim_rows() {
                 Backend::Podman => {
                     r#"[{"Names":["thegn-pod"],"Image":"img","Status":"Up"}]"#.into()
                 }
-                Backend::Docker => {
-                    r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#.into()
-                }
+                Backend::Docker => r#"{"Names":"thegn-pod","Image":"img","Status":"Up"}"#.into(),
                 _ => unreachable!(),
             })
         },
@@ -678,9 +711,7 @@ fn spec(backend: Backend) -> SandboxSpec {
 
 #[test]
 fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
-    use crate::sandbox::{
-        RemovalConfirmation, mount_drift_cleanup_error, remove_and_confirm_with,
-    };
+    use crate::sandbox::{RemovalConfirmation, mount_drift_cleanup_error, remove_and_confirm_with};
 
     let cases = [
         (
@@ -725,12 +756,12 @@ fn mount_drift_cleanup_refuses_launch_for_each_fake_engine_outcome() {
         assert_eq!(outcome, expected, "case {case}");
         assert_eq!(inspected, remove_result == Some(true), "case {case}");
 
-        let refusal = mount_drift_cleanup_error(
-            "thegn-repo-feat",
-            "mount identity changed",
-            outcome,
+        let refusal =
+            mount_drift_cleanup_error("thegn-repo-feat", "mount identity changed", outcome);
+        assert!(
+            refusal.contains("launch was refused"),
+            "case {case}: {refusal}"
         );
-        assert!(refusal.contains("launch was refused"), "case {case}: {refusal}");
         assert!(refusal.contains(message), "case {case}: {refusal}");
     }
 }
@@ -4320,6 +4351,56 @@ fn wrap_script_skips_exec_for_or_and_pipe_fallbacks() {
     );
 }
 
+/// Regression: with devenv on, a compound inner (the OCI shell probe chain)
+/// was spliced after `devenv shell --`, so the outer shell parsed `&&`/`;`
+/// and devenv ran only the first simple command. Run the wrapped script with
+/// a stand-in devenv that execs its command and check the whole chain ran.
+#[cfg(unix)]
+#[test]
+fn wrap_script_devenv_runs_a_compound_inner_inside_devenv() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_tempdir();
+    let spaced = dir.path().join("path with spaces");
+    std::fs::create_dir(&spaced).unwrap();
+    let devenv = spaced.join("devenv");
+    // `devenv shell -- <cmd…>`: drop `shell --`, mark the env, exec the command.
+    std::fs::write(&devenv, "#!/bin/sh\nshift 2\nIN_DEVENV=1 exec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&devenv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = spec(Backend::Bwrap);
+    s.image = None;
+    s.env_block.clear();
+    s.devenv = true;
+    s.devenv_path = Some(devenv.to_string_lossy().into_owned());
+    let script = wrap_script(
+        &s,
+        "command -v sh >/dev/null 2>&1 && echo \"first:$IN_DEVENV\"; echo 'second'\"$IN_DEVENV\"",
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stderr: {}\nscript:\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout, "first:1\nsecond1\n", "script:\n{script}");
+}
+
+#[test]
+fn wrap_script_leaves_oci_login_snippet_in_charge_of_toolchain_fallbacks() {
+    let mut s = spec(Backend::Podman);
+    s.devenv = true;
+    s.devenv_path = Some("/devenv path/devenv".into());
+    let login = "# thegn-oci-login-snippet\nexec sh -lc \"$sel\"";
+    let wrapped = wrap_script(&s, login);
+    assert!(wrapped.ends_with(login), "login snippet changed: {wrapped}");
+    assert!(!wrapped.contains("exec '/devenv path/devenv'"), "{wrapped}");
+}
+
 #[test]
 fn wrap_script_does_not_double_exec_a_pre_execd_simple_inner() {
     let mut s = spec(Backend::Bwrap);
@@ -6895,6 +6976,84 @@ fn vpn_staging_sweep_removes_old_unlisted_and_gc_removed_sidecars() {
     assert!(nested_residue.join("nested").is_dir());
 }
 
+/// Regression: orphan GC reported every planned container as removed and fed
+/// it to the VPN staging sweep even when `rm -f` failed or timed out, so a
+/// still-existing sidecar lost its staged tunnel config and `thegn sandbox gc`
+/// claimed a removal that never happened.
+#[cfg(unix)]
+#[test]
+fn gc_removals_report_per_backend_and_only_sweep_names_gone_everywhere() {
+    use std::time::SystemTime;
+    let parent = private_tempdir();
+    let vpn = parent.path().join("thegn/vpn");
+    std::fs::create_dir_all(&vpn).unwrap();
+    let shared = "thegn-same-tgvpn".to_string();
+    let gone = "thegn-gone-tgvpn".to_string();
+    let all_failed = "thegn-failed-tgvpn".to_string();
+    for name in [&shared, &gone, &all_failed] {
+        let dir = vpn.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("secret"), b"staged").unwrap();
+    }
+    let listed =
+        std::collections::HashSet::from([shared.clone(), gone.clone(), all_failed.clone()]);
+    let (removed, failed, _, _) = gc_remove_and_sweep(
+        vec![
+            GcBackendPlan {
+                backend: Backend::Podman,
+                listed: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                remove: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                unverified: Vec::new(),
+            },
+            GcBackendPlan {
+                backend: Backend::PodmanRootful,
+                listed: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                remove: vec![shared.clone(), gone.clone(), all_failed.clone()],
+                unverified: Vec::new(),
+            },
+        ],
+        Some(listed),
+        parent.path(),
+        SystemTime::now(),
+        |backend, name| {
+            (backend == Backend::Podman && name == shared.as_str()) || name == gone.as_str()
+        },
+    );
+    assert_eq!(
+        removed,
+        [
+            ("podman-rootless", vec![shared.clone(), gone.clone()]),
+            ("podman-rootful", vec![gone.clone()]),
+        ]
+    );
+    assert_eq!(
+        failed,
+        [
+            ("podman-rootless", vec![all_failed.clone()]),
+            ("podman-rootful", vec![shared.clone(), all_failed.clone()]),
+        ]
+    );
+    assert!(!vpn.join(&gone).exists());
+    assert!(vpn.join(&shared).join("secret").is_file());
+    assert!(vpn.join(&all_failed).join("secret").is_file());
+
+    let (removed, failed, _, _) = gc_remove_and_sweep(
+        vec![GcBackendPlan {
+            backend: Backend::Docker,
+            listed: vec![all_failed.clone()],
+            remove: vec![all_failed.clone()],
+            unverified: Vec::new(),
+        }],
+        Some(std::collections::HashSet::from([all_failed.clone()])),
+        parent.path(),
+        SystemTime::now(),
+        |_, _| false,
+    );
+    assert!(removed.is_empty());
+    assert_eq!(failed, [("docker", vec![all_failed.clone()])]);
+    assert!(vpn.join(&all_failed).join("secret").is_file());
+}
+
 #[cfg(unix)]
 #[test]
 fn vpn_staging_sweep_removes_nothing_when_no_runtime_was_listed() {
@@ -8185,10 +8344,12 @@ fn git_ignorecase_read_failure_keeps_protected_carve_out_read_only() {
     let fx = git_fixture();
     let mut probe = git_probe(&fx, "TG/lane", Some("tg/main"));
     assert!(!git_ignore_case(Ok("false".into())));
-    assert!(!git_ignore_case(Err(GitTextError::Failed(GitOutcome::Exit {
-        code: Some(1),
-        stderr_tail: String::new(),
-    }))));
+    assert!(!git_ignore_case(Err(GitTextError::Failed(
+        GitOutcome::Exit {
+            code: Some(1),
+            stderr_tail: String::new(),
+        }
+    ))));
     probe.ignore_case = git_ignore_case(Err(GitTextError::Failed(GitOutcome::Timeout)));
 
     let (mounts, warning) = git_policy_mounts(&git_cfg(SandboxGitMode::CommitOnly), &fx.wt, &probe);
@@ -8880,7 +9041,9 @@ fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
     let mut sandbox = spec(Backend::Bwrap);
     sandbox
         .hidden_paths
-        .push(PathBuf::from(std::ffi::OsString::from_vec(b"/home/user/caf\xff".to_vec())));
+        .push(PathBuf::from(std::ffi::OsString::from_vec(
+            b"/home/user/caf\xff".to_vec(),
+        )));
 
     let error = enter_argv(&sandbox, "true").expect_err("a lossy hidden path must refuse");
     let EnterError::Refused(refusal) = error else {
@@ -8911,10 +9074,8 @@ fn resolver_reads_non_utf8_home_from_os_environment() {
         "{}:/usr/bin:/bin",
         temp.path().join("bin").display()
     ));
-    let _env = crate::testenv::EnvGuard::set_os(&[
-        ("HOME", home.as_os_str()),
-        ("PATH", path.as_os_str()),
-    ]);
+    let _env =
+        crate::testenv::EnvGuard::set_os(&[("HOME", home.as_os_str()), ("PATH", path.as_os_str())]);
     crate::sandbox_backend::clear_probe_cache();
 
     let cfg = crate::config::SandboxConfig {
@@ -9040,6 +9201,62 @@ fn hidden_paths_systemd_are_inaccessible_unless_they_hold_the_worktree() {
     );
     assert!(
         !argv.iter().any(|arg| arg == "InaccessiblePaths=-/wt"),
+        "{argv:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn systemd_hidden_paths_exempt_only_emitted_binds() {
+    let (_temp, home, mut ignored) = hidden_paths_fixture(Backend::Systemd);
+    ignored.read_only_root = true;
+    let private_tmp_target = _temp.path().join("private-tmp-remap");
+    std::os::unix::fs::symlink(home.join(".aws"), &private_tmp_target).unwrap();
+    ignored.mounts.push(Mount {
+        host: home.join(".aws").display().to_string(),
+        dest: private_tmp_target.display().to_string(),
+        ro: true,
+        cache: false,
+    });
+    let argv = backend_enter_argv_with_env(&ignored, "true", SandboxArgvEnv::default()).unwrap();
+    let aws_mask = format!("InaccessiblePaths=-{}", home.join(".aws").display());
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["-p", aws_mask.as_str()]),
+        "an ignored read-only /tmp remap must not remove the credential mask: {argv:?}"
+    );
+    assert!(argv.iter().any(|arg| arg == "PrivateTmp=yes"), "{argv:?}");
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let real_home = temp.path().join("var-home");
+    std::fs::create_dir_all(real_home.join(".aws/bound")).unwrap();
+    let linked_home = temp.path().join("home");
+    std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+    let mut effective = spec(Backend::Systemd);
+    effective.read_only_root = true;
+    effective.seal_home = Some(linked_home.display().to_string());
+    effective.hidden_paths = vec![real_home.join(".aws")];
+    let bind_source = real_home.join(".aws/bound");
+    let bind_dest = linked_home.join(".aws/bound");
+    effective.mounts.push(Mount {
+        host: bind_source.display().to_string(),
+        dest: bind_dest.display().to_string(),
+        ro: true,
+        cache: false,
+    });
+    let argv = backend_enter_argv_with_env(&effective, "true", SandboxArgvEnv::default()).unwrap();
+    let effective_aws_mask = format!("InaccessiblePaths=-{}", real_home.join(".aws").display());
+    assert!(
+        !argv.iter().any(|arg| arg == &effective_aws_mask),
+        "a real bind reached through linked home stays visible: {argv:?}"
+    );
+    let bind = format!(
+        "BindReadOnlyPaths={}:{}",
+        bind_source.display(),
+        bind_dest.display()
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-p", bind.as_str()]),
         "{argv:?}"
     );
 }
@@ -9556,12 +9773,8 @@ fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
     let wt = std::path::Path::new("/remote/wt");
     let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
 
-    let should_drop_fence = protect_remote_fence_failure(
-        &mut mounts,
-        common,
-        Some(&admin),
-        Some(RemoteDir::Absent),
-    );
+    let should_drop_fence =
+        protect_remote_fence_failure(&mut mounts, common, Some(&admin), Some(RemoteDir::Absent));
 
     assert!(should_drop_fence, "a missing source cannot be bound");
     for path in [common, admin.as_path()] {
@@ -9569,7 +9782,9 @@ fn remote_missing_fence_preserves_the_common_and_admin_read_only_fence() {
         assert!(mounts.iter().any(|m| m.ro && m.dest == dest), "{mounts:?}");
     }
     assert!(
-        mounts.iter().any(|m| !m.ro && m.dest == wt.display().to_string()),
+        mounts
+            .iter()
+            .any(|m| !m.ro && m.dest == wt.display().to_string()),
         "an absent fence does not alias the worktree: {mounts:?}"
     );
 }
@@ -9610,12 +9825,8 @@ fn remote_unsafe_fence_source_is_dropped_and_cannot_alias_writable_worktree() {
     let wt = std::path::Path::new("/remote/wt");
     let mut mounts = legacy_git_mounts(wt, Some(common), Some(&admin), false);
 
-    let should_drop_fence = protect_remote_fence_failure(
-        &mut mounts,
-        common,
-        Some(&admin),
-        Some(RemoteDir::Unsafe),
-    );
+    let should_drop_fence =
+        protect_remote_fence_failure(&mut mounts, common, Some(&admin), Some(RemoteDir::Unsafe));
 
     assert!(should_drop_fence, "an unsafe source cannot be bound");
     for path in [wt, common, admin.as_path()] {

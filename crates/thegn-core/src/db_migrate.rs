@@ -147,11 +147,17 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
         }
 
         let mut ordinal_in: std::collections::HashMap<String, i64> = Default::default();
+        // Each session's recorded active TAB name, read once before any remap:
+        // the loop below rewrites `session_state.active_tab` to a GROUP name,
+        // and re-reading it per group would match that group name against a
+        // later group's tab names (`"a ·2"` is both a group and a tab of `"a"`).
+        let mut active_names: std::collections::HashMap<String, Option<String>> =
+            Default::default();
         for g in &groups {
-            let ord = ordinal_in.entry(g.session.clone()).or_insert(0);
-            // The group's active tab: the session's recorded active tab name if
-            // it lives in this group, else the first tab.
-            let active_name: Option<String> = tx
+            if active_names.contains_key(&g.session) {
+                continue;
+            }
+            let name: Option<String> = tx
                 .query_row(
                     "SELECT active_tab FROM session_state WHERE session_name=?1",
                     params![g.session],
@@ -159,6 +165,13 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
                 )
                 .optional()?
                 .flatten();
+            active_names.insert(g.session.clone(), name);
+        }
+        for g in &groups {
+            let ord = ordinal_in.entry(g.session.clone()).or_insert(0);
+            // The group's active tab: the session's recorded active tab name if
+            // it lives in this group, else the first tab.
+            let active_name: Option<String> = active_names.get(&g.session).cloned().flatten();
             let active_idx = active_name
                 .as_deref()
                 .and_then(|an| g.tabs.iter().position(|(orig, _, _)| orig == an))
@@ -518,25 +531,37 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
     // Pre-v50 rows carry `episode = 0`, which still matches their (reason, since)
     // exactly — cache-derived signals gain a real episode on their next ack.
     if !has_column(conn, "attention_acks", "episode") {
-        // best-effort: idempotent additive migration: the ignore is the already-applied no-op
-        let _ = conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS attention_acks_v50 (
-               worktree_path TEXT    NOT NULL,
-               reason        TEXT    NOT NULL,
-               since         INTEGER,
-               episode       INTEGER NOT NULL DEFAULT 0,
-               acked_at      INTEGER NOT NULL DEFAULT 0,
-               PRIMARY KEY (worktree_path, reason)
-             );
-             INSERT OR IGNORE INTO attention_acks_v50
-               (worktree_path, reason, since, episode, acked_at)
-               SELECT worktree_path, reason, since, 0, COALESCE(acked_at, 0)
-               FROM attention_acks;
-             DROP TABLE attention_acks;
-             ALTER TABLE attention_acks_v50 RENAME TO attention_acks;
-             COMMIT;",
-        );
+        // The rebuild runs in a guarded transaction: a raw `BEGIN … COMMIT`
+        // batch that fails part-way stops before its `COMMIT` and leaves the
+        // connection inside an open transaction, so every later init step would
+        // run (and fail with "cannot start a transaction within a transaction")
+        // inside it. Dropping the guard on error rolls the rebuild back.
+        let rebuild = || -> Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS attention_acks_v50 (
+                   worktree_path TEXT    NOT NULL,
+                   reason        TEXT    NOT NULL,
+                   since         INTEGER,
+                   episode       INTEGER NOT NULL DEFAULT 0,
+                   acked_at      INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (worktree_path, reason)
+                 );
+                 INSERT OR IGNORE INTO attention_acks_v50
+                   (worktree_path, reason, since, episode, acked_at)
+                   SELECT worktree_path, reason, since, 0, COALESCE(acked_at, 0)
+                   FROM attention_acks;
+                 DROP TABLE attention_acks;
+                 ALTER TABLE attention_acks_v50 RENAME TO attention_acks;",
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        // Do not stamp the current schema version when this required rebuild
+        // fails: later opens trust that stamp and would skip the migration.
+        rebuild().map_err(|error| {
+            anyhow::anyhow!("schema v50 attention_acks rebuild failed: {error}")
+        })?;
     }
     // v51: the PR queue. Purely additive — a `CREATE TABLE IF NOT EXISTS` here
     // (rather than an ALTER) so an older DB gains the table on open with every
@@ -1208,15 +1233,21 @@ pub(crate) fn verify_v74_schema(conn: &Connection) -> Result<()> {
 /// Existing cache rows keep their event data with `href = NULL`; clearing
 /// CalDAV sync tokens forces a full snapshot to repopulate those rows with hrefs.
 pub(crate) fn migrate_v75(conn: &Connection) -> Result<()> {
+    // The cursor reset is a one-time need of the rows that predate `href`, so it
+    // commits together with the column: running it on every full init would
+    // throw away valid CalDAV cursors (and force a full re-snapshot) on each
+    // later schema upgrade.
     if !has_column(conn, "calendar_events", "href") {
-        conn.execute("ALTER TABLE calendar_events ADD COLUMN href TEXT", [])?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("ALTER TABLE calendar_events ADD COLUMN href TEXT", [])?;
+        tx.execute(
+            "UPDATE calendar_sync SET sync_token = '' WHERE provider = 'caldav'",
+            [],
+        )?;
+        tx.commit()?;
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS calendar_events_href ON calendar_events(account, href)",
-    )?;
-    conn.execute(
-        "UPDATE calendar_sync SET sync_token = '' WHERE provider = 'caldav'",
-        [],
     )?;
     Ok(())
 }
@@ -8553,6 +8584,175 @@ mod tests {
             1,
             "the exact-match delete authorization removes the owned row"
         );
+    }
+
+    #[test]
+    fn v50_failed_attention_acks_rebuild_leaves_no_open_transaction() {
+        // A legacy attention_acks the rebuild's copy cannot read (no
+        // `acked_at`): the copy fails part-way. It must report the migration
+        // failure and roll back rather than leave the connection in a transaction.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY);
+             CREATE TABLE notifications (kind TEXT, issue_id TEXT);
+             CREATE TABLE attention_acks (
+                 worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
+             INSERT INTO attention_acks VALUES ('/wt/a', 'ci', NULL);",
+        )
+        .unwrap();
+        let error = super::additive_schema(&conn).unwrap_err();
+        assert!(error.to_string().contains("schema v50"));
+        assert!(
+            conn.is_autocommit(),
+            "a failed v50 rebuild must not leave a transaction open"
+        );
+        assert!(!has_column(&conn, "attention_acks", "episode"));
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attention_acks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            kept, 1,
+            "the legacy table and its rows survive the rollback"
+        );
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='attention_acks_v50'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "no half-built rebuild table survives");
+        // Later ladder steps can still open their own transactions.
+        conn.unchecked_transaction().unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn v50_failed_attention_acks_rebuild_does_not_advance_file_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attention_acks (
+                 worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
+             INSERT INTO attention_acks VALUES ('/wt/a', 'ci', 42);
+             PRAGMA user_version = 123;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = Db::open_at(&path)
+            .err()
+            .expect("a failed v50 migration must fail database open");
+        assert!(error.to_string().contains("schema v50"));
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 123, "failed migrations must remain retryable");
+        let row: (String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT worktree_path, reason, since FROM attention_acks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("/wt/a".into(), "ci".into(), Some(42)));
+    }
+
+    #[test]
+    fn v75_rerun_keeps_caldav_cursors_written_after_the_upgrade() {
+        // Full init re-runs every migration on each schema bump. The v75
+        // cursor reset belongs to the rows that predate `href`; a later
+        // upgrade must not discard a cursor the sync wrote since then.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE calendar_events (
+                 account TEXT NOT NULL, uid TEXT NOT NULL, calendar TEXT NOT NULL,
+                 start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                 recurring INTEGER NOT NULL, json TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+                 PRIMARY KEY(account, uid));
+             CREATE TABLE calendar_sync (
+                 account TEXT PRIMARY KEY, provider TEXT NOT NULL,
+                 sync_token TEXT NOT NULL DEFAULT '');
+             INSERT INTO calendar_sync VALUES ('caldav-account','caldav','token-1');",
+        )
+        .unwrap();
+        super::migrate_v75(&conn).unwrap();
+        let token = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT sync_token FROM calendar_sync WHERE account='caldav-account'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(token(&conn), "", "the first v75 pass forces a snapshot");
+        conn.execute(
+            "UPDATE calendar_sync SET sync_token='token-2' WHERE account='caldav-account'",
+            [],
+        )
+        .unwrap();
+        super::migrate_v75(&conn).unwrap();
+        super::verify_v75_schema(&conn).unwrap();
+        assert_eq!(
+            token(&conn),
+            "token-2",
+            "a re-run on a later upgrade keeps the post-v75 cursor"
+        );
+    }
+
+    #[test]
+    fn v6_active_tab_remap_reads_the_original_tab_name_once() {
+        // Legacy tab names can themselves carry a " ·N" suffix: tab "a ·2 ·3"
+        // belongs to group "a ·2", while tab "a ·2" belongs to group "a".
+        // With "a ·2 ·3" active, group "a ·2" is the active group. The remap
+        // must not re-read session_state after rewriting it to "a ·2" and then
+        // match that group name against group "a"'s tab "a ·2".
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE tab_layout (
+                 session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+                 pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER);
+               CREATE TABLE session_state (
+                 session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+               CREATE TABLE tab_groups (
+                 session_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 worktree TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                 active_tab INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_name, name));
+               CREATE TABLE group_tabs (
+                 session_name TEXT NOT NULL, group_name TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL, title TEXT NOT NULL, pane_tree TEXT NOT NULL,
+                 focused_pane INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_name, group_name, ordinal));
+               INSERT INTO tab_layout VALUES
+                 ('/r', 'a ·2 ·3', 'branch', '/r/a2', '{"leaf":0}', 0, 0),
+                 ('/r', 'a',       'branch', '/r/a',  '{"leaf":1}', 1, 0),
+                 ('/r', 'a ·2',    'branch', '/r/a',  '{"leaf":2}', 2, 0);
+               INSERT INTO session_state VALUES ('/r', 'a ·2 ·3', 0);"#,
+        )
+        .unwrap();
+        super::migrate_tab_layout_v6(&conn);
+        let active: String = conn
+            .query_row(
+                "SELECT active_tab FROM session_state WHERE session_name='/r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            active, "a ·2",
+            "the active marker names the active tab's group"
+        );
+        let group_a_active: i64 = conn
+            .query_row(
+                "SELECT active_tab FROM tab_groups WHERE session_name='/r' AND name='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(group_a_active, 0, "group a's active tab is its first tab");
     }
 
     #[test]

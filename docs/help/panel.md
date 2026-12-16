@@ -404,7 +404,13 @@ recorded context never re-fire. When a person authorizes a suggested CI fix,
 the worktree's current provider context is checked again before any claim or
 agent start. A mismatch starts nothing and records one `needs_human`
 notification per candidate; autofix mode `off` stays silent. An unknown
-current context matches only a cached log whose context is also unknown.
+current context matches no cached log, not even one whose context is also
+unknown. If the cached log a suggested fix names was dropped or replaced (by
+retention, a re-run attempt or a context purge), authorizing it starts nothing
+and records a `needs_human` notification asking you to refresh CI.
+That stale suggestion is retired in place so it no longer offers its fix
+action. The status line also reports the hold, including when the state
+database cannot save its notification.
 CI autofix also keys its once-only claim by the provider's run attempt when one
 is reported (GitHub). A re-run attempt of the same job at the same commit is a
 new candidate, while an attempt is never claimed twice. An unknown attempt is
@@ -592,10 +598,12 @@ The inbox. In row mode, `x` marks the row read and `d` **deletes** it. **/** sea
 every unread row; a committed filter stays visible. The header counts alert,
 unread, low-priority, and shown rows. The inbox retains every unread row and
 the newest 50 read rows. Read rows older than 30 days are deleted from the
-state database; unread rows are never pruned. At Half width the highlighted
-row shows its whole message; Full width puts it in the detail column.
+state database. Unread `process_failed`, `agent_failed`, and `test_failed`
+rows older than seven days are marked read, then deleted after 30 days; other
+unread rows are retained. At Half width the highlighted row shows its whole
+message; Full width puts it in the detail column.
 At the next background maintenance round, read rows for a removed worktree
-are deleted regardless of age; unread rows are never pruned.
+are deleted regardless of age; unread rows for other notification kinds are retained.
 
 {{keys:notifications}}
 

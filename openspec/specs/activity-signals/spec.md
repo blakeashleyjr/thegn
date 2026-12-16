@@ -174,6 +174,15 @@ unattributed hand can light no sidebar row. Recording an additional inbox row
 SHALL be opt-in (`[notifications] agent_attention_inbox`, default off), and when
 enabled MUST hold at most one current row per session rather than one per signal.
 
+For `OSC 9`, the first text segment after the OSC number SHALL be joined with
+any later semicolon-separated segments as notification text, including when the
+first segment is numeric. One-digit numeric values SHALL remain reserved as
+control parameters for compatibility; recognized multi-digit ConEmu command
+IDs `10`, `11`, and `12` SHALL also remain reserved. Other numeric text, such as
+`42`, SHALL be treated as notification text. An abandoned OSC payload that
+encounters a fresh `ESC ]` introducer SHALL be discarded and scanning SHALL
+resume at that new introducer.
+
 #### Scenario: A raised hand marks the worktree needs-you and leaves the inbox empty
 
 - **WHEN** a process in a worktree's pane emits `OSC 9` with the default
@@ -182,12 +191,36 @@ enabled MUST hold at most one current row per session rather than one per signal
   reason an `agent_attention` notification uses — the sidebar dot, the `✋` chip
   and the needs-you ring all count it — and no notification row is written
 
+#### Scenario: Numeric OSC 9 notification text is preserved
+
+- **WHEN** a process emits `OSC 9 ; 42 ; retry`
+- **THEN** `42;retry` is recorded as the notification body
+
+#### Scenario: ConEmu OSC 9 commands remain control sequences
+
+- **WHEN** a process emits an `OSC 9` command with a reserved numeric ID,
+  including `4`, `9`, `10`, `11`, or `12`
+- **THEN** the sequence does not raise attention
+
+#### Scenario: A fresh introducer recovers from an abandoned OSC
+
+- **WHEN** an unterminated OSC payload is followed by a fresh `ESC ]` and a
+  complete attention signal
+- **THEN** the abandoned payload is discarded and the fresh signal is recorded
+
 #### Scenario: Answering the agent lowers the hand
 
 - **WHEN** the user types into a pane whose process had raised a hand
 - **THEN** the live per-session state is deleted, the worktree stops being
   blocked on the next hydration, and no inbox row was created or marked read in
   the process
+
+#### Scenario: A failed raised-hand lookup preserves notification edges
+
+- **WHEN** reading live raised hands fails before the first successful
+  snapshot, or between two identical successful snapshots
+- **THEN** the failed lookup does not seed or clear the edge baseline, and the
+  next successful snapshot does not notify again for an unchanged hand
 
 #### Scenario: A deliberate push still records an inbox row
 

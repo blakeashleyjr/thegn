@@ -54,10 +54,10 @@ pub enum Action {
         #[arg(long, default_value = "global")]
         scope: String,
         /// Set the monthly USD cap for the scope (0 clears it).
-        #[arg(long)]
+        #[arg(long, value_parser = budget_limit)]
         set_limit: Option<f64>,
         /// Kill-switch: refuse ALL paid lanes for the scope.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "unkill")]
         kill: bool,
         /// Release the kill-switch.
         #[arg(long)]
@@ -67,6 +67,24 @@ pub enum Action {
         #[arg(long)]
         force: bool,
     },
+}
+
+/// `--set-limit` parser: a finite, non-negative USD amount. Only an explicit
+/// zero clears the cap; a nonzero amount that underflows to zero must not
+/// silently clear it, and an infinite one must not pose as a cap.
+fn budget_limit(value: &str) -> std::result::Result<f64, String> {
+    let limit = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid USD amount {value:?}"))?;
+    let significand = value.split(['e', 'E']).next().unwrap_or(value);
+    let explicitly_zero = significand
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .all(|byte| byte == b'0');
+    if !limit.is_finite() || limit < 0.0 || (limit == 0.0 && !explicitly_zero) {
+        return Err("the cap must be a finite USD amount >= 0 (0 clears it)".into());
+    }
+    Ok(limit)
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -144,6 +162,7 @@ fn budget(
         )));
     }
     let db = Db::open()?;
+    let now_ms = thegn_core::util::now_ms();
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
     if let Some(limit) = set_limit {
@@ -163,11 +182,12 @@ fn budget(
         db.set_compute_kill_switch(scope, false)?;
         outln!("{scope}: kill-switch off");
     }
+    db.recover_compute_budget_window(scope, now_ms)?;
     match db.compute_budget(scope)? {
         Some(b) => outln!(
-            "{}: spent {:.2} USD / cap {}  killed: {}",
+            "{}: spent {} USD / cap {}  killed: {}",
             b.scope,
-            b.spent_cost,
+            budget_spend_for_display(&b, now_ms),
             b.limit_cost
                 .map(|l| format!("{l:.2}"))
                 .unwrap_or("none".into()),
@@ -190,6 +210,13 @@ fn budget(
         );
     }
     Ok(())
+}
+
+fn budget_spend_for_display(budget: &thegn_core::store::ComputeBudgetRow, now_ms: i64) -> String {
+    format!(
+        "{:.2}",
+        thegn_core::db_compute::current_compute_spend(budget, now_ms)
+    )
 }
 
 /// One row of the unified resource view, JSON-shaped for scripting.
@@ -397,6 +424,26 @@ fn explain(worktree: Option<String>, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::budget_spend_for_display;
+    use thegn_core::store::ComputeBudgetRow;
+
+    #[test]
+    fn budget_display_uses_zero_spend_after_an_expired_breach() {
+        let budget = ComputeBudgetRow {
+            scope: "global".into(),
+            period: "monthly".into(),
+            spent_cost: 12.0,
+            limit_cost: Some(10.0),
+            reset_ms: 100,
+            killed: false,
+        };
+
+        assert_eq!(budget_spend_for_display(&budget, 100), "0.00");
+    }
+}
+
 fn events(limit: usize) -> Result<()> {
     let db = Db::open()?;
     let events = db.placement_events(None, limit)?;
@@ -416,7 +463,7 @@ fn events(limit: usize) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+mod explain_tests {
     use super::{budget_scope_configured, explain_filter};
     use thegn_core::config::Config;
 
@@ -463,5 +510,45 @@ mod tests {
         assert!(!budget_scope_configured(&cfg, "provider:typo"));
         assert!(!budget_scope_configured(&cfg, "provider:"));
         assert!(!budget_scope_configured(&cfg, "globl"));
+    }
+}
+
+#[cfg(test)]
+mod budget_parse_tests {
+    use clap::Parser as _;
+
+    fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
+        let mut argv = vec!["thegn", "placement", "budget"];
+        argv.extend_from_slice(args);
+        crate::Cli::try_parse_from(argv)
+    }
+
+    fn set_limit(args: &[&str]) -> Option<f64> {
+        match parse(args).expect("budget arguments parse").command {
+            Some(crate::Command::Placement {
+                action: super::Action::Budget { set_limit, .. },
+            }) => set_limit,
+            _ => panic!("expected placement budget"),
+        }
+    }
+
+    #[test]
+    fn budget_refuses_kill_and_unkill_together() {
+        assert!(parse(&["--kill", "--unkill"]).is_err());
+        assert!(parse(&["--kill"]).is_ok());
+        assert!(parse(&["--unkill"]).is_ok());
+    }
+
+    #[test]
+    fn budget_set_limit_refuses_negative_and_non_finite_amounts() {
+        for bad in ["-5", "NaN", "inf", "-inf", "abc", "1e-400", "-1e-400"] {
+            assert!(
+                parse(&[&format!("--set-limit={bad}")]).is_err(),
+                "{bad} must not parse"
+            );
+        }
+        assert_eq!(set_limit(&["--set-limit", "0"]), Some(0.0));
+        assert_eq!(set_limit(&["--set-limit=-0"]), Some(-0.0));
+        assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
     }
 }

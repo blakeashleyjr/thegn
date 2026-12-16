@@ -71,11 +71,10 @@ fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
             println!("{id}");
         }
         Action::List { all, json, limit } => {
-            let notifs = db.get_all_notifications(limit)?;
-            let filtered: Vec<_> = notifs.iter().filter(|n| all || !n.read).collect();
+            let filtered = list_rows(db, all, limit)?;
             if json {
                 for n in filtered {
-                    println!("{}", super::serialize_terminal_json(n)?);
+                    println!("{}", super::serialize_terminal_json(&n)?);
                 }
             } else {
                 for n in filtered {
@@ -120,6 +119,20 @@ fn not_found(id: i64) -> anyhow::Error {
     crate::public_refusal(message.clone()).context(super::NotFound(message))
 }
 
+/// The rows `notify list` prints: newest first, at most `limit`. The unread
+/// filter runs in the query, before the cap — capping all rows first and then
+/// dropping read ones hid older unread notifications behind newer read ones.
+fn list_rows(
+    db: &thegn_core::db::Db,
+    all: bool,
+    limit: usize,
+) -> anyhow::Result<Vec<thegn_core::notification::Notification>> {
+    if all {
+        return db.get_all_notifications(limit);
+    }
+    db.get_unread_notifications_limited(limit)
+}
+
 /// The `--kind` long help, generated from `NotificationKind::ALL` so the CLI
 /// can never list a stale subset of the kinds (the single source is the enum;
 /// `config.toml.example`'s prose is pinned to it by a core test).
@@ -145,6 +158,7 @@ fn kind_help() -> String {
 mod tests {
     use super::*;
     use thegn_core::db::Db;
+    use thegn_core::store::NotificationStore;
 
     fn push(db: &Db, source: &str) -> i64 {
         db.put_notification("agent_done", source, "done", "/wt")
@@ -201,6 +215,42 @@ mod tests {
 
         assert!(run_with(&db, Action::DismissAll).is_err());
         let rows = db.get_all_notifications(10).unwrap();
-        assert_eq!(rows.len(), 2, "a failed single-statement delete rolls back all rows");
+        assert_eq!(
+            rows.len(),
+            2,
+            "a failed single-statement delete rolls back all rows"
+        );
+    }
+
+    #[test]
+    fn unread_list_caps_after_filtering_so_older_unread_rows_still_show() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("agent_done", "ref:old", "old unread", "/wt")
+            .unwrap();
+        let mut newest_unread = Vec::new();
+        for i in 0..3 {
+            let id = db
+                .put_notification("agent_done", &format!("ref:{i}"), "newer", "/wt")
+                .unwrap();
+            if i == 1 {
+                newest_unread.push(id);
+            } else {
+                db.mark_notification_read(id).unwrap();
+            }
+        }
+        let newest = db
+            .put_notification("agent_done", "ref:newest", "newest unread", "/wt")
+            .unwrap();
+        newest_unread.push(newest);
+        let rows = list_rows(&db, false, 2).unwrap();
+        assert_eq!(
+            rows.iter().map(|n| n.id).collect::<Vec<_>>(),
+            newest_unread.into_iter().rev().collect::<Vec<_>>(),
+            "the newest unread rows must be listed even behind newer read rows"
+        );
+        assert!(list_rows(&db, false, 0).unwrap().is_empty());
+        let all = list_rows(&db, true, 2).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|n| n.read), "--all includes read rows");
     }
 }

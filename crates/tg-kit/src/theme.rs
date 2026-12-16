@@ -873,6 +873,19 @@ mod tests {
     }
 
     #[test]
+    fn signed_hex_color_falls_back_and_is_reported() {
+        let l = Theme::from_config_str("[theme.colors]\nbg0 = \"#+12345\"\n");
+        assert_eq!(l.theme.bg0, Theme::prism().bg0);
+        assert_eq!(
+            l.issues,
+            vec![ThemeIssue::InvalidColor {
+                field: "colors.bg0",
+                value: "#+12345".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn default_accent_does_not_clobber() {
         let mut t = Theme::prism();
         t.accent = (1, 2, 3);

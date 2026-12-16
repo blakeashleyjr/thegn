@@ -301,6 +301,14 @@ fn delete_workspace_slug(
     })
 }
 
+fn focused_sidebar_project_removal(
+    sb: &crate::handlers::sidebar_persist::SidebarState,
+    model: &FrameModel,
+) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
+    sb.focused
+        .then(|| sb.selected_project_removal(model).ok_or(()))
+}
+
 /// Rebuild the host keymap for the session's focused workspace (profile +
 /// global + per-workspace + repo-root layers).
 fn rebuild_keymap(
@@ -1779,7 +1787,7 @@ impl SidebarState {
     /// rail mode; otherwise `[ui] sidebar_wide_ratio` of the window when
     /// expanded (Wide), else the user's nudged/dragged width — or, failing
     /// that, the `[ui] sidebar_width` resting default.
-    fn effective_cols(&self, cols: usize) -> usize {
+    pub(crate) fn effective_cols(&self, cols: usize) -> usize {
         match self.mode {
             crate::layout::SidebarMode::Rail => crate::layout::RAIL_COLS,
             _ if self.expanded => ((cols as f32 * crate::layout::sidebar_wide_ratio()) as usize)
@@ -1941,6 +1949,30 @@ impl SidebarState {
         self.cursor = visible_index_of_active(model);
         self.sync(model);
     }
+}
+
+/// Apply the mode cycle shared by the keyboard binding and sidebar mouse
+/// controls. A mouse hit temporarily moves focus into the sidebar for its
+/// geometry; `focus_before_click` restores the zone that owned focus before
+/// that hit, except when hiding a focused sidebar as the keyboard path does.
+pub(crate) fn cycle_sidebar_mode(
+    sb: &mut SidebarState,
+    focus: &mut crate::focus::FocusState,
+    focus_before_click: crate::focus::Zone,
+    cols: usize,
+) -> (bool, usize) {
+    sb.mode = sb.mode.cycle();
+    let want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+    if !want_sidebar && focus_before_click == crate::focus::Zone::Sidebar {
+        focus.zone = crate::focus::Zone::Center;
+        sb.focused = false;
+    } else {
+        focus.zone = focus_before_click;
+        sb.focused = focus_before_click == crate::focus::Zone::Sidebar;
+    }
+    let sidebar_cols = sb.effective_cols(cols);
+    sb.persist("sidebar_mode", sb.mode.as_key());
+    (want_sidebar, sidebar_cols)
 }
 
 /// Project the loop-owned plugin row store onto the current sidebar rows.
@@ -4241,6 +4273,10 @@ pub(crate) enum HostInputKind {
         repo_root: String,
         old_path: String,
         old_branch: String,
+        /// The group's `{slug}/{branch}` name when the prompt opened, so a
+        /// completion can still re-key the registry if the group left the
+        /// session meanwhile.
+        old_tab: String,
     },
     /// Save the active tab's layout under the typed name (item 115).
     SaveLayout,
@@ -10114,6 +10150,7 @@ async fn event_loop<T: Terminal>(
                                 repo_root,
                                 old_path: g.path.clone(),
                                 old_branch: branch,
+                                old_tab: g.name.clone(),
                             },
                         ));
                         model.status = "Rename worktree: edit the branch name (Esc cancels)".into();
@@ -13822,6 +13859,7 @@ async fn event_loop<T: Terminal>(
             &mut host_budget,
             &mut ingress_rotation,
         );
+        host_heal.note_recoveries(&hout.ready_hosts);
         let host_more = hout.more;
         if hout.dirty {
             crate::host_ui::merge_live(&mut model.panel.hosts, &host_runtime);
@@ -16837,31 +16875,16 @@ async fn event_loop<T: Terminal>(
                     }
                 }
                 RefreshKind::Weather(snap, key) => {
-                    // Only a CHANGED reading repaints. A cached redelivery
-                    // (every restart, and every poll inside the interval) is
-                    // byte-identical, and a half-hourly datum must not become a
-                    // half-hourly repaint source.
-                    // A poll in flight across a reload that moved the cache row
-                    // delivers the old place: drop it (THE-2006). Compared
-                    // against `current_config`, which the WeatherPoll arm also
-                    // polls with (model.weather_cfg is re-applied after model
-                    // swaps, so it is not used here).
-                    let live = crate::hydrate_weather::live_key(
+                    let (changed, popup_changed) = apply_weather_result(
+                        &mut model,
+                        &mut bar_detail,
                         &current_config.weather,
                         crate::calendar_docs::CalendarDocs::env_locale().as_deref(),
+                        &key,
+                        *snap,
                     );
-                    if key == live && model.weather.as_ref() != Some(&*snap) {
-                        model.weather = Some(*snap);
-                        // `bars_dirty`, never `dirty`: this is the clock tick's
-                        // damage class — two 1-row rects — not a full-chrome
-                        // recompose. `render_plan`'s tests are the gate.
-                        bars_dirty = true;
-                        // An open calendar popup carries the same reading —
-                        // handed the model's field, so the block and the bar
-                        // can never disagree.
-                        dirty |=
-                            crate::detail::retick_open(&mut bar_detail, model.weather.as_ref());
-                    }
+                    bars_dirty |= changed;
+                    dirty |= popup_changed;
                 }
                 // Consider a fleet read for the `fleet` burn badge. The slot
                 // exists only while the widget is placed and a provider env is
@@ -19309,8 +19332,11 @@ async fn event_loop<T: Terminal>(
                             // Sit the caret AFTER any predicted (not-yet-echoed)
                             // text, so it tracks where you're typing during the
                             // round-trip.
-                            let col = (cur_col as usize + p.predicted().len())
-                                .min(rect.cols.saturating_sub(1));
+                            let col = crate::compositor::predicted_caret_col(
+                                cur_col,
+                                rect.cols,
+                                p.predicted(),
+                            );
                             // Clamp the row like the column: a pane whose emulator is
                             // momentarily taller than its rect (shrunk layout, PTY
                             // resize not yet applied) must not park the caret outside.
@@ -21036,6 +21062,7 @@ async fn event_loop<T: Terminal>(
                         // click now resolves against the same `build_sidebar` pass
                         // the renderer actually painted, so two-tier rows map to the
                         // right index.
+                        let focus_before_click = focus.zone;
                         focus.zone = crate::focus::Zone::Sidebar;
                         match crate::handlers::sidebar_mouse::on_left_press(
                             &mut sidebar_mouse_ui,
@@ -21049,6 +21076,20 @@ async fn event_loop<T: Terminal>(
                             std::time::Instant::now(),
                         ) {
                             crate::handlers::sidebar_mouse::PressOut::Consumed => {}
+                            crate::handlers::sidebar_mouse::PressOut::CycleMode => {
+                                // The header mode chip / rail glyph: the same
+                                // full → rail → hidden cycle as
+                                // `Action::ToggleSidebar`.
+                                (want_sidebar, sidebar_cols) = cycle_sidebar_mode(
+                                    &mut sb,
+                                    &mut focus,
+                                    focus_before_click,
+                                    cols,
+                                );
+                                chrome = recompute_chrome!();
+                                sb.sync(&mut model);
+                                need_relayout = true;
+                            }
                             crate::handlers::sidebar_mouse::PressOut::Activate {
                                 target,
                                 force_center,
@@ -23013,6 +23054,7 @@ async fn event_loop<T: Terminal>(
                                         repo_root,
                                         old_path,
                                         old_branch,
+                                        old_tab,
                                     } => {
                                         // Run the git branch-rename + worktree-move
                                         // off the loop (audit run.rs:12131): several
@@ -23022,9 +23064,12 @@ async fn event_loop<T: Terminal>(
                                         // by the now-possibly-stale captured index
                                         // (audit run.rs:12147).
                                         crate::handlers::worktree_rename::request(
-                                            repo_root,
-                                            old_path,
-                                            old_branch,
+                                            crate::handlers::worktree_rename::RenameTarget {
+                                                repo_root,
+                                                old_path,
+                                                old_branch,
+                                                old_tab,
+                                            },
                                             text.to_string(),
                                             current_config.clone(),
                                             &rename_tx,
@@ -23975,6 +24020,7 @@ async fn event_loop<T: Terminal>(
                             {
                                 crate::handlers::attention::mark_all_read(
                                     &mut model,
+                                    &session,
                                     &refresh_tx,
                                     &waker,
                                 );
@@ -26534,9 +26580,15 @@ async fn event_loop<T: Terminal>(
                                                 .map(|g| (g.path.clone(), g.active_tab))
                                                 .collect();
                                             let active_path = active_tab_path(&session);
+                                            let checked_home_repos: Vec<String> = model
+                                                .sidebar_workspaces
+                                                .iter()
+                                                .map(|(_, _, _, root)| root.clone())
+                                                .collect();
                                             let active_repo =
                                                 crate::handlers::take_me_there::active_repo_path(
                                                     &active_path.to_string_lossy(),
+                                                    &checked_home_repos,
                                                     &model.sidebar_db_worktrees,
                                                 );
                                             match crate::handlers::take_me_there::pr_row_at(
@@ -26566,12 +26618,12 @@ async fn event_loop<T: Terminal>(
                                                 ) => {
                                                     let p = p.clone();
                                                     let linked = active_repo
+                                                        .as_deref()
                                                         .and_then(|repo| {
-                                                            model.sidebar_db_worktrees.iter().find(
-                                                                |w| {
-                                                                    w.branch == p.head_ref
-                                                                        && w.repo_path == repo
-                                                                },
+                                                            crate::handlers::take_me_there::linked_worktree_for_branch(
+                                                                &p.head_ref,
+                                                                repo,
+                                                                &model.sidebar_db_worktrees,
                                                             )
                                                         })
                                                         .and_then(|w| {
@@ -26723,9 +26775,15 @@ async fn event_loop<T: Terminal>(
                                                 .collect();
                                             let active_path = active_tab_path(&session);
                                             let active_path_text = active_path.to_string_lossy();
+                                            let checked_home_repos: Vec<String> = model
+                                                .sidebar_workspaces
+                                                .iter()
+                                                .map(|(_, _, _, root)| root.clone())
+                                                .collect();
                                             let active_repo =
                                                 crate::handlers::take_me_there::active_repo_path(
                                                     active_path_text.as_ref(),
+                                                    &checked_home_repos,
                                                     &model.sidebar_db_worktrees,
                                                 );
                                             if let Some(row) = rows.get(panel_ui.cursor) {
@@ -26733,7 +26791,7 @@ async fn event_loop<T: Terminal>(
                                                     row,
                                                     &groups,
                                                     &model.sidebar_db_worktrees,
-                                                    active_repo,
+                                                    active_repo.as_deref(),
                                                 ) {
                                                     crate::panel::sections::my_work::EnterTarget::Jump(target) => {
                                                         let (hydrate, pending) = activate_row!(target);
@@ -27468,8 +27526,14 @@ async fn event_loop<T: Terminal>(
                                 .map(|g| (g.path.clone(), g.active_tab))
                                 .collect();
                             let active_path = active_tab_path(&session);
+                            let checked_home_repos: Vec<String> = model
+                                .sidebar_workspaces
+                                .iter()
+                                .map(|(_, _, _, root)| root.clone())
+                                .collect();
                             let active_repo = crate::handlers::take_me_there::active_repo_path(
                                 &active_path.to_string_lossy(),
+                                &checked_home_repos,
                                 &model.sidebar_db_worktrees,
                             );
                             match crate::handlers::take_me_there::pr_row_at(
@@ -27480,10 +27544,13 @@ async fn event_loop<T: Terminal>(
                                 Some(crate::handlers::take_me_there::PrRow::OpenPr(p)) => {
                                     let p = p.clone();
                                     let linked = active_repo
+                                        .as_deref()
                                         .and_then(|repo| {
-                                            model.sidebar_db_worktrees.iter().find(|w| {
-                                                w.branch == p.head_ref && w.repo_path == repo
-                                            })
+                                            crate::handlers::take_me_there::linked_worktree_for_branch(
+                                                &p.head_ref,
+                                                repo,
+                                                &model.sidebar_db_worktrees,
+                                            )
                                         })
                                         .and_then(|w| {
                                             crate::nav::worktree_row_target(
@@ -29385,40 +29452,20 @@ async fn event_loop<T: Terminal>(
                                             // (never silently crosses workspaces).
                                             match sb.new_worktree_target(&model, focus.sidebar()) {
                                                 NewWorktreeTarget::Root(root) => {
-                                                    let repo_root =
-                                                        crate::handlers::sidebar_keys::resolve_repo_root(
-                                                            &model,
-                                                            &root,
-                                                            thegn_core::repo::main_worktree,
-                                                        );
-                                                    if let Some(root) = repo_root {
-                                                        begin_worktree_preset(
-                                                            root,
-                                                            name,
-                                                            sandbox,
-                                                            agent,
-                                                            base,
-                                                            keymap.config(),
-                                                            &mut create_gen,
-                                                            &create_tx,
-                                                            &waker,
-                                                            &mut inflight,
-                                                            &mut wizard_ui,
-                                                            &mut model,
-                                                        );
-                                                    } else {
-                                                        let message =
-                                                            "new-worktree: not inside a git repository";
-                                                        thegn_core::msg::warn(message);
-                                                        toasts.push(
-                                                            crate::toast::priority_color(
-                                                                thegn_core::notification::Priority::Alert,
-                                                            ),
-                                                            message,
-                                                            std::time::Instant::now(),
-                                                            crate::toast::DEFAULT_TTL,
-                                                        );
-                                                    }
+                                                    begin_worktree_preset(
+                                                        root,
+                                                        name,
+                                                        sandbox,
+                                                        agent,
+                                                        base,
+                                                        keymap.config(),
+                                                        &mut create_gen,
+                                                        &create_tx,
+                                                        &waker,
+                                                        &mut inflight,
+                                                        &mut wizard_ui,
+                                                        &mut model,
+                                                    );
                                                 }
                                                 NewWorktreeTarget::Refuse(msg) => {
                                                     model.status = msg.into();
@@ -30106,16 +30153,14 @@ async fn event_loop<T: Terminal>(
                                 // Cycle Full → Rail → Hidden. The rail keeps
                                 // ambient activity visible; Hidden reclaims the
                                 // columns for the center.
-                                sb.mode = sb.mode.cycle();
-                                want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
-                                sidebar_cols = sb.effective_cols(cols);
-                                sb.persist("sidebar_mode", sb.mode.as_key());
+                                let focus_before_action = focus.zone;
+                                (want_sidebar, sidebar_cols) = cycle_sidebar_mode(
+                                    &mut sb,
+                                    &mut focus,
+                                    focus_before_action,
+                                    cols,
+                                );
                                 chrome = recompute_chrome!();
-                                // Only the Hidden leg surrenders keyboard focus.
-                                if !want_sidebar && focus.sidebar() {
-                                    focus.zone = crate::focus::Zone::Center;
-                                    sb.focused = false;
-                                }
                                 sb.sync(&mut model);
                                 need_relayout = true;
                             }
@@ -31491,13 +31536,7 @@ async fn event_loop<T: Terminal>(
                                 // workspace, not a CD-relative convenience.
                                 match sb.new_worktree_target(&model, focus.sidebar()) {
                                     NewWorktreeTarget::Root(root) => {
-                                        let repo_root =
-                                            crate::handlers::sidebar_keys::resolve_repo_root(
-                                                &model,
-                                                &root,
-                                                thegn_core::repo::main_worktree,
-                                            )
-                                            .map(|p| p.to_string_lossy().into_owned());
+                                        let repo_root = Some(root.to_string_lossy().into_owned());
                                         match (names.is_empty(), repo_root) {
                                             (true, _) => {
                                                 model.status =
@@ -32057,11 +32096,16 @@ async fn event_loop<T: Terminal>(
                                 // the sidebar's own remove path; the palette keeps
                                 // sidebar focus, so this is what "Remove project"
                                 // from Ctrl+Space means there.
-                                if sb.focused
-                                    && let Some(out) = sb.selected_project_removal(&model)
-                                {
-                                    let mut synth: Option<crate::keymap::Action> = None;
-                                    dispatch_sidebar_outcome!(out, &mut synth);
+                                if let Some(target) = focused_sidebar_project_removal(&sb, &model) {
+                                    match target {
+                                        Ok(out) => {
+                                            let mut synth: Option<crate::keymap::Action> = None;
+                                            dispatch_sidebar_outcome!(out, &mut synth);
+                                        }
+                                        Err(()) => {
+                                            model.status = "Select a project to remove".into();
+                                        }
+                                    }
                                     dirty = true;
                                     continue;
                                 }
@@ -32246,39 +32290,19 @@ async fn event_loop<T: Terminal>(
                                 // silently cross workspaces.
                                 match sb.new_worktree_target(&model, focus.sidebar()) {
                                     NewWorktreeTarget::Root(root) => {
-                                        let repo_root =
-                                            crate::handlers::sidebar_keys::resolve_repo_root(
-                                                &model,
-                                                &root,
-                                                thegn_core::repo::main_worktree,
-                                            );
-                                        if let Some(root) = repo_root {
-                                            begin_worktree_wizard(
-                                                root,
-                                                None,
-                                                None,
-                                                keymap.config(),
-                                                &mut create_gen,
-                                                &create_tx,
-                                                &waker,
-                                                &mut inflight,
-                                                &mut wizard_cmd_tx,
-                                                &mut wizard_ui,
-                                                &mut model,
-                                            );
-                                        } else {
-                                            let message =
-                                                "new-worktree: not inside a git repository";
-                                            thegn_core::msg::warn(message);
-                                            toasts.push(
-                                                crate::toast::priority_color(
-                                                    thegn_core::notification::Priority::Alert,
-                                                ),
-                                                message,
-                                                std::time::Instant::now(),
-                                                crate::toast::DEFAULT_TTL,
-                                            );
-                                        }
+                                        begin_worktree_wizard(
+                                            root,
+                                            None,
+                                            None,
+                                            keymap.config(),
+                                            &mut create_gen,
+                                            &create_tx,
+                                            &waker,
+                                            &mut inflight,
+                                            &mut wizard_cmd_tx,
+                                            &mut wizard_ui,
+                                            &mut model,
+                                        );
                                     }
                                     NewWorktreeTarget::Refuse(msg) => {
                                         model.status = msg.into();
@@ -33085,6 +33109,7 @@ async fn event_loop<T: Terminal>(
                             Action::MarkAllRead => {
                                 crate::handlers::attention::mark_all_read(
                                     &mut model,
+                                    &session,
                                     &refresh_tx,
                                     &waker,
                                 );
@@ -33450,6 +33475,30 @@ async fn event_loop<T: Terminal>(
             Ok(_) => {}
         }
     }
+}
+
+pub(crate) fn apply_weather_result(
+    model: &mut crate::chrome::FrameModel,
+    bar_detail: &mut Option<crate::detail::DetailOverlay>,
+    cfg: &thegn_core::config_weather::WeatherConfig,
+    locale: Option<&str>,
+    key: &str,
+    snap: thegn_core::weather::WeatherSnapshot,
+) -> (bool, bool) {
+    // Only a CHANGED reading repaints. A cached redelivery (every restart, and
+    // every poll inside the interval) is byte-identical, and a half-hourly datum
+    // must not become a half-hourly repaint source.
+    // Compare against the live config: a one-shot location poll can outlive a
+    // reload that disables weather without changing its cache key.
+    if !cfg.is_active()
+        || key != crate::hydrate_weather::live_key(cfg, locale)
+        || model.weather.as_ref() == Some(&snap)
+    {
+        return (false, false);
+    }
+    model.weather = Some(snap);
+    let popup_changed = crate::detail::retick_open(bar_detail, model.weather.as_ref());
+    (true, popup_changed)
 }
 
 /// Compose the only content allowed on a terminal below the supported frame size.

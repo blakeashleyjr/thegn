@@ -151,7 +151,7 @@ fn build_route(
 /// Resolves a provider's keys and pushes one lane per key. 0/1 key → one lane
 /// (`pool: None`); N keys → N contiguous lanes sharing one [`CredPool`].
 fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
-    let keys = resolve_keys(p);
+    let keys = resolve_keys_with_weights(p);
     let wire = match p.kind {
         thegn_core::config_model_proxy::ModelProviderKind::Anthropic => Wire::Anthropic,
         thegn_core::config_model_proxy::ModelProviderKind::AzureOpenai => Wire::AzureOpenAi,
@@ -183,29 +183,40 @@ fn expand_backend(p: &ProviderEntry, model: &str, priority: &mut Vec<Backend>) {
 
     match keys.len() {
         0 => priority.push(mk(String::new(), String::new(), None)),
-        1 => priority.push(mk(String::new(), keys.into_iter().next().unwrap(), None)),
+        1 => priority.push(mk(String::new(), keys[0].0.clone(), None)),
         _ => {
             let strategy = KeyStrategy::parse(&p.key_strategy);
-            let pool = Arc::new(CredPool::new(strategy, p.key_weights.clone()));
-            for (i, key) in keys.into_iter().enumerate() {
+            let weights = if p.key_weights.is_empty() {
+                Vec::new()
+            } else {
+                keys.iter().map(|(_, weight)| *weight).collect()
+            };
+            let pool = Arc::new(CredPool::new(strategy, weights));
+            for (i, (key, _)) in keys.into_iter().enumerate() {
                 priority.push(mk(format!("#{i}"), key, Some(pool.clone())));
             }
         }
     }
 }
 
-/// Resolves a provider's SecretRefs into key material, deduping while preserving
-/// order and dropping unresolvable/empty entries. `subscription`/keyless
-/// providers legitimately resolve to zero keys.
-fn resolve_keys(p: &ProviderEntry) -> Vec<String> {
+/// Resolves SecretRefs into key material and pairs each key with its declared
+/// weight. Empty, unresolvable, and duplicate keys are omitted. `subscription`/
+/// keyless providers legitimately resolve to zero keys.
+fn resolve_keys_with_weights(p: &ProviderEntry) -> Vec<(String, u32)> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let mut weight_index = 0;
     for raw in std::iter::once(&p.api_key).chain(p.api_keys.iter()) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let weight = p.key_weights.get(weight_index).copied().unwrap_or(1);
+        weight_index += 1;
         let Some(key) = resolve_ref(raw) else {
             continue;
         };
         if seen.insert(key.clone()) {
-            out.push(key);
+            out.push((key, weight));
         }
     }
     out
@@ -287,6 +298,63 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn admitted_reserved_provider_survives_host_handoff_but_is_not_routable() {
+        struct EmptyEnv;
+        impl thegn_core::config::EnvSource for EmptyEnv {
+            fn get(&self, _key: &str) -> Option<String> {
+                None
+            }
+        }
+
+        let body = br#"
+            [model_proxy]
+            enabled = true
+
+            [[model_proxy.providers]]
+            name = "gemini"
+            kind = "google"
+            base_url = "https://example.com"
+            subscription = true
+
+            [[model_proxy.providers]]
+            name = "openai"
+            kind = "openai"
+            base_url = "https://example.com/v1"
+            subscription = true
+
+            [[model_proxy.routes]]
+            name = "standard"
+            backends = [
+                { provider = "gemini", model = "gemini-2" },
+                { provider = "openai", model = "gpt-test" },
+            ]
+        "#;
+        let env = EmptyEnv;
+        let paths = thegn_core::config::PathExpansionContext::from_home(std::path::PathBuf::from(
+            "/captured/home",
+        ));
+        let admitted =
+            thegn_core::config_admission::admit_layers(thegn_core::config_admission::LayerInputs {
+                defaults: thegn_core::config::Config::default(),
+                base: thegn_core::config_admission::SourceInput::bytes("base", false, body),
+                profile: None,
+                env: &env,
+                overrides: &[],
+                paths: &paths,
+            })
+            .expect("mixed reserved and implemented providers are admitted");
+
+        // This is the JSON handoff written by the host for the proxy daemon.
+        let handoff = serde_json::to_string(&admitted.config().model_proxy).unwrap();
+        let proxy_config: ModelProxyConfig = serde_json::from_str(&handoff).unwrap();
+        let runtime = build(&proxy_config).unwrap();
+        let lanes = &runtime.routes[0].priority;
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].name, "openai");
+        assert_eq!(lanes[0].model, "gpt-test");
     }
 
     #[test]
@@ -430,5 +498,52 @@ mod tests {
         assert_eq!(resolve_ref("sk-literal"), None); // raw literal ignored
         // SAFETY: nextest runs each test in its own process; RR_ENV is read only here.
         unsafe { std::env::remove_var("RR_ENV") };
+    }
+
+    #[test]
+    fn weighted_keys_keep_weights_after_unresolved_secret_refs() {
+        // SAFETY: nextest runs each test in its own process; these variables
+        // are only read by this test.
+        unsafe {
+            std::env::set_var("WEIGHTED_K2", "key-2");
+            std::env::set_var("WEIGHTED_K3", "key-3");
+        }
+        let mut cfg = base_cfg();
+        cfg.providers.push(ProviderEntry {
+            name: "weighted".into(),
+            api_keys: vec![
+                "env:WEIGHTED_MISSING".into(),
+                "env:WEIGHTED_K2".into(),
+                "env:WEIGHTED_K3".into(),
+            ],
+            key_strategy: "weighted".into(),
+            key_weights: vec![9, 1, 3],
+            ..Default::default()
+        });
+        cfg.routes.push(RouteEntry {
+            name: "standard".into(),
+            backends: vec![RouteBackend {
+                provider: "weighted".into(),
+                model: "test-model".into(),
+            }],
+            ..Default::default()
+        });
+
+        let runtime = build(&cfg).unwrap();
+        let lanes = &runtime.routes[0].priority;
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].api_key, "key-2");
+        assert_eq!(lanes[1].api_key, "key-3");
+        let pool = lanes[0].pool.as_ref().unwrap();
+        assert_eq!(pool.order(2, 0), vec![1, 0]);
+        assert_eq!(pool.order(2, 0), vec![0, 1]);
+        assert_eq!(pool.order(2, 0), vec![1, 0]);
+        assert_eq!(pool.order(2, 0), vec![1, 0]);
+
+        // SAFETY: serialized within this test; these variables are only read here.
+        unsafe {
+            std::env::remove_var("WEIGHTED_K2");
+            std::env::remove_var("WEIGHTED_K3");
+        }
     }
 }

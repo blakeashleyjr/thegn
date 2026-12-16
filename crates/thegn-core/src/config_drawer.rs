@@ -310,7 +310,14 @@ pub fn validate_drawer_cwd(scope: DrawerScope, cwd: &str) -> Result<(), String> 
     match scope {
         DrawerScope::Worktree => {
             let path = Path::new(cwd);
-            if path.is_absolute() || cwd == "~" || cwd.starts_with("~/") {
+            // `is_absolute` alone misses Windows rooted (`\dir`) and
+            // drive-relative (`C:dir`) paths, which `Path::join` would let
+            // replace the worktree prefix.
+            let rooted = path.has_root()
+                || path
+                    .components()
+                    .any(|component| matches!(component, Component::Prefix(_)));
+            if path.is_absolute() || rooted || cwd == "~" || cwd.starts_with("~/") {
                 return Err("worktree drawer_cwd must be relative to the worktree".into());
             }
             if path
@@ -453,6 +460,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cwd, PathBuf::from("/home/user/.db"));
+    }
+
+    #[test]
+    fn worktree_cwd_rejects_windows_rooted_and_drive_relative_paths() {
+        if !crate::testenv::require_or_skip("Windows path semantics", cfg!(windows)) {
+            return;
+        }
+        for cwd in [r"\escape", r"C:escape", r"\\server\share\x"] {
+            assert!(
+                validate_drawer_cwd(DrawerScope::Worktree, cwd).is_err(),
+                "{cwd}"
+            );
+            assert!(
+                resolve_drawer_cwd(
+                    DrawerScope::Worktree,
+                    Some(cwd),
+                    Path::new(r"C:\worktree"),
+                    Path::new(r"C:\home"),
+                )
+                .is_err(),
+                "{cwd}"
+            );
+        }
+        assert!(validate_drawer_cwd(DrawerScope::Worktree, r"sub\dir").is_ok());
     }
 
     #[test]

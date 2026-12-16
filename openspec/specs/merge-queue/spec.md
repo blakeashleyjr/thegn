@@ -310,6 +310,12 @@ quarantined while ownership is unresolved.
 - **THEN** the result is `gate_error`, the gate workspace is quarantined and
   reported by `thegn doctor`, and a later gate does not reuse or delete it
 
+#### Scenario: Native gate verification failure is reported by doctor
+
+- **WHEN** a native gate retains its workspace after snapshot or workspace-input
+  verification fails
+- **THEN** the retained workspace is quarantined and reported by `thegn doctor`
+
 #### Scenario: An already-merged branch is a no-op
 
 - **WHEN** a queued branch's tip is already an ancestor of the target
@@ -665,6 +671,13 @@ become an expiry-sweep candidate.
 - **THEN** the expiry sweep does not collect it, because only queue-recorded
   `landed` rows are sweep candidates
 
+#### Scenario: A main-checkout alias creates no landed queue row
+
+- **WHEN** `thegn land` succeeds from the main checkout through a relative,
+  symlinked, or otherwise non-canonical path
+- **THEN** the main checkout remains unregistered, is not filed, and creates no
+  landed queue row
+
 ### Requirement: Push mode lands locally and pushes origin
 
 When `[merge_queue] remote_mode = "push"`, a remote/provider worktree SHALL
@@ -961,6 +974,21 @@ admission and MUST refuse unknown dirty state or changed local Git identity.
 - **WHEN** a selected worktree changes branch, HEAD, repository or placement
 - **THEN** snapshot admission refuses instead of resolving a new mutation target.
 
+#### Scenario: An operation is in progress in the worktree
+
+- **WHEN** a selected worktree has `MERGE_HEAD`, `CHERRY_PICK_HEAD` or
+  `REVERT_HEAD`, including a clean worktree left by `merge --no-commit -s ours`
+  or an operation whose conflicts are resolved and staged
+- **THEN** the snapshot refuses and leaves HEAD, the index and the in-progress
+  operation untouched rather than committing (and so concluding) it.
+
+#### Scenario: Relative Git backlink identifies the same checkout
+
+- **WHEN** strict snapshot admission reads a relative Git backlink from a
+  worktree's administrative directory
+- **THEN** it resolves that backlink against the administrative directory and
+  accepts it only when it identifies the same checkout.
+
 ### Requirement: Preserve exact drain outcome metadata
 
 Drain status transitions SHALL distinguish result OIDs, actual conflict paths
@@ -1113,10 +1141,20 @@ addressable so per-row actions target the selected entry.
 
 #### Scenario: Retrying a blocked row
 
-- **WHEN** the user presses `r` on a row whose status is `deferred`,
-  `gate_failed`, or `needs_human`
+- **WHEN** the user presses `r` on a saved row with a non-empty target branch
+  and status `deferred`, `gate_failed`, or `needs_human`
 - **THEN** the entry is re-queued (status reset to `queued`, failure details
   cleared) for the next drain
+
+#### Scenario: Retry refuses a projected or incomplete held row
+
+- **WHEN** the displayed held row is only a live projection and has not been
+  saved, or its saved target branch is empty
+- **THEN** the panel does not create or overwrite a queue row
+- **AND** a projected row reports that it is still loading or was removed and
+  asks the user to refresh
+- **AND** a saved row with no target branch explains that its queue record must
+  be repaired or removed before retrying
 
 #### Scenario: Landing a ready row
 
@@ -1297,9 +1335,13 @@ location metadata without probing remote paths on the local host.
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
 without an owner "yes" recorded for that repository. Startup MUST NOT ask for
 consent on the raw terminal; without recorded consent, hooks remain untouched
-until the owner explicitly records a choice in the repository's git dir. A
+until the owner explicitly records a choice in the repository's common git dir. A
 non-interactive start with no recorded answer MUST leave the hooks untouched.
 A guard hook of ours already installed MAY keep being refreshed.
+When a foreign hook occupies the installation slot and `.thegn-orig` already
+preserves a different foreign hook, startup MUST preserve both files and skip
+installation. `thegn doctor` MUST report this collision and explain that the
+owner can combine both hooks' behavior into one executable before restarting.
 
 #### Scenario: First interactive start in a repo
 
@@ -1311,3 +1353,11 @@ A guard hook of ours already installed MAY keep being refreshed.
 
 - **WHEN** the recorded answer is no, or the start is non-interactive without an answer
 - **THEN** the hooks directory is not modified
+
+#### Scenario: Two distinct foreign hooks need preserving
+
+- **WHEN** different foreign hooks occupy `pre-merge-commit` and
+  `pre-merge-commit.thegn-orig`
+- **THEN** startup leaves both hooks untouched and skips guard installation
+- **AND** `thegn doctor` reports the collision and explains how to preserve
+  both hooks' behavior before restarting

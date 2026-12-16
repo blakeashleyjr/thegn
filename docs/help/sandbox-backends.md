@@ -303,7 +303,9 @@ trees; the current linked worktree's own `<admin>/modules/` remains writable.
 On systemd a repository outside `$HOME` gets a read-only git directory with
 only the write policy's carve-outs writable. For profile `standard` and above, a local
 worktree's existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
-are read-only too, because the host later runs them. `standard` is an accident
+are read-only too, because the host later runs them. The `tasks.json` pin is
+included only when `.vscode` is a real directory; it is omitted when `.vscode`
+is a symlink, even if the target contains `tasks.json`. `standard` is an accident
 guard, not a boundary against a hostile agent: files the sandbox creates fresh
 are not pinned, and Landlock-only cannot pin.
 

@@ -11,6 +11,7 @@
 //! by the Linux-testable `applescript_parse`.
 
 use futures::future::BoxFuture;
+use tokio::process::Command;
 
 use crate::model::{LoopMode, MediaState, Playlist};
 use crate::{MediaBackend, MediaCaps, MediaError};
@@ -189,7 +190,10 @@ impl MediaBackend for AppleScript {
 
 /// Run an AppleScript via `osascript -e`, returning trimmed stdout.
 async fn osascript(script: &str) -> Result<String, MediaError> {
-    let mut cmd = tokio::process::Command::new("osascript");
+    osascript_with_command(script, Command::new("osascript")).await
+}
+
+async fn osascript_with_command(script: &str, mut cmd: Command) -> Result<String, MediaError> {
     cmd.arg("-e").arg(script);
     let out = crate::helper::output(cmd, crate::helper::Limits::OP)
         .await
@@ -202,5 +206,29 @@ async fn osascript(script: &str) -> Result<String, MediaError> {
             out.status.code(),
             &out.stderr,
         )))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::osascript_with_command;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn failed_osascript_with_empty_stderr_reports_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("osascript");
+        std::fs::write(&helper, "#!/bin/sh\nexit 7\n").unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        assert!(matches!(
+            osascript_with_command("ignored", Command::new(helper))
+                .await,
+            Err(crate::MediaError::Backend(message))
+                if message == "osascript exited with status 7"
+        ));
     }
 }

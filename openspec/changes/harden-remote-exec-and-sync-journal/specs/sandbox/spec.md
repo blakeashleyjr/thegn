@@ -21,6 +21,19 @@ silently skipped and reported as success.
 - **WHEN** a provider file's read size differs from its listed size
 - **THEN** pull-back fails and retains its retry record
 
+### Requirement: Provider sync admits only representable local paths
+
+Before uploading any file, provider sync SHALL validate every local path
+component against the remote path safety rules. If a component cannot be
+represented safely on the provider and supported host filesystems, upload
+SHALL fail with the offending local path and SHALL perform no provider writes.
+
+#### Scenario: Unsupported local component
+
+- **WHEN** a local worktree contains a file with a component that remote
+  listings would reject, such as a Unix filename containing `\\`
+- **THEN** sync upload fails with that local path before writing any file
+
 ### Requirement: Pull-back survives restarts
 
 thegn SHALL journal every successful `data = "sync"` upload, and close or
@@ -46,6 +59,11 @@ journal, keeping the sandbox when the pull does not succeed.
 
 - **WHEN** an entry cannot be read or its target no longer matches the env
 - **THEN** the command refuses, keeps the entry and names the file
+
+#### Scenario: Mismatched journal file beside a failed entry
+
+- **WHEN** the journal contains a failed pull-back and a file whose name does not match its worktree
+- **THEN** `env sync-retry` retries the valid failed entry, reports the rejected filename, and retains the mismatched file
 
 ### Requirement: Exec routes to the owning account
 

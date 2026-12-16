@@ -238,9 +238,12 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 A WebSocket attach stream SHALL expose a `Hello` frame as its first
 client-visible frame. The client MUST validate its protocol version before
-accepting pane frames, and the attach pump MUST NOT publish a snapshot or delta
-ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
-`PaneSnapshot` before live `PaneDelta` frames.
+accepting pane frames. The `Hello` scope list MUST be an array of strings;
+unknown scope names MUST be ignored so a newer server can greet an older client
+without making the stream undecodable. A malformed scope list MUST be rejected.
+The attach pump MUST NOT publish a snapshot or delta ahead of the greeting.
+After `Hello`, a warm attach SHALL provide its initial `PaneSnapshot` before
+live `PaneDelta` frames.
 
 #### Scenario: Greeting precedes an immediately available snapshot
 
@@ -352,6 +355,15 @@ and Events terminate with `PERMISSION_DENIED`.
 - **THEN** the stream terminates using its transport's authorization behavior
   within five seconds
 
+#### Scenario: A redeemer cannot claim a host-reserved label
+
+- **WHEN** a client redeems a pairing code with a device label the host
+  reserves for credentials it mints itself (`lead`, `lead:…`,
+  `route-to-host:…`), or with a label over 128 bytes or carrying a control
+  character
+- **THEN** the redeem is refused as a bad request before the code is
+  consumed, and the rejected redemption mints no token
+
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.
@@ -461,6 +473,20 @@ capabilities remain cataloged: MCP does not own a session client id to detach,
 and clearing a repository's entire merge queue is an operator recovery action.
 Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 
+HTTP and gRPC `merge.clear` SHALL resolve its target to a registered local
+worktree before invoking host Git or changing queue rows. An exact registered
+remote worktree identifier MUST be refused because it is opaque to host Git,
+including when the identifier happens to name a local checkout. An
+unregistered target MUST return the control plane's not-found outcome and leave
+all merge queue rows unchanged.
+
+#### Scenario: Merge clear refuses remote and unregistered targets
+
+- **WHEN** an HTTP or gRPC client requests `merge.clear` for an exact remote
+  worktree identifier or an unregistered target
+- **THEN** the control plane returns not found and does not invoke local Git or
+  alter any merge queue row
+
 #### Scenario: A scope-excluded tool is refused
 
 - **WHEN** the server runs with `--scopes` that exclude a tool's required
@@ -519,6 +545,15 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** a verb gains a route in the `ROUTES` table
 - **THEN** `thegn api call <its id>` performs it without any `thegn api` code change
 
+Generic JSON parameters SHALL fill path placeholders from strings, numbers, or
+booleans; null, array, and object path values SHALL be rejected. Remaining
+parameters SHALL be percent-encoded query values on `GET` and `DELETE` calls,
+and declared query parameters SHALL be encoded on every method. Recognized
+query fields with JSON `null` SHALL be omitted where the route treats them as
+absent; unsupported fields on strict query routes SHALL be retained for handler
+validation, including when their value is null. Other `POST` parameters SHALL
+remain in the JSON body.
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
@@ -545,6 +580,13 @@ by catalog surface declarations rather than excuses.
 - **THEN** the worktree's branch is enqueued exactly as via
   `POST /v1/merge/add`, and an under-scoped call is rejected with
   `PermissionDenied` before any action
+
+#### Scenario: Split resolves and inherits the same live target on every transport
+
+- **WHEN** a client splits a missing or exited session over HTTP or gRPC
+- **THEN** the request returns `NotFound` and does not open a session; when
+  the target is live, the sibling inherits its worktree, cwd and geometry for
+  every field the request leaves unset
 
 #### Scenario: An unimplemented intended gRPC method is visible debt
 
@@ -598,6 +640,20 @@ unauthenticated-route list grows to exactly `/health`, `/pair`, `/v1/pair`.
 - **WHEN** the page submits a malformed or already-redeemed code
 - **THEN** the redeem is refused with a clear message and no pairing state
   changes
+
+#### Scenario: A redeemer cannot choose a host-reserved label
+
+- **WHEN** `POST /v1/pair` asks for a Lead label (`lead`, `lead:…`) or a
+  `route-to-host:` label
+- **THEN** the redeem is refused like a bad code, the code is not consumed,
+  and no token carrying that label is minted
+
+#### Scenario: Previously redeemed host-reserved labels lose authority
+
+- **WHEN** an approved token redeemed from a pairing code carries a Lead or
+  `route-to-host:` label
+- **THEN** authentication refuses it, while a host-minted token with that
+  label remains valid
 
 ### Requirement: Browser-hosted clients are ordinary paired thin clients
 
@@ -820,7 +876,10 @@ SHALL remain projections of that same taxonomy.
 `thegn events tail` SHALL stream the observer feed with kind and session
 filters, use the CLI's standard emitter for human or NDJSON output, and fail
 clearly when no daemon is reachable. It MUST wait on stream readiness rather
-than poll.
+than poll. Human frame strings MUST neutralize terminal controls and bidi or
+invisible formatting characters, including opaque activity and notice payloads.
+NDJSON MUST escape terminal-sensitive characters while decoding to the same
+frame values received from the daemon.
 
 #### Scenario: Tail activity as NDJSON
 
@@ -843,6 +902,25 @@ fired. An idle wait MUST NOT fire on a just-spawned session that has never been
 busy, an output-match wait MUST consider retained scrollback at registration
 time, and no state transition may be lost between a waiter's registration and
 its first level probe.
+
+The gRPC `Wait` method SHALL treat an empty `condition_kind` as `exited` and
+reject any other unrecognized value with `INVALID_ARGUMENT`. The gRPC `Split`
+method SHALL accept only `right` or `down` for `dir` (empty means `right`),
+require a live target session, and inherit the target's worktree, cwd, rows,
+and columns when the request leaves those fields empty or zero.
+
+#### Scenario: gRPC wait defaults and rejects unknown kinds
+
+- **WHEN** a caller sends an empty `condition_kind` to gRPC `Wait`
+- **THEN** the request waits for `exited`, while an unrecognized kind returns
+  `INVALID_ARGUMENT`
+
+#### Scenario: gRPC split validates and inherits its live target
+
+- **WHEN** a caller splits a live session with an empty direction, cwd, and
+  zero rows and columns
+- **THEN** the split uses `right` and inherits the target's worktree, cwd, and
+  geometry, while an invalid direction or non-live target is rejected
 
 #### Scenario: Waiting for a worker to finish
 
@@ -882,6 +960,33 @@ receive the exit code the tombstone holds.
 - **WHEN** a session dies while a caller is waiting on it
 - **THEN** the wait resolves with the session's exit code, whichever condition
   was being waited on
+
+### Requirement: The status modal shows only live sessions and preserves probe age
+
+The daemon status modal SHALL omit exited-session tombstones from its session
+table and live, attached, and warm counts. When a cached session roster is at
+least 15 seconds old, its summary SHALL be amber and include its age even when
+the roster has no live rows. Attached-client totals SHALL display the full sum
+of the roster's individual counts without 32-bit overflow. Non-zero lease-grace
+and idle-exit policies below one minute SHALL display seconds rather than `0m`.
+
+#### Scenario: A stale roster containing only tombstones has no session table
+
+- **WHEN** the modal reopens with a cached roster containing only exited
+  sessions and its probe is still pending after 15 seconds
+- **THEN** the sessions summary says `none · as of N ago` in amber and no
+  session table is shown
+
+#### Scenario: Large attachment totals remain accurate
+
+- **WHEN** two live sessions each report `u32::MAX` attached clients
+- **THEN** the modal displays their combined total without wrapping
+
+#### Scenario: Sub-minute daemon policies remain visible
+
+- **WHEN** lease grace and idle exit are configured to distinct non-zero
+  durations below one minute
+- **THEN** both policy cells show their respective duration in seconds
 
 ### Requirement: Issue and dispatch orchestration are catalog capabilities
 
@@ -1047,6 +1152,32 @@ topic MUST be truncated to a fixed size cap.
 - **THEN** `thegn config validate` reports an `inbox_secret` shape error, the
   same as for a raw token, rather than passing and failing later to resolve
 
+### Requirement: Configured-agent opens retain only their effective native identity
+
+For a fresh headless `agent:` open, the daemon SHALL mint a UUID and pass it to
+the selected harness only when that harness supports assigned session ids.
+Caller-supplied `native_session_id` values MUST NOT become the identity of a
+fresh conversation on such a harness. The retained live-session recipe SHALL
+record the id passed to the launched harness; if an assignable harness receives
+no id, the recipe SHALL leave the native id absent. For harnesses the daemon
+cannot assign an id to, a valid caller-supplied native id remains available to
+the recipe. Backend selection SHALL be applied before identity assignment and
+recipe retention, so the recorded harness and native identity describe the
+backend that actually launches.
+
+#### Scenario: Fresh Claude identity is daemon-assigned
+
+- **WHEN** a fresh headless Claude launch includes a caller-supplied native id
+- **THEN** the daemon supplies a newly minted UUID when entropy is available,
+  and the live recipe records that UUID; if entropy is unavailable, the
+  harness receives no assigned id and the recipe records no native id
+
+#### Scenario: Backend selection controls native identity
+
+- **WHEN** an agent role selects a named backend with a different harness
+- **THEN** the daemon assigns identity according to that selected harness and
+  retains that harness in the live recipe
+
 ### Requirement: A live session forks into a new sibling session
 
 The daemon SHALL fork a live session — capability `sessions.fork`
@@ -1065,6 +1196,9 @@ forked PTY SHALL inherit the source's current rows and columns. When `harness`
 is supplied, `session` is a native id from `agent.sessions`; the selected
 harness's `FORK` operation is authoritative. If an `agent` is supplied, its
 configured provider MUST match that harness, otherwise the request is refused.
+When a live configured-agent recipe has no native session id, a live fork MUST
+fail before spawning with an error that identifies the source harness and says
+its native session id is unavailable.
 
 #### Scenario: Fork re-runs the recipe
 
@@ -1613,3 +1747,14 @@ in the route before the daemon API is called.
 - **WHEN** a client without write scope submits a layout update, or the update
   names a different session than the route
 - **THEN** the request is rejected before the daemon layout API is called
+
+## Findings
+
+### Snapshot replies still omit a known process exit code (medium)
+
+The tombstone and teardown paths now restore the final screen for a snapshot
+that races session exit, but the `PaneSnapshot` wire frame carries no exit-code
+field. A caller snapshotting a session that exited with a known code therefore
+gets the final screen without the complete screen-and-exit-code contract. Add a
+wire-compatible way to deliver the exit code in a separate change and update
+the late-poller scenario to verify both values.

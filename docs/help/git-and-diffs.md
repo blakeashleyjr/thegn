@@ -51,6 +51,9 @@ unstaged tracked changes while leaving the staged changes applied in the index
 and worktree. `S` with nothing staged reports `nothing staged to stash`, and `U`
 with nothing unstaged reports `no unstaged changes to stash`; neither opens
 the message box.
+`U` is refused before the first commit and while a merge, cherry-pick or
+revert is in progress, because its temporary index commit would end that
+operation. A marker probe error also refuses the operation before any change.
 
 For long-running `process` filters such as Git LFS, diffs reuse one filter per
 worktree and command, with at most 8 in total; a filter idle for 2 minutes is
@@ -104,6 +107,11 @@ leaves recovery to you; inspect the repository, then use the appropriate
 A rebase, move, retag, reword or amend whose oldest commit is the shallow-clone
 boundary is refused with a hint to fetch more history first; it is not rewritten
 as a root.
+If an old-commit amend cannot start, the fixup is removed only while the branch
+still points at that verified fixup commit. If a concurrent writer moved the
+branch, the error leaves its new tip untouched. If a reword cannot start while
+another rebase backend is active, its staged changes stay in the `thegn reword`
+stash; finish or abort the active operation before popping that stash.
 
 ### branches
 
@@ -334,9 +342,12 @@ directory. It refuses a raw `git merge` of the main checkout from inside a
 sandbox and points at `thegn integrate`. Startup never prompts on the raw
 terminal or installs the hook without recorded consent. Until consent is
 recorded, your hooks are left untouched. To enable it, write `yes` to
-`thegn-merge-guard` in the git directory; write `no` to record that choice, or
+`thegn-merge-guard` in the shared git directory (the common directory reported
+by `git rev-parse --git-common-dir`); write `no` to record that choice, or
 set `[git] merge_guard = false` to disable the feature. `thegn doctor` reports
-the hook's state.
+the hook's state. If the hook slot and `.thegn-orig` hold different user hooks,
+startup preserves both and skips installation; `thegn doctor` explains how to
+combine their behavior before restarting.
 
 ## Landing work
 

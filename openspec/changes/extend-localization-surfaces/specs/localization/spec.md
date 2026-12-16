@@ -41,6 +41,14 @@ key is unavailable rather than returning an empty value or panicking.
 - **WHEN** runtime lookup cannot find a localized value
 - **THEN** the en-US value renders rather than an empty label or panic
 
+#### Scenario: Portable default locale does not emit a warning
+
+- **WHEN** `LC_ALL` or `LANG` selects `C` or `POSIX`, with or without a
+  codeset suffix such as `.UTF-8`
+- **THEN** startup selects the built-in default locale, preserves the
+  environment variable as the locale source, and emits no invalid-language
+  diagnostic
+
 ### Requirement: The e2e freeze pins the locale
 
 Under `THEGN_E2E=1` the active locale SHALL resolve to `en-US` regardless of `[ui] language` and the host locale, so muse baselines are locale-deterministic; the pseudolocale hook MUST be inert under the freeze.

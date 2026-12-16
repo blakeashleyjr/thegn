@@ -1757,6 +1757,78 @@ fn read_log_tail_lines_is_bounded_and_snaps_to_line() {
     assert!(lines.iter().all(|l| l.message.starts_with("line ")));
 }
 
+/// A tail window that starts exactly on a line boundary must keep that first
+/// (complete) line; only a genuinely partial first line may be dropped.
+#[test]
+fn read_log_tail_lines_keeps_a_whole_first_line_at_the_window_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    let first = "2026-06-05T12:00:00  INFO  thegn::x  line 0\n";
+    let rest = "2026-06-05T12:00:01  ERROR thegn::x  line 1\n\
+                2026-06-05T12:00:02  INFO  thegn::x  line 2\n";
+    std::fs::write(&path, format!("{first}{rest}")).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 1", "line 2"]);
+
+    // One byte less: the window now starts mid-record, which is dropped.
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64 - 1);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 2"]);
+}
+
+#[test]
+fn read_log_tail_lines_stops_at_the_sampled_length() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    std::fs::write(
+        &path,
+        "2026-06-05T12:00:00  INFO  thegn::x  snapshot\n",
+    )
+    .unwrap();
+    let sampled_len = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"2026-06-05T12:00:01  INFO  thegn::x  appended\n")
+        .unwrap();
+
+    let lines = read_log_tail_lines(&path, sampled_len, 1024);
+    let messages: Vec<&str> = lines.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(messages, ["snapshot"]);
+}
+
+/// The glyph cache is a process-global mutex shared with the event loop and
+/// the remote poller, which all recover a poisoned guard. A panic caught by
+/// hydration's `catch_unwind` while holding it must not turn every later
+/// hydration (or the Across aggregation) into a panic too.
+#[test]
+fn glyph_cache_readers_tolerate_a_poisoned_lock() {
+    let mutex = std::sync::Mutex::new(());
+    let panic_result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = super::lock_recover(&mutex);
+                panic!("poison the test-owned mutex");
+            })
+            .join()
+    });
+    assert!(panic_result.is_err(), "the intentional panic must occur");
+    assert!(mutex.is_poisoned());
+    let _guard = super::lock_recover(&mutex);
+
+    let src = include_str!("hydrate.rs");
+    assert!(
+        src.matches("lock_recover(glyph_cache())").count() == 6,
+        "all repaired glyph-cache acquisition sites must use poison recovery"
+    );
+}
+
 #[test]
 fn remote_placement_worktrees_survive_missing_local_dir() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};

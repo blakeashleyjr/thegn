@@ -921,10 +921,18 @@ pub fn remove_locked_at(
 
 /// Capacity is per provider account. Unknown-account records (legacy or unreadable)
 /// count against every account, and an unstamped reservation counts everything.
+/// Whether a readable `record` counts toward a cap under `scope` and `account`
+/// (the `occupied_at` rule; an unreadable record always counts).
+fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> bool {
+    !(matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
+        || (!account.is_empty() && !record.account.is_empty() && record.account != account))
+}
+
 fn occupied_at(
     root: &thegn_core::fsperm::PrivateDir,
     scope: ReserveScope,
     account: &str,
+    excluded_name: Option<&str>,
 ) -> Result<usize> {
     let entries = root.file_names()?;
     let mut occupied = 0;
@@ -938,14 +946,12 @@ fn occupied_at(
         let stem = Path::new(&file_name)
             .file_stem()
             .and_then(|stem| stem.to_str());
+        if stem == excluded_name {
+            continue;
+        }
         let other_record = if matches!(scope, ReserveScope::Provider(_)) || !account.is_empty() {
             stem.and_then(|name| read_in(root, name))
-                .is_some_and(|record| {
-                    matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
-                        || (!account.is_empty()
-                            && !record.account.is_empty()
-                            && record.account != account)
-                })
+                .is_some_and(|record| !counts_toward_cap(&record, scope, account))
         } else {
             false
         };
@@ -977,6 +983,30 @@ pub fn reserve_checked_at(
     scope: ReserveScope,
     check: impl FnOnce(&VpsRecord) -> Result<()>,
 ) -> std::result::Result<(), ReserveError> {
+    reserve_checked_inner_at(d, rec, cap, scope, check, false, || {})
+}
+
+/// [`reserve_checked_at`] for a retry that may replace its own record. The
+/// candidate is excluded from the occupancy scan after it passes `check`.
+pub(crate) fn reserve_checked_replacement_at(
+    d: &Path,
+    rec: &VpsRecord,
+    cap: usize,
+    scope: ReserveScope,
+    check: impl FnOnce(&VpsRecord) -> Result<()>,
+) -> std::result::Result<(), ReserveError> {
+    reserve_checked_inner_at(d, rec, cap, scope, check, true, || {})
+}
+
+fn reserve_checked_inner_at(
+    d: &Path,
+    rec: &VpsRecord,
+    cap: usize,
+    scope: ReserveScope,
+    check: impl FnOnce(&VpsRecord) -> Result<()>,
+    exclude_replacement: bool,
+    after_existing_read: impl FnOnce(),
+) -> std::result::Result<(), ReserveError> {
     checked_name(&rec.name).map_err(ReserveError::Store)?;
     let root = open_root(d, true)
         .map_err(ReserveError::Store)?
@@ -986,6 +1016,7 @@ pub fn reserve_checked_at(
             ))
         })?;
     let _lock = lock_ledger(&root).map_err(ReserveError::Store)?;
+    let mut replaced = false;
     {
         let field = if rec.owner.is_empty() {
             "account"
@@ -1013,9 +1044,17 @@ pub fn reserve_checked_at(
                 });
             }
             check(&existing).map_err(ReserveError::Store)?;
+            replaced = exclude_replacement && counts_toward_cap(&existing, scope, &rec.account);
         }
     }
-    let occupied = occupied_at(&root, scope, &rec.account).map_err(ReserveError::Store)?;
+    after_existing_read();
+    let occupied = occupied_at(
+        &root,
+        scope,
+        &rec.account,
+        replaced.then_some(rec.name.as_str()),
+    )
+    .map_err(ReserveError::Store)?;
     if occupied >= cap {
         return Err(ReserveError::AtCap { occupied, cap });
     }
@@ -2504,6 +2543,46 @@ mod tests {
             Err(ReserveError::AtCap {
                 occupied: 2,
                 cap: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn ordinary_reservation_keeps_same_name_counted_at_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let existing = rec("same", "creating");
+        write_at(dir, &existing).unwrap();
+
+        assert!(matches!(
+            reserve_at(dir, &existing, 1, ReserveScope::All),
+            Err(ReserveError::AtCap {
+                occupied: 1,
+                cap: 1
+            })
+        ));
+        assert_eq!(read_checked_at(dir, "same").unwrap(), Some(existing));
+    }
+
+    #[test]
+    fn replacement_scan_excludes_candidate_removed_after_strict_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_at(dir, &rec("a", "creating")).unwrap();
+        write_at(dir, &rec("b", "creating")).unwrap();
+        assert!(matches!(
+            reserve_checked_inner_at(
+                dir,
+                &rec("a", "creating"),
+                1,
+                ReserveScope::All,
+                |_| Ok(()),
+                true,
+                || remove_at(dir, "a"),
+            ),
+            Err(ReserveError::AtCap {
+                occupied: 1,
+                cap: 1
             })
         ));
     }

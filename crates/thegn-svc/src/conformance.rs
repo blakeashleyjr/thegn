@@ -28,6 +28,8 @@ pub const KNOWN_SEAMS: &[&str] = &[
     "host_discovery",
     "weather",
     "debug",
+    "inbox",
+    "voice",
 ];
 
 /// Shape invariants for a batch of probe reports (typically
@@ -209,6 +211,32 @@ mod tests {
         );
     }
 
+    /// Opt-in seams that report nothing under the default config (inbox
+    /// accounts, voice) still name a known seam once configured — the shape
+    /// check must not panic on a seam the registry really reports.
+    #[test]
+    fn opt_in_seams_are_known_once_configured() {
+        let mut cfg = hermetic_config();
+        cfg.inbox
+            .accounts
+            .push(thegn_core::config_inbox::InboxAccount {
+                name: "work".into(),
+                kind: thegn_core::config_inbox::InboxKind::Command,
+                ..Default::default()
+            });
+        cfg.voice.enabled = true;
+        cfg.voice.kind = thegn_core::config::VoiceKind::Command;
+        cfg.voice.command = vec!["thegn-conformance-no-such-transcriber".into()];
+        let reports = probes(&cfg);
+        for seam in ["inbox", "voice"] {
+            assert!(
+                seams_of(&reports).contains(seam),
+                "missing {seam}: {reports:?}"
+            );
+        }
+        assert_report_invariants(&reports);
+    }
+
     /// Every reserved selection reports itself as reserved — the doctor
     /// explains *why* a seam is unavailable rather than omitting it.
     #[test]
@@ -251,9 +279,13 @@ mod tests {
     /// analogue of `seam::kind_coverage`.
     #[test]
     fn account_factories_cover_every_kind() {
+        let isolated_state = thegn_core::testenv::IsolatedState::new();
         for k in IssueProviderKind::ALL {
             let a = IssueAccount {
                 provider: *k,
+                // Avoid Kaneo's legacy-token fallback, then assert it did not
+                // open the state DB anyway in this isolated test environment.
+                token: "offline-conformance-token".into(),
                 ..Default::default()
             };
             let built = crate::issue::backend_from_account(
@@ -268,6 +300,13 @@ mod tests {
                 "issue kind {k:?}"
             );
         }
+        assert!(
+            !isolated_state
+                .state_home()
+                .join("thegn/thegn.db")
+                .exists(),
+            "account factory loop opened the isolated state DB"
+        );
         for k in CalendarProviderKind::ALL {
             let a = CalendarAccount {
                 provider: *k,

@@ -1,7 +1,7 @@
 //! Generation-bound admission for one authenticated bridge connection.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -22,8 +22,18 @@ pub(super) struct VerifyParams {
 }
 
 /// The authenticated bridge's opaque authority for one registered worktree.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct GitOwnerCapability(String);
+
+impl<'de> Deserialize<'de> for GitOwnerCapability {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::from_token(&value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl GitOwnerCapability {
     pub fn from_token(value: &str) -> Result<Self> {
@@ -197,6 +207,17 @@ mod tests {
             .unwrap();
         let next = owners.acquire(params).unwrap();
         assert_ne!(registration.capability, next.capability);
+    }
+
+    #[test]
+    fn capability_deserialization_validates_and_normalizes_tokens() {
+        let mixed_case = format!("\"{}\"", "Aa".repeat(32));
+        let capability: GitOwnerCapability = serde_json::from_str(&mixed_case).unwrap();
+        assert_eq!(capability.as_str(), "a".repeat(64));
+
+        assert!(serde_json::from_str::<GitOwnerCapability>(r#""short""#).is_err());
+        let non_hex = format!("\"{}\"", "g".repeat(64));
+        assert!(serde_json::from_str::<GitOwnerCapability>(&non_hex).is_err());
     }
 
     #[test]

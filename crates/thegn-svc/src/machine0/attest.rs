@@ -116,11 +116,16 @@ pub fn remove_in(root: &Path, vm_name: &str) -> std::io::Result<()> {
     let name = crate::vps::registry::checked_name(vm_name).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
-    match std::fs::remove_file(dir_in(root).join(format!("{name}.json"))) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    // Cleanup must not create directories or change their permissions. Walk
+    // only existing components without following links, and keep the unlink
+    // relative to the checked directory.
+    let Some(dir) =
+        thegn_core::fsperm::open_existing_dir_beneath(root, Path::new("machine0/attest"))?
+    else {
+        return Ok(());
+    };
+    dir.remove_file(&format!("{name}.json"))?;
+    Ok(())
 }
 
 pub fn attested(
@@ -404,6 +409,83 @@ mod tests {
         remove_in(root.path(), "dev").unwrap();
         remove_in(root.path(), "dev").unwrap();
         assert!(load_in(root.path(), "dev").is_none());
+    }
+
+    #[test]
+    fn remove_without_an_attest_directory_is_ok_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        remove_in(root.path(), "dev").unwrap();
+        assert!(std::fs::symlink_metadata(root.path().join("machine0")).is_err());
+    }
+
+    #[test]
+    fn remove_does_not_change_existing_attest_directory_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        match thegn_core::fsperm::set_mode_for_test(&dir, 0o755) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("fixture mode: {error}"),
+        }
+
+        remove_in(root.path(), "dev").unwrap();
+
+        assert_eq!(thegn_core::fsperm::mode_bits(&dir).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_attest_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("dev.json"), b"victim").unwrap();
+        if let Err(error) = thegn_core::fsperm::create_symlink(&victim, &dir, true) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(std::fs::read(victim.join("dev.json")).unwrap(), b"victim");
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_machine0_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(victim.join("attest")).unwrap();
+        std::fs::write(victim.join("attest").join("dev.json"), b"victim").unwrap();
+        if let Err(error) =
+            thegn_core::fsperm::create_symlink(&victim, &root.path().join("machine0"), true)
+        {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(
+            std::fs::read(victim.join("attest").join("dev.json")).unwrap(),
+            b"victim"
+        );
     }
 
     #[test]

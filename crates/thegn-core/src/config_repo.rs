@@ -180,7 +180,10 @@ fn read_capped_overlay(path: &Path) -> Result<String, String> {
     use std::io::Read;
 
     let limit = crate::config_budget::MAX_SOURCE_BYTES;
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    // No-follow regular-file open: a candidate swapped for a symlink or FIFO
+    // after discovery's lstat is refused instead of followed or blocked on.
+    let file =
+        crate::fsperm::open_regular_file_nofollow(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
@@ -233,7 +236,7 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             continue;
         }
         if selected {
-            match std::fs::File::open(&path) {
+            match crate::fsperm::open_regular_file_nofollow(&path) {
                 Ok(_) => candidates.push(RepoOverlayCandidate {
                     path,
                     format,
@@ -261,6 +264,11 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
         candidates,
         unreadable,
     }
+}
+
+#[cfg(test)]
+fn read_overlay_candidate(path: &Path) -> std::io::Result<String> {
+    read_capped_overlay(path).map_err(std::io::Error::other)
 }
 
 /// Parse a repo overlay into the format-neutral JSON value used by the schema
@@ -343,14 +351,39 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
         }
     };
 
-    crate::config_validate::validate_schema_value_structured::<RepoConfigFile>(&value)
-        .into_iter()
-        .map(|diagnostic| RepoOverlayDiagnostic {
-            format,
-            path: diagnostic.path,
-            message: diagnostic.message,
-        })
-        .collect()
+    let mut diagnostics: Vec<_> =
+        crate::config_validate::validate_schema_value_structured::<RepoConfigFile>(&value)
+            .into_iter()
+            .map(|diagnostic| RepoOverlayDiagnostic {
+                format,
+                path: diagnostic.path,
+                message: diagnostic.message,
+            })
+            .collect();
+    if let Ok(overlay) = parse_repo_config(body, format)
+        && let Some(dnd) = overlay.notifications.dnd
+    {
+        diagnostics.extend(
+            crate::config_validate::invalid_dnd_window_warnings(
+                "notifications.dnd.windows",
+                &dnd.windows,
+            )
+            .into_iter()
+            .map(|message| {
+                let (path, message) = message
+                    .split_once(" = ")
+                    .map_or((String::new(), message.clone()), |(path, detail)| {
+                        (path.to_string(), detail.to_string())
+                    });
+                RepoOverlayDiagnostic {
+                    format,
+                    path,
+                    message,
+                }
+            }),
+        );
+    }
+    diagnostics
 }
 
 /// Load the selected repo overlay, preserving the tolerant behavior used by
@@ -488,29 +521,91 @@ impl std::error::Error for RepoOverlayParseError {}
 /// tolerant loader's precedence: a malformed winner does not fall through.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     let discovery = discover_repo_overlay(repo_root);
+    // Discovery falls through unreadable candidates so ordinary config loads
+    // remain tolerant. Admission must not do that for a size-rejected winner:
+    // its sandbox policy may be the one the queued agent is required to honor.
+    if let Some(rejected) = discovery.unreadable_candidates().iter().find(|unreadable| {
+        unreadable.error.contains("-byte read limit")
+            && discovery.selected().is_none_or(|selected| {
+                overlay_precedence(&unreadable.path) < overlay_precedence(&selected.path)
+            })
+    }) {
+        return Some(RepoOverlayParseError {
+            path: rejected.path.clone(),
+            error: rejected.error.clone(),
+            selected_env: String::new(),
+        });
+    }
     let candidate = discovery.selected()?;
     parse_repo_config(&candidate.body, candidate.format)
         .err()
         .map(|error| RepoOverlayParseError {
             path: candidate.path.clone(),
             error,
-            selected_env: lenient_env_selector(&candidate.body),
+            selected_env: lenient_env_selector(&candidate.body, candidate.format),
         })
+}
+
+fn overlay_precedence(path: &Path) -> usize {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => 0,
+        Some("yaml") => 1,
+        Some("yml") => 2,
+        Some("json") => 3,
+        _ => usize::MAX,
+    }
 }
 
 /// Best-effort extraction of a top-level `env = "VALUE"` or `env: VALUE`
 /// selector from malformed overlay text.
-pub(crate) fn lenient_env_selector(text: &str) -> String {
+///
+/// Only top-level keys count: a TOML `env =` after the first `[table]`
+/// header, or a YAML `env:` more indented than the document's root mapping,
+/// belongs to a nested table. A trailing `# comment` is not part of the value.
+pub(crate) fn lenient_env_selector(text: &str, format: OverlayFormat) -> String {
+    let mut in_toml_table = false;
+    let yaml_root_indent = (format == OverlayFormat::Yaml)
+        .then(|| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .map(|line| line.len() - line.trim_start().len())
+                .min()
+        })
+        .flatten();
     for line in text.lines() {
         let t = line.trim();
+        if t.starts_with('[') {
+            in_toml_table = true;
+            continue;
+        }
         let Some(rest) = t.strip_prefix("env") else {
             continue;
         };
         let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+        let rest = if let Some(rest) = rest.strip_prefix('=') {
+            if in_toml_table {
+                continue;
+            }
+            rest
+        } else if let Some(rest) = rest.strip_prefix(':') {
+            if format != OverlayFormat::Yaml
+                || yaml_root_indent != Some(line.len() - line.trim_start().len())
+            {
+                continue;
+            }
+            rest
+        } else {
             continue;
         };
-        let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        let rest = rest.trim();
+        let value = match rest.chars().next() {
+            Some('"') if format == OverlayFormat::Toml && rest.starts_with("\"\"\"") => {
+                rest[3..].split("\"\"\"").next().unwrap_or("")
+            }
+            Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next().unwrap_or(""),
+            _ => rest.split(" #").next().unwrap_or(""),
+        }
+        .trim();
         if !value.is_empty() && !value.starts_with('{') && !value.starts_with('[') {
             return value.to_string();
         }
@@ -576,6 +671,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_overlay_warning_has_path_and_location_without_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        std::fs::write(&path, "env = \"OVERLAY_SENTINEL\" trailing\n").unwrap();
+
+        let (loaded, warnings, _) =
+            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
+
+        assert!(loaded.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(&path.display().to_string()),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("parse error (syntax error at line 1, column"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("; ignoring"), "{warnings:?}");
+        assert!(!warnings[0].contains("OVERLAY_SENTINEL"), "{warnings:?}");
+    }
+
+    #[test]
     fn unknown_top_level_keys_are_reported() {
         for (format, body) in [
             (OverlayFormat::Toml, "mystery = true\n"),
@@ -617,6 +735,22 @@ mod tests {
             assert!(e.path.is_empty(), "{e:?}");
             assert_eq!(e.message, "expected table/object, got array", "{e:?}");
         }
+    }
+
+    #[test]
+    fn invalid_dnd_windows_are_reported_for_repo_overlays() {
+        let diagnostics = validate_repo_overlay(
+            "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
+            OverlayFormat::Toml,
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.dnd.windows[0]"
+                    && diagnostic.message.contains("is not a window")
+                    && diagnostic.message.contains("it is ignored")
+            }),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]
@@ -723,8 +857,14 @@ mod tests {
 
         assert!(loaded.is_none());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("syntax error at line 2"), "{warnings:?}");
-        assert!(!warnings[0].contains("schema error at line 1"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("syntax error at line 2"),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("schema error at line 1"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -833,6 +973,91 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn discovery_open_rejects_candidate_replaced_with_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join(".thegn.toml");
+        std::fs::write(&candidate, "sandbox: {}\n").unwrap();
+        // Model replacement after the lstat-style discovery check and before
+        // the checked open that supplies the candidate body.
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        let outside = dir.path().join("outside.toml");
+        std::fs::write(&outside, "automations: true\n").unwrap();
+        std::fs::remove_file(&candidate).unwrap();
+        std::os::unix::fs::symlink(&outside, &candidate).unwrap();
+
+        assert!(read_overlay_candidate(&candidate).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_open_rejects_candidate_replaced_with_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join(".thegn.toml");
+        std::fs::write(&candidate, "sandbox: {}\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&candidate)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        std::fs::remove_file(&candidate).unwrap();
+        nix::unistd::mkfifo(&candidate, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        assert!(read_overlay_candidate(&candidate).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_automation_warnings_refuse_fifo_overlays_and_select_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        nix::unistd::mkfifo(
+            &dir.path().join(".thegn.toml"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.yaml"),
+            "automations:\n  enabled: true\n",
+        )
+        .unwrap();
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(
+                tx.send(crate::config::Config::default().repo_automation_warnings(&root))
+                    .is_ok()
+            );
+        });
+        let warnings = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO .thegn.toml must not block automation detection");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(".thegn.yaml"), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_automation_warnings_refuse_symlink_overlays() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("elsewhere.toml");
+        std::fs::write(&target, "[automations]\nenabled = true\n").unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&target, linked.path().join(".thegn.toml")).unwrap();
+        assert!(
+            crate::config::Config::default()
+                .repo_automation_warnings(linked.path())
+                .is_empty(),
+            "a symlinked overlay is never selected, matching load_repo_overlay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discovery_retains_broken_symlink_candidates() {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("missing-config.toml", dir.path().join(".thegn.toml")).unwrap();
@@ -861,6 +1086,118 @@ mod tests {
             discovery.unreadable_candidates()[0].error,
             "candidate is not a regular file"
         );
+    }
+
+    #[test]
+    fn lenient_env_selector_ignores_trailing_comments() {
+        assert_eq!(
+            lenient_env_selector("env = \"sprites\" # remote box\n", OverlayFormat::Toml),
+            "sprites"
+        );
+        assert_eq!(
+            lenient_env_selector("env = 'sprites'  # x\n", OverlayFormat::Toml),
+            "sprites"
+        );
+        assert_eq!(
+            lenient_env_selector("env: bigbox # remote\n", OverlayFormat::Yaml),
+            "bigbox"
+        );
+    }
+
+    #[test]
+    fn lenient_env_selector_ignores_nested_env_keys() {
+        // A TOML `env =` under a table header is not the top-level selector.
+        assert_eq!(
+            lenient_env_selector(
+                "[hooks.post_create]\nenv = \"nested\"\n",
+                OverlayFormat::Toml
+            ),
+            ""
+        );
+        // An indented YAML `env:` is nested too.
+        assert_eq!(
+            lenient_env_selector("sandbox:\n  env: nested\n", OverlayFormat::Yaml),
+            ""
+        );
+        // The top-level selector is still found before any table.
+        assert_eq!(
+            lenient_env_selector(
+                "env = \"sprites\"\n[sandbox]\nenv = \"other\"\n",
+                OverlayFormat::Toml
+            ),
+            "sprites"
+        );
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_indented_yaml_and_triple_quoted_toml_env() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.yaml"),
+            "  env: sprites\n  sandbox: [\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_overlay_parse_error(dir.path()).unwrap().selected_env,
+            "sprites"
+        );
+
+        std::fs::write(
+            dir.path().join(".thegn.toml"),
+            "env = \"\"\"sprites\"\"\"\nsandbox = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_overlay_parse_error(dir.path()).unwrap().selected_env,
+            "sprites"
+        );
+    }
+
+    #[test]
+    fn discovery_refuses_oversized_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
+
+        let discovery = discover_repo_overlay(dir.path());
+        assert_eq!(
+            discovery.selected().unwrap().path,
+            dir.path().join(".thegn.json")
+        );
+        assert_eq!(discovery.unreadable_candidates().len(), 1);
+        assert_eq!(discovery.unreadable_candidates()[0].path, path);
+        assert!(discovery.unreadable_candidates()[0].error.contains("limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_reader_refuses_a_symlink_after_the_metadata_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.toml");
+        std::fs::write(&target, "env = 'sprites'\n").unwrap();
+        let link = dir.path().join(".thegn.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(read_overlay_candidate(&link).is_err());
+    }
+
+    #[test]
+    fn parse_error_preserves_size_rejection_ahead_of_lower_priority_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join(".thegn.toml");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
+
+        let error = repo_overlay_parse_error(dir.path()).unwrap();
+        assert_eq!(error.path, oversized);
+        assert!(error.error.contains("limit"));
     }
 
     #[test]

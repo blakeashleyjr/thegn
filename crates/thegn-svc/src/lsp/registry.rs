@@ -160,7 +160,7 @@ impl Registry {
     /// entry wins on collision, so a bad (colliding) config degrades rather than
     /// failing. Pure.
     pub fn resolve_key(&self, path: &str) -> Option<String> {
-        let ext = normalize_ext(path.rsplit('.').next()?);
+        let ext = normalize_ext(Path::new(path).extension()?.to_str()?);
         if ext.is_empty() {
             return None;
         }
@@ -281,6 +281,27 @@ mod tests {
         assert_eq!(reg.resolve_key("x.MJS").as_deref(), Some("javascript"));
         assert_eq!(reg.resolve_key("README.md"), None);
         assert_eq!(reg.resolve_key("noext"), None);
+    }
+
+    #[test]
+    fn resolve_key_ignores_names_without_an_extension() {
+        let reg = Registry::build(&[]);
+        // A file literally named like an extension has no extension.
+        assert_eq!(reg.resolve_key("go"), None);
+        assert_eq!(reg.resolve_key("py"), None);
+        // A dot in a directory name is not the file's extension.
+        assert_eq!(reg.resolve_key("pkg.d/rs"), None);
+        assert_eq!(reg.resolve_key("tools.v2/ts"), None);
+        // A dotfile has no extension either.
+        assert_eq!(reg.resolve_key("src/.rs"), None);
+        // Backslash is a filename character on Unix, not a path separator.
+        #[cfg(unix)]
+        assert_eq!(reg.resolve_key(r"src/prefix\.rs").as_deref(), Some("rust"));
+        // Trailing dot: empty extension.
+        assert_eq!(reg.resolve_key("main."), None);
+        // Real extensions still resolve, including under dotted directories.
+        assert_eq!(reg.resolve_key("pkg.d/main.go").as_deref(), Some("go"));
+        assert_eq!(reg.resolve_key("a.b.py").as_deref(), Some("python"));
     }
 
     #[test]

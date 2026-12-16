@@ -1861,7 +1861,7 @@ async fn run(
             ),
         )),
         native_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
-        spawning_relaunches: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        spawning_relaunches: Arc::new(std::sync::Mutex::new(HashMap::new())),
         launches: std::sync::Mutex::new(stage_launch::LaunchRegistry::default()),
         events: events.clone(),
         db: db.clone(),

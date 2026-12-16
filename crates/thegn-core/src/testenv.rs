@@ -109,6 +109,28 @@ impl EnvGuard {
         }
     }
 
+    /// Put `bin_dir` first on PATH while holding the environment lock before
+    /// reading the inherited PATH. `vars` are changed under the same guard.
+    pub fn prepend_path_and_set(bin_dir: &Path, vars: &[(&str, &str)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ambient_roots = ambient_state_roots();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", bin_dir.display(), old_path.to_string_lossy());
+        let mut restore = Vec::with_capacity(vars.len() + 1);
+        restore.push(("PATH".to_string(), std::env::var_os("PATH")));
+        // SAFETY: ENV_LOCK serializes all test environment mutations.
+        unsafe { std::env::set_var("PATH", path) };
+        for (key, value) in vars {
+            restore.push(((*key).to_string(), std::env::var_os(key)));
+            // SAFETY: ENV_LOCK serializes all test environment mutations.
+            unsafe { std::env::set_var(key, value) };
+        }
+        Self {
+            _lock: lock,
+            restore,
+        }
+    }
+
     /// Remove each `key` from the environment, snapshotting prior values for
     /// restore on drop.
     pub fn unset(keys: &[&str]) -> Self {
@@ -135,7 +157,7 @@ impl EnvGuard {
         let quoted_account = account.replace('\'', "'\\''");
         let script = format!(
             "#!/bin/sh\n\
-             case \" $* \" in *\" api user \"*) printf '%s\\n' '{quoted_account}' ;; \\
+             case \" $* \" in *\" api user \"*|*\" api \"*\"/user \"*) printf '%s\\n' '{quoted_account}' ;; \\
              *) printf '[]\\n' ;; esac\n"
         );
         std::fs::write(&gh, script).expect("write fake gh");
@@ -768,11 +790,10 @@ mod tests {
         let marker = "/transient-path-from-another-test";
         let transient = super::EnvGuard::set(&[("PATH", marker)]);
         let waiter = std::thread::spawn(move || {
-            let guard = super::EnvGuard::fake_gh_account_with_path_read_hook(
-                &bin_path,
-                "41",
-                || assert!(super::ENV_LOCK.try_lock().is_err()),
-            );
+            let guard =
+                super::EnvGuard::fake_gh_account_with_path_read_hook(&bin_path, "41", || {
+                    assert!(super::ENV_LOCK.try_lock().is_err())
+                });
             let path = std::env::var_os("PATH").unwrap();
             drop(guard);
             path

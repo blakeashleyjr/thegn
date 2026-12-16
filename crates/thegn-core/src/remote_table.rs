@@ -138,15 +138,23 @@ impl RowState {
     /// Map a provider state word. Only known running words are `Run`; an
     /// unrecognised word is `Unknown`, never assumed live.
     pub fn from_provider(state: Option<&str>) -> Self {
+        // Failure words come first: fleet cost counts a Vercel `failed`
+        // sandbox as stopped (it no longer bills), but the table must still
+        // show it as failed.
         match state.map(|s| s.trim().to_ascii_lowercase()) {
             None => Self::Unknown,
+            Some(s)
+                if matches!(
+                    s.as_str(),
+                    "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy"
+                ) =>
+            {
+                Self::Failed
+            }
             Some(_) if fleet_cost::is_stopped_state(state) => Self::Asleep,
             Some(s) => match s.as_str() {
                 "starting" | "creating" | "booting" | "pending" => Self::Booting,
                 "running" | "started" | "active" => Self::Run,
-                "error" | "errored" | "failed" | "build_failed" | "crashed" | "unhealthy" => {
-                    Self::Failed
-                }
                 _ => Self::Unknown,
             },
         }
@@ -586,8 +594,10 @@ fn age_text(taken_ms: i64, now_ms: i64) -> String {
 }
 
 fn cell(text: impl Into<String>, tone: Tone, width: usize) -> TableCell {
+    let raw = text.into();
+    let text = crate::terminal_text::display_text(&raw);
     TableCell {
-        text: pad(&text.into(), width),
+        text: pad(&text, width),
         tone,
     }
 }
@@ -661,7 +671,7 @@ fn body_cell(
             Some((_, pct, avail, total)) => (
                 format!(
                     "{pct}% {}",
-                    remote_health::gb(avail * 1024).replace(" GB", "G")
+                    remote_health::gb(avail.saturating_mul(1024)).replace(" GB", "G")
                 ),
                 tone_for(t.disk(pct, avail, total)),
             ),
@@ -928,6 +938,47 @@ mod tests {
         let full = render_text(&rows, 400, &t, NOW);
         assert!(full.contains("0.20 0.50/0.25"), "{full}");
         assert!(full.contains("10% 96.6G"), "{full}");
+    }
+
+    #[test]
+    fn text_renderer_sanitizes_provider_names_before_clipping() {
+        let t = Thresholds::default();
+        let mut hostile = row("safe\u{1b}[31mname\u{202e}tail", RowState::Run, None);
+        hostile.provider = "sprites\u{7}".into();
+
+        let text = render_text(&[hostile], 400, &t, NOW);
+
+        assert!(
+            !text
+                .lines()
+                .flat_map(str::chars)
+                .any(crate::terminal_text::is_terminal_sensitive)
+        );
+        assert!(
+            text.contains("safe\u{fffd}[31mname\u{fffd}tail"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+
+    fn huge_disk_free_figure_from_a_probe_renders_without_overflow() {
+        // The mount columns come verbatim from the sandbox's `df`: a value
+        // whose bytes overflow u64 must saturate before formatting.
+        let t = Thresholds::default();
+        let mut s = sample(0.1, 10, 10);
+        s.mounts = vec![DiskMount {
+            mount: "/".into(),
+            total_kib: u64::MAX,
+            used_kib: 0,
+            avail_kib: u64::MAX / 1024 + 1,
+        }];
+        let rows = [row("a", RowState::Run, Some(s))];
+        let disk = body_cell(Column::Disk, &rows[0], &t, NOW, Severity::Ok).0;
+        assert_eq!(
+            disk,
+            format!("0% {}", remote_health::gb(u64::MAX).replace(" GB", "G"))
+        );
     }
 
     #[test]

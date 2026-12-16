@@ -270,6 +270,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_get_with_empty_stderr_reports_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("mediaremote-adapter");
+        std::fs::write(&helper, "#!/bin/sh\nexit 7\n").unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        let backend = MediaRemote {
+            argv: vec![helper.to_string_lossy().into_owned()],
+        };
+        assert!(matches!(
+            backend.run(&["get"]).await,
+            Err(crate::MediaError::Backend(message))
+                if message == "mediaremote adapter exited with status 7"
+        ));
+    }
+
+    #[tokio::test]
     async fn fake_stream_starts_through_backend_trait_and_reports_eof() {
         let dir = tempfile::tempdir().unwrap();
         let helper = fake_helper(

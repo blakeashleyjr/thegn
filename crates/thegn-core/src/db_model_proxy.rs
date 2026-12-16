@@ -174,54 +174,37 @@ impl ModelProxyStore for Db {
         now_ms: i64,
         window_len_ms: i64,
     ) -> Result<ModelProxyBudgetStateRow> {
-        let conn = self.conn();
-        // Read-modify-write the accumulator, advancing the window anchor when the
-        // rolling window has lapsed so spend never leaks between windows.
-        let existing = conn
-            .query_row(
-                "SELECT scope, window_start_ms, spent_tokens, spent_cost, killed
-                 FROM model_proxy_budget_state WHERE scope = ?1",
-                params![scope],
-                budget_row,
-            )
-            .optional()?;
-        let (window_start, base_tokens, base_cost, killed) = match existing {
-            Some(r) => {
-                let lapsed =
-                    crate::budget_alert::window_lapsed(window_len_ms, r.window_start_ms, now_ms);
-                if lapsed {
-                    (now_ms, 0, 0.0, r.killed)
-                } else {
-                    (r.window_start_ms, r.spent_tokens, r.spent_cost, r.killed)
-                }
-            }
-            None => (now_ms, 0, 0.0, false),
-        };
-        let updated = ModelProxyBudgetStateRow {
-            scope: scope.to_string(),
-            window_start_ms: window_start,
-            spent_tokens: base_tokens + tokens,
-            spent_cost: base_cost + cost,
-            killed,
-        };
-        conn.execute(
+        // One upsert statement, so the window test and the accumulation see the
+        // row as it is when the write lands. A separate read followed by a write
+        // lost spend from concurrent writers and wrote back a stale `killed`,
+        // silently clearing a kill-switch set between the two statements. The
+        // lapse test mirrors `budget_alert::window_lapsed`: a positive window
+        // whose half-open span `[anchor, anchor + len)` no longer holds `now`.
+        let row = self.conn().query_one(
             r#"INSERT INTO model_proxy_budget_state
                (scope, window_start_ms, spent_tokens, spent_cost, killed)
-               VALUES (?1, ?2, ?3, ?4, ?5)
+               VALUES (?1, ?2, ?3, ?4, 0)
                ON CONFLICT(scope) DO UPDATE SET
-                 window_start_ms = excluded.window_start_ms,
-                 spent_tokens    = excluded.spent_tokens,
-                 spent_cost      = excluded.spent_cost,
-                 killed          = excluded.killed"#,
-            params![
-                updated.scope,
-                updated.window_start_ms,
-                updated.spent_tokens,
-                updated.spent_cost,
-                updated.killed as i64,
-            ],
+                 spent_tokens = CASE WHEN ?5 > 0 AND excluded.window_start_ms - window_start_ms >= ?5
+                                     THEN excluded.spent_tokens
+                                     WHEN excluded.spent_tokens > 0
+                                          AND spent_tokens > 9223372036854775807 - excluded.spent_tokens
+                                     THEN 9223372036854775807
+                                     WHEN excluded.spent_tokens < 0
+                                          AND spent_tokens < (-9223372036854775807 - 1) - excluded.spent_tokens
+                                     THEN (-9223372036854775807 - 1)
+                                     ELSE spent_tokens + excluded.spent_tokens END,
+                 spent_cost   = CASE WHEN ?5 > 0 AND excluded.window_start_ms - window_start_ms >= ?5
+                                     THEN excluded.spent_cost
+                                     ELSE spent_cost + excluded.spent_cost END,
+                 window_start_ms = CASE WHEN ?5 > 0 AND excluded.window_start_ms - window_start_ms >= ?5
+                                     THEN excluded.window_start_ms
+                                     ELSE window_start_ms END
+               RETURNING scope, window_start_ms, spent_tokens, spent_cost, killed"#,
+            params![scope, now_ms, tokens, cost, window_len_ms],
+            budget_row,
         )?;
-        Ok(updated)
+        Ok(row)
     }
 
     fn set_model_proxy_kill_switch(&self, scope: &str, killed: bool) -> Result<()> {
@@ -352,6 +335,98 @@ mod tests {
             .unwrap();
         assert_eq!(r.spent_tokens, 7, "window lapsed → reset");
         assert_eq!(r.window_start_ms, 1000);
+    }
+
+    /// A writer that lands between reading the accumulator and writing it back
+    /// (another process flipping the kill-switch and recording spend) must
+    /// keep its kill-switch and its spend. The TEMP trigger plays that writer:
+    /// it fires after any read the spend path does and before its write lands.
+    #[test]
+    fn concurrent_kill_switch_and_spend_survive_a_spend_write() {
+        let db = Db::open_memory().unwrap();
+        db.add_model_proxy_spend("global", 100, 1.0, 1000, 60_000)
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER concurrent_writer
+                 BEFORE INSERT ON main.model_proxy_budget_state
+                 BEGIN
+                   UPDATE model_proxy_budget_state
+                      SET killed = 1, spent_tokens = spent_tokens + 1000
+                    WHERE scope = NEW.scope;
+                 END;",
+            )
+            .unwrap();
+        let returned = db
+            .add_model_proxy_spend("global", 50, 0.5, 2000, 60_000)
+            .unwrap();
+        db.conn()
+            .execute_batch("DROP TRIGGER temp.concurrent_writer")
+            .unwrap();
+        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
+        assert!(
+            stored.killed,
+            "a concurrent kill-switch must not be cleared"
+        );
+        assert_eq!(
+            stored.spent_tokens, 1150,
+            "concurrent spend must not be lost"
+        );
+        assert_eq!(stored.window_start_ms, 1000);
+        assert_eq!(returned, stored, "the returned row is the stored row");
+    }
+
+    #[test]
+    fn token_spend_saturates_at_sqlite_integer_limit_and_keeps_kill_switch_readable() {
+        let db = Db::open_memory().unwrap();
+        db.add_model_proxy_spend("global", i64::MAX, 0.0, 1000, 0)
+            .unwrap();
+        db.set_model_proxy_kill_switch("global", true).unwrap();
+
+        let returned = db
+            .add_model_proxy_spend("global", 1, 0.0, 1001, 0)
+            .unwrap();
+        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
+
+        assert_eq!(stored.spent_tokens, i64::MAX);
+        assert!(stored.killed);
+        assert_eq!(returned, stored);
+    }
+
+    #[test]
+    fn spend_returns_implicit_commit_failure_and_does_not_change_stored_spend() {
+        use rusqlite::Connection;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.sqlite");
+        let mut db = Db::open_at(&path).unwrap();
+        db.conn()
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        db.add_model_proxy_spend("global", 10, 0.0, 1000, 0)
+            .unwrap();
+        db.conn_mut().busy_timeout(Duration::ZERO).unwrap();
+
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row(
+                "SELECT spent_tokens FROM model_proxy_budget_state WHERE scope = 'global'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let result = db.add_model_proxy_spend("global", 5, 0.0, 1001, 0);
+        assert!(
+            result.is_err(),
+            "the blocked implicit commit must be reported"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
+        assert_eq!(stored.spent_tokens, 10);
     }
 
     #[test]

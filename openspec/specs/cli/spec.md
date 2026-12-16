@@ -202,6 +202,18 @@ emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
 
+Human-readable output from `thegn automations runs` and `thegn autopilot status`
+SHALL neutralize terminal control characters in provider- or tracker-sourced
+fields before displaying them. Their `--json` output SHALL preserve the
+machine-readable field values without applying display escaping.
+
+#### Scenario: Untrusted human output cannot control the terminal
+
+- **WHEN** an automation run or autopilot issue field contains terminal control
+  characters
+- **THEN** human output displays escaped, inert text without executing controls
+- **AND** JSON output retains the original field value
+
 #### Scenario: JSON is parseable
 
 - **WHEN** `thegn wt list --json` runs
@@ -416,6 +428,13 @@ the write request and applied by the issue handler.
   path and reason, without echoing binding values or unvalidated placeholder
   text, instead of panicking
 
+#### Scenario: Dispatch-only flags require an issue
+
+- **WHEN** `thegn session open` uses `--parent`, `--parent-artifact` or
+  `--chunk` without `--issue`
+- **THEN** the command refuses before connecting because a plain open cannot
+  record those dispatch fields or enforce chunk scope
+
 #### Scenario: The roster is scriptable
 
 - **WHEN** `thegn dispatch list --json` runs
@@ -427,6 +446,19 @@ the write request and applied by the issue handler.
 - **WHEN** `thegn issue list --status todo --limit 3 --json` runs
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
+
+#### Scenario: An invalid explicit issue status is refused
+
+- **WHEN** `thegn issue list --status in-progress` runs with a configured
+  tracker
+- **THEN** the command exits non-zero and reports that the status is unknown
+  together with the supported status names
+
+#### Scenario: A blank explicit issue status is refused
+
+- **WHEN** `thegn issue list --status ', ,'` runs with a configured tracker
+- **THEN** the command exits non-zero and asks for at least one supported status
+  instead of listing every issue
 
 #### Scenario: A duplicate tracked open is refused before any session exists
 
@@ -715,6 +747,14 @@ completion directory, for installs no packager owns.
 - **THEN** a single arch-independent completions asset is attached, covering
   both command names, rather than a copy inside each per-target archive
 
+#### Scenario: Doctor's repair command preserves the destination path
+
+- **WHEN** `thegn doctor` reports a stale or absent Fish completion beneath an
+  `XDG_CONFIG_HOME` containing consecutive backslashes
+- **THEN** its repair command redirects to that exact destination under Fish
+  quoting rules, and a non-UTF-8 destination is reported for manual repair
+  without substituting replacement characters into a command
+
 ### Requirement: A completion request is bounded and never mutates state
 
 Serving a completion is a process launch on a keypress. The completion path
@@ -737,8 +777,11 @@ A completion request:
 - MUST evaluate value sources lazily and independently — a request that needs
   only command structure reads neither the database nor the configuration;
 - SHALL be bounded by a deadline (configurable, defaulting to a fraction of a
-  second) checked between sources; on expiry it emits what it has gathered and
-  stops.
+  second) checked between sources and during database query execution and row
+  scanning; on expiry it emits what it has gathered and stops. Database
+  sources SHALL apply the candidate cap after value-prefix filtering,
+  sanitization, alias expansion and de-duplication; descriptions are metadata,
+  not selectable values.
 
 #### Scenario: Completing on a machine that has never run thegn
 
@@ -765,6 +808,19 @@ A completion request:
   `--profile <name>`
 - **THEN** the candidates come from that profile's state, not the default
   profile's
+
+#### Scenario: A half-typed profile name is not a profile
+
+- **WHEN** a completion is requested with the cursor on the value of
+  `--profile` (for example `thegn --profile wo<TAB>`)
+- **THEN** the partial word is not treated as the selected profile, and no
+  profile directory is created for it
+
+#### Scenario: A positional after the command terminator is not a profile
+
+- **WHEN** a completion request has its cursor on `--` and a later positional
+  word looks like `--profile=work`
+- **THEN** the positional word is not treated as a profile selector
 
 ### Requirement: Completion value sources are implemented or reserved
 

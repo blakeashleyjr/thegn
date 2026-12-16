@@ -155,7 +155,9 @@ pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        // Indented PEM blocks (nested in YAML/TOML, pretty-printed dumps) must
+        // be recognized too, so match the marker lines on fully trimmed text.
+        let trimmed = line.trim();
         if in_private_key {
             if trimmed.starts_with("-----END ") && trimmed.ends_with(" PRIVATE KEY-----") {
                 in_private_key = false;
@@ -220,7 +222,9 @@ fn redact_delimited_fields(line: &str) -> String {
     {
         let delimiter_start = search_from + relative;
         let delimiter_len = delimiter.len_utf8();
-        let before = &line[..delimiter_start];
+        // `key = value` / `key : value`: the key ends before any whitespace
+        // that precedes the delimiter.
+        let before = line[..delimiter_start].trim_end();
         let field_start = before
             .char_indices()
             .rfind(|(_, ch)| ch.is_whitespace() || "{[(,?&#;".contains(*ch))
@@ -245,9 +249,12 @@ fn redact_delimited_fields(line: &str) -> String {
             continue;
         }
 
-        let value_range = if line[value_start..].starts_with('"') {
-            // JSON/string field: keep the delimiters and redact only the
-            // string contents, stopping at an escaped or closing quote.
+        let value_range = if line[value_start..].starts_with('"')
+            || line[value_start..].starts_with('\'')
+        {
+            // Quoted field: keep the delimiters and redact only the string
+            // contents, stopping at an escaped or matching closing quote.
+            let quote = line.as_bytes()[value_start] as char;
             let content_start = value_start + 1;
             let content_end = line[content_start..]
                 .char_indices()
@@ -260,7 +267,7 @@ fn redact_delimited_fields(line: &str) -> String {
                         *escaped = true;
                         return Some(None);
                     }
-                    if ch == '"' {
+                    if ch == quote {
                         return Some(Some(idx));
                     }
                     Some(None)
@@ -602,6 +609,48 @@ mod tests {
             }
         }
         assert_eq!(redact_text(&once), once);
+    }
+
+    #[test]
+    fn indented_private_key_block_is_redacted() {
+        // A PEM block nested in YAML/TOML or a pretty-printed dump is indented;
+        // the key material must not survive because of the leading whitespace.
+        let input = concat!(
+            "config:\n",
+            "  key: |\n",
+            "    -----BEGIN RSA PRIVATE KEY-----\n",
+            "    indented-key-sentinel-7c1\n",
+            "    -----END RSA PRIVATE KEY-----\n",
+            "  name: visible\n",
+        );
+        let output = redact_text(input);
+        assert!(!output.contains("indented-key-sentinel-7c1"), "{output}");
+        assert!(output.contains("name: visible"), "{output}");
+    }
+
+    #[test]
+    fn spaced_assignment_value_is_redacted() {
+        // `key = value` (TOML / config-dump style) and `key : value` must be
+        // treated like their unspaced forms.
+        assert_eq!(
+            redact_text_line("api_key = spaced-secret-3d4 next"),
+            "api_key = ***redacted*** next"
+        );
+        assert_eq!(
+            redact_text_line(r#"password = "quoted-secret-9e1""#),
+            r#"password = "***redacted***""#
+        );
+        let single_quoted =
+            redact_text_line("password = 'first leaked-tail' path = /usr/bin");
+        assert!(!single_quoted.contains("first"), "{single_quoted}");
+        assert!(!single_quoted.contains("leaked-tail"), "{single_quoted}");
+        assert!(single_quoted.contains("path = /usr/bin"), "{single_quoted}");
+        assert_eq!(
+            redact_text_line("token : colon-secret-5b2"),
+            "token : ***redacted***"
+        );
+        // Unrelated spaced assignments are untouched.
+        assert_eq!(redact_text_line("path = /usr/bin"), "path = /usr/bin");
     }
 
     #[test]

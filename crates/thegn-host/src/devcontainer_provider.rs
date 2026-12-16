@@ -544,9 +544,10 @@ fn status_for_selected_with_probe_and_endpoint(
     };
     let allow_local_env =
         |key: &str| allowed.iter().any(|allowed_key| allowed_key == key) && firewall.admits(key);
+    let workspace_folder = worktree.to_string_lossy().into_owned();
     let ctx = thegn_core::devcontainer::SubstCtx {
-        local_workspace_folder: String::new(),
-        container_workspace_folder: String::new(),
+        local_workspace_folder: workspace_folder.clone(),
+        container_workspace_folder: workspace_folder,
         local_env: &local_env,
         container_env: &|key| config.container_env.get(key).cloned(),
     };
@@ -581,6 +582,7 @@ fn status_for_selected_with_probe_and_endpoint(
         && !user_source_pinned
         && source_approved
         && outcome.substitution.blocked_local_env.is_empty()
+        && outcome.raw_cli_mount_eligibility.is_eligible()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
         && inventory.unknown.is_empty()
@@ -776,6 +778,11 @@ impl DevcontainerProvider for CliProvider {
         ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
+        // Later provider operations pass these paths through UTF-8 argv, so
+        // reject unrepresentable paths before the `up` command can start.
+        cli_path_string(&executable)?;
+        cli_path_string(workspace_folder)?;
+        cli_path_string(&provider_config_path)?;
         let mut command = Command::new(&executable);
         command
             .args(["up", "--docker-path"])
@@ -834,23 +841,34 @@ impl DevcontainerProvider for CliProvider {
         )?;
         ensure_config_contained(&handle.workspace_folder, handle.config_snapshot.path())?;
         verify_config_digest(&handle.config_path, &handle.config_digest)?;
+        // argv is a Vec<String>: a lossy conversion would replace non-UTF-8
+        // bytes and point the provider at a different path, so refuse instead.
         // The CLI accepts the command after the workspace/config options. Keep
         // it as one shell command so the core's normalized command semantics
         // and init hooks remain unchanged.
         Ok(vec![
-            handle.executable.display().to_string(),
+            cli_path_string(&handle.executable)?,
             "exec".into(),
             "--docker-path".into(),
             handle.endpoint.executable.display().to_string(),
             "--workspace-folder".into(),
-            handle.workspace_folder.display().to_string(),
+            cli_path_string(&handle.workspace_folder)?,
             "--config".into(),
-            handle.config_snapshot.path().display().to_string(),
+            cli_path_string(handle.config_snapshot.path())?,
             "sh".into(),
             "-lc".into(),
             command.into(),
         ])
     }
+}
+
+fn cli_path_string(path: &Path) -> anyhow::Result<String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        anyhow::anyhow!(
+            "devcontainer path {} is not valid UTF-8; refusing provider use",
+            path.display()
+        )
+    })
 }
 
 fn ensure_config_contained(workspace_folder: &Path, config_path: &Path) -> anyhow::Result<()> {
@@ -1078,7 +1096,9 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
 }
 
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    // A plain open of a FIFO blocks until a writer appears. Open without
+    // blocking and refuse any nonregular file before reading.
+    let file = crate::platform::open_nofollow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(std::io::Error::new(
@@ -1379,6 +1399,38 @@ mod tests {
             })
             .expect_err("changed config must not reach the provider");
         assert!(error.to_string().contains("changed after trust approval"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_refuses_non_utf8_snapshot_parent_during_preparation() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config_dir = workspace
+            .join(".devcontainer")
+            .join(std::ffi::OsStr::from_bytes(b"variant-\xff"));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&workspace, &config_path);
+
+        let error = CliProvider::with_executable("/bin/devcontainer")
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: &workspace,
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
+            .expect_err("non-UTF-8 snapshot path must be rejected before startup");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
     }
 
     #[cfg(unix)]
@@ -2257,6 +2309,82 @@ mod tests {
     }
 
     #[test]
+    fn skipped_bind_keeps_raw_cli_ineligible_and_native_fallback_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+                "image": "repo",
+                "mounts": [{
+                    "source": "/workspace/cache",
+                    "target": "/cache:ro",
+                    "type": "bind"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let selection = thegn_core::devcontainer_select::select_and_parse(dir.path(), None);
+        let config = selection.config.as_ref().unwrap();
+        let approvals = thegn_core::config_resolve::Approvals::from_canonical(
+            thegn_core::devcontainer_overlay::gate_requests(config)
+                .into_iter()
+                .map(|request| request.canonical()),
+        );
+        let sandbox = thegn_core::config::SandboxConfig {
+            profile: thegn_core::config::SandboxProfile::Open,
+            network: thegn_core::config::Network::Nat,
+            ..Default::default()
+        };
+        let status = status_for_selected(
+            config,
+            &selection,
+            dir.path(),
+            &sandbox,
+            &approvals,
+            &ProbeReport {
+                state: ProbeState::Ready,
+                executable: Some("devcontainer".into()),
+                version: Some("1".into()),
+                reason: None,
+            },
+        );
+        assert_eq!(status.state, DevcontainerState::Degraded);
+
+        let allowed = |_: &str| false;
+        let local_env = |_: &str| None;
+        let container_env = |_: &str| None;
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let ctx = thegn_core::devcontainer::SubstCtx {
+            local_workspace_folder: worktree.clone(),
+            container_workspace_folder: worktree.clone(),
+            local_env: &local_env,
+            container_env: &container_env,
+        };
+        let mut native = sandbox.clone();
+        let outcome = thegn_core::devcontainer_overlay::apply_gated_with_policy(
+            config,
+            &mut native,
+            &ctx,
+            &worktree,
+            &approvals,
+            &allowed,
+        );
+        assert!(!outcome.raw_cli_mount_eligibility.is_eligible());
+        assert_eq!(
+            outcome.raw_cli_mount_eligibility.issues,
+            vec![thegn_core::devcontainer_overlay::RawCliMountIssue {
+                index: 0,
+                disposition: thegn_core::devcontainer_overlay::RawCliMountDisposition::Skipped,
+            }]
+        );
+        // Only the sandbox's own mounts remain; the skipped bind is not added.
+        assert_eq!(native.mounts, sandbox.mounts);
+    }
+
+    #[test]
     fn status_is_hidden_for_an_explicitly_uncontained_local_environment() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".devcontainer.json"), r#"{"image":"repo"}"#).unwrap();
@@ -2491,5 +2619,76 @@ mod tests {
         );
         environment.sandbox.enabled = false;
         assert!(status(&environment).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closure_digest_refuses_a_fifo_reference_without_blocking() {
+        // Opening a FIFO for reading blocks until a writer appears; the digest
+        // must reject the special file instead of hanging the caller.
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(&config_path, r#"{ "build": { "dockerfile": "pipe" } }"#).unwrap();
+        let fifo = config_dir.join("pipe");
+        crate::platform::test_fifo(&fifo).unwrap();
+
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let path = config_path.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(config_digest(&path).map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        let rescue = if result.is_err() {
+            use std::os::unix::fs::OpenOptionsExt;
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        worker.join().unwrap();
+        drop(rescue);
+        let result = result.expect("config_digest blocked on a FIFO reference");
+        let error = result.expect_err("a FIFO reference must be refused");
+        assert!(error.contains("pipe"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_argv_refuses_non_utf8_paths_instead_of_mangling_them() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join(std::ffi::OsStr::from_bytes(b"ws-\xff"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = ws.join(".devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
+        let handle = DevcontainerHandle {
+            executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
+            workspace_folder: ws.clone(),
+            config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
+            config_digest: digest,
+            config_snapshot: snapshot,
+            env: Vec::new(),
+        };
+        let result =
+            CliProvider::with_executable("/bin/devcontainer").exec_argv(&handle, "printf ok");
+        // A lossy `display()` would replace the 0xFF byte with U+FFFD and
+        // point the provider at a different workspace.
+        let error = result.expect_err("a non-UTF-8 workspace must not be mangled into argv");
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 }

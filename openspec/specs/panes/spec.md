@@ -156,11 +156,19 @@ be a pure function of the pointer cell and the pane rects, and drag feedback
 MUST render as chrome damage. Every drop outcome MUST also be reachable from
 the keyboard (swap actions; splits + swaps compose to any re-anchor).
 
-#### Scenario: Drop on a pane center swaps
+#### Scenario: Drop on a pane center swaps distinct positional slots
 
-- **WHEN** the user drags pane A's frame onto the center of pane B and
-  releases
+- **GIVEN** panes A and B occupy distinct positional slots
+- **WHEN** the user drags pane A's frame onto the center of pane B and releases
 - **THEN** A and B exchange positions exactly as `swap-pane` would
+
+#### Scenario: Center drop onto another member of the same stack is a no-op
+
+- **GIVEN** panes A and B are members of the same stack and A is expanded
+- **WHEN** the user starts dragging A's frame, the stack's expanded member
+  changes to B before release, and the user drops on B's center
+- **THEN** the layout remains unchanged because A and B share one positional
+  slot
 
 #### Scenario: Drop on an edge re-anchors
 
@@ -652,3 +660,16 @@ A lone leaf or pane whose parent is a Stack SHALL be unchanged.
 
 - **WHEN** the focused pane is a member of a Stack child
 - **THEN** the tree is unchanged
+
+### Requirement: Dropping a file onto a terminal inserts its literal path
+
+Dropping a file onto a terminal pane SHALL insert a shell-quoted repo-relative
+path at the prompt without submitting it. Paths beginning with `=` SHALL be
+quoted so zsh does not apply its equals expansion.
+
+#### Scenario: Dropping a path beginning with equals at a zsh prompt
+
+- **WHEN** the user drops a file whose repo-relative path begins with `=` onto
+  a terminal pane running zsh
+- **THEN** the prompt contains the literal path, such as `'=ls'`
+- **AND** the command is not submitted until the user presses Enter

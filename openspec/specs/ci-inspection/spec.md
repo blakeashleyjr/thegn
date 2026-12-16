@@ -216,6 +216,25 @@ logs per worktree so the table stays bounded.
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
 
+### Requirement: CI detail log drills report bounded results honestly
+
+The interactive failed-job log drill SHALL serve cached logs even after its
+provider-fetch deadline, inspect no more than 16 failed jobs, and summarize how
+many logs were served out of the full failed-job count whenever the result is
+incomplete because of the deadline, job limit, or failed fetch.
+
+#### Scenario: Cached jobs remain served after the fetch deadline
+
+- **WHEN** the provider-fetch deadline has passed but some failed-job logs are
+  cached
+- **THEN** those cached logs are served and the summary counts them as served
+
+#### Scenario: The failed-job list exceeds the drill cap
+
+- **WHEN** a run has more than 16 failed jobs
+- **THEN** at most 16 are inspected and the summary reports the served count
+  against the full failed-job count and identifies the job limit
+
 ### Requirement: CI cache reads require known matching provider context
 
 Run and log cache reads SHALL be treated as current only when the cached
@@ -364,6 +383,23 @@ MUST remain fully functional with no agent configured.
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 
+#### Scenario: Authorizing a suggestion whose cached log is gone
+
+- **WHEN** the user invokes a suggested fix after its cached log was dropped
+  or replaced (retention, a re-run attempt, or a provider-context purge)
+- **THEN** no candidate is claimed, no attempt is spent, no agent runs, and a
+  `needs_human` notification reports that the evidence is no longer current,
+  the stale evidence-ready action is retired, and the status line reports the
+  hold; in mode `off` nothing is recorded
+
+#### Scenario: Authorizing a suggestion when the state database fails
+
+- **WHEN** reading the cached log fails and the hold notification cannot be
+  written
+- **THEN** no candidate is claimed, no attempt is spent, and no agent runs;
+  the action reports the cache-read and notification-write failures in the
+  status line without relying on SQLite
+
 #### Scenario: A failure without a PR-queue row only notifies
 
 - **WHEN** `mode = "auto"` and a run fails for a worktree that has no PR-queue
@@ -403,7 +439,10 @@ ordinary pane sandboxing, with a recipe in the example config and help.
 
 Each GitLab client SHALL resolve its credential mode once at construction and
 use that snapshot for all provider calls and cache identity. CLI-managed local
-commands MUST clear inherited `GITLAB_TOKEN`; an explicitly configured token
+commands MUST clear every inherited token variable glab reads (`GITLAB_TOKEN`,
+`GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and disable CI auto-login by clearing
+`GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`, `CI_SERVER_FQDN` and `CI_JOB_TOKEN`;
+an explicitly configured token
 that fails resolution MUST refuse every provider request. Configured token
 material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
 output SHALL identify CLI-managed account identity and remote auth placement as
@@ -417,8 +456,15 @@ unverified where the provider cannot attest them.
 #### Scenario: CLI-managed local auth has an ambient token
 
 - **WHEN** GitLab CI runs in CLI-managed mode while the parent environment has
-  `GITLAB_TOKEN` set
-- **THEN** the local `glab` process receives no `GITLAB_TOKEN` value
+  `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` set
+- **THEN** the local `glab` process receives none of those values
+
+#### Scenario: CLI-managed local auth inherits GitLab CI metadata
+
+- **WHEN** GitLab CI runs locally with `GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`,
+  `CI_SERVER_FQDN` and `CI_JOB_TOKEN` set by the parent environment
+- **THEN** the local `glab` process receives none of those values and uses the
+  selected `GITLAB_HOST` with its logged-in account
 
 #### Scenario: CLI-managed remote placement is selected
 

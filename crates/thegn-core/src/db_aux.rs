@@ -1673,6 +1673,83 @@ impl WorktreeAuxStore for Db {
         Ok(outcome)
     }
 
+    fn retry_held_merge_entry_if_matches(
+        &self,
+        expected: &MergeQueueRow,
+    ) -> Result<MergeRetryOutcome> {
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        let saved: Option<(MergeQueueRow, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT worktree,branch,target_branch,status,queued_at,updated_at,\
+                        result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,\
+                        claim_owner,candidate_oid \
+                 FROM merge_queue WHERE worktree=?1",
+                [&expected.worktree],
+                |row| Ok((merge_queue_row(row)?, row.get(12)?, row.get(13)?)),
+            )
+            .optional()?;
+        let Some((saved, claim_owner, candidate_oid)) = saved else {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::NotQueued);
+        };
+        if &saved != expected {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Stale);
+        }
+        if claim_owner.is_some() {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Claimed);
+        }
+        if !MqStatus::parse(&saved.status).is_some_and(MqStatus::is_held) {
+            let status = saved.status;
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::NotRetryable { status });
+        }
+        if saved.target_branch.trim().is_empty() {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::MissingTarget);
+        }
+
+        let changed = tx.execute(
+            "UPDATE merge_queue SET status='queued', agent_attempts=0, isolated=0, updated_at=?2, \
+             result_oid=NULL, conflict_paths=NULL, error_detail=NULL, \
+             landed_source_oid=NULL, landed_target_base_oid=NULL \
+             WHERE worktree=?1 AND branch=?3 AND target_branch=?4 AND status=?5 \
+               AND queued_at=?6 AND updated_at=?7 AND claim_owner IS NULL",
+            params![
+                expected.worktree,
+                util::now(),
+                expected.branch,
+                expected.target_branch,
+                expected.status,
+                expected.queued_at,
+                expected.updated_at,
+            ],
+        )?;
+        if changed != 1 {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Stale);
+        }
+        record_merge_event(
+            &tx,
+            &MergeQueueEvent {
+                worktree: expected.worktree.clone(),
+                operation: "retry".into(),
+                outcome: "rearmed".into(),
+                old_status: expected.status.clone(),
+                new_status: Some("queued".into()),
+                row_updated_at: expected.updated_at,
+                candidate_oid,
+                result_oid: expected.result_oid.clone(),
+                target_base_oid: None,
+                actor: format!("thegn pid {}", std::process::id()),
+                at_ms: util::now_ms(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(MergeRetryOutcome::Rearmed)
+    }
+
     /// Drop a worktree's merge-queue row (e.g. after a clean land is recorded
     /// elsewhere, or the worktree is removed). When called inside a caller's
     /// transaction, the row deletion and event join it and commit or roll back together.
@@ -2720,13 +2797,13 @@ impl WorktreeAuxStore for Db {
             .map_err(Into::into)
     }
 
+    /// Always refreshes `fetched_at`, even when the sizes are unchanged: the
+    /// disk lane re-stamps a quiet row from cache so its scheduler sees it fresh.
     fn put_worktree_disk(&self, worktree: &str, size_bytes: i64, target_bytes: i64) -> Result<()> {
         self.conn().execute(
             r#"INSERT INTO worktree_disk(worktree,size_bytes,target_bytes,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4
-               WHERE worktree_disk.size_bytes IS NOT excluded.size_bytes
-                  OR worktree_disk.target_bytes IS NOT excluded.target_bytes"#,
+               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4"#,
             params![worktree, size_bytes, target_bytes, util::now()],
         )?;
         Ok(())

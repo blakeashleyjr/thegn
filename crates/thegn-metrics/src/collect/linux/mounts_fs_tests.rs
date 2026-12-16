@@ -192,6 +192,35 @@ fn added_network_filesystems_are_listed_without_statvfs_calls() {
 }
 
 #[test]
+fn non_utf8_mount_path_is_preserved_for_statvfs() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mount_bytes = b"/mnt/non\xffutf8";
+    let mut raw_mountinfo = b"1 1 8:1 / ".to_vec();
+    raw_mountinfo.extend_from_slice(mount_bytes);
+    raw_mountinfo.extend_from_slice(b" rw - ext4 /dev/example rw\n");
+    let mount_path = PathBuf::from(std::ffi::OsStr::from_bytes(mount_bytes));
+    let io = FakeIo {
+        mountinfo: raw_mountinfo,
+        stats: HashMap::from([(
+            mount_path.clone(),
+            Ok(StatvfsData {
+                blocks: 2,
+                fragment_size: 4096,
+                ..StatvfsData::default()
+            }),
+        )]),
+        ..FakeIo::default()
+    };
+    let mut collector = make_collector(io);
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+    let frame = sample(&mut collector, 40_000);
+
+    assert_eq!(collector.io.stat_calls, vec![mount_path]);
+    assert_eq!(frame.parts.filesystems.rows[0].total_bytes, Some(8192));
+}
+
+#[test]
 fn deduplicates_superblocks_filters_pseudo_keeps_network_without_statvfs_and_reuses_mountinfo() {
     let mut io = FakeIo {
         mountinfo: [
@@ -308,8 +337,7 @@ fn counts_further_mounts_for_each_kept_superblock_row() {
 #[test]
 fn btrfs_unallocated_uses_device_size_minus_allocation_totals_and_missing_tree_is_absent() {
     let uuid = "aabbcc";
-    let mountinfo = mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw")
-        .into_bytes();
+    let mountinfo = mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw").into_bytes();
     let mut io = FakeIo {
         mountinfo,
         ..FakeIo::default()
@@ -351,8 +379,7 @@ fn btrfs_unallocated_uses_device_size_minus_allocation_totals_and_missing_tree_i
     let missing_devices = missing_uuid.join("devices");
     let missing_device = missing_devices.join("dm-0");
     let mut missing_io = FakeIo {
-        mountinfo: mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw")
-            .into_bytes(),
+        mountinfo: mount(1, "0:34", "/btrfs", "btrfs", "/dev/mapper/crypted", "rw").into_bytes(),
         ..FakeIo::default()
     };
     missing_io.dirs.insert(sys.clone(), vec![missing_uuid]);
@@ -402,8 +429,7 @@ fn truncates_after_sixty_four_unique_superblocks_and_backstop_rereads() {
 fn non_utf8_mountinfo_path_is_sampled_with_its_original_bytes() {
     use std::os::unix::ffi::OsStringExt;
 
-    let raw_mount = PathBuf::from("/mnt")
-        .join(std::ffi::OsString::from_vec(b"caf\xe9".to_vec()));
+    let raw_mount = PathBuf::from("/mnt").join(std::ffi::OsString::from_vec(b"caf\xe9".to_vec()));
     let mut mountinfo = b"1 1 8:1 / /sibling rw - ext4 /dev/sda1 rw\n".to_vec();
     mountinfo.extend_from_slice(b"2 1 8:2 / /mnt/caf\xe9 rw - ext4 /dev/sda2 rw\n");
     let stats = StatvfsData {

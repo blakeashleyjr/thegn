@@ -197,7 +197,19 @@ pub fn verify_checked(
     let Some(row) = store.pairing_for_auth(&parts.id, now_ms)? else {
         return Ok(None);
     };
+    // Older redeemed rows may predate the redeem-time reserved-label check.
+    // Host-minted credentials have no pairing parent, so preserve their
+    // reserved labels while refusing labels claimed through pairing codes.
+    if row.parent_id.is_some() && is_host_reserved_label(&row.label) {
+        return Ok(None);
+    }
     if !ct_eq(&row.token_hash, &hash_secret(&parts.secret)) {
+        return Ok(None);
+    }
+    // Reject reserved labels on rows redeemed from a pairing code, including
+    // rows minted before redemption began enforcing this rule. Host-minted
+    // Lead and route-to-host tokens have no parent and remain valid.
+    if row.parent_id.is_some() && is_reserved_label(&row.label) {
         return Ok(None);
     }
     Ok(Some(AuthCtx {
@@ -206,6 +218,11 @@ pub fn verify_checked(
         label: row.label,
         scopes: ScopeSet::parse(&row.scope),
     }))
+}
+
+pub(super) fn is_host_reserved_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
 /// The Lead token's sliding refresh (b155): when a Lead-confined token is
@@ -271,6 +288,13 @@ pub fn slid_expiry(
     (next > expires_at).then_some(next)
 }
 
+/// Labels only the host may mint: the Lead's (`lead`, `lead:*`) and a
+/// route-to-host binding's.
+fn is_reserved_label(label: &str) -> bool {
+    thegn_core::lead_confine::is_lead_label(label)
+        || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
+}
+
 /// Redeem a pairing code for a fresh control token (the unauthenticated
 /// `/v1/pair` flow). Verifies the code's secret hash, consumes it atomically,
 /// and mints a `kind = "token"` row inheriting the code's scope. The returned
@@ -286,6 +310,14 @@ pub fn redeem(
     let Some((TokenKind::PairingCode, parts)) = parse_token(code) else {
         return Ok(None);
     };
+    // The label is client-chosen on this unauthenticated path. Lead and
+    // route-to-host labels are reserved for tokens the host mints itself: a
+    // stored Lead label is what makes `verify` treat a caller as the Lead
+    // (e.g. for its MCP profile env), so a redeemer must never pick one.
+    // Refuse before consuming, so the code survives for a retry.
+    if is_reserved_label(label) {
+        return Ok(None);
+    }
     // Hash-check BEFORE consuming: a wrong secret must not burn the code.
     // Point lookup by id: this route is unauthenticated, so it must not
     // scan every pairing row per attempt.
@@ -713,6 +745,77 @@ mod tests {
         );
     }
 
+    /// `/v1/pair` is unauthenticated and the label is client-chosen: a
+    /// redeemer must not mint itself a Lead (or route-to-host) identity, and
+    /// the refused attempt must not burn the code.
+    #[test]
+    fn redeem_refuses_reserved_labels_without_consuming_the_code() {
+        let db = Db::open_memory().unwrap();
+        let code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+        for label in ["lead", "lead:g/0", "route-to-host:{\"worktree\":\"w\"}"] {
+            assert!(
+                redeem(&db, &code.token, label, false, 2_000)
+                    .unwrap()
+                    .is_none(),
+                "reserved label {label:?} must not redeem"
+            );
+        }
+        let minted = redeem(&db, &code.token, "phone", false, 2_100)
+            .unwrap()
+            .expect("code survives refused attempts");
+        let ctx = verify(&db, &minted.token, 3_000).unwrap();
+        assert!(!ctx.lead_confined);
+        assert_eq!(ctx.label, "phone");
+    }
+
+    /// Persisted redeemed tokens can predate reserved-label enforcement, so
+    /// verification must reject those rows while retaining host-minted ones.
+    #[test]
+    fn verify_rejects_legacy_redeemed_reserved_labels_but_allows_host_mints() {
+        let db = Db::open_memory().unwrap();
+        let parent_id = "legacy-pairing-code";
+        for (i, label) in ["lead", "route-to-host:{\"worktree\":\"w\"}"]
+            .into_iter()
+            .enumerate()
+        {
+            let redeemed = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read,merge_add"),
+                label,
+                Some(parent_id),
+                None,
+                1_000 + i as i64,
+            );
+            db.put_pairing(&redeemed.row).unwrap();
+            assert!(
+                verify(&db, &redeemed.token, 2_000).is_none(),
+                "legacy redeemed token with {label:?} must be rejected"
+            );
+
+            let host_minted = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read,merge_add"),
+                label,
+                None,
+                None,
+                1_000 + i as i64,
+            );
+            db.put_pairing(&host_minted.row).unwrap();
+            assert!(
+                verify(&db, &host_minted.token, 2_000).is_some(),
+                "host-minted token with {label:?} must verify"
+            );
+        }
+    }
+
     #[test]
     fn lead_confinement_comes_from_the_stored_label_and_the_listener_only() {
         let db = Db::open_memory().unwrap();
@@ -736,6 +839,61 @@ mod tests {
         assert!(verified("phone").on_listener(true).lead_confined);
         assert!(verified("lead:g/0").on_listener(false).lead_confined);
         assert!(!AuthCtx::local_admin().lead_confined);
+    }
+
+    #[test]
+    fn verify_rejects_legacy_paired_reserved_labels_only() {
+        let db = Db::open_memory().unwrap();
+        let parent_id = "old-pairing-code";
+
+        for label in ["lead", "route-to-host:{\"worktree\":\"/w\"}"] {
+            let legacy = mint(
+                TokenKind::Control,
+                ScopeSet::parse("read"),
+                label,
+                Some(parent_id),
+                None,
+                1_000,
+            );
+            db.put_pairing(&legacy.row).unwrap();
+            assert!(verify(&db, &legacy.token, 2_000).is_none(), "{label}");
+        }
+
+        let host_lead = mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "lead:host-minted",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&host_lead.row).unwrap();
+        assert!(verify(&db, &host_lead.token, 2_000).unwrap().lead_confined);
+
+        let host_route = mint(
+            TokenKind::Control,
+            ScopeSet::parse("merge_add"),
+            "route-to-host:{\"worktree\":\"/w\"}",
+            None,
+            None,
+            1_000,
+        );
+        db.put_pairing(&host_route.row).unwrap();
+        assert!(verify(&db, &host_route.token, 2_000).is_some());
+
+        let code = mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            Some(60_000),
+            1_000,
+        );
+        db.put_pairing(&code.row).unwrap();
+        let ordinary_paired = redeem(&db, &code.token, "phone", false, 2_000)
+            .unwrap()
+            .expect("ordinary paired credential is minted");
+        assert!(verify(&db, &ordinary_paired.token, 3_000).is_some());
     }
 
     #[test]

@@ -346,16 +346,22 @@ impl Drop for ConfigTemp {
     }
 }
 
-/// Get-or-create a child table named `key` under `parent`, marking it implicit
-/// (so an empty table isn't emitted as a bare `[header]`).
-fn subtable<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
+/// Get-or-create a child table named `key` under `parent`. Existing inline
+/// tables stay inline and are edited in place; other non-table values are
+/// replaced with a standard table.
+fn subtable<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+) -> &'a mut dyn toml_edit::TableLike {
     let entry = parent
         .entry(key)
         .or_insert_with(|| Item::Table(Table::new()));
-    if !entry.is_table() {
+    if !entry.is_table_like() {
         *entry = Item::Table(Table::new());
     }
-    entry.as_table_mut().expect("just ensured table")
+    entry
+        .as_table_like_mut()
+        .expect("just ensured table-like item")
 }
 
 /// Create or update `[env.<name>]` (+ its `.provider`/`.ssh`/`.sandbox` subtable)
@@ -364,8 +370,11 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
     anyhow::ensure!(!spec.name.trim().is_empty(), "env name is empty");
     let (mut doc, expected) = read_doc(config_path)?;
     let root = doc.as_table_mut();
+    subtable(root, "env");
+    if let Some(env) = root.get_mut("env").and_then(Item::as_table_mut) {
+        env.set_implicit(true);
+    }
     let env = subtable(root, "env");
-    env.set_implicit(true);
     let et = subtable(env, &spec.name);
     et.insert("placement", value(&spec.placement));
     if let Some(d) = &spec.data {
@@ -412,7 +421,7 @@ pub fn upsert_env(config_path: &Path, spec: &EnvSpec) -> Result<()> {
     write_doc(config_path, &doc, expected.as_deref())
 }
 
-fn put_str(tbl: &mut Table, key: &str, v: Option<&String>) {
+fn put_str(tbl: &mut dyn toml_edit::TableLike, key: &str, v: Option<&String>) {
     if let Some(s) = v.filter(|s| !s.trim().is_empty()) {
         tbl.insert(key, value(s.as_str()));
     }
@@ -431,9 +440,7 @@ pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
 /// Remove `[env.<name>]` from the global config. Ok if it wasn't there.
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
-    if let Some(env) = doc.get_mut("env").and_then(Item::as_table_mut) {
-        env.remove(name);
-    }
+    remove_key_at(doc.as_table_mut(), &["env", name]);
     write_doc(config_path, &doc, expected.as_deref())
 }
 
@@ -485,7 +492,7 @@ fn key_value_parses_as_config(dotted: &str, candidate: Item) -> bool {
         return false;
     };
     let mut doc = DocumentMut::new();
-    let mut table = doc.as_table_mut();
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for segment in parents {
         table = subtable(table, segment);
     }
@@ -513,17 +520,38 @@ pub fn remove_key(config_path: &Path, dotted: &str) -> Result<()> {
     let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty key");
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
-    for seg in &parts[..parts.len() - 1] {
-        match tbl.get_mut(seg).and_then(Item::as_table_mut) {
-            Some(t) => tbl = t,
-            None => return Ok(()),
-        }
-    }
-    if tbl.remove(parts[parts.len() - 1]).is_none() {
+    // Table-like traversal reaches inline keys and prunes empty dotted/inline
+    // parents, avoiding invalid `{, }` output after removing the last key.
+    if !remove_key_at(doc.as_table_mut(), &parts) {
         return Ok(());
     }
     write_doc(config_path, &doc, expected.as_deref())
+}
+
+fn remove_key_at(tbl: &mut dyn toml_edit::TableLike, parts: &[&str]) -> bool {
+    let Some((key, rest)) = parts.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return tbl.remove(key).is_some();
+    }
+    let Some(child) = tbl.get_mut(key).and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    if !remove_key_at(child, rest) {
+        return false;
+    }
+    let prune = match tbl.get(key) {
+        Some(Item::Table(child)) => child.is_dotted() && child.is_empty(),
+        Some(Item::Value(value)) => value
+            .as_inline_table()
+            .is_some_and(|child| child.is_empty()),
+        _ => false,
+    };
+    if prune {
+        tbl.remove(key);
+    }
+    true
 }
 
 /// Replace dictation configuration in a single fenced atomic write, preserving
@@ -579,7 +607,7 @@ pub fn set_key_checked(
         crate::config_validate::validate_ssh_host_setting(&key, val).map_err(anyhow::Error::msg)?;
     }
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
@@ -616,7 +644,7 @@ pub fn set_string_array(config_path: &Path, dotted: &str, items: &[String]) -> R
         }
     }
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut tbl = doc.as_table_mut();
+    let mut tbl: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
         tbl = subtable(tbl, seg);
     }
@@ -642,8 +670,11 @@ pub fn upsert_host(config_path: &Path, name: &str, ssh: &str) -> Result<()> {
     crate::config_validate::validate_ssh_host_setting(&key, host).map_err(anyhow::Error::msg)?;
     let (mut doc, expected) = read_doc(config_path)?;
     let root = doc.as_table_mut();
+    subtable(root, "host");
+    if let Some(hosts) = root.get_mut("host").and_then(Item::as_table_mut) {
+        hosts.set_implicit(true);
+    }
     let hosts = subtable(root, "host");
-    hosts.set_implicit(true);
     let ht = subtable(hosts, name.trim());
     ht.insert("reach", value("ssh"));
     let st = subtable(ht, "ssh");
@@ -694,15 +725,21 @@ fn upsert_named_array_entry(
     let parts: Vec<&str> = array.split('.').filter(|s| !s.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "empty array path");
     let (mut doc, expected) = read_doc(config_path)?;
-    let mut parent = doc.as_table_mut();
+    let mut parent: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for seg in &parts[..parts.len() - 1] {
-        parent.set_implicit(true);
+        if let Some(table) = parent.get_mut(seg).and_then(Item::as_table_mut) {
+            table.set_implicit(true);
+        }
         parent = subtable(parent, seg);
     }
     let entry = parent
         .entry(parts[parts.len() - 1])
         .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
     if !entry.is_array_of_tables() {
+        anyhow::ensure!(
+            entry.as_array().is_none(),
+            "{array} is an inline array and cannot be edited by this writer; convert it to [[{array}]] first"
+        );
         *entry = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
     let aot = entry.as_array_of_tables_mut().expect("just ensured aot");
@@ -901,20 +938,13 @@ pub fn issue_account_matches_in_file(
         return Ok(false);
     };
     let str_matches = |field: &str, value: &str| {
-        entry
-            .get(field)
-            .and_then(Item::as_str)
-            .unwrap_or_default()
-            == value
+        entry.get(field).and_then(Item::as_str).unwrap_or_default() == value
     };
     let provider = entry
         .get("provider")
         .and_then(Item::as_str)
         .unwrap_or("none");
-    let enabled = entry
-        .get("enabled")
-        .and_then(Item::as_bool)
-        .unwrap_or(true);
+    let enabled = entry.get("enabled").and_then(Item::as_bool).unwrap_or(true);
     let flags: Vec<String> = entry
         .get("extra_flags")
         .and_then(Item::as_array)
@@ -1571,6 +1601,21 @@ mod tests {
     }
 
     #[test]
+    fn upsert_issue_account_rejects_inline_array_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("inline-issue-accts.toml");
+        let original = "issues = { issue_accounts = [{ name = \"work\", provider = \"linear\", team_id = \"TEAM\" }] }\n";
+        std::fs::write(&p, original).unwrap();
+
+        let result =
+            upsert_issue_account(&p, "work", "linear", "keyring:new", "NEW", "", "", "", "");
+
+        let error = result.expect_err("inline arrays must not be replaced by this writer");
+        assert!(error.to_string().contains("inline array"), "{error}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
     fn calendar_account_token_rewrites_only_the_named_entry() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("calendar-accts.toml");
@@ -1681,6 +1726,140 @@ mod tests {
         let body = std::fs::read_to_string(&p).unwrap();
         let cfg: crate::config::Config = toml::from_str(&body).unwrap();
         assert_eq!(cfg.merge_queue.regenerate_paths.len(), 2);
+    }
+
+    #[test]
+    fn set_key_under_an_inline_table_keeps_its_sibling_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_inline_parent.toml");
+        std::fs::write(&p, "sandbox = { backend = \"podman\" }\n").unwrap();
+        set_key(&p, "sandbox.enabled", "true").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["sandbox"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            doc["sandbox"]["backend"].as_str(),
+            Some("podman"),
+            "setting a key under an inline table must not discard its siblings"
+        );
+    }
+
+    #[test]
+    fn remove_key_reaches_into_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_inline.toml");
+        std::fs::write(
+            &p,
+            "sandbox = { backend = \"podman\", enabled = true }\n[daemon]\nlimits = { a = 1, b = 2 }\n",
+        )
+        .unwrap();
+        remove_key(&p, "sandbox.enabled").unwrap();
+        remove_key(&p, "daemon.limits.a").unwrap();
+        let doc = std::fs::read_to_string(&p)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(doc["sandbox"].get("enabled").is_none(), "{doc}");
+        assert_eq!(doc["sandbox"]["backend"].as_str(), Some("podman"));
+        assert!(doc["daemon"]["limits"].get("a").is_none(), "{doc}");
+        assert_eq!(doc["daemon"]["limits"]["b"].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn set_key_edits_nested_inline_tables_without_losing_comments_or_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("set_inline_comment.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = \"fly\" }, selected = \"other\" } # keep local for offline work\n",
+        )
+        .unwrap();
+
+        set_key(&p, "env.dev.placement", "local").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# keep local for offline work"), "{text}");
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["env"]["dev"]["placement"].as_str(), Some("local"));
+        assert_eq!(doc["env"]["dev"]["provider"].as_str(), Some("fly"));
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn upsert_env_edits_inline_tables_without_losing_comments_or_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("upsert_inline_env.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = { provider = \"fly\" } }, selected = \"other\" } # keep local for offline work\n",
+        )
+        .unwrap();
+
+        upsert_env(
+            &p,
+            &EnvSpec {
+                name: "dev".into(),
+                placement: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# keep local for offline work"), "{text}");
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["env"]["dev"]["placement"].as_str(), Some("local"));
+        assert_eq!(
+            doc["env"]["dev"]["provider"]["provider"].as_str(),
+            Some("fly")
+        );
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn remove_key_prunes_last_dotted_inline_key_with_trailing_comma() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_last_dotted.toml");
+        std::fs::write(&p, "sandbox = { vpn.provider = \"tailscale\", }\n").unwrap();
+
+        remove_key(&p, "sandbox.vpn.provider").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc.get("sandbox").is_none(), "{text}");
+    }
+
+    #[test]
+    fn remove_env_reaches_inline_env_table_and_keeps_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_inline_env.toml");
+        std::fs::write(
+            &p,
+            "env = { dev = { placement = \"provider\", provider = { provider = \"fly\" } }, selected = \"other\" }\n",
+        )
+        .unwrap();
+
+        remove_env(&p, "dev").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc["env"].get("dev").is_none(), "{text}");
+        assert_eq!(doc["env"]["selected"].as_str(), Some("other"));
+    }
+
+    #[test]
+    fn remove_env_prunes_last_inline_entry_with_trailing_comma() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_last_inline_env.toml");
+        std::fs::write(&p, "env = { dev = { placement = \"local\" }, }\n").unwrap();
+
+        remove_env(&p, "dev").unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert!(doc.get("env").is_none(), "{text}");
     }
 
     #[test]

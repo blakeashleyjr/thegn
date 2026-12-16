@@ -209,6 +209,17 @@ pub struct RowMenu {
     pub cursor: usize,
     /// The stable pin_key of the row this menu was opened for.
     pub target_pin_key: String,
+    /// The `workspace_slug` of that row. Some rows carry an empty `pin_key`
+    /// (terminal-host headers, section headings), so the pin key alone can
+    /// match a different row; the slug tells them apart.
+    pub target_slug: String,
+}
+
+impl RowMenu {
+    /// Whether `row` is the row this menu was opened for.
+    pub fn targets(&self, row: &crate::sidebar::SidebarRow) -> bool {
+        row.pin_key == self.target_pin_key && row.workspace_slug == self.target_slug
+    }
 }
 
 #[derive(Debug, Clone)]

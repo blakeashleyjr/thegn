@@ -219,6 +219,27 @@ mod tests {
     }
 
     #[test]
+    fn payload_truncation_keeps_discord_escape_pairs_intact() {
+        use thegn_core::notification_render::render;
+
+        let body = format!("{}[example]", "a".repeat(1_991));
+        let rendered = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            &body,
+            "source",
+            "worktree",
+            7,
+            MarkdownFlavor::Discord,
+        );
+        let value = payload(&rendered);
+        let content = value["content"].as_str().unwrap();
+        assert_eq!(content, format!("Inbox: {}…", "a".repeat(1_991)));
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(!content.ends_with("\\…"));
+    }
+
+    #[test]
     fn direct_url_errors_are_redacted() {
         let error = match DiscordPublisher::from_url("not a URL") {
             Ok(_) => panic!("invalid URL accepted"),

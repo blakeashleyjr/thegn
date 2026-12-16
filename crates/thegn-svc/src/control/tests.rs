@@ -66,6 +66,14 @@ struct FakeApi {
     suppress_pairing_frames: std::sync::atomic::AtomicBool,
     attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
+    /// What `list_sessions` answers (empty by default).
+    sessions: Mutex<Vec<SessionInfo>>,
+    /// Every `split` spec, in call order.
+    split_specs: Mutex<Vec<OpenSpec>>,
+    next_attachment: std::sync::atomic::AtomicU64,
+    current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
+    attachment_senders:
+        Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::Sender<EventFrame>>>,
 }
 
 impl FakeApi {
@@ -235,7 +243,38 @@ impl ControlApi for FakeApi {
 
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
         self.record("list_sessions");
-        Box::pin(async { Ok(vec![]) })
+        let sessions = self.sessions.lock().unwrap().clone();
+        Box::pin(async move { Ok(sessions) })
+    }
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: super::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        self.record(&format!("split:{session}"));
+        self.split_specs.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "s2".into(),
+                ..Default::default()
+            })
+        })
+    }
+    fn wait<'a>(
+        &'a self,
+        _session: &'a str,
+        cond: super::WaitCondition,
+        _timeout_ms: Option<i64>,
+    ) -> BoxFuture<'a, ControlResult<super::WaitOutcome>> {
+        self.record(&format!("wait:{cond:?}"));
+        Box::pin(async {
+            Ok(super::WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
+            })
+        })
     }
     fn shared_layout<'a>(
         &'a self,
@@ -480,8 +519,8 @@ impl ControlApi for FakeApi {
     }
     fn attach<'a>(
         &'a self,
-        _client_id: &'a str,
-        _session: &'a str,
+        client_id: &'a str,
+        session: &'a str,
         _kind: AttachKind,
         _rows: u16,
         _cols: u16,
@@ -489,15 +528,32 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         self.record("attach");
         *self.active_attachments.lock().unwrap() += 1;
-        Box::pin(async {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            if self
-                .keep_attach_open
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                *self.attach_sender.lock().unwrap() = Some(tx);
-            }
+        let attachment_id = self
+            .next_attachment
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let previous = self
+            .current_attachments
+            .lock()
+            .unwrap()
+            .insert((session.to_string(), client_id.to_string()), attachment_id);
+        if let Some(previous) = previous {
+            self.attachment_senders.lock().unwrap().remove(&previous);
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        if self
+            .keep_attach_open
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *self.attach_sender.lock().unwrap() = Some(tx.clone());
+        }
+        self.attachment_senders
+            .lock()
+            .unwrap()
+            .insert(attachment_id, tx);
+        Box::pin(async move {
             Ok(AttachReply {
+                attachment_id,
                 snapshot: EventFrame::PaneSnapshot {
                     session: "s1".into(),
                     seq: 0,
@@ -538,6 +594,21 @@ impl ControlApi for FakeApi {
         self.record("detach");
         let mut attachments = self.active_attachments.lock().unwrap();
         *attachments = attachments.saturating_sub(1);
+        Box::pin(async { Ok(()) })
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!(
+            "detach_attachment:{client_id}:{session}:{attachment_id}"
+        ));
+        let mut current = self.current_attachments.lock().unwrap();
+        if current.get(&(session.to_string(), client_id.to_string())) == Some(&attachment_id) {
+            current.remove(&(session.to_string(), client_id.to_string()));
+        }
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -3218,7 +3289,32 @@ async fn missing_revoked_and_expired_tokens_are_401() {
         call(&r, "GET", "/v1/sessions", Some(&t)).await,
         StatusCode::UNAUTHORIZED
     );
+    // Expired: the HTTP layer checks wall-clock time, so an epoch-ms expiry
+    // of 2_000 is long past. Same scopes as a live token, still refused.
+    let expired = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "test",
+        None,
+        Some(2_000),
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&expired.row).unwrap();
+    }
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&expired.token)).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(r.api.calls().is_empty());
+    // Control: an otherwise identical unexpired token is accepted, so the
+    // 401s above are the revocation and expiry, not the fixture.
+    let live = token(&r, "read");
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&live)).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -4307,6 +4403,16 @@ mod audit_capture {
 
     pub struct AuditSubscriber(pub Captured);
     impl Subscriber for AuditSubscriber {
+        fn register_callsite(
+            &self,
+            metadata: &'static Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if metadata.target() == "thegn::control::audit" {
+                tracing::subscriber::Interest::always()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
         fn enabled(&self, meta: &Metadata<'_>) -> bool {
             meta.target() == "thegn::control::audit"
         }
@@ -4818,6 +4924,14 @@ impl ControlApi for PluginsStatusApi {
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         panic!("unexpected detach")
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
     }
     fn send_input<'a>(
         &'a self,
@@ -5485,18 +5599,23 @@ async fn the_lead_listener_confines_any_token() {
 #[tokio::test]
 async fn lead_refused_verbs_never_reach_the_api() {
     let r = rig(false);
-    let lead = token_with_label(&r, "read,write,git", LEAD_LABEL.to_string());
+    // Admin too, so the sandbox-profile pin (admin-scoped) cannot pass this
+    // test on an ordinary scope refusal: every 403 must be the Lead's.
+    let lead = token_with_label(&r, "read,write,git,admin", LEAD_LABEL.to_string());
     for path in [
         "/v1/sessions/s1/split",
         "/v1/sessions/s1/resize",
         "/v1/git/commit",
         "/v1/git/stage",
         "/v1/worktrees/open",
+        "/v1/worktrees/sandbox-profile/set",
     ] {
-        assert_eq!(
-            call(&r, "POST", path, Some(&lead)).await,
-            StatusCode::FORBIDDEN,
-            "{path}"
+        let body: serde_json::Value = serde_json::from_str(default_body(path)).unwrap();
+        let (status, reply) = post_json(&r, path, &lead, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+        assert!(
+            refusal_text(&reply).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+            "{path} must be a Lead refusal, not a scope refusal: {reply}"
         );
     }
     let (status, _) = post_json(
@@ -6311,4 +6430,674 @@ async fn http_unauthorized_oversized_target_is_bounded_in_audit() {
     let resource = audit_resource(&captured.records(), Verb::FolderAssign, "unauthorized")
         .expect("unauthorized audit resource");
     assert_eq!(resource.len(), super::http::MAX_AUDIT_RESOURCE_BYTES);
+}
+
+/// Lists one live and one exited session; records every spec `open` gets.
+#[derive(Default)]
+struct SplitApi {
+    opened: Mutex<Vec<OpenSpec>>,
+    list_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ControlApi for SplitApi {
+    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        self.list_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async {
+            Ok(vec![
+                SessionInfo {
+                    id: "live".into(),
+                    worktree: Some("/w".into()),
+                    cwd: Some("/w/sub".into()),
+                    rows: 40,
+                    cols: 120,
+                    ..Default::default()
+                },
+                SessionInfo {
+                    id: "dead".into(),
+                    worktree: Some("/w".into()),
+                    rows: 40,
+                    cols: 120,
+                    exited_at_ms: Some(1),
+                    ..Default::default()
+                },
+            ])
+        })
+    }
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.opened.lock().unwrap().push(spec);
+        Box::pin(async {
+            Ok(SessionInfo {
+                id: "child".into(),
+                ..Default::default()
+            })
+        })
+    }
+    fn attach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        panic!("unexpected attach")
+    }
+    fn detach<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach")
+    }
+    fn detach_attachment<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        _attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected detach_attachment")
+    }
+    fn send_input<'a>(
+        &'a self,
+        _session: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected send_input")
+    }
+    fn resize<'a>(
+        &'a self,
+        _session: &'a str,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected resize")
+    }
+    fn snapshot<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
+        panic!("unexpected snapshot")
+    }
+    fn kill<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected kill")
+    }
+    fn open_worktree<'a>(
+        &'a self,
+        _repo: &'a str,
+        _branch: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected open_worktree")
+    }
+    fn merge_add<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected merge_add")
+    }
+    fn merge_clear<'a>(&'a self, _worktree: &'a str) -> BoxFuture<'a, ControlResult<usize>> {
+        panic!("unexpected merge_clear")
+    }
+    fn merge_list<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
+        panic!("unexpected merge_list")
+    }
+    fn git_status<'a>(
+        &'a self,
+        _worktree: &'a str,
+    ) -> BoxFuture<'a, ControlResult<Vec<GitFileStatus>>> {
+        panic!("unexpected git_status")
+    }
+    fn git_stage<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _paths: &'a [String],
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        panic!("unexpected git_stage")
+    }
+    fn git_commit<'a>(
+        &'a self,
+        _worktree: &'a str,
+        _message: &'a str,
+    ) -> BoxFuture<'a, ControlResult<String>> {
+        panic!("unexpected git_commit")
+    }
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+        panic!("unexpected pr_status")
+    }
+    fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
+        panic!("unexpected notify_push")
+    }
+    fn lease_status(&self) -> BoxFuture<'_, ControlResult<Vec<LeaseRow>>> {
+        panic!("unexpected lease_status")
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
+        panic!("unexpected subscribe")
+    }
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        panic!("unexpected shutdown")
+    }
+}
+
+/// The default `ControlApi::split` (the path the gRPC adapter takes with no
+/// target lookup of its own) refuses a missing or exited target without
+/// opening anything, and the sibling inherits the live target's worktree,
+/// cwd and geometry instead of opening a worktree-less 1x1 pane.
+#[tokio::test]
+async fn default_split_requires_a_live_target_and_inherits_its_context() {
+    let api = SplitApi::default();
+    let bare = OpenSpec {
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    for target in ["ghost", "dead"] {
+        match api
+            .split(target, super::SplitDir::Right, bare.clone())
+            .await
+        {
+            Err(super::ControlError::NotFound(what)) => assert!(what.contains(target), "{what}"),
+            other => panic!("split of {target} gave {:?}", other.map(|info| info.id)),
+        }
+    }
+    assert!(api.opened.lock().unwrap().is_empty());
+
+    let child = api
+        .split("live", super::SplitDir::Down, bare.clone())
+        .await
+        .unwrap();
+    assert_eq!(child.id, "child");
+    let explicit = OpenSpec {
+        cwd: Some("/elsewhere".into()),
+        rows: 10,
+        cols: 20,
+        ..bare.clone()
+    };
+    api.split("live", super::SplitDir::Right, explicit)
+        .await
+        .unwrap();
+    let opened = api.opened.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        vec![
+            OpenSpec {
+                cwd: Some("/w/sub".into()),
+                worktree: Some("/w".into()),
+                rows: 40,
+                cols: 120,
+                ..bare.clone()
+            },
+            OpenSpec {
+                cwd: Some("/elsewhere".into()),
+                worktree: Some("/w".into()),
+                rows: 10,
+                cols: 20,
+                ..bare
+            },
+        ]
+    );
+}
+
+/// HTTP leaves unset split fields to the shared method, so the target roster
+/// is resolved once and that snapshot supplies the inherited open context.
+#[tokio::test]
+async fn http_split_resolves_target_once_and_inherits_its_context() {
+    let api = Arc::new(SplitApi::default());
+    let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    let state = ControlState {
+        api: api.clone(),
+        store: db.clone(),
+        local_admin: false,
+        daemon_euid: None,
+        require_approval: false,
+        server_label: "test thegn".into(),
+        cors_origins: Vec::new(),
+        event_streams: Default::default(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        input_idempotency: Default::default(),
+    };
+    let bearer = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read,write"),
+        "test",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        db.lock().unwrap().put_pairing(&bearer.row).unwrap();
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/live/split")
+        .header("authorization", format!("Bearer {}", bearer.token))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"dir":"right","argv":["sh"]}"#))
+        .unwrap();
+    let response = router(state).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(api.list_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        *api.opened.lock().unwrap(),
+        vec![OpenSpec {
+            argv: vec!["sh".into()],
+            cwd: Some("/w/sub".into()),
+            worktree: Some("/w".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        }]
+    );
+}
+
+fn pair_request(code: &str, label: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "code": code, "label": label }).to_string(),
+        ))
+        .unwrap()
+}
+
+/// HUNT-svc-10: a pairing redeemer chose its own token label, so a `read`
+/// code holder could call itself `lead` and be treated as the Lead (e.g. to
+/// read `[lead] mcp_profile` secrets via `mcp_proxy.profile_env`). Reserved
+/// labels are refused before the code is consumed, so the code still works.
+#[tokio::test]
+async fn pair_refuses_host_reserved_labels_without_burning_the_code() {
+    let r = rig(false);
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    }
+    let long = "x".repeat(129);
+    for label in [
+        "lead",
+        "lead:g/0",
+        "route-to-host:{\"worktree\":\"/w\"}",
+        "phone\nforged audit line",
+        long.as_str(),
+    ] {
+        let res = router(r.state.clone())
+            .oneshot(pair_request(&code.token, label))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(res).await,
+            (StatusCode::BAD_REQUEST, super::ControlErrorCode::BadRequest),
+            "label {label:?} must be refused"
+        );
+    }
+    {
+        use thegn_core::store::ControlStore;
+        let rows = r.db.lock().unwrap().pairings().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| !thegn_core::lead_confine::is_lead_label(&row.label)),
+            "no Lead-labelled row was minted"
+        );
+    }
+    // The refused attempts burned nothing: an ordinary label still redeems.
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// HUNT-svc-10: the auth scheme is case-insensitive (RFC 9110 §11.1); a
+/// client sending `bearer <token>` was refused as unauthenticated.
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    for scheme in ["Bearer", "bearer", "BEARER"] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/sessions")
+            .header("authorization", format!("{scheme} {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = router(r.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "scheme {scheme}");
+    }
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Basic {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = router(r.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// HUNT-svc-10: the audit record of a mutating call names its target
+/// resource (control-plane spec, "Mutating control calls emit audit
+/// records"). `sessions.record` and the dispatch status/report/note verbs
+/// carry the target in the path but emitted an empty `resource`.
+#[tokio::test]
+async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let admin = token(&r, "admin");
+    let cases = [
+        (
+            "/v1/sessions/s7/record",
+            r#"{"op":"status"}"#,
+            "sessions.record",
+            "s7",
+        ),
+        (
+            "/v1/dispatches/42/status",
+            r#"{"status":"running"}"#,
+            "dispatches.set_status",
+            "42",
+        ),
+        (
+            "/v1/dispatches/43/report",
+            r#"{"text":"t","token":"k"}"#,
+            "dispatches.report",
+            "43",
+        ),
+        (
+            "/v1/dispatches/44/note",
+            r#"{"text":"t","token":"k"}"#,
+            "dispatches.note",
+            "44",
+        ),
+    ];
+    for (path, body, _, _) in cases {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        router(r.state.clone()).oneshot(req).await.unwrap();
+    }
+    let recs = captured.records();
+    for (_, _, capability, target) in cases {
+        let rec = recs
+            .iter()
+            .find(|m| {
+                m.get("capability").map(String::as_str) == Some(capability)
+                    && m.get("outcome").map(String::as_str) == Some("ok")
+            })
+            .unwrap_or_else(|| panic!("{capability} audit record: {recs:?}"));
+        assert_eq!(
+            rec.get("resource").map(String::as_str),
+            Some(target),
+            "{capability}"
+        );
+    }
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
+    use thegn_core::store::ControlStore;
+    super::grpc::GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        server_label: "test thegn".into(),
+    }
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_request<T>(r: &Rig, scope: &str, message: T) -> tonic::Request<T> {
+    let bearer = token(r, scope);
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    request
+}
+
+/// Wait (bounded) until `cond` holds; the gRPC stream producers run on
+/// spawned tasks.
+#[cfg(feature = "control-grpc")]
+async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
+/// A gRPC attach must unregister the expected client and session when an idle
+/// response is dropped; no frame arrival should be needed to notice hangup.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let reply = grpc
+        .attach(grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                observer: false,
+                rows: 24,
+                cols: 80,
+            },
+        ))
+        .await
+        .unwrap();
+    // Keep the frame sender alive so only dropping the response detects hangup.
+    let mut stream = reply.into_inner();
+    assert!(stream.next().await.is_some(), "the snapshot frame");
+    drop(stream);
+    assert!(
+        eventually(|| r
+            .api
+            .calls()
+            .iter()
+            .any(|c| c == "detach_attachment:c1:s1:1"))
+        .await,
+        "idle attach stream did not detach its client and session: {:?}",
+        r.api.calls()
+    );
+}
+
+/// Replacing a client's old frame sender wakes its producer, but cleanup must
+/// preserve the replacement subscription that reused the client ID.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let request = || {
+        grpc_request(
+            &r,
+            "write",
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let mut old = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(old.next().await.is_some(), "old snapshot");
+    let mut replacement = grpc.attach(request()).await.unwrap().into_inner();
+    assert!(replacement.next().await.is_some(), "replacement snapshot");
+    assert!(
+        eventually(|| r
+            .api
+            .calls()
+            .iter()
+            .any(|c| c == "detach_attachment:c1:s1:1"))
+        .await
+    );
+
+    let delta = EventFrame::PaneDelta {
+        session: "s1".into(),
+        seq: 1,
+        bytes: b"live".to_vec(),
+    };
+    let replacement_sender = r.api.attachment_senders.lock().unwrap()[&2].clone();
+    replacement_sender.send(delta).await.unwrap();
+    assert!(
+        replacement.next().await.is_some(),
+        "replacement should receive a delta"
+    );
+    assert_eq!(
+        r.api
+            .current_attachments
+            .lock()
+            .unwrap()
+            .get(&("s1".into(), "c1".into())),
+        Some(&2)
+    );
+}
+
+/// Dropping a gRPC event stream must release the broadcast receiver right
+/// away, not only after the next published event.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let mut stream = grpc
+        .events(grpc_request(&r, "read", proto::EventsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stream.next().await.is_some(), "hello frame");
+    assert_eq!(r.api.event_receivers(), 1);
+    drop(stream);
+    assert!(
+        eventually(|| r.api.event_receivers() == 0).await,
+        "an idle feed kept its subscription after the client hung up"
+    );
+}
+
+/// `SplitRequest` documents "empty cwd / 0 rows,cols = inherit the target's";
+/// the new pane must also land in the target's worktree, and a split of an
+/// unknown or finished session is NOT_FOUND, as on HTTP.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        SessionInfo {
+            id: "s1".into(),
+            worktree: Some("/w".into()),
+            cwd: Some("/w/sub".into()),
+            rows: 40,
+            cols: 120,
+            ..Default::default()
+        },
+        SessionInfo {
+            id: "dead".into(),
+            exited_at_ms: Some(1),
+            ..Default::default()
+        },
+    ];
+    let grpc = grpc_rig(&r);
+    let split = |session: &str, dir: &str| proto::SplitRequest {
+        session: session.into(),
+        dir: dir.into(),
+        argv: vec!["sh".into()],
+        ..Default::default()
+    };
+    grpc.split(grpc_request(&r, "write", split("s1", "")))
+        .await
+        .unwrap();
+    let spec = r.api.split_specs.lock().unwrap()[0].clone();
+    assert_eq!(spec.worktree.as_deref(), Some("/w"));
+    assert_eq!(spec.cwd.as_deref(), Some("/w/sub"));
+    assert_eq!((spec.rows, spec.cols), (40, 120));
+
+    for missing in ["nope", "dead"] {
+        let error = grpc
+            .split(grpc_request(&r, "write", split(missing, "down")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound, "{missing}");
+    }
+    let error = grpc
+        .split(grpc_request(&r, "write", split("s1", "left")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(r.api.split_specs.lock().unwrap().len(), 1);
+}
+
+/// An unknown `condition_kind` (a typo such as `idel`) is refused instead of
+/// silently waiting for the PTY to exit.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_wait_rejects_an_unknown_condition_kind() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let default = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(default.into_inner().condition, "exited");
+    let error = grpc
+        .wait(grpc_request(
+            &r,
+            "read",
+            proto::WaitRequest {
+                session: "s1".into(),
+                condition_kind: "idel".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        r.api
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("wait:"))
+            .count(),
+        1,
+        "only the empty default should reach ControlApi::wait: {:?}",
+        r.api.calls()
+    );
 }

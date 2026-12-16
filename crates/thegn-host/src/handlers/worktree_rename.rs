@@ -130,19 +130,31 @@ pub(crate) struct RegistryRename {
 pub(crate) struct RenameDone {
     /// The worktree's path BEFORE the rename — the stable key for re-location.
     pub old_path: String,
+    /// The group's `{slug}/{branch}` name when the prompt opened. Only used to
+    /// derive the registry tab when the group has left the session.
+    pub old_tab: String,
     /// The deduped branch the user actually got (may differ from what was typed).
     pub want: String,
     pub result: Result<std::path::PathBuf, String>,
     pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
 }
 
-/// Run the branch/worktree rename off the loop. `old_path`/`old_branch`
-/// identify the worktree; `text` is the raw typed name. The result lands on
-/// `tx` with a waker pulse.
+/// The worktree a rename prompt was opened on, captured when it opened.
+pub(crate) struct RenameTarget {
+    pub(crate) repo_root: String,
+    /// Path and branch identify the worktree.
+    pub(crate) old_path: String,
+    pub(crate) old_branch: String,
+    /// The group's `{slug}/{branch}` name, so a completion can still re-key
+    /// the registry if the group left the session meanwhile.
+    pub(crate) old_tab: String,
+}
+
+/// Run the branch/worktree rename off the loop. `target` identifies the
+/// worktree; `text` is the raw typed name. The result lands on `tx` with a
+/// waker pulse.
 pub(crate) fn request(
-    repo_root: String,
-    old_path: String,
-    old_branch: String,
+    target: RenameTarget,
     text: String,
     cfg: thegn_core::config::Config,
     tx: &tokio_mpsc::UnboundedSender<RenameDone>,
@@ -153,12 +165,19 @@ pub(crate) fn request(
     tokio::task::spawn_blocking(move || {
         use thegn_core::store::WorktreeAuxStore;
 
+        let RenameTarget {
+            repo_root,
+            old_path,
+            old_branch,
+            old_tab,
+        } = target;
         let root = std::path::Path::new(&repo_root);
         let observed = thegn_core::db::Db::open().and_then(|db| db.observe_merge_claim(&old_path));
         if let Some(reason) = merge_claim_refusal(observed, &old_branch) {
             // A closed channel means the consumer is going away; the refusal still must not run Git.
             if let Err(error) = tx.send(RenameDone {
                 old_path,
+                old_tab,
                 want: text.trim().to_string(),
                 result: Err(reason),
                 git_identity: None,
@@ -178,6 +197,7 @@ pub(crate) fn request(
                 // A closed channel means the consumer is going away; the refusal still must not run Git.
                 if let Err(error) = tx.send(RenameDone {
                     old_path,
+                    old_tab,
                     want: text.trim().to_string(),
                     result: Err(reason),
                     git_identity: None,
@@ -204,6 +224,7 @@ pub(crate) fn request(
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = tx.send(RenameDone {
             old_path,
+            old_tab,
             want,
             result,
             git_identity,
@@ -292,6 +313,7 @@ fn apply_with(
 ) -> String {
     let RenameDone {
         old_path,
+        old_tab,
         want,
         result,
         git_identity,
@@ -304,6 +326,22 @@ fn apply_with(
     // Resolve the group by IDENTITY (old_path), never by a captured index —
     // background reaps/prunes may have shifted indices while the modal was open.
     let Some(g) = session.worktrees.iter_mut().find(|g| g.path == old_path) else {
+        // Git already moved the branch and checkout; leaving the registry row
+        // keyed at the old path would orphan its position and folder when the
+        // workspace is loaded again.
+        // A same-name rename succeeds with the old path, so there is no move
+        // to persist. In particular, rename_worktree's cleanup would retire
+        // historical merge-queue events when this worktree has no queue row.
+        if old_path != new_path_s
+            && let Some((slug, _)) = crate::sidebar::split_tab(&old_tab)
+        {
+            queue_rename(RegistryRename {
+                old_path,
+                new_path: new_path_s,
+                tab: thegn_core::repo::branch_tab(&slug, &want),
+                want: want.clone(),
+            });
+        }
         return format!("Renamed to {want} (worktree no longer in session)");
     };
     let slug = crate::sidebar::split_tab(&g.name)
@@ -317,12 +355,14 @@ fn apply_with(
     if region_last_w.as_deref() == Some(old_name.as_str()) {
         *region_last_w = Some(tab.clone());
     }
-    queue_rename(RegistryRename {
-        old_path,
-        new_path: new_path_s,
-        tab,
-        want: want.clone(),
-    });
+    if old_path != new_path_s {
+        queue_rename(RegistryRename {
+            old_path,
+            new_path: new_path_s,
+            tab,
+            want: want.clone(),
+        });
+    }
     format!("Renamed to {want}")
 }
 
@@ -503,6 +543,7 @@ mod tests {
         session.worktrees.remove(0);
         let done = RenameDone {
             old_path: "/wt/other".into(),
+            old_tab: "repo/old".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
             git_identity: None,
@@ -535,6 +576,7 @@ mod tests {
         };
         let done = RenameDone {
             old_path: "/wt/vanished".into(),
+            old_tab: "repo/old".into(),
             want: "x".into(),
             result: Ok(std::path::PathBuf::from("/wt/x")),
             git_identity: None,
@@ -545,11 +587,66 @@ mod tests {
         assert_eq!(session.worktrees.len(), 1);
     }
 
+    /// Git already moved the branch and checkout when the completion lands,
+    /// so the registry row must follow even when the group has left the
+    /// session (workspace switch, reap) — otherwise it stays keyed at a path
+    /// that no longer exists.
+    #[test]
+    fn apply_rekeys_the_registry_when_group_gone() {
+        let mut session = Session {
+            worktrees: vec![group("repo/main", "/wt/main")],
+            ..Default::default()
+        };
+        let done = RenameDone {
+            old_path: "/wt/vanished".into(),
+            old_tab: "repo/vanished".into(),
+            want: "x".into(),
+            result: Ok(std::path::PathBuf::from("/wt/x")),
+            git_identity: None,
+        };
+        let mut bookmark = None;
+        let mut queued = None;
+        let status = apply_with(&mut session, &mut bookmark, done, |request| {
+            queued = Some(request);
+        });
+        assert!(status.contains("no longer in session"), "got: {status}");
+        let request = queued.expect("registry write queued for the moved worktree");
+        assert_eq!(request.old_path, "/wt/vanished");
+        assert_eq!(request.new_path, "/wt/x");
+        assert_eq!(request.tab, "repo/x");
+        assert_eq!(request.want, "x");
+        assert_eq!(session.worktrees[0].name, "repo/main", "session untouched");
+    }
+
+    #[test]
+    fn apply_skips_registry_write_for_same_path_when_group_gone() {
+        let mut session = Session {
+            worktrees: vec![group("repo/main", "/wt/main")],
+            ..Default::default()
+        };
+        let done = RenameDone {
+            old_path: "/wt/vanished".into(),
+            old_tab: "repo/vanished".into(),
+            want: "vanished".into(),
+            result: Ok(std::path::PathBuf::from("/wt/vanished")),
+            git_identity: None,
+        };
+        let mut bookmark = None;
+        let mut queued = false;
+        let status = apply_with(&mut session, &mut bookmark, done, |_| queued = true);
+        assert!(status.contains("no longer in session"), "got: {status}");
+        assert!(
+            !queued,
+            "same-path completion must not queue a registry write"
+        );
+    }
+
     #[test]
     fn apply_surfaces_error() {
         let mut session = Session::default();
         let done = RenameDone {
             old_path: "/wt/x".into(),
+            old_tab: "repo/old".into(),
             want: "x".into(),
             result: Err("boom".into()),
             git_identity: None,
@@ -568,6 +665,7 @@ mod tests {
         let mut bookmark = Some("repo/feature".into());
         let done = RenameDone {
             old_path: "/wt/feature".into(),
+            old_tab: "repo/old".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
             git_identity: None,
@@ -596,6 +694,7 @@ mod tests {
         };
         let done = RenameDone {
             old_path: "/wt/feature".into(),
+            old_tab: "repo/old".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
             git_identity: None,
@@ -629,6 +728,7 @@ mod tests {
         };
         let done = RenameDone {
             old_path: "/wt/feature".into(),
+            old_tab: "repo/old".into(),
             want: "renamed".into(),
             result: Ok(std::path::PathBuf::from("/wt/renamed")),
             git_identity: None,

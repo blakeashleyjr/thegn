@@ -5700,6 +5700,52 @@ mod tests {
     }
 
     #[test]
+    fn over_limit_non_utf8_publication_marks_exact_path_lost_through_reader() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
+        else {
+            return;
+        };
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let uri = path_to_uri_os(&path);
+        assert!(!uri.is_empty(), "fixture path must encode as a file URI");
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","diagnostics":[{}]}}}}"#,
+            (0..=limits::MAX_CONTAINER_ITEMS)
+                .map(|_| r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"message":"m"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+
+        assert!(
+            !diag_rx.has_pending(),
+            "the superseded older value is not delivered"
+        );
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1);
+        assert_eq!(marks.documents[0].path, path);
+        assert!(marks.streams.is_empty(), "{marks:?}");
+    }
+
+    #[test]
     fn encoded_uri_of_a_bounded_path_is_accepted() {
         // 1,300 three-byte characters: ~3.9 KiB decoded, ~11.7 KiB encoded.
         let path = format!("/{}", "€".repeat(1_300));
@@ -5754,7 +5800,10 @@ mod tests {
             );
         }
         assert_eq!(scan_envelope(br#"{"id":-7,"result":null}"#).id, Some(-7));
-        for body in [&br#"{"id":1x,"result":null}"#[..], &br#"{"id":+1,"result":null}"#[..]] {
+        for body in [
+            &br#"{"id":1x,"result":null}"#[..],
+            &br#"{"id":+1,"result":null}"#[..],
+        ] {
             assert_eq!(scan_envelope(body).id, None);
         }
         let env = scan_envelope(br#"{"id":12,"result":null}"#);
@@ -5842,7 +5891,10 @@ mod tests {
         );
         assert!(request.len() < limits::MAX_BODY_BYTES);
         assert!(preflight_json(request.as_bytes()).is_err());
-        let out = reader_replies(Arc::new(Mutex::new(HashMap::new())), framing::encode(&request));
+        let out = reader_replies(
+            Arc::new(Mutex::new(HashMap::new())),
+            framing::encode(&request),
+        );
         let reply: Value = out
             .split_once("\r\n\r\n")
             .map(|(_, body)| serde_json::from_str(body).unwrap())
@@ -5858,7 +5910,9 @@ mod tests {
             r#"{{"jsonrpc":"2.0","m\u0065thod":"workspace/configuration","\u0069d":5,"params":{{"section":"{big}"}}}}"#
         );
         let mut wire = framing::encode(&request);
-        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":5,"result":["kept"]}"#));
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":5,"result":["kept"]}"#,
+        ));
         let (waiter_tx, waiter_rx) = mpsc::channel();
         let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, waiter_tx)])));
         let out = reader_replies(pending, wire);
@@ -5879,7 +5933,9 @@ mod tests {
         let (waiter_tx, waiter_rx) = mpsc::channel();
         let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
         let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":1x,"result":null}"#);
-        wire.extend(framing::encode(r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#));
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#,
+        ));
         reader_replies(pending, wire);
         assert!(matches!(
             waiter_rx.try_recv(),
@@ -5916,7 +5972,10 @@ mod tests {
         );
         ctx.generation = generation;
         reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
-        assert!(!diag_rx.has_pending(), "the older publication is superseded");
+        assert!(
+            !diag_rx.has_pending(),
+            "the older publication is superseded"
+        );
         let marks = diag_rx.take_loss_marks();
         assert_eq!(marks.documents.len(), 1, "loss is recorded per document");
         assert_eq!(

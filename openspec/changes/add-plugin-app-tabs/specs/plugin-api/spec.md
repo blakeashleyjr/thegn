@@ -96,6 +96,16 @@ storage (8 records, 8 MiB).
 - **THEN** the old edit remains recoverable and is excluded from the new
   submission
 
+#### Scenario: Text scrolling stops at the end of wrapped content
+
+- **WHEN** the user scrolls past the visible end of a text widget
+- **THEN** its scroll offset stays at the last viewport that contains content
+
+#### Scenario: Table sort direction resets when changing columns
+
+- **WHEN** the user changes the selected table column
+- **THEN** sorting that column starts from its default direction
+
 #### Scenario: An editable date field contains a nonempty value
 
 - **WHEN** a `Date` field has a nonempty editable value

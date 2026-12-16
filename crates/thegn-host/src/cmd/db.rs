@@ -249,12 +249,10 @@ fn tidy_report_locked(
     let worktrees = match db {
         Some(db) => match db.orphaned_worktree_rows() {
             Err(error) if error.to_string().contains("no such table: worktrees") => {
-                return Err(crate::public_refusal(
-                    concat!(
-                        "the checkpointed state database has no worktree schema; open thegn once ",
-                        "to recover the database before previewing tidy"
-                    ),
-                ));
+                return Err(crate::public_refusal(concat!(
+                    "the checkpointed state database has no worktree schema; open thegn once ",
+                    "to recover the database before previewing tidy"
+                )));
             }
             result => result?,
         },
@@ -344,7 +342,8 @@ fn remove_backup_candidate(
         return Ok(false);
     }
     after_metadata();
-    let contains_alias = match crate::platform::contains_live_state_alias(&path, &backup.directory) {
+    let contains_alias = match crate::platform::contains_live_state_alias(&path, &backup.directory)
+    {
         Ok(contains_alias) => contains_alias,
         Err(error) if candidate_gone_after_not_found(&path, &error)? => return Ok(false),
         Err(error) => {
@@ -696,7 +695,7 @@ fn plan_name(step: MaintenanceStep) -> String {
             live_bytes,
             free_bytes,
         } => format!(
-            "manual conversion ({}, {} free)",
+            "manual conversion ({} MiB live, {} MiB reclaimable)",
             live_bytes.div_ceil(MIB),
             free_bytes.div_ceil(MIB)
         ),
@@ -963,11 +962,13 @@ mod tests {
                 .write(true)
                 .open(&path)
                 .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(if name.ends_with("z.bak") {
-                    old_time + StdDuration::from_secs(1)
-                } else {
-                    old_time
-                }))
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(if name.ends_with("z.bak") {
+                        old_time + StdDuration::from_secs(1)
+                    } else {
+                        old_time
+                    }),
+                )
                 .unwrap();
         }
         let candidates = tidy_backup_candidates(&state_dir, 1_800_000_000).unwrap();
@@ -982,7 +983,10 @@ mod tests {
         assert!(failed.is_empty(), "a vanished candidate is skipped");
         assert!(!state_dir.join(names[0]).exists());
         assert!(!state_dir.join(names[1]).exists());
-        assert!(state_dir.join(names[2]).exists(), "newest copy is preserved");
+        assert!(
+            state_dir.join(names[2]).exists(),
+            "newest copy is preserved"
+        );
     }
 
     #[test]
@@ -1206,6 +1210,17 @@ mod tests {
         assert_eq!(
             conversion_shortfall(&big, short),
             Some((big.live_bytes(), MIB))
+        );
+    }
+
+    #[test]
+    fn plan_name_names_units_for_a_manual_conversion() {
+        assert_eq!(
+            plan_name(MaintenanceStep::TooLargeForAuto {
+                live_bytes: 300 * MIB,
+                free_bytes: 5 * MIB,
+            }),
+            "manual conversion (300 MiB live, 5 MiB reclaimable)"
         );
     }
 

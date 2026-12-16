@@ -30,6 +30,7 @@ const KILL_CONFIRM_POLL: Duration = Duration::from_millis(25);
 
 trait MigrationControl {
     fn health(&self) -> BoxFuture<'_, Result<()>>;
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>>;
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>>;
     fn kill(&self, session: &str) -> BoxFuture<'_, Result<()>>;
     fn notify_push(&self, note: &thegn_svc::control::PushedNote) -> BoxFuture<'_, Result<i64>>;
@@ -38,6 +39,11 @@ trait MigrationControl {
 impl MigrationControl for ControlClient {
     fn health(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { ControlClient::health(self).await })
+    }
+
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+        let scopes = scopes.to_vec();
+        Box::pin(async move { crate::daemon::client::verify_daemon_scope(self, &scopes).await })
     }
 
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>> {
@@ -570,11 +576,7 @@ async fn notify_target(
     target_profile: &str,
     worktree: &str,
 ) -> NotificationAudit {
-    let scope = target_db_path
-        .parent()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Some(addr) = thegn_svc::control::client::discover(target_db, &scope, now_ms()) else {
+    let Some(addr) = discover_target_daemon(target_db_path, target_db, now_ms()) else {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some("target daemon is not registered".to_string()),
@@ -588,17 +590,54 @@ async fn notify_target(
         source: Some("session_migration".to_string()),
         automation_origin: None,
     };
-    notify_with_control(client.as_ref(), note).await
+    notify_with_control(
+        client.as_ref(),
+        note,
+        &target_daemon_scopes(target_db_path),
+    )
+    .await
+}
+
+/// Registry scopes a target-profile daemon may be registered under: the
+/// current `v1-<digest>` identity of its state dir first, then the legacy raw
+/// path spelling a pre-upgrade daemon used (UTF-8 paths only), matching
+/// `crate::daemon::scope_aliases` for the active profile.
+fn target_daemon_scopes(target_db_path: &Path) -> Vec<String> {
+    let Some(state_dir) = target_db_path.parent() else {
+        return Vec::new();
+    };
+    let mut scopes = vec![thegn_core::config_daemon::state_scope_identity(state_dir)];
+    if let Some(legacy) = state_dir.to_str() {
+        scopes.push(legacy.to_owned());
+    }
+    scopes
+}
+
+fn discover_target_daemon(
+    target_db_path: &Path,
+    target_db: &dyn ControlStore,
+    now_ms: i64,
+) -> Option<thegn_svc::control::client::ControlAddr> {
+    target_daemon_scopes(target_db_path)
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(target_db, scope, now_ms))
 }
 
 async fn notify_with_control(
     control: &dyn MigrationControl,
     note: thegn_svc::control::PushedNote,
+    scopes: &[String],
 ) -> NotificationAudit {
     if let Err(error) = control.health().await {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some(format!("target daemon is unreachable: {error}")),
+        };
+    }
+    if let Err(error) = control.verify_scope(scopes).await {
+        return NotificationAudit {
+            status: "unavailable".to_string(),
+            warning: Some(format!("target daemon scope could not be verified: {error}")),
         };
     }
     match control.notify_push(&note).await {
@@ -771,6 +810,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeControl {
         health_error: Option<String>,
+        scope_error: Option<String>,
         listings: Arc<Mutex<Vec<Vec<SessionInfo>>>>,
         sticky_listing: Vec<SessionInfo>,
         killed: Arc<Mutex<Vec<String>>>,
@@ -780,6 +820,16 @@ mod tests {
     impl MigrationControl for FakeControl {
         fn health(&self) -> BoxFuture<'_, Result<()>> {
             let error = self.health_error.clone();
+            Box::pin(async move {
+                match error {
+                    Some(error) => bail!(error),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn verify_scope(&self, _scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+            let error = self.scope_error.clone();
             Box::pin(async move {
                 match error {
                     Some(error) => bail!(error),
@@ -1110,9 +1160,81 @@ mod tests {
             automation_origin: None,
         };
 
-        let notification = futures::executor::block_on(notify_with_control(&control, note));
+        let notification = futures::executor::block_on(notify_with_control(&control, note, &[]));
         assert_eq!(notification.status, "unavailable");
         assert!(notification.warning.unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn foreign_scope_target_receives_no_notification() {
+        let control = FakeControl {
+            scope_error: Some("foreign daemon scope".into()),
+            ..Default::default()
+        };
+        let note = thegn_svc::control::PushedNote {
+            title: "Session migrated".into(),
+            body: "sensitive worktree and profile names".into(),
+            urgency: None,
+            source: Some("session_migration".into()),
+            automation_origin: None,
+        };
+
+        let notification =
+            futures::executor::block_on(notify_with_control(&control, note, &["expected".into()]));
+        assert_eq!(notification.status, "unavailable");
+        assert!(control.notifications.lock().unwrap().is_empty());
+    }
+
+    fn target_daemon_row(scope: String, endpoint: &Path) -> DaemonRow {
+        DaemonRow {
+            daemon_id: "target".into(),
+            pid: 1,
+            scope,
+            endpoint: endpoint.to_string_lossy().into_owned(),
+            tcp_addr: None,
+            control_origin: None,
+            hostname: "build-host-1".into(),
+            version: "test".into(),
+            started_at: 1_000,
+            heartbeat_at: 2_000,
+        }
+    }
+
+    #[test]
+    fn target_notification_discovers_a_daemon_under_its_current_scope_identity() {
+        // A current daemon registers under `v1-<digest>` of its state dir, not
+        // the raw path; discovery under only the raw path never found it, so
+        // every move reported "target daemon is not registered".
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            thegn_core::config_daemon::state_scope_identity(&state_dir),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+    }
+
+    #[test]
+    fn target_notification_still_discovers_a_legacy_scope_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            state_dir.to_str().unwrap().to_owned(),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+        let other = dir.path().join("other/state/thegn/thegn.db");
+        assert!(discover_target_daemon(&other, &db, 2_001).is_none());
     }
 
     #[test]

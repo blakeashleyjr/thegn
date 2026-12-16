@@ -656,6 +656,49 @@ fn closed_session_age(closed_at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// One `session search` hit as a human line. Every field is daemon-supplied
+/// and the matched line is captured terminal output, so each passes through
+/// [`display_cell`]: a searched line must not replay its escape sequences
+/// into the caller's terminal (THE-507).
+fn search_hit_line(hit: &thegn_svc::control::SessionSearchHit, now_ms: u64) -> String {
+    let where_from = display_cell(hit.worktree.as_deref().unwrap_or("workspace"));
+    let when = match hit.closed_at_ms {
+        Some(closed_at) => format!("closed {}", closed_session_age(closed_at, now_ms)),
+        None => hit
+            .captured_at_ms
+            .map_or_else(|| "unknown".to_string(), |millis| millis.to_string()),
+    };
+    format!(
+        "{} · session {} · pane {} · {} · {}",
+        where_from,
+        display_cell(&hit.session_id),
+        display_cell(&hit.pane),
+        when,
+        display_cell(&hit.line)
+    )
+}
+
+/// The worktree `session search --scope worktree` filters on: the worktree
+/// the caller is in, resolved like every other worktree-scoped verb
+/// (`resolve_worktree`) — so a search from a subdirectory still names the
+/// worktree root the daemon records sessions under, not the subdirectory.
+fn search_scope_worktree(
+    env_wt: Option<String>,
+    cwd: std::io::Result<std::path::PathBuf>,
+) -> Result<String> {
+    let resolved = match cwd {
+        Ok(cwd) => super::resolve_worktree_from(None, env_wt, &cwd),
+        Err(err) => match env_wt
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.exists())
+        {
+            Some(worktree) => worktree,
+            None => return Err(err.into()),
+        },
+    };
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -748,7 +791,9 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             json,
         } => {
             let worktree = if scope == "worktree" {
-                Some(std::env::current_dir()?.to_string_lossy().into_owned())
+                // best-effort: optional input: the variable may legitimately be unset
+                let env_wt = std::env::var("THEGN_WORKTREE").ok();
+                Some(search_scope_worktree(env_wt, std::env::current_dir())?)
             } else {
                 None
             };
@@ -758,35 +803,13 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             if json {
                 super::emit_json(&reply)?;
             } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
                 for hit in &reply.hits {
-                    let where_from = hit.worktree.as_deref().unwrap_or("workspace");
-                    let captured_at = hit
-                        .captured_at_ms
-                        .map_or_else(|| "unknown".to_string(), |millis| millis.to_string());
-                    if let Some(closed_at) = hit.closed_at_ms {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64;
-                        outln!(
-                            "{} · session {} · pane {} · closed {} · {}",
-                            where_from,
-                            hit.session_id,
-                            hit.pane,
-                            closed_session_age(closed_at, now_ms),
-                            hit.line
-                        );
-                    } else {
-                        outln!(
-                            "{} · session {} · pane {} · {} · {}",
-                            where_from,
-                            hit.session_id,
-                            hit.pane,
-                            captured_at,
-                            hit.line
-                        );
-                    }
+                    outln!("{}", search_hit_line(hit, now_ms));
                 }
                 if reply.truncated {
                     outln!("results truncated (output limit reached)");
@@ -1489,6 +1512,36 @@ pub(crate) fn open_preflight(
     Ok(())
 }
 
+/// `--parent`, `--parent-artifact` and `--chunk` are dispatch-only
+/// (`--stage --issue`): without `--issue` the open is a plain launch that
+/// writes no parented row and never runs the chunk scope gate, so the flag
+/// would be silently dropped. Refused before connecting to the daemon.
+fn dispatch_only_flags_preflight(
+    issue: bool,
+    parent: bool,
+    parent_artifact: bool,
+    chunk: bool,
+) -> Result<()> {
+    if issue {
+        return Ok(());
+    }
+    let named: Vec<&str> = [
+        (parent, "--parent"),
+        (parent_artifact, "--parent-artifact"),
+        (chunk, "--chunk"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(crate::public_refusal(format!(
+        "{} applies only to a stage dispatch (--stage --issue)",
+        named.join(", ")
+    )))
+}
+
 fn open_action_preflight(
     cfg: &Config,
     action: &SessionAction,
@@ -1501,12 +1554,21 @@ fn open_action_preflight(
         headless,
         track,
         worktree,
+        parent,
+        parent_artifact,
+        chunk,
         resume_work: None,
         ..
     } = action
     else {
         return Ok(());
     };
+    dispatch_only_flags_preflight(
+        issue.is_some(),
+        parent.is_some(),
+        parent_artifact.is_some(),
+        chunk.is_some(),
+    )?;
     open_preflight(
         cfg,
         stage.as_deref(),
@@ -1533,6 +1595,12 @@ async fn gather_issue_facts(
     repo: Option<&str>,
     want_snapshot: bool,
 ) -> Result<(IssueFacts, Option<String>)> {
+    // The roster, artifact and snapshot all key on the canonical spelling
+    // (`LINEAR:THE-1 ` is `linear:THE-1`); the tracker lookup and the
+    // `issue.json` reference must name the same issue the row does.
+    let canonical =
+        thegn_core::pipeline_identity::canonical_issue_id(issue_id).map_err(anyhow::Error::new)?;
+    let issue_id = canonical.as_str();
     let referenced = template_vars(&stage.prompt)
         .map_err(|e| anyhow::anyhow!("stage '{}' prompt template is invalid: {e}", stage.name))?;
     let needs_tracker = ["issue_title", "issue_body", "issue_url"]
@@ -1943,7 +2011,7 @@ pub(crate) async fn open_stage_dispatch(
     //    propagates only when the stage prompt reads issue fields (a silently
     //    empty body is how a worker implements nothing); otherwise the
     //    snapshot records `"fetched": false` so no stale file survives.
-    let (facts, snap) = gather_issue_facts(client, stage, d.issue, Some(&wt), true).await?;
+    let (facts, snap) = gather_issue_facts(client, stage, &issue, Some(&wt), true).await?;
     let snap = snap.ok_or_else(|| anyhow::anyhow!("issue snapshot was not produced"))?;
     write_issue_snapshot(Path::new(&wt), &snap)?;
     // 5. Chunk scope is prepared before the DB lock by shared admission.
@@ -4934,5 +5002,182 @@ mod unwrap_ratchet_tests {
         let source = "#[cfg(test)]\nfn helper() { value.expect(\"test\"); }\n\
             fn production() { value.expect(\"production\"); }";
         assert_eq!(production_call_count(source), 1);
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_36_tests {
+    use super::{
+        SessionAction, dispatch_only_flags_preflight, gather_issue_facts, open_action_preflight,
+        search_hit_line, search_scope_worktree,
+    };
+    use thegn_core::config::Config;
+    use thegn_core::config_pipeline::PipelineStage;
+    use thegn_svc::control::SessionSearchHit;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+    #[test]
+    fn search_hit_line_escapes_terminal_control_from_history() {
+        let hit = SessionSearchHit {
+            session_id: "s\u{1b}]0;id\u{7}".into(),
+            worktree: Some("/wt/\u{1b}[2Jone".into()),
+            pane: "p\u{202e}".into(),
+            line: "build \u{1b}]52;c;cHduZWQ=\u{7} ok \u{1b}[31mred".into(),
+            captured_at_ms: Some(42),
+            closed_at_ms: None,
+        };
+        let line = search_hit_line(&hit, 1_000);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("build"), "{line:?}");
+        assert!(line.contains(" · 42 · "), "{line:?}");
+    }
+
+    #[test]
+    fn search_hit_line_reports_close_age_for_tombstone_hits() {
+        let hit = SessionSearchHit {
+            session_id: "s1".into(),
+            worktree: None,
+            pane: "s1".into(),
+            line: "done".into(),
+            captured_at_ms: None,
+            closed_at_ms: Some(1_000),
+        };
+        assert_eq!(
+            search_hit_line(&hit, 7_201_000),
+            "workspace · session s1 · pane s1 · closed 2h ago · done"
+        );
+    }
+
+    #[test]
+    fn worktree_search_scope_from_a_subdirectory_names_the_worktree_root() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Test fixture: a one-shot synchronous `git init`, no event loop.
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let sub = repo.join("src").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let scope = search_scope_worktree(None, Ok(sub)).unwrap();
+        assert_eq!(
+            std::path::Path::new(&scope).canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn worktree_search_scope_prefers_nested_checkout_over_env_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = t.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&outer)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&inner)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let env_wt = outer.to_string_lossy().into_owned();
+        let inner_hit = inner.join("session");
+        let outer_hit = outer.join("session");
+        let scope = search_scope_worktree(Some(env_wt), Ok(inner.clone())).unwrap();
+        let resolved_root = std::path::Path::new(&scope).canonicalize().unwrap();
+        assert_eq!(resolved_root, inner.canonicalize().unwrap());
+        // Match the daemon's starts_with scope predicate: the inner checkout
+        // is included, while a session in the enclosing checkout is excluded.
+        assert!(inner_hit.starts_with(&resolved_root));
+        assert!(!outer_hit.starts_with(&resolved_root));
+    }
+
+    #[test]
+    fn worktree_search_scope_preserves_current_dir_error() {
+        let err =
+            search_scope_worktree(None, Err(std::io::Error::other("cwd unavailable"))).unwrap_err();
+        assert!(err.to_string().contains("cwd unavailable"), "{err}");
+    }
+
+    #[test]
+    fn dispatch_only_flags_without_issue_are_refused() {
+        let err = dispatch_only_flags_preflight(false, false, false, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--chunk applies only to a stage dispatch (--stage --issue)"
+        );
+        let err = dispatch_only_flags_preflight(false, true, true, false).unwrap_err();
+        assert!(err.to_string().starts_with("--parent, --parent-artifact "));
+        dispatch_only_flags_preflight(true, true, true, true).unwrap();
+        dispatch_only_flags_preflight(false, false, false, false).unwrap();
+    }
+
+    #[test]
+    fn plain_stage_open_with_chunk_is_refused_offline() {
+        let mut cfg = Config::default();
+        cfg.pipeline.stages.push(PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: "implement {issue_number}".into(),
+            ..Default::default()
+        });
+        let action = SessionAction::Open {
+            agent: None,
+            worktree: Some("/tmp/build-host-1-wt".into()),
+            prompt: String::new(),
+            brief_file: None,
+            vars: Vec::new(),
+            headless: false,
+            bind: false,
+            adopt: false,
+            track: Some("linear:THE-1".into()),
+            account: None,
+            stage: Some("code".into()),
+            permissions: Vec::new(),
+            widen_permissions: false,
+            issue: None,
+            parent: None,
+            parent_artifact: None,
+            chunk: Some(".thegn/pipeline/THE-1/code/chunk-1.md".into()),
+            lease: None,
+            owner: None,
+            lease_gen: None,
+            resume_work: None,
+            json: false,
+        };
+        let err = open_action_preflight(&cfg, &action, Some(""))
+            .expect_err("--chunk without --issue would skip the scope gate");
+        assert!(err.to_string().contains("--chunk"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn issue_snapshot_names_the_canonical_issue_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // No daemon listens here: the tracker lookup fails, and the stage
+        // prompt reads no issue field, so the unfetched snapshot is written.
+        let client = ControlClient::new(ControlAddr::Unix(dir.path().join("absent.sock")));
+        let stage = PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: "implement {issue_number}".into(),
+            ..Default::default()
+        };
+        let (facts, snap) = gather_issue_facts(&client, &stage, " LINEAR:THE-9 ", None, true)
+            .await
+            .unwrap();
+        let snap: serde_json::Value = serde_json::from_str(&snap.unwrap()).unwrap();
+        assert_eq!(snap["id"], "linear:THE-9");
+        assert_eq!(snap["fetched"], false);
+        assert_eq!(facts.number, "THE-9");
     }
 }

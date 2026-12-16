@@ -201,9 +201,8 @@ fn finish_rows(stdout: &[u8], output_capped: bool, errors: Vec<String>) -> Disco
     if output_capped {
         // The cut may land mid-line; drop the partial tail rather than list a
         // truncated family name.
-        if let Some(i) = text.rfind('\n') {
-            text.truncate(i);
-        }
+        // With no newline at all, the whole capture is that partial line.
+        text.truncate(text.rfind('\n').unwrap_or(0));
     }
     let rows = font_rows_from_fc_list(&text);
     cap_results(
@@ -611,12 +610,14 @@ fn is_all_styles(s: &str, styles: &[&str]) -> bool {
 pub fn font_rows_from_fc_list(fc_list: &str) -> Vec<FontRow> {
     let mut families = BTreeSet::new();
     for line in fc_list.lines() {
-        let rest = line.split_once(':').map(|(_, rest)| rest).unwrap_or(line);
-        let family_segment = rest
-            .split_once(":style=")
+        let rest = split_once_unescaped(line, ":")
+            .map(|(_, rest)| rest)
+            .unwrap_or(line);
+        let family_segment = split_once_unescaped(rest, ":style=")
             .map(|(families, _)| families)
             .unwrap_or(rest);
-        for family in family_segment.split(',').map(str::trim) {
+        for family in split_fc_values(family_segment) {
+            let family = family.trim();
             if family.is_empty() || is_short_nerd_font_alias(family) {
                 continue;
             }
@@ -624,6 +625,43 @@ pub fn font_rows_from_fc_list(fc_list: &str) -> Vec<FontRow> {
         }
     }
     rank_families(families)
+}
+
+/// Split at the first `sep` that is not preceded by fontconfig's `\` escape.
+fn split_once_unescaped<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if s[i..].starts_with(sep) {
+            return Some((&s[..i], &s[i + sep.len()..]));
+        }
+    }
+    None
+}
+
+/// Split an fc-list value list on unescaped commas and undo fontconfig's
+/// backslash escaping (`fc-list` prints `Unifont-JP` as `Unifont\-JP`; `\,`,
+/// `\:` and `\\` likewise), so the family written to a terminal config is the
+/// name fontconfig actually registers.
+fn split_fc_values(segment: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next) => current.push(next),
+                None => current.push('\\'),
+            },
+            ',' => values.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    values.push(current);
+    values
 }
 
 /// Label + order a deduped family set: recommended fonts first (in
@@ -1258,28 +1296,28 @@ fn stage_sibling(
 
 pub fn patch_alacritty_font_family(input: &str, family: &str) -> Result<String, String> {
     validate_family(family)?;
-    let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut changed = false;
-    let mut out = Vec::new();
-    for line in input.lines() {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('#') && trimmed.starts_with("normal = { family = ") {
-            out.push(format!("{indent}normal = {{ family = \"{escaped}\" }}"));
-            changed = true;
-        } else {
-            out.push(line.to_string());
+    use toml_edit::{DocumentMut, Item, Value, value};
+
+    let mut document = input
+        .parse::<DocumentMut>()
+        .map_err(|error| format!("invalid Alacritty TOML: {error}"))?;
+    let font = document
+        .get_mut("font")
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| "no alacritty [font] normal.family value found".to_string())?;
+    let normal = font
+        .get_mut("normal")
+        .ok_or_else(|| "no alacritty [font] normal.family value found".to_string())?;
+    match normal {
+        Item::Value(Value::InlineTable(inline)) => {
+            let _previous = inline.insert("family", Value::from(family));
         }
+        Item::Table(table) => {
+            let _previous = table.insert("family", value(family));
+        }
+        _ => return Err("[font].normal is not a table".into()),
     }
-    if !changed {
-        return Err("no alacritty [font] normal.family line found".into());
-    }
-    let mut rendered = out.join("\n");
-    if input.ends_with('\n') {
-        rendered.push('\n');
-    }
-    Ok(rendered)
+    Ok(document.to_string())
 }
 
 fn validate_family(family: &str) -> Result<(), String> {
@@ -2308,6 +2346,56 @@ JetBrainsMono Nerd Font,JetBrainsMono NF\n\
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn fc_list_escapes_are_undone_in_family_names() {
+        // Real `fc-list : family` output: fontconfig escapes `-`, `,`, `:`
+        // and `\` with a backslash. Keeping the escape wrote `Unifont\-JP`
+        // into the terminal config, a family no font registers.
+        let rows = font_rows_from_fc_list("Unifont\\-JP\nOdd\\,Name,Other\nA\\:B\n");
+        let families: Vec<_> = rows.iter().map(|row| row.family.as_str()).collect();
+        assert!(families.contains(&"Unifont-JP"), "{families:?}");
+        assert!(families.contains(&"Odd,Name"), "{families:?}");
+        assert!(families.contains(&"Other"), "{families:?}");
+        assert!(families.contains(&"A:B"), "{families:?}");
+        assert!(families.iter().all(|f| !f.contains('\\')), "{families:?}");
+    }
+
+    #[test]
+    fn capped_fc_list_output_without_a_newline_lists_no_partial_family() {
+        let discovery = finish_rows(b"JetBrainsMono Ner", true, Vec::new());
+        assert!(discovery.rows.is_empty(), "{:?}", discovery.rows);
+        assert_eq!(
+            discovery.status,
+            DiscoveryStatus::Truncated(Truncation::HelperOutput)
+        );
+    }
+
+    #[test]
+    fn patch_alacritty_font_family_keeps_other_inline_keys_and_comments() {
+        let input = "\
+[font]\n\
+normal = { family = \"Fira \\\"Code\\\"\", style = \"Medium\" } # mine\n";
+
+        let patched = patch_alacritty_font_family(input, "JetBrainsMono Nerd Font").unwrap();
+
+        let parsed = patched.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            parsed["font"]["normal"]["family"].as_str(),
+            Some("JetBrainsMono Nerd Font")
+        );
+        assert_eq!(parsed["font"]["normal"]["style"].as_str(), Some("Medium"));
+        assert!(patched.contains("# mine"));
+
+        let literal = patch_alacritty_font_family(
+            "[font]\nnormal = { family = '''Fira Code''', style = 'Bold' }\n",
+            "Y",
+        )
+        .unwrap();
+        let parsed = literal.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(parsed["font"]["normal"]["family"].as_str(), Some("Y"));
+        assert_eq!(parsed["font"]["normal"]["style"].as_str(), Some("Bold"));
     }
 
     #[test]

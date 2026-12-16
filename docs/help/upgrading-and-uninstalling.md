@@ -246,8 +246,9 @@ The database can contain live bearer credentials. Keep its backup private.
 Before the first forward migration of an existing database, thegn writes a
 verified copy next to it, named
 `thegn.db.pre-migrate-<UTC timestamp>-v<old schema>.bak` (for example
-`thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. The newest three
-are kept. If the copy fails, thegn logs a warning and migrates anyway.
+`thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. Automatic rotation
+keeps the just-published copy plus the two newest remaining copies by stamp.
+If the copy fails, thegn logs a warning and migrates anyway.
 
 To roll back to one: quit thegn, run `thegn daemon stop`, delete `thegn.db-wal`
 and `thegn.db-shm`, copy the chosen `.bak` over `thegn.db`, then start the

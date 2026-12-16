@@ -262,6 +262,14 @@ required). `update` takes `--status`, `--title`, `--priority` and
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
+Jira updates verify title and status against a refreshed issue. If no
+transition matches, a status already in the requested category succeeds; a
+different category is reported as unapplied. Refresh failures retain their
+error classification, and partial updates identify applied and unverified
+fields. Creating a Jira issue without a priority leaves the project default in
+place. Jira ADF inline text runs are returned without inserted spaces, and
+hard breaks become newlines.
+
 Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
@@ -508,6 +516,10 @@ over the agent — see [[configuration]]. The daemon composes the same
 sandbox, credentials, model flag and env overlay an interactive pane gets.
 `--permissions Read,Bash` narrows the configured grants for this launch;
 `--widen-permissions` permits a wider set and is only valid on plain opens.
+`--parent`, `--parent-artifact` and `--chunk` belong to a stage dispatch
+(`--stage --issue`); without `--issue` they are refused rather than ignored.
+`session search --scope worktree` searches the worktree you are in, even from
+one of its subdirectories.
 
 `session open --track <issue>` is the ad-hoc worker form: it requires
 `--worktree`, refuses a duplicate issue before the session opens, then records
@@ -822,11 +834,12 @@ placement is `ssh`. SSH jobs use a pinned commit checked out on the builder and
 refuse to start when an enabled `[env.<name>.builder]` resource floor is not
 met or cannot be measured. It snapshots
 the current worktree (tracked and non-ignored files, honouring your global
-gitignore, minus key, certificate and credential files; a symlink refuses), pins
-the snapshot's digest, and the runner verifies the files it received against
-that digest before running anything. There is no free-form command and no
-fallback to another runner. The recipe runs with a scrubbed environment and
-`THEGN_SELECTED_JOB=1`; `thegn job run` refuses to start inside such a job.
+gitignore, minus key, certificate and credential files; a symlink or non-UTF-8
+path name refuses), pins the snapshot's digest, and the runner verifies the
+files it received against that digest before running anything. There is no
+free-form command and no fallback to another runner. The recipe runs with a
+scrubbed environment and `THEGN_SELECTED_JOB=1`; `thegn job run` refuses to
+start inside such a job.
 `thegn job route [--json]` prints where this project's recipes run and why
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
@@ -910,6 +923,12 @@ The installed binary is assumed to be named `<name>`; when the package ships a
 differently named binary (for example `mcp-server-git` from
 `@modelcontextprotocol/server-git`), set `bin = "mcp-server-git"` in
 `[mcp_servers.<name>.source]`.
+
+For source-backed servers, the name is also the managed tool name and install
+directory under `~/.thegn/tools`; config validation requires 1–64 ASCII
+letters, digits, `.`, `_` or `-`, starting with a letter or digit. Source-less
+servers use their name only as a JSON settings key and are not subject to this
+install-name rule.
 npm and cargo installers run inside bubblewrap with a read-only host root, the
 host home hidden (with toolchain directories under it kept readable) and
 temporary directories hidden, and only the staging and install directories

@@ -307,6 +307,9 @@ fn read_pipe<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
                         .expect("hook pipe capture mutex poisoned")
                         .push(&chunk[..count]);
                 }
+                // A signal interrupting the read is not EOF: retry rather than
+                // silently dropping the rest of the hook's output.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
@@ -739,41 +742,28 @@ fn log_dir_name(worktree: &str) -> std::io::Result<String> {
 const FAILURE_TAIL_BYTES: usize = 4096;
 
 fn failure_tail(output: &str) -> String {
-    let mut tail = if output.len() > FAILURE_TAIL_BYTES {
-        String::from_utf8_lossy(&output.as_bytes()[output.len() - FAILURE_TAIL_BYTES..])
+    if output.len() <= FAILURE_TAIL_BYTES {
+        return redact_output(output);
+    }
+    // Redact whole lines BEFORE cutting the byte tail: a cut inside a long
+    // line can drop its credential marker (`API_TOKEN=…`) while keeping the
+    // secret value, which a line-wise check on the cut text would then miss.
+    let cut = output.len() - FAILURE_TAIL_BYTES;
+    let line_start = output.as_bytes()[..cut]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let redacted = redact_output(&output[line_start..]);
+    let mut tail = if redacted.len() > FAILURE_TAIL_BYTES {
+        String::from_utf8_lossy(&redacted.as_bytes()[redacted.len() - FAILURE_TAIL_BYTES..])
             .into_owned()
     } else {
-        output.to_string()
+        redacted
     };
-    if let Some(first_newline) = tail.find('\n')
-        && output.len() > FAILURE_TAIL_BYTES
-    {
+    if let Some(first_newline) = tail.find('\n') {
         tail.replace_range(..=first_newline, "…\n");
     }
-    tail.lines()
-        .map(|line| {
-            let upper = line.to_ascii_uppercase();
-            if [
-                "TOKEN",
-                "SECRET",
-                "PASSWORD",
-                "PRIVATE_KEY",
-                "API_KEY",
-                "ACCESS_KEY",
-                "_AUTH",
-                "BEARER ",
-                "CREDENTIAL",
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker))
-            {
-                "[redacted hook output]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    tail
 }
 
 fn write_log(
@@ -1514,6 +1504,48 @@ mod tests {
         assert!(tail.len() <= FAILURE_TAIL_BYTES + 4);
         assert!(!tail.contains("do-not-show"));
         assert!(tail.contains("redacted hook output"));
+    }
+
+    #[test]
+    fn failure_tail_redacts_a_long_credential_line_cut_before_its_marker() {
+        // One line longer than the tail: the byte cut lands after the marker.
+        let output = format!("API_TOKEN={}", "s".repeat(FAILURE_TAIL_BYTES + 100));
+        let tail = failure_tail(&output);
+        assert!(!tail.contains("sss"), "secret value leaked: {tail:.80}");
+        assert!(tail.contains("redacted hook output"));
+
+        // A long line whose marker sits before the cut, followed by more lines.
+        let output = format!("header\nbearer {}\nafter", "q".repeat(FAILURE_TAIL_BYTES));
+        let tail = failure_tail(&output);
+        assert!(!tail.contains("qqq"), "secret value leaked: {tail:.80}");
+        assert!(tail.ends_with("after"));
+    }
+
+    #[test]
+    fn pipe_reader_retries_an_interrupted_read() {
+        struct Interrupting {
+            calls: usize,
+        }
+        impl Read for Interrupting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => {
+                        buf[..5].copy_from_slice(b"first");
+                        Ok(5)
+                    }
+                    2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    3 => {
+                        buf[..6].copy_from_slice(b"-after");
+                        Ok(6)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let reader = read_pipe(Interrupting { calls: 0 });
+        let text = join_pipe(Some(reader), Instant::now() + Duration::from_secs(10));
+        assert_eq!(text, "first-after");
     }
 
     #[test]

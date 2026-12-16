@@ -37,6 +37,13 @@ pub struct SyncJournalEntry {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Default)]
+pub struct SyncJournalListing {
+    pub entries: Vec<SyncJournalEntry>,
+    /// Rejected JSON filenames and their diagnostic, retained on disk for repair.
+    pub rejected: Vec<String>,
+}
+
 /// The canonical journal location: `$XDG_STATE_HOME/thegn/provider-sync`.
 pub fn dir() -> PathBuf {
     thegn_core::util::xdg_state_home().join("thegn/provider-sync")
@@ -95,10 +102,10 @@ pub fn remove_at(directory: &Path, worktree: &str) -> Result<bool> {
         .context("remove provider sync journal entry")
 }
 
-/// Load every journal entry, refusing an unexpectedly large store.
-pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
+/// Load valid entries while reporting rejected files, refusing an unexpectedly large store.
+pub fn list_at(directory: &Path) -> Result<SyncJournalListing> {
     let Some(root) = open_root(directory, false)? else {
-        return Ok(Vec::new());
+        return Ok(SyncJournalListing::default());
     };
     let all_names = root.file_names().context("list provider sync journal")?;
     anyhow::ensure!(
@@ -117,15 +124,27 @@ pub fn list_at(directory: &Path) -> Result<Vec<SyncJournalEntry>> {
         .collect::<Vec<_>>();
     names.sort_unstable();
 
-    names
-        .into_iter()
-        .map(|name| {
+    let mut listing = SyncJournalListing::default();
+    for name in names {
+        let result = (|| {
             let mut file = root
                 .open_regular_nofollow(&name)
                 .with_context(|| format!("open provider sync journal entry {name}"))?;
-            read_entry(&mut file, &name)
-        })
-        .collect()
+            let entry = read_entry(&mut file, &name)?;
+            // The same rule as `load_at`: an entry stored under another
+            // worktree's name cannot be loaded, updated or removed by its own.
+            anyhow::ensure!(
+                file_name(&entry.worktree) == name,
+                "provider sync journal entry {name} names another worktree"
+            );
+            Ok(entry)
+        })();
+        match result {
+            Ok(entry) => listing.entries.push(entry),
+            Err(error) => listing.rejected.push(format!("{name}: {error:#}")),
+        }
+    }
+    Ok(listing)
 }
 
 pub fn baseline_to_hex(baseline: &crate::provider::SyncBaseline) -> BTreeMap<String, String> {
@@ -339,6 +358,46 @@ mod tests {
         );
 
         assert!(load_at(temp.path(), requested).is_err());
+    }
+
+    #[test]
+    fn sync_journal_list_keeps_valid_entries_and_reports_mismatched_files() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let healthy = entry("/worktrees/healthy");
+        let mut failed = entry("/worktrees/failed");
+        failed.state = SyncState::Failed {
+            reason: "offline".to_owned(),
+        };
+        record_at(temp.path(), &healthy).unwrap();
+        record_at(temp.path(), &failed).unwrap();
+        // The file for /worktrees/b holds /worktrees/a's entry: load_at,
+        // set_state_at and remove_at for /worktrees/a never reach it.
+        write_raw(
+            temp.path(),
+            "/worktrees/b",
+            &serde_json::to_vec(&entry("/worktrees/a")).unwrap(),
+        );
+
+        let listing = list_at(temp.path()).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        assert!(listing.entries.contains(&healthy));
+        assert!(listing.entries.contains(&failed));
+        let listed_failed = listing
+            .entries
+            .iter()
+            .find(|entry| entry.worktree == failed.worktree)
+            .unwrap();
+        assert!(matches!(&listed_failed.state, SyncState::Failed { .. }));
+        assert_eq!(listing.rejected.len(), 1);
+        assert!(listing.rejected[0].contains(&file_name("/worktrees/b")));
+        assert!(listing.rejected[0].contains("another worktree"));
+        assert_eq!(
+            load_at(temp.path(), &failed.worktree).unwrap(),
+            Some(failed)
+        );
+        assert!(entry_path(temp.path(), "/worktrees/b").is_file());
     }
 
     #[test]

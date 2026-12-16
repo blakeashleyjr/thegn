@@ -201,10 +201,13 @@ fn include_paths(text: &str) -> Vec<String> {
 
 fn key_value(line: &str, key: &str) -> Option<String> {
     let l = line.trim();
-    if l.len() < key.len() || !l[..key.len()].eq_ignore_ascii_case(key) {
+    // `get` rather than indexing: a non-ASCII line (a comment, a quoted
+    // value) may put a char boundary anywhere, and slicing through one panics.
+    let (head, rest) = (l.get(..key.len())?, l.get(key.len()..)?);
+    if !head.eq_ignore_ascii_case(key) {
         return None;
     }
-    let rest = l[key.len()..].trim_start();
+    let rest = rest.trim_start();
     let v = config_value(rest.strip_prefix('=')?);
     (!v.is_empty()).then_some(v)
 }
@@ -364,6 +367,7 @@ fn global_config_files(
         Some(g) => push_config(PathBuf::from(g), home, 0, files, conditional)?,
         None => {
             let xdg = env("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| home.map(|h| h.join(".config")));
             if let Some(x) = xdg {
@@ -642,6 +646,7 @@ fn global_git_print_inner_with_hook(
         }
     }
     let xdg = env("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".config")));
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1410,6 +1415,16 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_config_lines_do_not_panic_the_key_scan() {
+        // `editor = "v` is 11 bytes, so byte 12 falls inside `ï`; the key
+        // prefix compare must not slice through a multi-byte character.
+        let core = "[core]\n\teditor = \"vïm\"\n\t#éé\n\texcludesFile = /x/ignore\n";
+        assert_eq!(core_values(core, "excludesfile"), vec!["/x/ignore"]);
+        let include = "[include]\n\t#éé\n\tpath = a.cfg\n";
+        assert_eq!(include_paths(include), vec!["a.cfg"]);
+    }
+
+    #[test]
     fn origin_inputs_change_with_repo_global_and_included_config() {
         let base = tmp("origin-inputs");
         let home = base.join("home");
@@ -1923,6 +1938,25 @@ mod tests {
             global_git_print_with(None, &env).unwrap(),
             "excludes content"
         );
+    }
+
+    #[test]
+    fn global_print_uses_home_fallback_when_xdg_config_home_is_empty() {
+        let base = tmp("empty-xdg-default-excludes");
+        let home = base.join("home");
+        let excludes = home.join(".config/git/ignore");
+        std::fs::create_dir_all(excludes.parent().unwrap()).unwrap();
+        std::fs::write(&excludes, "build/\\n").unwrap();
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", ""),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+
+        let before = global_git_print_with(None, &env).expect("global inputs are fingerprintable");
+        std::fs::write(&excludes, "").unwrap();
+        let after = global_git_print_with(None, &env).expect("global inputs remain fingerprintable");
+        assert_ne!(before, after, "the HOME fallback excludes file affects the print");
     }
 
     #[test]

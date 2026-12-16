@@ -142,11 +142,11 @@ impl CenterTree {
                     return;
                 }
                 let total: f32 = children.iter().map(|b| b.weight.max(0.0)).sum();
-                let total = if total <= 0.0 {
-                    children.len() as f32
-                } else {
-                    total
-                };
+                // No positive weight at all (e.g. an imported layout with every
+                // weight 0): split equally. Decided once, before `total` is
+                // replaced, so the per-child weight below sees the same rule.
+                let equal = total <= 0.0;
+                let total = if equal { children.len() as f32 } else { total };
                 let extent = match dir {
                     Dir::Row => rect.cols,
                     Dir::Col => rect.rows,
@@ -160,7 +160,7 @@ impl CenterTree {
                 // the last child to 0). Clamping keeps every child inside `rect`.
                 let mut offset = 0usize;
                 for (i, b) in children.iter().enumerate() {
-                    let w = if total <= 0.0 { 1.0 } else { b.weight.max(0.0) };
+                    let w = if equal { 1.0 } else { b.weight.max(0.0) };
                     let remaining = extent.saturating_sub(offset);
                     let size = if i + 1 == children.len() {
                         remaining
@@ -312,6 +312,11 @@ impl CenterTree {
                         return false;
                     }
                     panes.remove(i);
+                    // Keep the same member expanded when an earlier one leaves:
+                    // its index shifts down by one with the removal.
+                    if i < *active {
+                        *active -= 1;
+                    }
                     if *active >= panes.len() {
                         *active = panes.len().saturating_sub(1);
                     }
@@ -607,6 +612,19 @@ impl CenterTree {
                                     i.checked_sub(1)
                                 };
                                 if let Some(j) = neighbour {
+                                    // A restored pane_tree row split with two
+                                    // zero-weight leaves can render 50/50 in 100
+                                    // columns (named layouts replace nonpositive
+                                    // weights on import). Seed equal weights before
+                                    // the first resize reaches that split.
+                                    if children
+                                        .iter()
+                                        .all(|branch| branch.weight.max(0.0) == 0.0)
+                                    {
+                                        for branch in children.iter_mut() {
+                                            branch.weight = 1.0;
+                                        }
+                                    }
                                     let changed = shift_pair(children, i, j, step);
                                     return WalkResize::Done { changed };
                                 }
@@ -1846,6 +1864,106 @@ mod tests {
         } else {
             panic!("expected split");
         }
+    }
+
+    #[test]
+    fn zero_weight_split_falls_back_to_equal_shares() {
+        // Regression: an imported layout whose weights are all 0 took the
+        // "no positive weight" fallback for the total but not for each child,
+        // so every non-last child got 0 cells and the last took the whole rect.
+        let t = pair(Dir::Row, [1, 2], [0.0, 0.0]);
+        let l = t.layout(full());
+        assert_eq!(l[0].1.cols, 50, "{l:?}");
+        assert_eq!(l[1].1.cols, 50, "{l:?}");
+        assert_eq!(l[1].1.x, 50);
+    }
+
+    #[test]
+    fn resizing_restored_zero_weight_split_initializes_equal_weights() {
+        // session::Tab::from_row restores persisted pane_tree values directly;
+        // named-layout import already replaces nonpositive weights.
+        let mut t: CenterTree = serde_json::from_str(
+            r#"{"Split":{"dir":"Row","children":[{"weight":0.0,"child":{"Leaf":1}},
+              {"weight":0.0,"child":{"Leaf":2}}]}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(t.resize(1, Move::Right, RESIZE_STEP), ResizeOutcome::Resized);
+        let l = t.layout(full());
+        assert_eq!(l[0].1.cols, 56, "{l:?}");
+        assert_eq!(l[1].1.cols, 44, "{l:?}");
+        assert_eq!(l[1].1.x, 56);
+    }
+
+    #[test]
+    fn swap_within_one_stack_is_a_noop_not_a_panic() {
+        // Regression: two members of the same stack share one positional
+        // node; lifting it for `a` left `b` unfindable and `expect` panicked.
+        let mut t = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(1),
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Stack {
+                        panes: vec![2, 3],
+                        active: 0,
+                    },
+                },
+            ],
+        };
+        let original = t.clone();
+        assert!(!t.swap(2, 3));
+        assert_eq!(t, original);
+    }
+
+    #[test]
+    fn remove_before_active_keeps_the_same_member_expanded() {
+        // Regression: removing a member before `active` shifted indices but
+        // left `active` unchanged, so a different pane became the expanded one.
+        let mut t = CenterTree::Split {
+            dir: Dir::Row,
+            children: vec![
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Stack {
+                        panes: vec![1, 2, 3, 4],
+                        active: 2,
+                    },
+                },
+                Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(5),
+                },
+            ],
+        };
+        assert!(t.remove(1));
+        let CenterTree::Split { children, .. } = &t else {
+            panic!("expected split")
+        };
+        assert_eq!(
+            children[0].child,
+            CenterTree::Stack {
+                panes: vec![2, 3, 4],
+                active: 1,
+            }
+        );
+        // Removing the expanded member itself still clamps into range.
+        let mut s = CenterTree::Stack {
+            panes: vec![1, 2, 3],
+            active: 2,
+        };
+        assert!(s.remove(3));
+        assert_eq!(
+            s,
+            CenterTree::Stack {
+                panes: vec![1, 2],
+                active: 1,
+            }
+        );
     }
 
     #[test]

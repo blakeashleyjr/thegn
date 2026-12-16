@@ -586,14 +586,29 @@ fn tree_to_tree(old: &gix::Tree<'_>, new: &gix::Tree<'_>) -> Result<Vec<DiffEntr
                 cache.platform_mut().clear_resource_cache_keep_allocation();
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
-            // Git represents a changed gitlink as one added and one deleted line.
-            if mode.kind() == gix::object::tree::EntryKind::Commit
-                || source_mode.kind() == gix::object::tree::EntryKind::Commit
-            {
+            // Git renders each gitlink side as one `Subproject commit <id>`
+            // line: an added gitlink is `1 0`, a removed one `0 1`, a moved
+            // one `1 1`. A blob <-> gitlink type change diffs the blob's
+            // lines against that one line, which is not modelled here.
+            let new_gitlink = mode.kind() == gix::object::tree::EntryKind::Commit;
+            let old_gitlink = source_mode.kind() == gix::object::tree::EntryKind::Commit;
+            if new_gitlink || old_gitlink {
+                let (added, deleted) = match change {
+                    gix::object::tree::diff::Change::Addition { .. } => (1, 0),
+                    gix::object::tree::diff::Change::Deletion { .. } => (0, 1),
+                    _ if new_gitlink && old_gitlink => (1, 1),
+                    _ => {
+                        path_error = Some(anyhow::anyhow!(
+                            "gix tree diff of a blob/gitlink type change requires CLI fallback for path bytes {}",
+                            hex_path(raw_path)
+                        ));
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                };
                 out.push(DiffEntry {
                     path,
-                    added: 1,
-                    deleted: 1,
+                    added,
+                    deleted,
                     binary: false,
                 });
                 cache.platform_mut().clear_resource_cache_keep_allocation();
@@ -717,14 +732,17 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         (Some(status_repo), status_route)
     };
     let status_source = status_repo.as_ref().map_or(repo, |status_repo| status_repo);
-    let iter = super::read_budget::budgeted_status(status_source)
-        .context("gix status")?
-        // Like `tree_to_tree`: `git diff --numstat --no-renames` reports a
-        // rename as delete + add, so HEAD-vs-index must not pair them.
-        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
-        .untracked_files(gix::status::UntrackedFiles::None)
-        .into_iter(None)
-        .context("gix status iter")?;
+    let iter = status_with_index(
+        status_source,
+        gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()),
+    )
+    .context("gix status")?
+    // Like `tree_to_tree`: `git diff --numstat --no-renames` reports a
+    // rename as delete + add, so HEAD-vs-index must not pair them.
+    .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+    .untracked_files(gix::status::UntrackedFiles::None)
+    .into_iter(None)
+    .context("gix status iter")?;
     let mut status_paths: Vec<gix::bstr::BString> = Vec::new();
     for item in iter {
         let item = item.context("gix status item")?;
@@ -770,7 +788,18 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         {
             bail!("gix worktree diff of a symlink or gitlink requires CLI fallback");
         }
-        let memo_key = worktree_diff_memo_key(&workdir, rela.as_ref(), old_id);
+        // `git diff HEAD` reads the worktree only through index entries: a path
+        // dropped from the index (`git rm --cached`) is a deletion even while
+        // its file is still on disk. Such a row is never memoized, because the
+        // memo key does not record index membership.
+        let tracked = index
+            .entry_index_by_path(rela.as_ref() as &gix::bstr::BStr)
+            .is_ok();
+        let memo_key = if tracked {
+            worktree_diff_memo_key(&workdir, rela.as_ref(), old_id)
+        } else {
+            None
+        };
         if let Some(key) = memo_key.as_ref() {
             let entry = memoized_worktree_entry(key);
             if key.file.modified < diff_started - WORKTREE_DIFF_RACY_MARGIN
@@ -795,16 +824,36 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         })?;
         // The worktree-side object ID is unknown, so read from the configured
         // worktree root. A missing file there is an absent resource.
-        let routed = path_operation(rela.as_ref(), "load worktree resource", || {
-            route.route_worktree_side(
-                &filter_repo,
-                &workdir,
-                rela.as_ref(),
-                &path,
-                cache.platform_mut(),
-            )
-        })?;
+        let routed = if tracked {
+            path_operation(rela.as_ref(), "load worktree resource", || {
+                route.route_worktree_side(
+                    &filter_repo,
+                    &workdir,
+                    rela.as_ref(),
+                    &path,
+                    cache.platform_mut(),
+                )
+            })?
+        } else {
+            None
+        };
         path_operation(rela.as_ref(), "load worktree resource", || match routed {
+            None if !tracked => {
+                // Absent new side: a null id with the worktree root detached.
+                let platform = cache.platform_mut();
+                let saved = platform.filter.roots.new_root.take();
+                let set_result = platform
+                    .set_resource(
+                        Some(repo.object_hash().null()),
+                        gix::object::tree::EntryKind::Blob,
+                        rela.as_ref(),
+                        gix::diff::blob::ResourceKind::NewOrDestination,
+                        &repo.objects,
+                    )
+                    .map_err(|error| error.into_error());
+                platform.filter.roots.new_root = saved;
+                set_result
+            }
             Some(bytes) => {
                 let id =
                     gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes)?;
@@ -888,6 +937,13 @@ fn tree_to_worktree(repo: &gix::Repository, rev: &str) -> Result<Vec<DiffEntry>>
         cache.platform_mut().clear_resource_cache_keep_allocation();
     }
     Ok(out)
+}
+
+fn status_with_index<'repo>(
+    repo: &'repo gix::Repository,
+    index: gix::worktree::IndexPersistedOrInMemory,
+) -> Result<gix::status::Platform<'repo, gix::progress::Discard>> {
+    Ok(super::read_budget::budgeted_status(repo)?.index(index))
 }
 
 fn hex_path(path: &[u8]) -> String {
@@ -1557,6 +1613,133 @@ mod tests {
             vec![("sub".to_owned(), 1, 1, false)]
         );
         assert_backend_rows_match_cli(&repo, "HEAD~1..HEAD");
+    }
+
+    fn sorted_rows(entries: Vec<DiffEntry>) -> Vec<(String, u32, u32, bool)> {
+        let mut rows: Vec<_> = entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.added, entry.deleted, entry.binary))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Git renders one gitlink side as one `Subproject commit` line, so an
+    /// added gitlink is `1 0` and a removed one `0 1` — not `1 1`.
+    #[test]
+    fn added_and_removed_gitlinks_match_cli_rows() {
+        let repo = TestRepo::new("nd-gitlink-add-remove");
+        repo.commit_file("base.txt", "base\n", "base");
+        let target = repo.out(&["rev-parse", "HEAD"]);
+        repo.out(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub", target.trim()),
+        ]);
+        repo.out(&["commit", "-q", "-m", "add gitlink"]);
+        assert_eq!(
+            sorted_rows(diff_entries(&repo.dir, "HEAD~1..HEAD").unwrap()),
+            vec![("sub".to_owned(), 1, 0, false)]
+        );
+        assert_backend_rows_match_cli(&repo, "HEAD~1..HEAD");
+
+        repo.out(&["update-index", "--force-remove", "sub"]);
+        repo.out(&["commit", "-q", "-m", "remove gitlink"]);
+        assert_eq!(
+            sorted_rows(diff_entries(&repo.dir, "HEAD~1..HEAD").unwrap()),
+            vec![("sub".to_owned(), 0, 1, false)]
+        );
+        assert_backend_rows_match_cli(&repo, "HEAD~1..HEAD");
+    }
+
+    /// A blob <-> gitlink type change diffs the blob's lines against the
+    /// gitlink's one line; the native path must not guess `1 1`.
+    #[test]
+    fn blob_gitlink_type_change_falls_back_to_cli_rows() {
+        let repo = TestRepo::new("nd-blob-gitlink-typechange");
+        repo.commit_file("sub", "one\ntwo\n", "blob");
+        let target = repo.out(&["rev-parse", "HEAD"]);
+        repo.out(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{},sub", target.trim()),
+        ]);
+        repo.out(&["commit", "-q", "-m", "blob to gitlink"]);
+        for spec in ["HEAD~1..HEAD", "HEAD..HEAD~1"] {
+            assert!(diff_entries(&repo.dir, spec).is_err(), "{spec}");
+            assert_backend_rows_match_cli(&repo, spec);
+        }
+    }
+
+    #[test]
+    fn worktree_status_and_membership_share_the_captured_index() {
+        let repo = TestRepo::new("nd-status-index-snapshot");
+        repo.commit_file("same.txt", "one\ntwo\n", "same");
+        let gr = gix::discover(&repo.dir).unwrap();
+        let index = gr.index_or_empty().unwrap();
+        assert!(
+            index
+                .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+                .is_ok()
+        );
+
+        // Replace the on-disk index after capture, as `git rm --cached` does.
+        // Status and the later membership check must still see the same snapshot.
+        repo.out(&["rm", "-q", "--cached", "same.txt"]);
+
+        let mut captured_status = status_with_index(
+            &gr,
+            gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()),
+        )
+        .unwrap()
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .untracked_files(gix::status::UntrackedFiles::None)
+        .into_iter(None)
+        .unwrap();
+        assert!(captured_status.next().is_none());
+        assert!(
+            index
+                .entry_index_by_path(gix::bstr::BStr::new(b"same.txt"))
+                .is_ok()
+        );
+
+        let mut current_status = super::super::read_budget::budgeted_status(&gr)
+            .unwrap()
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+            .untracked_files(gix::status::UntrackedFiles::None)
+            .into_iter(None)
+            .unwrap();
+        assert!(current_status.next().unwrap().is_ok());
+    }
+
+    /// `git rm --cached` leaves the file on disk but out of the index, and
+    /// `git diff HEAD` reports it deleted: the worktree is read only through
+    /// index entries.
+    #[test]
+    fn path_removed_from_index_but_kept_on_disk_is_a_deletion() {
+        let repo = TestRepo::new("nd-rm-cached");
+        repo.commit_file("same.txt", "one\ntwo\n", "same");
+        repo.commit_file("edited.txt", "one\ntwo\n", "edited");
+        std::fs::write(repo.dir.join("edited.txt"), "three\n").unwrap();
+        backdate(&repo.dir.join("edited.txt"), 10);
+        // Warm the memo with a real emitted edit. The unchanged retained file
+        // covers the clean deletion case, while edited.txt proves membership
+        // removal bypasses a cached worktree row.
+        assert_eq!(
+            sorted_rows(diff_entries(&repo.dir, "HEAD").unwrap()),
+            vec![("edited.txt".to_owned(), 1, 2, false)]
+        );
+        repo.out(&["rm", "-q", "--cached", "same.txt", "edited.txt"]);
+
+        assert_eq!(
+            sorted_rows(diff_entries(&repo.dir, "HEAD").unwrap()),
+            vec![
+                ("edited.txt".to_owned(), 0, 2, false),
+                ("same.txt".to_owned(), 0, 2, false),
+            ]
+        );
+        assert_backend_rows_match_cli(&repo, "HEAD");
     }
 
     #[test]

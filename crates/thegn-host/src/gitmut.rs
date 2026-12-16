@@ -711,13 +711,11 @@ fn execute_at_with_db(
         },
         GitOp::AmendHead => done(g.commit_amend(loc, false, override_gpg)),
         GitOp::Reword { sha, message } => done(g.reword(loc, &sha, &message, &opts)),
-        GitOp::AmendAuthorDate { sha, identity, date } => done(g.amend_author_date(
-            loc,
-            &sha,
-            identity.as_deref(),
-            date.as_deref(),
-            &opts,
-        )),
+        GitOp::AmendAuthorDate {
+            sha,
+            identity,
+            date,
+        } => done(g.amend_author_date(loc, &sha, identity.as_deref(), date.as_deref(), &opts)),
         GitOp::Squash { oldest, targets } => {
             let t: Vec<&str> = targets.iter().map(String::as_str).collect();
             stopped(g.rebase_retag(loc, &oldest, &t, TodoAction::Squash, &opts))
@@ -767,7 +765,16 @@ fn execute_at_with_db(
             marked_base,
         } => stopped(g.rebase_onto(loc, &target, &marked_base, &opts)),
         GitOp::FastForward { branch, current } => {
-            done(g.fast_forward(loc, &branch, current, "origin"))
+            if current {
+                // The current-branch operation uses `@{u}` directly and does
+                // not need a remote lookup.
+                done(g.fast_forward(loc, &branch, true, "origin"))
+            } else {
+                match branch_fast_forward_remote(loc, &branch) {
+                    Ok(remote) => done(g.fast_forward(loc, &branch, false, &remote)),
+                    Err(error) => GitOpResult::Err(first_line_str(&error)),
+                }
+            }
         }
         GitOp::PushBranch { branch, force } => {
             let remote = branch_remote(loc, &branch);
@@ -800,7 +807,13 @@ fn execute_at_with_db(
                         || msg.contains("no configured push destination")
                         || msg.contains("set-upstream")
                     {
-                        let branch = loc.git_text(&["rev-parse", "--abbrev-ref", "HEAD"]);
+                        let branch =
+                            loc.git_text(&["symbolic-ref", "--quiet", "HEAD"])
+                                .map(|head| {
+                                    head.strip_prefix("refs/heads/")
+                                        .unwrap_or_default()
+                                        .to_owned()
+                                });
                         let remote = branch
                             .as_deref()
                             .map(|branch| branch_remote(loc, branch))
@@ -885,7 +898,35 @@ fn execute_at_with_db(
                     write_failure,
                 )
             }
-            Err(e) => GitOpResult::Err(first_line(&e)),
+            Err(e) => {
+                // The reset can land even when the op fails (autostash pop
+                // conflict): its target is still ours, so record the mark or
+                // the next undo would treat our reset as the user's.
+                let provenance_failure = if let Some(applied) =
+                    e.downcast_ref::<thegn_svc::git::ResetAppliedStashKept>()
+                {
+                    open_db()
+                        .map_err(|error| format!("could not open undo mark database: {error:#}"))
+                        .and_then(|db| add_mark(&db, worktree_key, &applied.sha))
+                        .err()
+                } else {
+                    None
+                };
+                if let Some(failure) = provenance_failure {
+                    tracing::warn!(
+                        target: "thegn::git",
+                        operation = "undo",
+                        error = %failure,
+                        "undo provenance was not recorded"
+                    );
+                    GitOpResult::Err(format!(
+                        "{}; undo provenance not recorded: {failure}",
+                        first_line(&e)
+                    ))
+                } else {
+                    GitOpResult::Err(first_line(&e))
+                }
+            }
         },
         GitOp::Custom { command, capture } => {
             let _in_flight = crate::quit_cancel::custom_git().enter();
@@ -1015,6 +1056,28 @@ fn branch_remote(loc: &GitLoc, branch: &str) -> String {
         .unwrap_or_else(|| "origin".to_owned())
 }
 
+/// Resolve the remote for a non-current branch fast-forward only when svc's
+/// same-name fetch ref can honor the configured upstream. A configured merge
+/// ref with a different name must not silently fetch `refs/heads/{branch}`.
+fn branch_fast_forward_remote(loc: &GitLoc, branch: &str) -> std::result::Result<String, String> {
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let remote = loc
+        .git_text(&["config", "--get", &remote_key])
+        .map_err(|error| format!("could not read {remote_key}: {error}"))?;
+    let merge = loc
+        .git_text(&["config", "--get", &merge_key])
+        .map_err(|error| format!("could not read {merge_key}: {error}"))?;
+    let expected_merge = format!("refs/heads/{branch}");
+    if merge != expected_merge {
+        return Err(format!(
+            "cannot fast-forward {branch}: configured upstream {merge} does not match \
+             {expected_merge}"
+        ));
+    }
+    Ok(remote)
+}
+
 fn no_upstream_result(
     branch: std::result::Result<String, GitTextError>,
     push_error: &str,
@@ -1073,6 +1136,49 @@ mod tests {
     }
 
     #[test]
+    fn no_upstream_confirmation_uses_full_branch_name_with_colliding_tag() {
+        let dir = tmp_repo("push-confirm-ref-collision");
+        let remote = dir.join("remote.git");
+        git_out(&dir, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git_out(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git_out(&dir, &["push", "-q", "origin", "main"]);
+        git_out(&dir, &["checkout", "-q", "-b", "v1"]);
+        git_out(&dir, &["tag", "v1"]);
+        let loc = GitLoc::Local(dir.clone());
+
+        let branch = match execute(
+            GitOp::Push {
+                force: ForceMode::None,
+            },
+            &loc,
+            false,
+        ) {
+            GitOpResult::NoUpstream { remote, branch } => {
+                assert_eq!(remote, "origin");
+                branch
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(branch, "v1");
+
+        assert!(matches!(
+            execute(
+                GitOp::PushSetUpstream {
+                    remote: "origin".into(),
+                    branch,
+                },
+                &loc,
+                false,
+            ),
+            GitOpResult::Ok(_)
+        ));
+        assert_eq!(
+            git_out(&dir, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]),
+            "origin/v1"
+        );
+    }
+
+    #[test]
     fn undo_marks_are_keyed_by_host_worktree_not_sandbox_path() {
         let dir = tmp_repo("undo-mark-authority");
         let loc = GitLoc::Local(dir.clone());
@@ -1104,6 +1210,105 @@ mod tests {
                 redo: false
             }
         ));
+    }
+
+    #[test]
+    fn undo_reset_with_a_failed_autostash_pop_still_records_its_mark() {
+        let dir = tmp_repo("undo-pop-conflict");
+        let loc = GitLoc::Local(dir.clone());
+        let initial = git_out(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("f.txt"), "two\n").unwrap();
+        git_out(&dir, &["add", "f.txt"]);
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "c1",
+            ],
+        );
+        // Dirty the file c1 changed so the post-reset pop conflicts.
+        std::fs::write(dir.join("f.txt"), "dirty\n").unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("marks.db");
+        let worktree_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/worktree"));
+        let result = execute_at_with_db(
+            GitOp::UndoApply {
+                plan: thegn_core::reflog::UndoPlan::HardResetTo {
+                    sha: initial.clone(),
+                    undoing: "commit: c1".into(),
+                },
+                autostash: true,
+            },
+            &loc,
+            &worktree_key,
+            false,
+            || thegn_core::db::Db::open_at(&db_path),
+        );
+
+        assert!(matches!(result, GitOpResult::Err(_)), "{result:?}");
+        assert_eq!(
+            git_out(&dir, &["rev-parse", "HEAD"]),
+            initial,
+            "reset landed"
+        );
+        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+        assert_eq!(db.undo_marks(&worktree_key).unwrap(), vec![initial]);
+    }
+
+    #[test]
+    fn undo_reports_stash_and_provenance_failures_when_mark_database_is_unavailable() {
+        let dir = tmp_repo("undo-pop-db-failure");
+        let loc = GitLoc::Local(dir.clone());
+        let initial = git_out(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("f.txt"), "two\n").unwrap();
+        git_out(&dir, &["add", "f.txt"]);
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "c1",
+            ],
+        );
+        std::fs::write(dir.join("f.txt"), "dirty\n").unwrap();
+        let worktree_key = GitLoc::worktree_cache_key(std::path::Path::new("/host/worktree"));
+
+        let result = execute_at_with_db(
+            GitOp::UndoApply {
+                plan: thegn_core::reflog::UndoPlan::HardResetTo {
+                    sha: initial,
+                    undoing: "commit: c1".into(),
+                },
+                autostash: true,
+            },
+            &loc,
+            &worktree_key,
+            false,
+            || Err(anyhow::anyhow!("simulated mark database failure")),
+        );
+
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                if message.contains("stash pop failed")
+                        && message.contains("undo provenance not recorded")
+                        && message.contains("simulated mark database failure")
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1206,17 +1411,21 @@ mod tests {
         ));
     }
 
-    // test code: fixture setup, never on the event loop.
-    #[expect(clippy::disallowed_methods)]
     fn tmp_repo(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-gitmut-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&dir);
+        dir
+    }
+
+    #[expect(clippy::disallowed_methods)]
+    fn init_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
         let git = |args: &[&str]| {
             // `git -C dir` with GIT_DIR/GIT_WORK_TREE/etc. scrubbed so this
             // setup can't write to the OUTER repo's shared config when the
             // suite runs inside a commit hook (the core.worktree pollution bug).
-            let ok = thegn_core::util::git_cmd(&dir)
+            let ok = thegn_core::util::git_cmd(dir)
                 .args(args)
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@e")
@@ -1234,7 +1443,6 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "one\n").unwrap();
         git(&["add", "f.txt"]);
         git(&["commit", "-q", "-m", "c0"]);
-        dir
     }
 
     fn commit_file_via_execute(dir: &std::path::Path, loc: &GitLoc, content: &str, message: &str) {
@@ -1317,10 +1525,11 @@ mod tests {
         git_out(dir, &["add", "base.txt"]);
         git_out(dir, &["commit", "-q", "-m", "base"]);
 
-        std::fs::write(dir.join("new.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("x[1].txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("x1.txt"), "a\nb\nc\n").unwrap();
         let loc = GitLoc::Local(dir.to_path_buf());
-        let synth_diff = CliGit.untracked_diff(&loc, "new.txt").unwrap();
-        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? new.txt"));
+        let synth_diff = CliGit.untracked_diff(&loc, "x[1].txt").unwrap();
+        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? x[1].txt"));
         let parsed = thegn_core::patch::parse_patch(&synth_diff);
         let indices = parsed
             .first()
@@ -1340,7 +1549,7 @@ mod tests {
         assert_eq!(indices.len(), 1, "{synth_diff}");
         match execute(
             GitOp::StageUntrackedLines {
-                path: "new.txt".into(),
+                path: "x[1].txt".into(),
                 synth_diff,
                 indices,
             },
@@ -1350,10 +1559,12 @@ mod tests {
             GitOpResult::Ok(_) => {}
             other => panic!("{other:?}"),
         }
-        let cached = git_out(dir, &["diff", "--cached", "--", "new.txt"]);
+        let cached = git_out(dir, &["diff", "--cached", "--", "x[1].txt"]);
         assert!(cached.lines().any(|line| line == "+b"), "{cached}");
         assert!(!cached.lines().any(|line| line == "+a"), "{cached}");
         assert!(!cached.lines().any(|line| line == "+c"), "{cached}");
+        assert!(git_out(dir, &["status", "--porcelain"]).contains("?? x1.txt"));
+        assert!(git_out(dir, &["diff", "--cached", "--", "x1.txt"]).is_empty());
 
         std::fs::write(dir.join("changed.txt"), "before\n").unwrap();
         let stale = CliGit.untracked_diff(&loc, "changed.txt").unwrap();
@@ -1514,6 +1725,106 @@ mod tests {
         if let Err(error) = std::fs::remove_dir_all(&jj_file) {
             tracing::debug!(target: "thegn::gitmut::tests", %error, "failed to remove jj-file mutation test repo");
         }
+    }
+
+    #[test]
+    fn fast_forward_fetches_from_the_branch_remote_not_origin() {
+        let source = tempfile::tempdir().unwrap();
+        let clone = tempfile::tempdir().unwrap();
+        init_repo(source.path());
+        git_out(source.path(), &["branch", "feat"]);
+        let (src, dst) = (
+            source.path().display().to_string(),
+            clone.path().display().to_string(),
+        );
+        git_out(
+            source.path(),
+            &["clone", "-q", "-o", "upstream", &src, &dst],
+        );
+        git_out(
+            clone.path(),
+            &["branch", "--track", "feat", "upstream/feat"],
+        );
+        assert_eq!(
+            git_out(clone.path(), &["config", "--get", "branch.feat.remote"]),
+            "upstream"
+        );
+        git_out(source.path(), &["checkout", "-q", "feat"]);
+        std::fs::write(source.path().join("f.txt"), "two\n").unwrap();
+        git_out(source.path(), &["commit", "-q", "-am", "c1"]);
+        let tip = git_out(source.path(), &["rev-parse", "HEAD"]);
+
+        let result = execute(
+            GitOp::FastForward {
+                branch: "feat".into(),
+                current: false,
+            },
+            &GitLoc::Local(clone.path().to_path_buf()),
+            false,
+        );
+        assert!(matches!(result, GitOpResult::Ok(_)), "{result:?}");
+        assert_eq!(
+            git_out(clone.path(), &["rev-parse", "refs/heads/feat"]),
+            tip
+        );
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_branch_whose_upstream_ref_has_another_name() {
+        let source = tempfile::tempdir().unwrap();
+        let clone = tempfile::tempdir().unwrap();
+        init_repo(source.path());
+        git_out(source.path(), &["branch", "feat"]);
+        git_out(source.path(), &["checkout", "-q", "-b", "feature-x"]);
+        std::fs::write(source.path().join("f.txt"), "feature-x\n").unwrap();
+        git_out(source.path(), &["commit", "-q", "-am", "feature-x"]);
+
+        let (src, dst) = (
+            source.path().display().to_string(),
+            clone.path().display().to_string(),
+        );
+        git_out(
+            source.path(),
+            &["clone", "-q", "-o", "upstream", &src, &dst],
+        );
+        git_out(
+            clone.path(),
+            &["branch", "--track", "feat", "upstream/feat"],
+        );
+        git_out(
+            clone.path(),
+            &["branch", "--set-upstream-to=upstream/feature-x", "feat"],
+        );
+        let feat_tip = git_out(clone.path(), &["rev-parse", "refs/remotes/upstream/feat"]);
+        let feature_tip = git_out(
+            clone.path(),
+            &["rev-parse", "refs/remotes/upstream/feature-x"],
+        );
+        assert_ne!(
+            feat_tip, feature_tip,
+            "upstream refs must have different tips"
+        );
+        let local_tip = git_out(clone.path(), &["rev-parse", "refs/heads/feat"]);
+
+        let result = execute(
+            GitOp::FastForward {
+                branch: "feat".into(),
+                current: false,
+            },
+            &GitLoc::Local(clone.path().to_path_buf()),
+            false,
+        );
+        assert!(
+            matches!(
+                result,
+                GitOpResult::Err(ref message) if message.contains("configured upstream")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            git_out(clone.path(), &["rev-parse", "refs/heads/feat"]),
+            local_tip
+        );
     }
 
     #[test]

@@ -294,6 +294,26 @@ worktree is no longer the active target.
 - **THEN** the forwarder does not start a proxy for the old target and reports
   the refusal in the status line
 
+#### Scenario: Font family changes preserve normal style settings
+
+- **WHEN** the Alacritty config stores `[font].normal` as an inline table with
+  a literal or multiline TOML family string and another key such as `style`
+- **THEN** the picker replaces the complete family value, preserves `style` and
+  the rest of the config, and writes valid TOML
+
+### Requirement: Local sandbox forwards drain replies after client EOF
+
+The host-side forward bridge SHALL propagate client EOF to the sandbox process
+and continue copying sandbox stdout until it closes. The production `socat`
+bridge retains its default 0.5-second post-EOF wait, so this does not guarantee
+delivery when a sandbox service delays its reply longer than that wait.
+
+#### Scenario: A client half-closes after sending a request
+
+- **WHEN** a local client shuts down its write half after sending a request
+- **THEN** the host bridge closes the sandbox process's stdin and relays its
+  stdout until EOF, subject to the production `socat` post-EOF wait
+
 ### Requirement: The pane-daemon socket fits Darwin's sun_path
 
 The daemon socket path SHALL respect macOS's 104-byte `sun_path` limit, four

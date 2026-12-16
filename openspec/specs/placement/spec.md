@@ -323,12 +323,24 @@ never be double-counted across the claim transition.
 price a Sprites sandbox from its per-sprite usage when no explicit price
 override exists. By default, `fleet list` SHALL hide down records and report
 their count; `fleet list --all` SHALL show them.
+Human fleet tables MUST neutralize terminal controls and bidi or invisible
+formatting characters in provider-controlled labels before measuring or
+clipping cells. Sprites cost output SHALL label a configured, valid
+`[placement.price]` rate as priced even while recent usage is pending and the
+per-sprite USD value is unavailable.
 
 #### Scenario: Warm Sprites sandbox has a usage-based cost
 
 - **WHEN** `env status` reads a Sprites sandbox whose usage API reports usage
 - **THEN** it reports the cost using the published Sprites CPU and memory
   rates, matching the pricing source used by the fleet cost report
+
+#### Scenario: Adopted sprite's lifetime counts from adoption in env status
+
+- **WHEN** `env status` reads a Sprites sandbox whose ledger record under this
+  host's scope is newer than its API `created_at` (an adopted sprite)
+- **THEN** the time left before `max_lifetime_secs` counts from the later of
+  the two, as `env reap` and the lifetime reaper age it
 
 #### Scenario: Fleet list hides down records by default
 
@@ -339,6 +351,12 @@ their count; `fleet list --all` SHALL show them.
 
 - **WHEN** the user runs `fleet list --all`
 - **THEN** the down records appear in the list
+
+#### Scenario: The Fleet popup accounts for missing rows beyond its table cap
+
+- **WHEN** the Fleet popup has more missing recorded environments than fit in
+  its visible table
+- **THEN** it shows the capped rows and a `+N more` line for every omitted row
 
 ### Requirement: Sprites fleet budgets use complete recent account usage
 
@@ -386,6 +404,27 @@ reusable without a usage read or budget refusal.
   token at the same API authority
 - **THEN** the account usage contributes once to the fleet estimate
 
+### Requirement: Vercel fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for Vercel sessions
+in `failed` or `aborted`, and those sessions SHALL NOT prevent admission under
+`[placement.fleet_budget.vercel].max_hourly` on their own. A Vercel session in
+`stopping` SHALL continue to count as hourly compute burn and SHALL count
+toward that admission limit, matching Vercel's billing policy.
+
+#### Scenario: Ended Vercel sessions do not block fleet admission
+
+- **WHEN** the fleet has only priced Vercel sessions in `failed` or `aborted`
+  and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping Vercel sessions count toward fleet admission
+
+- **WHEN** priced Vercel sessions in `stopping` bring hourly burn to the
+  configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
 ### Requirement: Independent hosts join the pool with probed capacity behind a conservative haircut
 
 thegn SHALL admit user-owned (`[host.*]` ssh/iroh/local) machines to the
@@ -410,6 +449,14 @@ proceed on a Ready host).
   placement decision
 - **THEN** the host is ineligible for packing that round while remaining
   eligible for a dedicated placement if Ready
+
+#### Scenario: Out-of-range probe counts cannot wrap
+
+- **WHEN** a headroom probe reports `NPROC` above the supported `u32` range
+- **THEN** the probe is rejected as invalid rather than interpreted as a
+  smaller CPU count
+- **WHEN** `LOAD1_MILLI` or `CONTAINERS` exceeds the supported `u32` range
+- **THEN** that count saturates at `u32::MAX` rather than wrapping
 
 ### Requirement: Trust classes gate co-tenancy, with independent hosts one notch down unless attested
 
@@ -509,6 +556,12 @@ recorded future work pending provider usage APIs). Budget verdicts MUST gate onl
 spend — a cap breach refuses or defers paid creates while packed placement
 onto already-paid hosts keeps serving.
 
+The `placement budget --set-limit` CLI SHALL accept only finite, non-negative
+USD amounts. An explicitly supplied zero clears the cap; a nonzero amount that
+underflows to zero is rejected. The CLI SHALL reject simultaneous `--kill` and
+`--unkill` flags so one invocation cannot both enable and release the
+kill-switch.
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
@@ -534,12 +587,38 @@ onto already-paid hosts keeps serving.
 - **THEN** it uses the owning worktree root for environment pins and decision
   traces, while an explicit remote path remains unchanged
 
+#### Scenario: First charge starts a monthly window
+
+- **WHEN** a scope has a cap but no spend window and its first charge arrives
+- **THEN** the charge is retained and the window resets one month after that charge
+
+#### Scenario: Expired cap allows a fresh paid placement before another charge
+
+- **WHEN** a scope's monthly reset has elapsed while its stored spend is over
+  the cap and no live meter can add another charge
+- **THEN** paid placement is eligible, and the budget display reports zero spend
+  for the new window while retaining the prior total until the next charge
+
+#### Scenario: Legacy spend without a reset is recovered on upgrade
+
+- **WHEN** an upgraded installation has spend but `reset_ms = 0`
+- **THEN** the first paid-lane check or budget display assigns a reset one
+  month from recovery, preserves the stored spend and kill-switch, and keeps
+  an over-cap scope ineligible until that reset
+
+#### Scenario: Budget changes reject ambiguous or invalid values
+
+- **WHEN** an operator sets a negative, non-finite, or underflowing nonzero cap,
+  or supplies both `--kill` and `--unkill`
+- **THEN** the CLI rejects the invocation without clearing the cap or changing
+  the kill-switch
+
 ### Requirement: Presets set preferences, never constraints
 
-thegn SHALL expand a named placement preset into only the preference keys
-still at their built-in defaults — an explicitly-set key always wins — and a
-preset MUST be structurally unable to touch constraint keys; every expansion
-still flows through the zone floor and mode clamp.
+thegn SHALL expand a named placement preset into only omitted preference keys
+— an explicitly-set key always wins, including when set to its built-in
+default. A preset MUST be structurally unable to touch constraint keys; every
+expansion still flows through the zone floor and mode clamp.
 
 #### Scenario: Explicit key beats the preset
 
@@ -566,6 +645,12 @@ strictest class. They MUST NOT map it to `auto`, which means "no floor".
 - **WHEN** a tolerant deserialization sets `strictest_allowed_mode = "dedicate"`
 - **THEN** it warns and maps the floor to `dedicated`, so a packed request is
   clamped to the strictest class
+
+#### Scenario: Explicit built-in default beats the preset
+
+- **WHEN** config sets `preset = "isolated"` and `mode = "auto"`
+- **THEN** the effective mode is auto, while the preset supplies spread packing
+  and error on exhaustion
 
 ### Requirement: An ssh host with systemd lingering off is flagged once
 

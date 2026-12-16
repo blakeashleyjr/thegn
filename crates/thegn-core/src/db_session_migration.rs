@@ -139,7 +139,11 @@ impl SessionMigrationStore for Db {
             dispatch_id_map: BTreeMap::new(),
             fingerprint: plan.fingerprint.clone(),
         };
-        self.transaction(|db| {
+        // IMMEDIATE: the write lock must be held before the re-plan reads.
+        // A deferred transaction reads a snapshot first and then fails with
+        // SQLITE_BUSY_SNAPSHOT (no busy wait) if the live target daemon
+        // commits any write before the first INSERT.
+        self.transaction_immediate(|db| {
             // Re-run conflict/resume planning under the target write
             // transaction. The target may have changed after the read-only
             // preflight; never let INSERT OR IGNORE silently turn that race
@@ -311,7 +315,9 @@ impl SessionMigrationStore for Db {
 
     fn cleanup_migration(&self, bundle: &MigrationBundle) -> Result<MigrationCleanupResult> {
         let mut result = MigrationCleanupResult::default();
-        self.transaction(|db| {
+        // IMMEDIATE for the same reason as `import_migration`: the equality
+        // check and the deletes must share one write-locked snapshot.
+        self.transaction_immediate(|db| {
             let current = db.migration_snapshot(
                 &bundle.source_profile,
                 &bundle.target_profile,
@@ -1383,6 +1389,127 @@ mod tests {
             MigrationCounts::default()
         );
         source.cleanup_migration(&bundle).unwrap();
+    }
+
+    /// Holds the target's write lock until SQLite reports that the import
+    /// connection is waiting for it, then releases the writer.
+    fn import_racing_a_target_writer(dir: &std::path::Path) -> Result<MigrationImportResult> {
+        let source = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
+                 VALUES('default','g','worktree','/w',0,0)",
+                [],
+            )
+            .unwrap();
+        let path = dir.join("target.db");
+        let mut target = Db::open_at(&path).unwrap();
+        let bundle = source
+            .migration_snapshot("default", "target", "default", "/w")
+            .unwrap();
+        let plan = plan_migration(
+            bundle,
+            target.migration_target_snapshot("default", "/w").unwrap(),
+            HistoryPolicy::Include,
+        )
+        .unwrap();
+
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        static IMPORT_BUSY_SEEN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        IMPORT_BUSY_SEEN.store(false, std::sync::atomic::Ordering::Release);
+        fn note_import_busy(_: i32) -> bool {
+            IMPORT_BUSY_SEEN.store(true, std::sync::atomic::Ordering::Release);
+            true
+        }
+        target.conn_mut().busy_handler(Some(note_import_busy))?;
+        let importer = std::thread::spawn(move || target.import_migration(&plan));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !IMPORT_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let contention_seen = IMPORT_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire);
+        writer.execute_batch("COMMIT")?;
+        let result = importer.join().expect("import worker must not panic");
+        assert!(contention_seen, "import never attempted its write transaction");
+        result
+    }
+
+    #[test]
+    fn import_waits_for_a_concurrent_target_writer_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let imported = import_racing_a_target_writer(dir.path())
+            .expect("an unrelated concurrent target write must not fail the import");
+        assert_eq!(imported.counts.tab_groups, 1);
+    }
+
+    #[test]
+    fn cleanup_waits_for_a_concurrent_source_writer_before_deleting_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let mut source = Db::open_at(&path).unwrap();
+        source
+            .conn()
+            .execute(
+                "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
+                 VALUES('default','g','worktree','/w',0,0)",
+                [],
+            )
+            .unwrap();
+        let bundle = source
+            .migration_snapshot("default", "target", "default", "/w")
+            .unwrap();
+
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        static CLEANUP_BUSY_SEEN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        CLEANUP_BUSY_SEEN.store(false, std::sync::atomic::Ordering::Release);
+        fn note_cleanup_busy(_: i32) -> bool {
+            CLEANUP_BUSY_SEEN.store(true, std::sync::atomic::Ordering::Release);
+            true
+        }
+        source.conn_mut().busy_handler(Some(note_cleanup_busy)).unwrap();
+        let cleanup = std::thread::spawn(move || source.cleanup_migration(&bundle));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !CLEANUP_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let contention_seen = CLEANUP_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire);
+        writer.execute_batch("COMMIT").unwrap();
+        let cleaned = cleanup.join().expect("cleanup worker must not panic").unwrap();
+        assert!(contention_seen, "cleanup never attempted its write transaction");
+        assert!(cleaned.source_deleted);
+        assert_eq!(cleaned.counts.tab_groups, 1);
+
+        let remaining: i64 = Db::open_at(&path)
+            .unwrap()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM tab_groups WHERE session_name='default' AND name='g'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     /// Imports one source dispatch row (raw INSERT of `columns`/`values`) and

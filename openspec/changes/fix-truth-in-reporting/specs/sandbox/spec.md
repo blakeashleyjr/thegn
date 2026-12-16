@@ -52,6 +52,11 @@ resolution continues with the clamped sandbox. The named-env `[env.<name>]
 sandbox` overlay is globally defined (trusted) and applies unclamped on top of
 the clamped repo base.
 
+An uncomparable configured trusted CPU or memory ceiling SHALL be retained,
+and the repo request SHALL be denied. Granted repo CPU and memory limits SHALL
+be normalized into values the selected backend can enforce. Approved repo
+ports SHALL accumulate onto the trusted port list.
+
 #### Scenario: A repo cannot disable the sandbox or choose a backend
 
 - **WHEN** a repo overlay sets `enabled = false` or `backend = "host"`
@@ -75,6 +80,25 @@ the clamped repo base.
 
 - **WHEN** a repo overlay sets `network_allow = []`
 - **THEN** the effective policy lowers to `network = none`
+
+#### Scenario: An uncomparable trusted resource ceiling is retained
+
+- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
+  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **THEN** the trusted value remains effective and each repo request is denied
+
+#### Scenario: A granted resource limit reaches systemd
+
+- **WHEN** the trusted limits are CPU `2` and memory `4g`, and the repo requests
+  CPU `500m` and memory `32b`
+- **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
+  and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
+#### Scenario: An approved repo port preserves trusted ports
+
+- **WHEN** trusted ports are `9000:9000` and `9100:9100`, and the repo requests
+  and receives approval for `3000:3000`
+- **THEN** all three ports are effective
 
 ### Requirement: A backend whose runtime was never verified says so
 

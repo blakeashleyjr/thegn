@@ -769,6 +769,7 @@ pub enum DiffLineKind {
 /// anything it can't classify is skipped rather than panicking.
 pub fn parse_unified_diff(raw: &str) -> PrDiff {
     let mut files: Vec<DiffFile> = Vec::new();
+    let mut mode_info: Vec<bool> = Vec::new();
     // `None` while the current hunk's header was unparsable (or before any
     // hunk): its lines then carry no line numbers rather than inheriting the
     // previous hunk's counters, so inline comments on them are refused.
@@ -782,34 +783,57 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
                 hunks: Vec::new(),
             });
             counters = None;
+
+            mode_info.push(false);
             continue;
         }
         let Some(file) = files.last_mut() else {
             continue; // preamble before any `diff --git`
         };
-        if line.starts_with("index ")
-            && line
+        // Extended headers and the `---`/`+++` pair precede a file's first
+        // hunk. Inside a hunk the same spellings are body lines: deleting a
+        // `-- comment` line prints `--- comment`, adding `++x` prints `+++x`.
+        let in_header = file.hunks.is_empty();
+        if in_header && let Some(index_line) = line.strip_prefix("index ") {
+            if index_line
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|mode| mode.parse::<u32>().is_ok())
+                && let Some(known) = mode_info.last_mut()
+            {
+                *known = true;
+            }
+            if index_line
                 .split_whitespace()
                 .any(|part| part.eq_ignore_ascii_case("160000"))
+            {
+                file.is_submodule = true;
+            }
+        }
+        if in_header
+            && (line.starts_with("new file mode 160000")
+                || line.starts_with("deleted file mode 160000")
+                || line.starts_with("old mode 160000")
+                || line.starts_with("new mode 160000"))
         {
             file.is_submodule = true;
-        }
-        if line.starts_with("new file mode 160000")
-            || line.starts_with("deleted file mode 160000")
-            || line.starts_with("old mode 160000")
-            || line.starts_with("new mode 160000")
-            || line
-                .strip_prefix('+')
-                .or_else(|| line.strip_prefix('-'))
-                .is_some_and(|body| body.starts_with("Subproject commit "))
+            if let Some(known) = mode_info.last_mut() {
+                *known = true;
+            }
+        } else if in_header
+            && (line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode "))
+            && let Some(known) = mode_info.last_mut()
         {
-            file.is_submodule = true;
+            *known = true;
         }
-        if let Some(p) = line.strip_prefix("--- ") {
+        if in_header && let Some(p) = line.strip_prefix("--- ") {
             file.old_path = strip_ab(p);
             continue;
         }
-        if let Some(p) = line.strip_prefix("+++ ") {
+        if in_header && let Some(p) = line.strip_prefix("+++ ") {
             if let Some(np) = strip_ab(p) {
                 file.path = np;
             }
@@ -859,6 +883,19 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             new_lineno,
             old_lineno,
         });
+    }
+    // Fallback for a gitlink diff without mode headers: its whole body is
+    // `Subproject commit <sha>` lines. One such line inside an ordinary text
+    // file's changes is source text, not a gitlink.
+    for (index, file) in files.iter_mut().enumerate() {
+        let mut body = file.hunks.iter().flat_map(|h| &h.lines).peekable();
+        if !mode_info[index]
+            && !file.is_submodule
+            && body.peek().is_some()
+            && body.all(|l| l.text.starts_with("Subproject commit "))
+        {
+            file.is_submodule = true;
+        }
     }
     PrDiff { files }
 }
@@ -926,13 +963,19 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
         .iter()
         .filter_map(review_from_node)
         .collect();
-    let thread_nodes = pr.pointer("/reviewThreads/nodes").and_then(|n| n.as_array());
+    let thread_nodes = pr
+        .pointer("/reviewThreads/nodes")
+        .and_then(|n| n.as_array());
     let valid_thread_list = thread_nodes.is_some_and(|nodes| {
         nodes.iter().all(|node| {
             node.is_object()
-                && node.pointer("/id").and_then(serde_json::Value::as_str)
+                && node
+                    .pointer("/id")
+                    .and_then(serde_json::Value::as_str)
                     .is_some_and(|id| !id.trim().is_empty())
-                && node.pointer("/comments/nodes").and_then(|comments| comments.as_array())
+                && node
+                    .pointer("/comments/nodes")
+                    .and_then(|comments| comments.as_array())
                     .is_some_and(|comments| comments.iter().all(serde_json::Value::is_object))
         })
     });
@@ -1470,6 +1513,72 @@ mod tests {
         );
         assert_eq!(diff.files.len(), 1);
         assert!(diff.files[0].is_submodule);
+        // A gitlink diff without the mode/index markers still classifies.
+        let bare = parse_unified_diff(
+            "diff --git a/vendor/lib b/vendor/lib\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit aaaaaaa\n+Subproject commit bbbbbbb\n",
+        );
+        assert!(bare.files[0].is_submodule);
+    }
+
+    #[test]
+    fn explicit_regular_file_mode_overrides_subproject_body_heuristic() {
+        let diff = parse_unified_diff(
+            "diff --git a/notes.txt b/notes.txt\nindex aaaaaaa..bbbbbbb 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-Subproject commit aaaaaaa\n+Subproject commit bbbbbbb\n",
+        );
+        assert!(!diff.files[0].is_submodule);
+    }
+
+    /// A text file whose change merely mentions `Subproject commit` among other
+    /// lines is reviewable source, not a gitlink (the Files tab refuses inline
+    /// comments on submodules).
+    #[test]
+    fn unified_diff_text_mentioning_subproject_commit_is_not_a_submodule() {
+        let raw = [
+            "diff --git a/docs/submodules.md b/docs/submodules.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs/submodules.md",
+            "+++ b/docs/submodules.md",
+            "@@ -1,1 +1,3 @@",
+            " # Submodules",
+            "+Git prints a gitlink as:",
+            "+Subproject commit 0123456789abcdef",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        assert!(!diff.files[0].is_submodule);
+    }
+
+    /// Deleting a line whose text starts `-- ` (an SQL/Lua/Haskell comment)
+    /// prints `--- …` inside the hunk; adding `++…` prints `+++…`. Those are
+    /// body lines, not file headers: the paths and line anchors must survive.
+    #[test]
+    fn unified_diff_triple_dash_and_plus_inside_hunk_are_body_lines() {
+        let raw = [
+            "diff --git a/db/schema.sql b/db/schema.sql",
+            "index 1111111..2222222 100644",
+            "--- a/db/schema.sql",
+            "+++ b/db/schema.sql",
+            "@@ -1,3 +1,3 @@",
+            " create table t (id int);",
+            "--- old comment",
+            "+++ new comment",
+            " select 1;",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        let file = &diff.files[0];
+        assert_eq!(file.path, "db/schema.sql");
+        assert_eq!(file.old_path.as_deref(), Some("db/schema.sql"));
+        let lines = &file.hunks[0].lines;
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[1].kind, DiffLineKind::Del);
+        assert_eq!(lines[1].text, "-- old comment");
+        assert_eq!(lines[1].old_lineno, Some(2));
+        assert_eq!(lines[2].kind, DiffLineKind::Add);
+        assert_eq!(lines[2].text, "++ new comment");
+        assert_eq!(lines[2].new_lineno, Some(2));
+        assert_eq!(lines[3].old_lineno, Some(3));
+        assert_eq!(lines[3].new_lineno, Some(3));
     }
 
     #[test]

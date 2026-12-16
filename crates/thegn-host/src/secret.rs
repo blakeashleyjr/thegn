@@ -70,7 +70,6 @@ pub fn resolve(secret_ref: &str) -> Option<String> {
 /// owner-only file fallback used by [`store`]. Use this when a long-lived
 /// identity must survive keyring-unavailable sessions after it was initially
 /// persisted to the fallback file.
-#[cfg(feature = "iroh")]
 pub fn resolve_stored(account: &str) -> Option<String> {
     let keyring_ref = format!("keyring:{account}");
     if let Some(value) = resolve_for(&keyring_ref, "stored-account") {
@@ -80,8 +79,7 @@ pub fn resolve_stored(account: &str) -> Option<String> {
     resolve_stored_from_dir(account, &dir)
 }
 
-#[cfg(feature = "iroh")]
-fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
+pub(crate) fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
     let path = resolve_token_path_in(dir, account).ok()?;
     resolve_for(&format!("file:{}", path.display()), "stored-account")
 }
@@ -626,6 +624,56 @@ fn forget_with_dir_result(
         }
     };
     forget_in(&dir, name, del)
+}
+
+/// Remove the backend entry named by a recorded reference, after checking that
+/// it is still owned by `name`. Kaneo logout uses this instead of deleting an
+/// account by name, which could remove a separately managed credential.
+pub(crate) fn forget_reference(reference: &str, name: &str) -> Result<()> {
+    clear_presence_memo();
+    match SecretRef::parse(reference, BareAs::Literal) {
+        SecretRef::File { path } => forget_file_reference(&path, name),
+        SecretRef::Keyring { account } if account == name => {
+            let dir = secrets_dir_path()?;
+            let lock = lock_secrets_in(&dir).map_err(anyhow::Error::msg)?;
+            let hold = lock
+                .op_hold()
+                .context("hold the secrets lock for keyring removal")?;
+            match keyring_removal(keyring_del(&account, Some(hold))) {
+                ForgetKeyringOutcome::Removed => Ok(()),
+                ForgetKeyringOutcome::Failed(error) => {
+                    anyhow::bail!("keyring removal failed: {error}")
+                }
+                ForgetKeyringOutcome::OutcomeUnknown => {
+                    anyhow::bail!("keyring removal outcome is unknown")
+                }
+            }
+        }
+        SecretRef::Keyring { .. } => {
+            anyhow::bail!("Kaneo token reference has a different account")
+        }
+        _ => anyhow::bail!("Kaneo token reference must name a broker file or keyring entry"),
+    }
+}
+
+fn forget_file_reference(path: &str, account: &str) -> Result<()> {
+    let dir = secrets_dir_path()?;
+    let lock = lock_secrets_in(&dir).map_err(anyhow::Error::msg)?;
+    let private = open_secrets_in(&dir)?;
+    let current = token_name(account)?;
+    let supplied = PathBuf::from(path);
+    let expected_current = private.path().join(&current);
+    if supplied != expected_current {
+        anyhow::bail!("Kaneo token reference does not belong to this broker account");
+    }
+    account_matches_or_missing_with(&private, &current, account)?;
+    private
+        .remove_file(&current)
+        .context("remove broker token file")?;
+    remove_sidecar_with(&private, &current).context("remove broker account sidecar")?;
+    private.sync()?;
+    drop(lock);
+    Ok(())
 }
 
 fn forget_in(
@@ -1243,7 +1291,7 @@ fn safe_account_prefix(name: &str) -> String {
     }
 }
 
-fn resolve_token_path_in(dir: &std::path::Path, account: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_token_path_in(dir: &std::path::Path, account: &str) -> Result<PathBuf> {
     let private = open_secrets_in(dir)?;
     Ok(private.path().join(resolve_token_name(&private, account)?))
 }
@@ -1441,9 +1489,7 @@ impl SecretStore for KeyringStore {
         }
     }
     fn set(&self, account: &str, value: &str) -> Result<(), SecretError> {
-        keyring_mutation_with_secrets_lock("write", |hold| {
-            keyring_set(account, value, hold)
-        })
+        keyring_mutation_with_secrets_lock("write", |hold| keyring_set(account, value, hold))
     }
     fn del(&self, account: &str) -> Result<(), SecretError> {
         keyring_mutation_with_secrets_lock("removal", |hold| keyring_del(account, hold))

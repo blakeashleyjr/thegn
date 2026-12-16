@@ -17,6 +17,7 @@ pub struct NamedRow {
 #[derive(Debug)]
 pub struct InterruptsTable {
     pub cpu_count: usize,
+    pub truncated: bool,
     pub cpu_ids: [u16; MAX_CPUS],
     pub numeric: Vec<IrqRow>,
     pub named: Vec<NamedRow>,
@@ -25,6 +26,7 @@ impl InterruptsTable {
     pub fn with_capacity() -> Self {
         Self {
             cpu_count: 0,
+            truncated: false,
             cpu_ids: [0; MAX_CPUS],
             numeric: Vec::with_capacity(MAX_ROWS),
             named: Vec::with_capacity(MAX_NAMED),
@@ -39,21 +41,24 @@ impl Default for InterruptsTable {
 
 pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
     out.cpu_count = 0;
+    out.truncated = false;
     let mut numeric_rows = 0;
     let mut named_rows = 0;
+    let mut columns = 0;
     let mut lines = bytes.split(|byte| *byte == b'\n');
     let Some(header) = lines.next() else {
         return false;
     };
     for field in fields(header) {
-        if let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64)
-            && id < MAX_CPUS as u64
-            && out.cpu_count < MAX_CPUS
-        {
-            out.cpu_ids[out.cpu_count] = id as u16;
-            out.cpu_count += 1;
+        if let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64) {
+            if id < MAX_CPUS as u64 && out.cpu_count < MAX_CPUS {
+                out.cpu_ids[out.cpu_count] = id as u16;
+                out.cpu_count += 1;
+            }
+            columns += 1;
         }
     }
+    out.truncated = columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }

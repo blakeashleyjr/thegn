@@ -31,6 +31,7 @@ pub(crate) async fn profile_env(
     let request: ProfileEnvRequest = decode(req)?;
     let profile = request.profile;
     validate_profile_name(&profile)?;
+    let audit_profile = audit_profile_name(&profile);
     preauthorize(&caller)?;
     let boot = std::sync::Arc::clone(&svc.config);
     let name = profile.clone();
@@ -41,7 +42,7 @@ pub(crate) async fn profile_env(
     .await
     .map_err(|error| ControlError::Internal(error.into()))??;
     tracing::info!(
-        profile = %profile,
+        profile = %audit_profile,
         caller = kind,
         servers = reply.servers.len(),
         "mcp_proxy.profile_env served"
@@ -104,6 +105,20 @@ fn validate_profile_name(profile: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Escape terminal-sensitive scalars before including a profile name in an
+/// audit event. The original name remains available for authorization/lookup.
+fn audit_profile_name(profile: &str) -> String {
+    let mut safe = String::with_capacity(profile.len());
+    for ch in profile.chars() {
+        if thegn_core::terminal_text::is_terminal_sensitive(ch) {
+            safe.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
+}
+
 /// Who may read `profile`'s env: an admin caller (any profile), or a
 /// Lead-labelled token for exactly `[lead] mcp_profile`. Returns the caller
 /// kind for the audit line. Everyone else is refused with `NoScope`, and the
@@ -124,8 +139,9 @@ fn authorize(
     if is_lead && lead_profile == Some(profile) {
         return Ok("lead");
     }
+    let audit_profile = audit_profile_name(profile);
     tracing::info!(
-        profile = %profile,
+        profile = %audit_profile,
         lead = is_lead,
         "mcp_proxy.profile_env refused: the profile is bound to the Lead"
     );
@@ -134,7 +150,7 @@ fn authorize(
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, serve, validate_profile_name};
+    use super::{audit_profile_name, authorize, serve, validate_profile_name};
     use thegn_core::config::Config;
     use thegn_svc::control::{ControlError, ProfileEnvCaller};
 
@@ -311,11 +327,35 @@ mod tests {
     #[test]
     fn profile_env_rejects_invalid_profile_names() {
         assert!(validate_profile_name("lead").is_ok());
-        for bad in ["", "lead\nforged line", &"x".repeat(129)] {
+        for bad in ["", &"x".repeat(129)] {
             assert!(matches!(
                 validate_profile_name(bad),
                 Err(ControlError::InvalidArgument(_))
             ));
         }
+    }
+
+    #[test]
+    fn profile_env_escapes_audit_name_and_preserves_admin_profile_lookup() {
+        let profile = "lead\u{00ad}";
+        assert_eq!(audit_profile_name(profile), r"lead\u{ad}");
+        assert!(validate_profile_name(profile).is_ok());
+        assert_eq!(
+            authorize(&Config::default(), &caller(None, true), profile).unwrap(),
+            "admin"
+        );
+
+        let server: thegn_core::mcp::config::McpServerConfig =
+            serde_json::from_value(serde_json::json!({
+                "command": ["true"],
+                "env": { "K": "literal" },
+                "proxy": { "tools": ["*"] },
+            }))
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp_servers.insert("todoist".into(), server);
+        cfg.mcp_proxy.profiles.insert(profile.into(), vec!["todoist".into()]);
+        let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile).unwrap();
+        assert_eq!(reply.env_for("todoist").unwrap()["K"], "literal");
     }
 }

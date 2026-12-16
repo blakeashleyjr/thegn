@@ -97,6 +97,8 @@ mention list and count as a successful poll.
 
 A `ForgeSet` SHALL hold one forge per `[[forges]]` entry keyed by host plus the GitHub default, SHALL select by the worktree's `origin` host, and every forge SHALL implement `Probe` so `thegn doctor` lists it. Reserved kinds (`forgejo`, `gitea`) MUST NOT produce a forge; doctor reports them as reserved.
 
+Configured authorities SHALL normalize to the bare, lowercase host used by origin routing; ports and IPv6 brackets are discarded. If a port-qualified entry and a bare-host entry normalize to the same key, the bare-host entry SHALL win regardless of config order; remaining duplicate normalized entries use their first config entry.
+
 #### Scenario: Default routing without configuration
 
 - **WHEN** no `[[forges]]` are configured
@@ -106,6 +108,12 @@ A `ForgeSet` SHALL hold one forge per `[[forges]]` entry keyed by host plus the 
 
 - **WHEN** `[[forges]] kind = "forgejo"` is configured
 - **THEN** `thegn doctor --json` lists it as unavailable/reserved and `ForgeSet` holds no entry for it
+
+#### Scenario: Bare host wins over a port-qualified alias
+
+- **WHEN** `[[forges]]` configures `github.com:8443` as GHE before `github.com` as GitHub
+- **AND** a worktree origin is `https://github.com/org/repo`
+- **THEN** the worktree selects the bare `github.com` entry
 
 ### Requirement: One identity probe
 
@@ -205,6 +213,16 @@ use a host-aware implementation rather than a same-name public repository.
 
 - **WHEN** an enterprise repository has the same owner/name as a public repository
 - **THEN** the native public GitHub layer does not query or return that repository
+
+#### Scenario: CLI API calls match the selected GitHub host
+
+- **WHEN** the `gh` CLI layer reads or writes through `gh api` for a worktree
+  routed to the GitHub default or a configured GitHub Enterprise host
+- **THEN** repository-scoped calls require an origin authority matching that
+  selected forge and pass it as `--hostname`, including `github.com` when
+  selected, so ambient `GH_HOST` cannot redirect the request
+- **AND** the default account probe does not use the checkout origin to select
+  its host
 
 #### Scenario: Foreign URL path resembles a GitHub authority
 

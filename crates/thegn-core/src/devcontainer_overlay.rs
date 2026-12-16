@@ -118,6 +118,42 @@ pub struct GatedOverlay {
     pub steps: Vec<ProvisionStep>,
     /// Local environment reads denied by the effective passthrough allowlist.
     pub substitution: SubstitutionReport,
+    /// Bind mounts that the raw devcontainer CLI cannot safely receive.
+    /// Computed with the same substitution context as the native fold.
+    pub raw_cli_mount_eligibility: RawCliMountEligibility,
+}
+
+/// Structured reason a bind declaration cannot be passed through to the
+/// devcontainer CLI as raw config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCliMountDisposition {
+    /// The bind reaches an engine socket or thegn control/state path.
+    Refused,
+    /// The native mount representation skips this bind declaration.
+    Skipped,
+}
+
+/// One unsafe or skipped bind declaration, indexed into `DevContainer::mounts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawCliMountIssue {
+    /// Zero-based index in `DevContainer::mounts`.
+    pub index: usize,
+    /// Why the original declaration cannot be passed through.
+    pub disposition: RawCliMountDisposition,
+}
+
+/// Whether every bind declaration can safely be passed to the raw CLI.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RawCliMountEligibility {
+    /// Refused and skipped bind declarations.
+    pub issues: Vec<RawCliMountIssue>,
+}
+
+impl RawCliMountEligibility {
+    /// True when the raw CLI would preserve the native bind-mount decision.
+    pub fn is_eligible(&self) -> bool {
+        self.issues.is_empty()
+    }
 }
 
 /// Fold a devcontainer onto `sb` **subject to the repo-trust gate**: each
@@ -160,9 +196,10 @@ pub fn apply_gated_with_policy(
     // Protected binds are classified once, with the real context, before any
     // approval: the same flags shape the mounts request and the fold, so an
     // approval never covers a mount that was not in its value.
-    let (privileged_mounts, refusals) =
+    let (privileged_mounts, refusals, raw_cli_mount_eligibility) =
         classify_privileged_mounts(dc, ctx, local_env_allowed, &mut o.substitution);
     o.warnings.extend(refusals);
+    o.raw_cli_mount_eligibility = raw_cli_mount_eligibility;
 
     // image / build / compose
     if let Some(req) = source_request(dc)
@@ -558,7 +595,7 @@ fn fold_mounts_excluding(
         if skip.get(index).copied().unwrap_or(false) {
             continue;
         }
-        match mount_to_sandbox(m, ctx, local_env_allowed, report, dc) {
+        match mount_to_sandbox(m, index, ctx, local_env_allowed, report, dc) {
             MountOutcome::Bind(spec) => {
                 if !sb.mounts.contains(&spec) {
                     sb.mounts.push(spec);
@@ -924,6 +961,7 @@ enum MountOutcome {
 
 fn mount_to_sandbox(
     m: &Mount,
+    index: usize,
     ctx: &SubstCtx,
     local_env_allowed: &dyn Fn(&str) -> bool,
     report: &mut SubstitutionReport,
@@ -934,6 +972,21 @@ fn mount_to_sandbox(
         MountKind::Bind => match &m.source {
             Some(src) => {
                 let src = ctx_subst(dc, src, ctx, local_env_allowed, report);
+                // The bind is lowered to a `src:target[:ro]` spec that is split
+                // on `:`; a colon in either half would re-split into a
+                // different host path than the one checked below.
+                if src.contains(':') {
+                    return MountOutcome::Unsupported(format!(
+                        "devcontainer: bind mount #{} source contains ':' (skipped)",
+                        index + 1
+                    ));
+                }
+                if target.contains(':') {
+                    return MountOutcome::Unsupported(format!(
+                        "devcontainer: bind mount #{} target contains ':' (skipped)",
+                        index + 1
+                    ));
+                }
                 if let Some(request) = engine_socket_request(&src) {
                     return MountOutcome::Privilege(request, RequestOrigin::RepoFile);
                 }
@@ -1002,8 +1055,15 @@ fn engine_socket_request_with_protected(
     source: &str,
     protected: &[PathBuf],
 ) -> Option<PrivilegeRequest> {
-    let source = crate::sandbox_runtime_escape::canonical_or_normalized(Path::new(source));
-    crate::sandbox_runtime_escape::reaches_protected_path(&source, protected)
+    let expanded = crate::util::expand_tilde(source);
+    let source = crate::sandbox_runtime_escape::canonical_or_normalized(Path::new(&expanded));
+    // A source inside a protected directory (e.g. a subdirectory of thegn's
+    // runtime dir holding its control socket) reaches it as surely as the
+    // directory itself.
+    let inside_protected = protected.iter().any(|path| {
+        source.starts_with(crate::sandbox_runtime_escape::canonical_or_normalized(path))
+    });
+    (inside_protected || crate::sandbox_runtime_escape::reaches_protected_path(&source, protected))
         .then_some(PrivilegeRequest::EngineSocket(source))
 }
 
@@ -1025,21 +1085,33 @@ fn classify_privileged_mounts(
     ctx: &SubstCtx,
     local_env_allowed: &dyn Fn(&str) -> bool,
     report: &mut SubstitutionReport,
-) -> (Vec<bool>, Vec<String>) {
+) -> (Vec<bool>, Vec<String>, RawCliMountEligibility) {
     let mut flags = Vec::with_capacity(dc.mounts.len());
     let mut refusals = Vec::new();
-    for mount in &dc.mounts {
+    let mut raw_cli_mount_eligibility = RawCliMountEligibility::default();
+    for (index, mount) in dc.mounts.iter().enumerate() {
         let privileged = mount.kind == MountKind::Bind
-            && match mount_to_sandbox(mount, ctx, local_env_allowed, report, dc) {
+            && match mount_to_sandbox(mount, index, ctx, local_env_allowed, report, dc) {
                 MountOutcome::Privilege(request, origin) => {
                     refusals.push(privilege_refusal(&request, &origin));
+                    raw_cli_mount_eligibility.issues.push(RawCliMountIssue {
+                        index,
+                        disposition: RawCliMountDisposition::Refused,
+                    });
                     true
+                }
+                MountOutcome::Unsupported(_) => {
+                    raw_cli_mount_eligibility.issues.push(RawCliMountIssue {
+                        index,
+                        disposition: RawCliMountDisposition::Skipped,
+                    });
+                    false
                 }
                 _ => false,
             };
         flags.push(privileged);
     }
-    (flags, refusals)
+    (flags, refusals, raw_cli_mount_eligibility)
 }
 
 /// Render a lifecycle [`Command`] to a single shell line with `${...}`
@@ -1692,6 +1764,75 @@ mod tests {
     }
 
     #[test]
+    fn mount_inside_control_dir_detected() {
+        let runtime = PathBuf::from("/run/user/1234/thegn");
+        let protected = vec![runtime.clone()];
+        assert!(source_reaches_engine_socket(
+            &runtime.join("sockets"),
+            &protected
+        ));
+        assert!(!source_reaches_engine_socket(
+            Path::new("/run/user/1234/thegn-other"),
+            &protected
+        ));
+    }
+
+    #[test]
+    fn colon_in_bind_cannot_smuggle_engine_socket() {
+        // `/run/docker.sock:/sock` + target `ro` would lower to the spec
+        // `/run/docker.sock:/sock:ro`, which the mount parser reads as a bind
+        // of the engine socket — past the check on the unsplit source.
+        let dc = parse(
+            r#"{"mounts":[
+                {"source":"/run/docker.sock:/sock","target":"ro","type":"bind"},
+                {"source":"/workspace/cache","target":"/cache:ro","type":"bind"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut sb = SandboxConfig::default();
+        let before = sb.mounts.clone();
+        let warns = apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert_eq!(sb.mounts, before);
+        assert_eq!(
+            warns.iter().filter(|w| w.contains("contains ':'")).count(),
+            2,
+            "{warns:?}"
+        );
+        assert!(warns.iter().all(|warning| !warning.contains("/run/docker.sock")));
+        assert!(warns.iter().any(|warning| warning.contains("#1 source")));
+        assert!(warns.iter().any(|warning| warning.contains("#2 target")));
+    }
+
+    #[test]
+    fn colon_warning_does_not_log_substituted_source() {
+        let dc = parse(
+            r#"{"mounts":[{"source":"${localEnv:SECRET_PATH}","target":"/cache","type":"bind"}]}"#,
+        )
+        .unwrap();
+        let local_env = |name: &str| (name == "SECRET_PATH").then(|| "/private:secret".into());
+        let ctx = SubstCtx {
+            local_workspace_folder: "/worktree".into(),
+            container_workspace_folder: "/worktree".into(),
+            local_env: &local_env,
+            container_env: &|_| None,
+        };
+        let warnings = apply_to_sandbox(&dc, &mut SandboxConfig::default(), &ctx);
+        assert!(warnings.iter().any(|warning| warning.contains("source contains ':'")));
+        assert!(warnings.iter().all(|warning| !warning.contains("/private:secret")));
+    }
+
+    #[test]
+    fn tilde_source_uses_native_mount_home_expansion_for_protected_check() {
+        let home = crate::util::home();
+        let protected = [home.join("thegn-protected-test")];
+        assert!(engine_socket_request_with_protected(
+            "~/thegn-protected-test/child",
+            &protected
+        )
+        .is_some());
+    }
+
+    #[test]
     fn approved_mounts_request_still_refuses_engine_socket() {
         let dc = parse(
             r#"{"mounts":[{"source":"/run/docker.sock","target":"/run/docker.sock","type":"bind"},{"source":"/workspace/cache","target":"/cache","type":"bind"}]}"#,
@@ -1711,6 +1852,14 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| { warning.starts_with("refused: engine-socket") })
+        );
+        assert!(!outcome.raw_cli_mount_eligibility.is_eligible());
+        assert_eq!(
+            outcome.raw_cli_mount_eligibility.issues,
+            vec![RawCliMountIssue {
+                index: 0,
+                disposition: RawCliMountDisposition::Refused,
+            }]
         );
     }
 

@@ -707,6 +707,17 @@ impl HostContract {
         &self,
         manifest: &PluginManifest,
     ) -> Result<NegotiatedManifest, PluginApiError> {
+        self.negotiate_in_mode(manifest, None)
+    }
+
+    /// Mode and cadence are checked before the duplicate checks, so a
+    /// contribution refused for its mode or cadence never claims an id,
+    /// surface, or the issue-provider slot from a later valid one.
+    fn negotiate_in_mode(
+        &self,
+        manifest: &PluginManifest,
+        mode: Option<PluginMode>,
+    ) -> Result<NegotiatedManifest, PluginApiError> {
         validate_manifest_bounds(manifest)?;
         if manifest.api.major != self.api_version.major
             || manifest.api.minor > self.api_version.minor
@@ -775,6 +786,10 @@ impl HostContract {
                     "extension point {} requires a surface",
                     contrib.extension_point.wire_name()
                 ))
+            } else if let Some(reason) = mode.and_then(|mode| {
+                support.and_then(|row| mode_or_cadence_rejection(row, contrib, mode))
+            }) {
+                Some(reason)
             } else if accepted_ids.contains(contrib.id.as_str()) {
                 Some(format!("duplicate contribution id {}", contrib.id.as_str()))
             } else if let Some(surface) = &contrib.surface
@@ -817,7 +832,7 @@ impl HostContract {
     /// Negotiate a runnable plugin spec, adding mode and cadence checks that
     /// cannot be decided from a manifest alone.
     pub fn negotiate_spec(&self, spec: &PluginSpec) -> Result<NegotiatedManifest, PluginApiError> {
-        let mut neg = self.negotiate(&spec.manifest)?;
+        let mut neg = self.negotiate_in_mode(&spec.manifest, Some(spec.mode))?;
         // Runtime `register` must match an accepted declaration. Repeating an
         // identical registration is idempotent; registrations cannot add new
         // contributions after startup.
@@ -826,37 +841,6 @@ impl HostContract {
                 row.state == SupportState::Wired && row.modes.contains(&spec.mode)
             })
         });
-        let accepted = std::mem::take(&mut neg.accepted_contributions);
-        for contribution in accepted {
-            let rejection = self.support_for(&contribution.extension_point).and_then(|row| {
-                if !row.modes.contains(&spec.mode) {
-                    Some(format!(
-                        "extension point {} does not support mode {}; supported modes: {}",
-                        contribution.extension_point.wire_name(),
-                        spec.mode.wire_name(),
-                        row.mode_names().join(",")
-                    ))
-                } else if !row.cadences.contains(&contribution.cadence.kind()) {
-                    Some(format!(
-                        "extension point {} does not support cadence {}; supported cadences: {}",
-                        contribution.extension_point.wire_name(),
-                        contribution.cadence.kind().as_str(),
-                        row.cadence_names().join(",")
-                    ))
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = rejection {
-                neg.unsupported_contributions.push(contribution.clone());
-                neg.rejected_contributions.push(ContributionRejection {
-                    contribution,
-                    reason,
-                });
-            } else {
-                neg.accepted_contributions.push(contribution);
-            }
-        }
         let background = Capability::new("background", "sync");
         if spec.background
             && spec.mode == PluginMode::Resident
@@ -866,6 +850,30 @@ impl HostContract {
             neg.granted.insert(background);
         }
         Ok(neg)
+    }
+}
+
+fn mode_or_cadence_rejection(
+    row: &ExtensionPointSupport,
+    contribution: &Contribution,
+    mode: PluginMode,
+) -> Option<String> {
+    if !row.modes.contains(&mode) {
+        Some(format!(
+            "extension point {} does not support mode {}; supported modes: {}",
+            contribution.extension_point.wire_name(),
+            mode.wire_name(),
+            row.mode_names().join(",")
+        ))
+    } else if !row.cadences.contains(&contribution.cadence.kind()) {
+        Some(format!(
+            "extension point {} does not support cadence {}; supported cadences: {}",
+            contribution.extension_point.wire_name(),
+            contribution.cadence.kind().as_str(),
+            row.cadence_names().join(",")
+        ))
+    } else {
+        None
     }
 }
 
@@ -1297,6 +1305,13 @@ impl PluginRuntime {
 
     pub fn subscriptions(&self) -> &std::collections::HashSet<(PluginId, EventKind)> {
         &self.subscriptions
+    }
+
+    /// Forget every event subscription. Subscriptions belong to the process
+    /// that sent them, so the host clears them when a respawned process takes
+    /// over; the new process subscribes again for itself.
+    pub fn clear_subscriptions(&mut self) {
+        self.subscriptions.clear();
     }
 
     /// Authorize an application view without mixing its widget tree into the
@@ -2136,9 +2151,16 @@ impl SurfaceCache {
     pub fn degrade(&mut self, surface: &SurfaceId, _reason: DegradeReason) -> CachedView {
         let view = if let Some((v, _)) = self.surfaces.get(surface) {
             let mut degraded_view = v.clone();
-            degraded_view
-                .spans
-                .push(Span::styled(" ⚠", StyleRole::Warning));
+            let marker = Span::styled(" ⚠", StyleRole::Warning);
+            // Preserve the v0.2 compatibility row as well as the effective
+            // content of a multi-row view.
+            match degraded_view.rows.last_mut() {
+                Some(row) => {
+                    row.push(marker.clone());
+                    degraded_view.spans.push(marker);
+                }
+                None => degraded_view.spans.push(marker),
+            }
             degraded_view
         } else {
             View::line([Span::styled("⚠", StyleRole::Warning)])
@@ -2729,10 +2751,24 @@ impl RpcError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RpcResponse {
     pub id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // A present `"result": null` decodes as `Some(Value::Null)` (a successful
+    // reply whose value is null), distinct from an absent `result`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_value"
+    )]
     pub result: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Serde's `Option` treats a present JSON `null` as `None`; a JSON-RPC result of
+/// `null` is still a result, so a present member always decodes to `Some`.
+fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 impl RpcResponse {
@@ -3095,6 +3131,23 @@ mod wire_tests {
         let j = serde_json::to_string(&msg).unwrap();
         assert!(j.contains(r#""method":"host.call""#));
         assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Message(msg));
+    }
+
+    #[test]
+    fn null_result_response_round_trips_as_a_result() {
+        // `RpcResponse::ok(id, Null)` (e.g. a successful verb with no value)
+        // serializes as `"result":null`; decoding it must keep the result arm
+        // instead of producing a reply with neither result nor error.
+        let ok = RpcResponse::ok(4, serde_json::Value::Null);
+        let j = serde_json::to_string(&ok).unwrap();
+        assert_eq!(j, r#"{"id":4,"result":null}"#);
+        let back: RpcResponse = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, ok);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(ok));
+        // An absent result stays absent.
+        let err: RpcResponse =
+            serde_json::from_str(r#"{"id":5,"error":{"code":"other","message":"x"}}"#).unwrap();
+        assert_eq!(err.result, None);
     }
 
     #[test]
@@ -4281,6 +4334,49 @@ timeout_secs = 5
         assert_eq!(cache.view(&surface), Some(&original));
     }
 
+    #[test]
+    fn degrading_a_multi_row_view_marks_its_effective_rows() {
+        // `rows` is the effective content of a multi-row view; a marker added
+        // only to `spans` would be invisible to the renderer.
+        let mut cache = SurfaceCache::default();
+        let surface = SurfaceId::new("panel");
+        let original = View::multi([
+            vec![Span::styled("one", StyleRole::Default)],
+            vec![Span::styled("two", StyleRole::Default)],
+        ]);
+        cache.update(surface.clone(), original.clone());
+        let degraded = cache.degrade(&surface, DegradeReason::Crash);
+        assert!(degraded.degraded);
+        assert_eq!(degraded.text_content(), "one\ntwo ⚠");
+        let rows = degraded.view.effective_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            degraded
+                .view
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "one ⚠"
+        );
+        assert_eq!(
+            degraded.view.spans.last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
+        assert_eq!(
+            rows[1]
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "two ⚠"
+        );
+        assert_eq!(
+            rows[1].last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
+        assert_eq!(cache.view(&surface), Some(&original));
+    }
+
     fn current_host_contract() -> HostContract {
         HostContract::new(API_VERSION)
             .with_extension_support(HOST_EXTENSION_SUPPORT.iter().cloned())
@@ -4325,6 +4421,41 @@ timeout_secs = 5
             background: false,
             trusted_native: false,
         }
+    }
+
+    #[test]
+    fn cadence_rejected_contribution_does_not_claim_the_issue_provider_slot() {
+        // The first IssueProvider asks for an unsupported cadence; the second is
+        // valid. Rejecting the first must not leave the second refused as a
+        // duplicate of a provider that was never accepted.
+        let host = current_host_contract();
+        let mut spec = support_spec(
+            ExtensionPoint::IssueProvider,
+            vec![Capability::new("surface", "provider")],
+            PluginMode::Resident,
+        );
+        spec.manifest.contributions[0].cadence = CadenceHint::Interval { millis: 1000 };
+        let mut valid = spec.manifest.contributions[0].clone();
+        valid.id = ContributionId::new("support-test.valid");
+        valid.surface = Some(SurfaceId::new("support-test.valid-surface"));
+        valid.cadence = CadenceHint::OnDemand;
+        spec.manifest.contributions.push(valid);
+
+        let negotiated = host.negotiate_spec(&spec).unwrap();
+        let accepted: Vec<_> = negotiated
+            .accepted_contributions
+            .iter()
+            .map(|contribution| contribution.id.as_str())
+            .collect();
+        assert_eq!(accepted, ["support-test.valid"]);
+        assert_eq!(negotiated.rejected_contributions.len(), 1);
+        assert!(
+            negotiated.rejected_contributions[0]
+                .reason
+                .contains("does not support cadence interval"),
+            "{:?}",
+            negotiated.rejected_contributions
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub use rebase::{
 };
 pub use stage::StageOps;
 pub use stash::StashOps;
-pub use undo::UndoOps;
+pub use undo::{ResetAppliedStashKept, UndoOps};
 
 /// Diff flags for any output that will later be fed to `git apply`: user
 /// config (`diff.noprefix`), external diff drivers, and rename headers all
@@ -112,7 +112,7 @@ fn bridge_git_argv(loc: &GitLoc, args: &[&str]) -> Vec<String> {
 /// commits yet), else `None`. The id depends on the repository's object format.
 fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
     let (exit, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if exit == 0 {
+    if classify_presence_exit(exit, "HEAD")? {
         return Ok(None);
     }
     let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
@@ -586,6 +586,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             None
         };
         let info = match kind {
+            // A rebase paused at a `break`/`exec` stop (or before its first
+            // pick) has its state dir but no `REBASE_HEAD`; `name-rev` then
+            // prints nothing. The rebase is still live, so keep the banner
+            // with an empty (unresolvable) `onto` rather than failing the probe.
+            Some((MergeKind::Rebase, head)) if !exists(head)? => Some(MergeInfo {
+                kind: MergeKind::Rebase,
+                onto: String::new(),
+            }),
             Some((kind, head)) => Some(MergeInfo {
                 kind,
                 onto: name_of(head)?,
@@ -606,7 +614,18 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// commit-calendar feed. Cheap: one line per commit.
     fn commit_times(&self, loc: &GitLoc, weeks: usize) -> Result<Vec<i64>> {
         let since = format!("{weeks}.weeks");
-        let out = run(loc, &["log", "--since", &since, "--format=%ct"])?;
+        // `log.showSignature` would interleave verifier output with the
+        // timestamps (and run the configured gpg program on a read).
+        let out = run(
+            loc,
+            &[
+                "log",
+                "--no-show-signature",
+                "--since",
+                &since,
+                "--format=%ct",
+            ],
+        )?;
         parse_commit_times(&out)
     }
 
@@ -621,19 +640,38 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     ) -> Result<Vec<Hunk>> {
         // External diff and textconv drivers are repo-configurable helpers that
         // emit output the parser cannot use and must not execute during reads.
-        let out = run(
-            loc,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "-U3",
-                base,
-                "--",
-                path,
-            ],
-        )?;
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U3",
+            base,
+            "--",
+            path,
+        ];
+        let out = match run(loc, &args) {
+            Ok(out) => return Ok(parse_unified_hunks(&out, max_lines)),
+            Err(diff_error) if base == "HEAD" => {
+                // Only probe for an unborn HEAD after the ordinary diff fails;
+                // valid HEAD previews stay on their original single Git call.
+                let Some(empty_tree) = unborn_head_empty_tree(loc)? else {
+                    return Err(diff_error);
+                };
+                let unborn_args = [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "-U3",
+                    empty_tree.as_str(),
+                    "--",
+                    path,
+                ];
+                run(loc, &unborn_args)?
+            }
+            Err(diff_error) => return Err(diff_error),
+        };
         Ok(parse_unified_hunks(&out, max_lines))
     }
 
@@ -649,7 +687,8 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 
     /// The last `n` commits as structured records (parents included — the
-    /// commit-graph / commits-view feed).
+    /// commit-graph / commits-view feed). Signature display is disabled, as
+    /// for [`Self::reflog`]: verifier output would corrupt the NUL framing.
     fn log_commits(&self, loc: &GitLoc, n: usize) -> Result<Vec<Commit>> {
         let n = n.to_string();
         let out = run(
@@ -707,6 +746,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
@@ -797,14 +837,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn unstaged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// One file's index-vs-HEAD diff, sanitized for `git apply` round-trips.
     fn staged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--cached", "--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// A synthesized all-add diff for an untracked worktree file. Unlike
@@ -837,6 +877,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "-c",
             "diff.noprefix=false",
             "show",
+            "--no-show-signature",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -1002,14 +1043,24 @@ fn run_bridge(
 }
 
 fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
+    run_with_env(loc, &[], args)
+}
+
+/// Run a read-only Git command with additional environment entries.
+pub(super) fn run_with_env(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     // Route through the resident bridge when one is connected for this worktree
     // (no-op/None for local locs — see `bridge::for_loc`'s fast path).
     if let Some(b) = crate::bridge::for_loc(loc) {
-        return run_bridge(&b, loc, args, &[], true);
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        return run_bridge(&b, loc, args, &envs, true);
     }
     let guarded_args = read_argv(loc, args);
-    let out = output_bounded(loc.git_command(&guarded_args), args)
-        .with_context(|| format!("git {}", args.join(" ")))?;
+    let mut command = loc.git_command(&guarded_args);
+    command.envs(envs.iter().copied());
+    let out = output_bounded(command, args).with_context(|| format!("git {}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -3188,6 +3239,9 @@ impl GitBackend for CliGit {
     }
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
+        // The full ref avoids Git's short-name disambiguation when a tag has
+        // the same name as the checked-out branch; an unborn HEAD errors,
+        // matching the gix backend.
         let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
         let full = full.trim();
         Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
@@ -4568,6 +4622,9 @@ mod tests {
         assert!(classify_presence_exit(0, "probe").unwrap());
         assert!(!classify_presence_exit(1, "probe").unwrap());
         assert!(classify_presence_exit(128, "probe").is_err());
+        // A remote transport failure is not an unborn branch, even if a later
+        // object-format command might succeed after the connection recovers.
+        assert!(classify_presence_exit(255, "HEAD").is_err());
     }
 
     #[test]
@@ -4740,6 +4797,155 @@ mod tests {
     }
 
     #[test]
+    fn diff_hunks_on_an_unborn_head_previews_staged_files() {
+        // Regression: the Changes list diffs an unborn HEAD against the empty
+        // tree, but the hunk preview passed the literal `HEAD`, so every
+        // preview in a fresh repository failed with "bad revision 'HEAD'".
+        let repo = testutil::TestRepo::new("hunks-unborn-head");
+        std::fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let hunks = CliGit
+            .diff_hunks(&repo.loc(), "HEAD", "new.txt", 16)
+            .unwrap();
+        assert_eq!(hunks.len(), 1, "{hunks:?}");
+        assert_eq!(
+            hunks[0].lines,
+            vec![('+', "one".to_string()), ('+', "two".to_string())]
+        );
+    }
+
+    #[test]
+    fn cli_current_branch_matches_gix_for_unborn_tagged_and_detached_heads() {
+        // Both backends refuse an unborn HEAD (see
+        // `gix_current_branch_rejects_an_unborn_head_like_the_cli`).
+        let repo = testutil::TestRepo::new("current-branch-unborn");
+        let loc = repo.loc();
+        assert!(CliGit.current_branch(&loc).is_err());
+        assert!(GixGit::new().current_branch(&loc).is_err());
+
+        repo.commit_file("a.txt", "a\n", "first");
+        // A same-named tag makes `symbolic-ref --short HEAD` ambiguous and
+        // can produce `heads/main` instead of the checked-out branch name.
+        testutil::git_in(&repo.dir, &["tag", "main"]);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+        let head = repo.head();
+        testutil::git_in(&repo.dir, &["checkout", "-q", "--detach", &head]);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "HEAD");
+        assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "HEAD");
+    }
+
+    /// A repository whose HEAD commit carries a `gpgsig` header, with
+    /// `log.showSignature` on and a verifier that prints to stderr (which Git
+    /// relays onto stdout), so no real gpg is needed.
+    #[cfg(unix)]
+    fn signed_head_repo(tag: &str) -> testutil::TestRepo {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = testutil::TestRepo::new(tag);
+        repo.commit_file("a.txt", "a\n", "base");
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let parent = repo.head();
+        let object = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@e> 1700000000 +0000\n\
+             committer t <t@e> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        let object_path = repo.dir.join(".git").join("signed-commit");
+        std::fs::write(&object_path, object).unwrap();
+        let oid = repo.out(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object_path.to_str().unwrap(),
+        ]);
+        testutil::git_in(&repo.dir, &["update-ref", "refs/heads/main", &oid]);
+        let verifier = repo.dir.join(".git").join("fake-gpg");
+        std::fs::write(
+            &verifier,
+            "#!/bin/sh\necho 'gpg: fake verifier output' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        testutil::git_in(&repo.dir, &["config", "log.showSignature", "true"]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "gpg.program", verifier.to_str().unwrap()],
+        );
+        // Fixture self-check: a plain log really does carry verifier output.
+        assert!(
+            repo.out(&["log", "-1", "--format=%s"])
+                .contains("fake verifier output")
+        );
+        repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_reads_ignore_log_show_signature() {
+        // Regression: `log_commits`, `log_commits_ref` and `commit_times` did
+        // not pass `--no-show-signature` (unlike `reflog`/`log_graph`), so a
+        // user with `log.showSignature = true` got verifier text spliced into
+        // the records, and the configured gpg program ran on every read.
+        let repo = signed_head_repo("log-show-signature");
+        let loc = repo.loc();
+        let head = repo.head();
+
+        let commits = CliGit.log_commits(&loc, 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+        assert_eq!(commits[0].subject, "signed");
+
+        let commits = CliGit.log_commits_ref(&loc, "main", 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+
+        let times = CliGit.commit_times(&loc, 100_000).unwrap();
+        assert_eq!(times.len(), 2, "{times:?}");
+        assert!(times.contains(&1_700_000_000));
+
+        let patch = CliGit.commit_diff(&loc, &head, None).unwrap();
+        assert!(!patch.contains("fake verifier output"), "{patch}");
+    }
+
+    #[test]
+    fn merge_state_reports_a_rebase_paused_without_rebase_head() {
+        // Regression: a rebase stopped at a `break` (or a failed `exec`) has
+        // its state dir but no `REBASE_HEAD`. `name-rev` then prints nothing,
+        // so `merge_state` returned `Err` and the REBASING banner never showed.
+        let repo = testutil::TestRepo::new("rebase-break");
+        repo.commit_file("a.txt", "a\n", "first");
+        repo.commit_file("b.txt", "b\n", "second");
+        let editor = repo.dir.join(".git").join("seq-editor.sh");
+        std::fs::write(&editor, "#!/bin/sh\necho break > \"$1\"\n").unwrap();
+        let out = thegn_core::util::git_cmd(&repo.dir)
+            .args(GIT_FIXTURE_OVERRIDES)
+            .args(["rebase", "-i", "HEAD~1"])
+            .env("GIT_SEQUENCE_EDITOR", "sh .git/seq-editor.sh")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(repo.dir.join(".git/rebase-merge/onto").is_file());
+        assert!(!repo.dir.join(".git/REBASE_HEAD").exists());
+
+        let state = CliGit
+            .merge_state(&repo.loc())
+            .unwrap()
+            .expect("paused rebase detected");
+        assert_eq!(state.kind, MergeKind::Rebase);
+        assert_eq!(state.onto, "");
+    }
+
+    #[test]
     fn empty_tree_oid_follows_the_object_format() {
         assert_eq!(
             empty_tree_oid("sha1"),
@@ -4748,6 +4954,37 @@ mod tests {
         assert_eq!(
             empty_tree_oid("sha256"),
             "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_head_probe_does_not_fall_back_to_object_format() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_git = dir.path().join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\ncase \"$3\" in\n  *'rev-parse --verify'*) exit 255 ;;\n  *'--show-object-format'*) echo sha1; exit 0 ;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loc = GitLoc::provider(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "exec \"$0\" \"$@\"".into(),
+                fake_git.to_string_lossy().into_owned(),
+            ],
+            "/remote/repo",
+        );
+
+        let error = unborn_head_empty_tree(&loc).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("HEAD probe failed with exit 255")
         );
     }
 

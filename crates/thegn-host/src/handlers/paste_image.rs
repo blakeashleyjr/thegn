@@ -48,8 +48,12 @@ pub(crate) enum PasteImageOutcome {
     },
     /// The clipboard held no readable image (or no clipboard tool is installed).
     NoImage,
+    /// A clipboard reader did not finish within the read deadline.
+    ReadTimedOut,
     /// The image exceeded `max_image_bytes`; nothing was written or sent.
-    TooLarge { bytes: u64, cap: u64 },
+    /// `bytes` is `None` when the read stopped at the cap, so the full size
+    /// is unknown.
+    TooLarge { bytes: Option<u64>, cap: u64 },
     /// The write or transfer failed; `reason` is safe to show (no image content).
     Failed { reason: String },
 }
@@ -82,17 +86,25 @@ pub(crate) fn spawn(
 /// The whole worker body, factored out so it is straight-line and testable in
 /// parts. Never reads the clipboard unless called (i.e. only from [`spawn`]).
 fn run(worktree: &Path, pane: u32, cfg: &ClipboardConfig) -> PasteImageOutcome {
-    let Some(bytes) = crate::clipboard::read_image() else {
-        return PasteImageOutcome::NoImage;
+    // The read itself stops at `max_image_bytes + 1` and kills the tool, so an
+    // oversized clipboard never lands in memory whole.
+    let bytes = match crate::clipboard::read_image(cfg.max_image_bytes) {
+        crate::clipboard::ImageRead::Png(bytes) => bytes,
+        crate::clipboard::ImageRead::TooLarge => {
+            return PasteImageOutcome::TooLarge {
+                bytes: None,
+                cap: cfg.max_image_bytes,
+            };
+        }
+        crate::clipboard::ImageRead::Missing => return PasteImageOutcome::NoImage,
+        crate::clipboard::ImageRead::Timeout => return PasteImageOutcome::ReadTimedOut,
     };
     // Size gate FIRST — before a single byte is written locally or leaves the
-    // machine. `bytes` is already in memory (the read is bounded by the OS pipe
-    // for streaming tools; a pathological image is still caught here before any
-    // write/stream), so this is the hard exfiltration bound.
+    // machine. This is the hard exfiltration bound.
     let len = bytes.len() as u64;
     if paste_drop::over_limit(len, cfg.max_image_bytes) {
         return PasteImageOutcome::TooLarge {
-            bytes: len,
+            bytes: Some(len),
             cap: cfg.max_image_bytes,
         };
     }
@@ -487,11 +499,25 @@ pub(crate) fn resolve(outcome: PasteImageOutcome) -> (Option<(u32, String)>, Str
             None,
             "No PNG image available (clipboard reader unavailable or clipboard empty; macOS: pngpaste; Linux: wl-paste or xclip; Windows: PowerShell)".to_string(),
         ),
-        PasteImageOutcome::TooLarge { bytes, cap } => (
+        PasteImageOutcome::ReadTimedOut => (
+            None,
+            "Clipboard image read timed out".to_string(),
+        ),
+        PasteImageOutcome::TooLarge {
+            bytes: Some(bytes),
+            cap,
+        } => (
             None,
             format!(
                 "Clipboard image {} exceeds the {} cap ([clipboard] max_image_bytes)",
                 paste_drop::human_bytes(bytes),
+                paste_drop::human_bytes(cap)
+            ),
+        ),
+        PasteImageOutcome::TooLarge { bytes: None, cap } => (
+            None,
+            format!(
+                "Clipboard image exceeds the {} cap ([clipboard] max_image_bytes)",
                 paste_drop::human_bytes(cap)
             ),
         ),
@@ -659,12 +685,27 @@ mod tests {
             msg.contains("clipboard reader unavailable") && msg.contains("Windows: PowerShell")
         );
 
+        let (p, msg) = resolve(PasteImageOutcome::ReadTimedOut);
+        assert!(p.is_none());
+        assert_eq!(msg, "Clipboard image read timed out");
+
         let (p, msg) = resolve(PasteImageOutcome::TooLarge {
-            bytes: 11 * 1024 * 1024,
+            bytes: Some(11 * 1024 * 1024),
             cap: 10 * 1024 * 1024,
         });
         assert!(p.is_none(), "over-limit pastes nothing");
         assert!(msg.contains("11.0 MiB") && msg.contains("10.0 MiB"));
+
+        // A read stopped at the cap does not invent a size.
+        let (p, msg) = resolve(PasteImageOutcome::TooLarge {
+            bytes: None,
+            cap: 10 * 1024 * 1024,
+        });
+        assert!(p.is_none());
+        assert_eq!(
+            msg,
+            "Clipboard image exceeds the 10.0 MiB cap ([clipboard] max_image_bytes)"
+        );
 
         let (p, msg) = resolve(PasteImageOutcome::Failed {
             reason: "host unreachable".into(),

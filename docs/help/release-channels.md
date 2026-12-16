@@ -22,9 +22,9 @@ To keep a dev instance beside your stable one, see [[two-instances]].
 If you read about one of these elsewhere in this help and cannot find it,
 this is why:
 
-| Feature   | Covers                                                                         | Config     |
-| --------- | ------------------------------------------------------------------------------ | ---------- |
-| `lead`    | the Lead meta agent: a hosted agent CLI in a global tab                        | `[lead]`   |
+| Feature | Covers                                                  | Config   |
+| ------- | ------------------------------------------------------- | -------- |
+| `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
@@ -138,7 +138,8 @@ commit, tag or push; review the diff and commit it yourself.
   version into the next patch.
 - `--from <ref>` (default `HEAD`) and `--branch <name>` (default
   `tg/release-<new version>`) pick where the work happens; a branch other than
-  the current one is created from `--from` with `git switch -c`.
+  the current one is created from `--from` with `git switch -c`. Reusing the
+  current branch requires `--from` to resolve to its current commit.
 - `--date YYYY-MM-DD` overrides today's date in the changelog heading.
 - `--lock-from <path>` takes `Cargo.lock` from another worktree (a directory or
   a lock file) before bumping.

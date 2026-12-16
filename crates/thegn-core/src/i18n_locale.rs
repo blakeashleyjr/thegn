@@ -79,6 +79,14 @@ fn parse_or_default(value: &str, source: LocaleSource) -> LocaleResolution {
         }
         _ => Cow::Borrowed(value),
     };
+    // `C` and `POSIX` (with or without a codeset, e.g. the ubiquitous
+    // `C.UTF-8`) are the portable default locale, not malformed input: they
+    // select the built-in default without a diagnostic.
+    if matches!(source, LocaleSource::LcAll | LocaleSource::Lang)
+        && matches!(parse_value.as_ref(), "C" | "POSIX")
+    {
+        return resolved_default(source, None);
+    }
     match parse_value.parse::<LanguageIdentifier>() {
         Ok(language) => LocaleResolution {
             language,
@@ -216,6 +224,21 @@ mod tests {
         assert_eq!(lang.language.to_string(), "ja-JP");
         assert_eq!(lang.source, LocaleSource::Lang);
         assert!(lang.diagnostic.is_none());
+    }
+
+    #[test]
+    fn posix_c_locale_is_the_default_without_a_diagnostic() {
+        for value in ["C", "C.UTF-8", "C.utf8", "POSIX"] {
+            let got = resolve(Some("auto"), Some(value), Some("ja-JP"));
+            assert_eq!(got.language.to_string(), DEFAULT_LOCALE, "{value}");
+            assert_eq!(got.source, LocaleSource::LcAll, "{value}");
+            assert!(got.diagnostic.is_none(), "{value}: {:?}", got.diagnostic);
+
+            let got = resolve(Some("auto"), None, Some(value));
+            assert_eq!(got.language.to_string(), DEFAULT_LOCALE, "{value}");
+            assert_eq!(got.source, LocaleSource::Lang, "{value}");
+            assert!(got.diagnostic.is_none(), "{value}: {:?}", got.diagnostic);
+        }
     }
 
     #[test]

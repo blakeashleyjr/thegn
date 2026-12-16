@@ -163,9 +163,53 @@ fn remote_identity(
         out(loc, &["remote", "get-url", "--push", remote], transient)
     } else {
         out(loc, &["remote", "get-url", remote], transient)
-    }
-    .ok_or(ForgeError::NotConfigured(what.into()))?;
+    };
+    // Like git, a `branch.*.remote` / `pushRemote` / `remote.pushDefault` value
+    // that names no configured remote is itself a URL (`gh pr checkout` writes
+    // the fork's URL as `pushRemote`). Only a value that parses as a supported
+    // remote URL is accepted; anything else stays an explicit error.
+    let url = match url {
+        Some(url) => url,
+        None if repo_identity_from_remote_url(remote).is_some() => {
+            direct_remote_url(loc, remote, push, transient)
+                .ok_or(ForgeError::NotConfigured(what.into()))?
+        }
+        None => return Err(ForgeError::NotConfigured(what.into())),
+    };
     repo_identity_from_remote_url(url.trim()).ok_or(ForgeError::NotConfigured(what.into()))
+}
+
+/// Apply the URL rewrite rules Git uses for a direct (non-remote) URL. A push
+/// takes the longest matching `url.<base>.pushInsteadOf` first; otherwise (and
+/// for fetch) `ls-remote --get-url` applies `insteadOf`. `remote get-url`
+/// cannot be used: Git ignores a remote defined only by `-c`.
+fn direct_remote_url(
+    loc: &GitLoc,
+    url: &str,
+    push: bool,
+    transient: &std::cell::Cell<bool>,
+) -> Option<String> {
+    if push
+        && let Some(rules) = out(
+            loc,
+            &["config", "--get-regexp", r"^url\..*\.pushinsteadof$"],
+            transient,
+        )
+    {
+        let best = rules
+            .lines()
+            .filter_map(|line| {
+                let (key, prefix) = line.split_once(' ')?;
+                let base = key.strip_prefix("url.")?.strip_suffix(".pushinsteadof")?;
+                let rest = url.strip_prefix(prefix)?;
+                Some((prefix.len(), format!("{base}{rest}")))
+            })
+            .max_by_key(|(len, _)| *len);
+        if let Some((_, rewritten)) = best {
+            return Some(rewritten);
+        }
+    }
+    out(loc, &["ls-remote", "--get-url", url], transient)
 }
 
 fn has_control(value: &str) -> bool {
@@ -280,6 +324,94 @@ mod tests {
             &result,
             Err(crate::forge::ForgeError::NotConfigured(message))
                 if message.as_ref() == "push repository"
+        ));
+    }
+
+    /// `gh pr checkout` of a fork PR that allows maintainer edits records the
+    /// fork's URL (not a remote name) as `branch.<b>.pushRemote`; git pushes
+    /// there, so it is the head identity rather than a configuration error.
+    #[test]
+    fn push_remote_configured_as_url_is_the_head_identity() {
+        let dir = fixture();
+        git(dir.path(), &["branch", "-M", "pr-7"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/org/base.git"],
+        );
+        git(dir.path(), &["config", "branch.pr-7.remote", "origin"]);
+        git(
+            dir.path(),
+            &[
+                "config",
+                "branch.pr-7.pushRemote",
+                "https://github.com/user/fork.git",
+            ],
+        );
+        let scope = checkout_scope(&GitLoc::Local(dir.path().to_path_buf())).unwrap();
+        assert_eq!(scope.base.path, "org/base");
+        assert_eq!(scope.head.path, "user/fork");
+        // A URL on another host is still refused by the same-host check.
+        git(
+            dir.path(),
+            &[
+                "config",
+                "branch.pr-7.pushRemote",
+                "git@gitlab.example:user/fork.git",
+            ],
+        );
+        assert!(checkout_scope(&GitLoc::Local(dir.path().to_path_buf())).is_err());
+    }
+
+    #[test]
+    fn direct_push_url_uses_git_push_rewrites_for_identity_and_host_check() {
+        let dir = fixture();
+        git(dir.path(), &["branch", "-M", "pr-7"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://github.com/org/base.git"],
+        );
+        git(
+            dir.path(),
+            &[
+                "config",
+                "branch.pr-7.pushRemote",
+                "https://github.com/user/fork.git",
+            ],
+        );
+        git(
+            dir.path(),
+            &[
+                "config",
+                "url.https://github.com/actual/.pushInsteadOf",
+                "https://github.com/user/",
+            ],
+        );
+
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let scope = checkout_scope(&loc).unwrap();
+        assert_eq!(scope.head.path, "actual/fork");
+
+        git(
+            dir.path(),
+            &[
+                "config",
+                "--unset-all",
+                "url.https://github.com/actual/.pushInsteadOf",
+            ],
+        );
+        git(
+            dir.path(),
+            &[
+                "config",
+                "url.https://gitlab.example/actual/.pushInsteadOf",
+                "https://github.com/user/",
+            ],
+        );
+        let result = checkout_scope(&loc);
+        assert!(matches!(
+            result,
+            Err(crate::forge::ForgeError::NotConfigured(message))
+                if message.as_ref() == "checkout repositories use different hosts"
         ));
     }
 

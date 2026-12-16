@@ -105,9 +105,8 @@ fn valid_date(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-/// Where the pre-bump file text comes from: the checkout (`--from HEAD`) or
-/// the named ref via `git show`, so nothing is switched before the rewrites
-/// are known to succeed.
+/// Where the pre-bump file text comes from, pinned to a verified commit so a
+/// moving ref cannot change the release base partway through preparation.
 struct Source<'a> {
     root: &'a Path,
     from: &'a str,
@@ -115,15 +114,8 @@ struct Source<'a> {
 
 impl Source<'_> {
     fn read(&self, name: &str) -> Result<String> {
-        if self.from == "HEAD" {
-            return read(self.root, name);
-        }
         show(self.root, self.from, name)
     }
-}
-
-fn read(root: &Path, name: &str) -> Result<String> {
-    std::fs::read_to_string(root.join(name)).with_context(|| format!("reading {name}"))
 }
 
 /// `git show <rev>:<name>` verbatim (the trimming helpers would drop the
@@ -181,9 +173,44 @@ fn release_root(cwd: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Resolve `--from` to an immutable commit before reading release files.
+fn resolve_from(root: &Path, from: &str) -> Result<String> {
+    if from.is_empty() || from.starts_with('-') {
+        bail!("--from `{from}` is not a ref");
+    }
+    git_text(
+        root,
+        &["rev-parse", "--verify", &format!("{from}^{{commit}}")],
+    )
+    .with_context(|| format!("resolving --from {from}"))
+}
+
+/// Refuse a `--from` the run cannot honour. The files are read from `--from`
+/// but written into the checkout, and the checkout only moves to `--from` when
+/// a new branch is created; working on the current branch from a different
+/// commit would silently overwrite it with the other commit's files.
+fn check_from(root: &Path, from_commit: &str, target: &str, current: &str) -> Result<()> {
+    if target != current {
+        return Ok(());
+    }
+    let head =
+        git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"]).context("resolving HEAD")?;
+    if head != from_commit {
+        bail!(
+            "--from {from_commit} is not the current commit, but branch {target} is already checked out; \
+             pass a new --branch to cut it from {from_commit}, or check out {from_commit} first"
+        );
+    }
+    Ok(())
+}
+
 fn prepare(o: PrepareOpts) -> Result<()> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let root = release_root(&cwd)?;
+    prepare_at(root, o)
+}
+
+fn prepare_at(root: PathBuf, o: PrepareOpts) -> Result<()> {
     let date = match o.date {
         Some(d) if valid_date(&d) => d,
         Some(d) => bail!("--date `{d}` is not YYYY-MM-DD"),
@@ -200,15 +227,20 @@ fn prepare(o: PrepareOpts) -> Result<()> {
         bail!("could not read the current branch: Git returned no branch name");
     }
 
+    // Resolve and validate the source before any release-file read. All later
+    // reads, checks, and branch creation use this immutable commit id.
+    let from_commit = resolve_from(&root, &o.from)?;
+
     // Compute every output before touching git or the disk: a refusal must
     // leave the worktree and branch list exactly as they were.
     let src = Source {
         root: &root,
-        from: &o.from,
+        from: &from_commit,
     };
     let old = workspace_version(&src.read("Cargo.toml")?)?;
     let new = old.next(o.kind)?;
     let target = o.branch.unwrap_or_else(|| format!("tg/release-{new}"));
+    check_from(&root, &from_commit, &target, &current)?;
     let plan = BumpPlan {
         old: old.clone(),
         new: new.clone(),
@@ -245,7 +277,7 @@ fn prepare(o: PrepareOpts) -> Result<()> {
         let created = target != current;
         stage_switch_replace(&root, &writes, || {
             if created {
-                git_success(&root, &["switch", "-c", &target, &o.from])
+                git_success(&root, &["switch", "-c", &target, &from_commit])
                     .with_context(|| format!("creating release branch {target}"))?;
             }
             Ok(())
@@ -285,8 +317,7 @@ fn stage_switch_replace(
 ) -> std::result::Result<(), anyhow::Error> {
     let staged = stage_release_files(root, files)?;
     switch()?;
-    replace_staged_release_files(staged)
-        .map_err(anyhow::Error::new)
+    replace_staged_release_files(staged).map_err(anyhow::Error::new)
 }
 
 fn stage_release_files(
@@ -345,7 +376,11 @@ fn replacement_refusal(branch: &str, created: bool, failure: anyhow::Error) -> a
         } else {
             format!("already replaced: {}", failure.replaced.join(", "))
         };
-        let branch_state = if created { "created and checked out" } else { "checked out" };
+        let branch_state = if created {
+            "created and checked out"
+        } else {
+            "checked out"
+        };
         return crate::public_refusal(format!(
             "release branch {branch} was {branch_state}; could not replace {}; {replaced}",
             failure.failed
@@ -460,9 +495,7 @@ mod tests {
         .unwrap_err();
         let refusal = replacement_refusal("tg/release-1.2.3", true, err);
         let diagnostic = crate::user_error_message(&refusal);
-        assert!(diagnostic.contains(
-            "release branch tg/release-1.2.3 was created and checked out"
-        ));
+        assert!(diagnostic.contains("release branch tg/release-1.2.3 was created and checked out"));
         assert!(diagnostic.contains("could not replace README.md"));
         assert!(diagnostic.contains("already replaced: Cargo.toml"));
         assert_eq!(
@@ -491,10 +524,7 @@ mod tests {
             "log"
         );
         if crate::platform::test_mode_bits_supported() {
-            assert_eq!(
-                thegn_core::fsperm::mode_bits(&readme).unwrap(),
-                Some(0o644)
-            );
+            assert_eq!(thegn_core::fsperm::mode_bits(&readme).unwrap(), Some(0o644));
         }
     }
 
@@ -514,26 +544,32 @@ mod tests {
     }
 
     #[test]
-    fn read_reports_missing_file() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
+    fn show_reads_a_verified_commit_and_fails_outside_a_repo() {
         let t = tempfile::tempdir().unwrap();
-        let err = read(t.path(), "Cargo.toml").unwrap_err();
-        assert!(err.to_string().contains("Cargo.toml"));
-    }
-
-    #[test]
-    fn show_fails_outside_a_repo_and_source_reads_disk_for_head() {
-        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = thegn_core::util::git_cmd(t.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
         std::fs::write(t.path().join("README.md"), "hi\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let commit = git(&["rev-parse", "HEAD"]);
         let src = Source {
             root: t.path(),
-            from: "HEAD",
+            from: &commit,
         };
         assert_eq!(src.read("README.md").unwrap(), "hi\n");
-        let other = Source {
-            root: t.path(),
-            from: "no-such-ref",
-        };
-        let err = other.read("README.md").unwrap_err();
+        let err = show(tempfile::tempdir().unwrap().path(), &commit, "README.md").unwrap_err();
         assert!(err.to_string().contains("git show"));
     }
 
@@ -556,6 +592,94 @@ mod tests {
             err.to_string().contains("git rev-parse --show-toplevel"),
             "{err}"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
+    fn from_another_commit_is_refused_on_the_current_branch() {
+        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = thegn_core::util::git_cmd(t.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let second = git(&["rev-parse", "HEAD"]);
+
+        let first_commit = resolve_from(t.path(), &first).unwrap();
+        let second_commit = resolve_from(t.path(), &second).unwrap();
+        let err = check_from(t.path(), &first_commit, "main", "main").unwrap_err();
+        assert!(err.to_string().contains("not the current commit"), "{err}");
+        // A ref naming the current commit, plain HEAD, or a new branch is fine.
+        check_from(t.path(), &second_commit, "main", "main").unwrap();
+        check_from(
+            t.path(),
+            &resolve_from(t.path(), "HEAD").unwrap(),
+            "main",
+            "main",
+        )
+        .unwrap();
+        check_from(t.path(), &first_commit, "tg/release-x", "main").unwrap();
+        // Option-shaped refs never reach git.
+        let err = resolve_from(t.path(), "--output=x").unwrap_err();
+        assert!(err.to_string().contains("is not a ref"), "{err}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
+    fn prepare_rejects_option_shaped_from_before_touching_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = thegn_core::util::git_cmd(t.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "fixture"]);
+        let head_before = git(&["rev-parse", "HEAD"]);
+        let status_before = git(&["status", "--porcelain"]);
+        let branches_before = git(&["branch", "--list"]);
+        let error = prepare_at(
+            t.path().to_path_buf(),
+            PrepareOpts {
+                kind: BumpKind::Alpha,
+                from: "--output=release-attack".to_string(),
+                branch: None,
+                date: Some("2026-12-12".to_string()),
+                lock_from: None,
+                dry_run: true,
+                json: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is not a ref"), "{error}");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+        assert_eq!(git(&["status", "--porcelain"]), status_before);
+        assert_eq!(git(&["branch", "--list"]), branches_before);
+        assert!(!t.path().join("release-attack:Cargo.toml").exists());
     }
 
     #[test]

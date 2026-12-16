@@ -371,8 +371,9 @@ pub trait VpnProvider: Send + Sync {
     }
     /// Block until ready or `timeout` elapses.
     fn ready(&self, rt: &OciRuntime, container: &str, timeout: Duration) -> Result<()>;
-    /// Tear the tunnel down (de-register ephemeral node, then the sidecar is
-    /// `rm -f`'d by `thegn_core::sandbox::teardown`). Best-effort.
+    /// Run a configured custom teardown hook or de-register an ephemeral node;
+    /// then the sidecar is `rm -f`'d by `thegn_core::sandbox::teardown`.
+    /// Best-effort.
     fn down(&self, rt: &OciRuntime, container: &str) -> Result<()>;
 }
 
@@ -435,8 +436,16 @@ impl VpnProvider for BuiltinProvider<'_> {
         run_sidecar(rt, &plan)?;
         // Fail closed if identity cannot be recorded. The host launch path
         // rolls back failed up calls.
-        record_sidecar_for_worktree(rt, container, worktree, placement)
-            .context("vpn: record the sidecar runtime")?;
+        if let Err(error) = record_sidecar_for_worktree(rt, container, worktree, placement) {
+            // Record creation can fail after the runtime started the sidecar.
+            // Only run the hook after resolving its immutable id, so rollback
+            // cannot affect a same-named container in another runtime.
+            if let Ok(id) = sidecar_container_id(rt, container) {
+                run_down_hook(self.spec, rt, container, &id);
+            }
+            cleanup_staged(container);
+            return Err(error).context("vpn: record the sidecar runtime");
+        }
         Ok(Attachment {
             join_netns: matches!(self.spec.mode, VpnMode::Sidecar | VpnMode::Proxy)
                 .then(|| container.to_string()),
@@ -451,14 +460,25 @@ impl VpnProvider for BuiltinProvider<'_> {
     }
 
     fn down(&self, rt: &OciRuntime, container: &str) -> Result<()> {
-        // De-register the ephemeral node before the container is removed.
-        if let Some(argv) = deregister_argv(self.spec) {
-            let _ = exec_in(rt, container, &argv); // best-effort: dereg during teardown; container is about to be removed
+        // Execute only against the recorded runtime and immutable container.
+        // This also prevents wrapper runtimes (e.g. docker -> podman) from
+        // running the hook twice against the same sidecar.
+        if let Ok(recorded) = recorded_sidecar(container)
+            && recorded.runtime.prefix == rt.prefix
+            && sidecar_container_id(rt, container).is_ok_and(|id| id == recorded.id)
+        {
+            run_down_hook(self.spec, rt, container, &recorded.id);
         }
         remove_sidecar_record(rt, container);
         // Secret material must not outlive the tunnel it was minted for.
         cleanup_staged(container);
         Ok(())
+    }
+}
+
+fn run_down_hook(spec: &VpnSpec, rt: &OciRuntime, container: &str, id: &str) {
+    if let Some(argv) = deregister_argv(spec, container) {
+        let _ = exec_in(rt, id, &argv); // best-effort during teardown
     }
 }
 
@@ -1183,6 +1203,22 @@ fn plan_tailscale(
     })
 }
 
+/// A configured host path for a read-only bind mount, with a leading `~`
+/// expanded: the OCI runtime treats an unexpanded `~/x` as a volume name.
+fn host_config_path(path: &str, home: &Path) -> Result<String> {
+    let path = path.trim();
+    let expanded = if path == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest.trim_start_matches('/'))
+    } else {
+        PathBuf::from(path)
+    };
+    expanded.into_os_string().into_string().map_err(|_| {
+        anyhow!("vpn: bind-mount config path contains non-UTF-8 bytes and cannot be passed to OCI")
+    })
+}
+
 fn plan_wireguard(
     w: &thegn_core::config::WireguardConfig,
     container: &str,
@@ -1200,7 +1236,10 @@ fn plan_wireguard(
         )
     } else if !w.config_path.trim().is_empty() {
         (
-            vec![(w.config_path.trim().to_string(), dest.clone())],
+            vec![(
+                host_config_path(&w.config_path, &thegn_core::util::home())?,
+                dest.clone(),
+            )],
             Vec::new(),
         )
     } else {
@@ -1238,7 +1277,10 @@ fn plan_openvpn(
         bail!("vpn: openvpn requires config_path");
     }
     let dest = "/vpn/config.ovpn".to_string();
-    let mut mounts = vec![(o.config_path.trim().to_string(), dest.clone())];
+    let mut mounts = vec![(
+        host_config_path(&o.config_path, &thegn_core::util::home())?,
+        dest.clone(),
+    )];
     let mut command = vec!["openvpn".into(), "--config".into(), dest];
     if !o.auth_user_pass.trim().is_empty() {
         let creds = require_secret(&o.auth_user_pass, "openvpn auth_user_pass")?;
@@ -1441,9 +1483,19 @@ fn expand_templates(s: &str, container: &str, hostname: &str) -> String {
         .replace("{worktree}", hostname)
 }
 
-/// The de-registration command run inside the sidecar on teardown (ephemeral
-/// nodes), or `None` when the provider has nothing to do.
-fn deregister_argv(spec: &VpnSpec) -> Option<Vec<String>> {
+/// The teardown command run inside the sidecar: a custom provider's `down`
+/// (always, with its template vars expanded like `up`/`ready_check`), or the
+/// de-registration of an ephemeral node. `None` when there is nothing to do.
+fn deregister_argv(spec: &VpnSpec, container: &str) -> Option<Vec<String>> {
+    if let VpnParams::Custom(c) = &spec.params {
+        return (!c.down.trim().is_empty()).then(|| {
+            vec![
+                "sh".into(),
+                "-c".into(),
+                expand_templates(&c.down, container, &spec.hostname),
+            ]
+        });
+    }
     if !spec.ephemeral {
         return None;
     }
@@ -1455,9 +1507,6 @@ fn deregister_argv(spec: &VpnSpec) -> Option<Vec<String>> {
             "leave".into(),
             z.network_id.trim().into(),
         ]),
-        VpnParams::Custom(c) if !c.down.trim().is_empty() => {
-            Some(vec!["sh".into(), "-c".into(), c.down.clone()])
-        }
         _ => None,
     }
 }
@@ -1768,10 +1817,19 @@ const READER_REAP_BUDGET: Duration = Duration::from_millis(250);
 /// Bounded by `EXEC_ATTEMPT_TIMEOUT`: a hung `exec` is killed rather than
 /// blocking the caller indefinitely (a timeout surfaces as an `Err`).
 pub fn exec_in(rt: &OciRuntime, container: &str, cmd: &[String]) -> Result<(bool, String)> {
+    exec_in_with_timeout(rt, container, cmd, EXEC_ATTEMPT_TIMEOUT)
+}
+
+fn exec_in_with_timeout(
+    rt: &OciRuntime,
+    container: &str,
+    cmd: &[String],
+    timeout: Duration,
+) -> Result<(bool, String)> {
     let mut args = vec!["exec".to_string(), container.to_string()];
     args.extend(cmd.iter().cloned());
     let argv = rt.argv(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-    run_output_timed(&argv, EXEC_ATTEMPT_TIMEOUT)
+    run_output_timed(&argv, timeout)
         .with_context(|| format!("vpn: exec in {container}"))
 }
 
@@ -1896,12 +1954,19 @@ fn poll_ready(
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok((ok, stdout)) = exec_in(rt, container, &probe.argv) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "vpn: tunnel '{container}' did not become ready within {}s",
+                timeout.as_secs()
+            );
+        }
+        if let Ok((ok, stdout)) = exec_in_with_timeout(rt, container, &probe.argv, remaining) {
             let ready = match &probe.when {
                 ReadyWhen::ExitZero => ok,
                 ReadyWhen::StdoutContains(s) => stdout.contains(s.as_str()),
             };
-            if ready {
+            if ready && Instant::now() < deadline {
                 return Ok(());
             }
         }

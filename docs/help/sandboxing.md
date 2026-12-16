@@ -77,7 +77,9 @@ cannot disable sandboxing, expose more host environment, widen egress, change
 the Git write policy or execution backend, or redirect execution to another
 host. A repo may select a named environment only when its configured sandbox
 does not weaken the current policy. Denied changes are reported and the trusted
-setting remains effective. `[workspace.<slug>]` settings come from your global
+setting remains effective. A resource request is denied when its configured
+trusted ceiling cannot be compared, and approved repo ports add to rather than
+replace trusted ports. `[workspace.<slug>]` settings come from your global
 config and are trusted owner policy; use them only for repositories you trust.
 
 | Profile         | What it does                                                                                                                                                                                                |
@@ -464,7 +466,8 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   Lead its own network namespace. Outbound HTTP and HTTPS go through a host
   proxy that resolves names on the host and refuses a destination when any
   resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
-  NAT or IPv6 unique-local. It connects to one of the checked addresses, so a
+  NAT or IPv6 unique-local, including such an IPv4 address carried inside an
+  IPv6 one (IPv4-mapped, IPv4-compatible or NAT64 `64:ff9b::/96`). It connects to one of the checked addresses, so a
   second DNS lookup cannot change the destination.
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
@@ -479,7 +482,7 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   Set `[lead] macos_keychain = false` to deny the SecurityServer and securityd
   services and hide `~/Library/Keychains`. The setup wizard asks about this on
   macOS; the default answer allows access for keychain-based sign-in. `thegn
-  doctor` reports the current setting.
+doctor` reports the current setting.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
   including an X11 display. Set `network = "isolated"`.
@@ -656,6 +659,9 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   The sweep keeps a labelled container for a known worktree, removes one only
   when its worktree is gone, and keeps one whose labels it cannot interpret.
   Containers without those labels are judged as before.
+  A runtime removal failure is listed by backend and container name, and makes
+  `thegn sandbox gc` exit unsuccessfully; VPN staging is kept if any listed
+  backend still has a sidecar with that name.
   At startup, the sweep runs only when the effective configuration can produce
   a sandbox container (enabled globally or by the active profile, an env
   overlay, or a repo overlay for a known worktree); `thegn sandbox gc` runs it

@@ -253,6 +253,10 @@ const LINT_TASK_MARKERS: &[&str] = &[
     "^-- SC",
 ];
 
+/// Environment refusals can contain a linter's generic `error: ` prefix.
+/// Keep these out of code verdicts even when the task is declared as a linter.
+const ENVIRONMENT_DENIAL_MARKERS: &[&str] = &["denied by proxy policy"];
+
 /// Every entry must be unambiguously a LINTER'S output.
 ///
 /// The temptation is to add `warning: `, which any cargo build prints, and
@@ -262,21 +266,23 @@ const LINT_TASK_MARKERS: &[&str] = &[
 /// [`ValidationClass::blames_code`] — so a permissive marker turns an
 /// unrecognised failure into a confident verdict about the code, which is
 /// exactly what the `Inconclusive` class exists to prevent.
+///
+/// The same goes for a bare tool name (`flake8`, `golangci-lint`) — it is
+/// printed by `pip install flake8` and `go install …/golangci-lint` — and for
+/// `denied by`, which is how a sandbox, proxy or SELinux reports an
+/// environment refusal, not how rustc or clippy word a denied lint.
 const LINT_MARKERS: &[&str] = &[
     // clippy / rustc, in its denied form only — a bare `warning: ` line is
     // printed by every ordinary build.
     "-D warnings",
-    "denied by",
     "`#[deny(",
     // eslint / biome / oxlint
     "✖ ",
     " problems (",
-    // ruff / flake8 / pylint
+    // ruff
     " [*] ",
-    "flake8",
     // golangci-lint / staticcheck / vet
     "level=error",
-    "golangci-lint",
     // shellcheck
     "^-- SC",
 ];
@@ -337,6 +343,12 @@ pub fn classify_run(
     // 3. Did a test fail?
     if contains_any(output, test_failure_markers(matcher)) {
         return ValidationClass::TestFailure;
+    }
+
+    // A declared linter's `error: ` marker also matches proxy refusals. This
+    // outcome does not establish anything about the code, so leave it unknown.
+    if contains_any(output, ENVIRONMENT_DENIAL_MARKERS) {
+        return ValidationClass::Inconclusive;
     }
 
     // 4. Did a linter object?
@@ -597,6 +609,36 @@ error: recipe `test` failed on line 4 with exit code 1";
     fn the_word_lint_in_a_path_is_not_a_lint_finding() {
         let class = classify(Some(3), false, None, "running crates/lint_rules/mod.rs");
         assert_eq!(class, ValidationClass::Inconclusive);
+    }
+
+    #[test]
+    fn a_linter_tool_name_in_install_output_is_not_a_lint_finding() {
+        // A failing composite task that merely installs or invokes a linter
+        // prints its name; the failure here is the package index, not the code.
+        for out in [
+            "Collecting flake8\nERROR: Could not find a version that satisfies the requirement",
+            "go: downloading github.com/golangci/golangci-lint v1.59.0\ngo: network unreachable",
+        ] {
+            let class = classify(Some(1), false, None, out);
+            assert_eq!(class, ValidationClass::Inconclusive, "{out:?}");
+            assert!(!class.blames_code());
+        }
+    }
+
+    #[test]
+    fn an_environment_denial_is_not_a_lint_finding() {
+        for out in [
+            "error: connect to crates.io: request denied by proxy policy",
+            "open /var/run/thegn.sock: access denied by sandbox",
+        ] {
+            let class = classify(Some(1), false, Some("nextest"), out);
+            assert_eq!(class, ValidationClass::Inconclusive, "{out:?}");
+            assert!(!class.blames_code());
+        }
+        let proxy_denial = "error: connect to crates.io: request denied by proxy policy";
+        let class = classify(Some(1), false, Some("clippy"), proxy_denial);
+        assert_eq!(class, ValidationClass::Inconclusive);
+        assert!(!class.blames_code());
     }
 
     #[test]

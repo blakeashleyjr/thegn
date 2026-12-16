@@ -1476,6 +1476,21 @@ fn get_dotted_theme_preset_padding_undercurl_and_hues() {
     // Unset hue → empty string; unknown hue → None.
     assert_eq!(c.get_dotted("theme.hues.red").as_deref(), Some(""));
     assert_eq!(c.get_dotted("theme.hues.bogus"), None);
+    // Every `[theme.colors]` field is a known key — including the activity
+    // dots, which the hand-written arm used to reject as unknown.
+    c.theme.colors.activity_waiting = Some("#0a0b0c".into());
+    assert_eq!(
+        c.get_dotted("theme.colors.activity_waiting").as_deref(),
+        Some("#0a0b0c")
+    );
+    for key in ["activity_active", "activity_done", "panel_alt", "chip_fg"] {
+        assert_eq!(
+            c.get_dotted(&format!("theme.colors.{key}")).as_deref(),
+            Some(""),
+            "{key}"
+        );
+    }
+    assert_eq!(c.get_dotted("theme.colors.bogus"), None);
     // confirm_delete + remote sub-keys.
     assert_eq!(c.get_dotted("confirm_delete").as_deref(), Some("true"));
     assert_eq!(
@@ -1791,15 +1806,28 @@ fn repo_overlay_parse_error_surfaces_dropped_env_selection() {
 
 #[test]
 fn lenient_env_selector_reads_toml_and_yaml_not_tables() {
-    assert_eq!(lenient_env_selector("env = \"sprites\"\n"), "sprites");
-    assert_eq!(lenient_env_selector("env: bigbox\n"), "bigbox");
+    use crate::config_repo::lenient_env_selector;
+    assert_eq!(
+        lenient_env_selector("env = \"sprites\"\n", OverlayFormat::Toml),
+        "sprites"
+    );
+    assert_eq!(
+        lenient_env_selector("env: bigbox\n", OverlayFormat::Yaml),
+        "bigbox"
+    );
     // Must not match table headers or sibling keys.
     assert_eq!(
-        lenient_env_selector("[env.sprites]\nprovider = \"sprites\"\n"),
+        lenient_env_selector(
+            "[env.sprites]\nprovider = \"sprites\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
     assert_eq!(
-        lenient_env_selector("env_name = \"x\"\nenvironment = \"y\"\n"),
+        lenient_env_selector(
+            "env_name = \"x\"\nenvironment = \"y\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
 }

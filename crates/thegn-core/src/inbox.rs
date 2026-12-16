@@ -49,7 +49,8 @@ pub struct InboxPage {
     /// The next cursor to persist, when the backend has one.
     pub cursor: Option<String>,
     pub mode: PageMode,
-    /// The backend had more than `max_items`.
+    /// The snapshot is incomplete: it exceeded `max_items` or the backend's
+    /// pagination cap left another page unfetched.
     pub truncated: bool,
 }
 
@@ -67,13 +68,20 @@ pub const FIRST_POLL_SURFACE: usize = 20;
 const MAX_DUE_CHARS: usize = 32;
 
 /// Characters stripped outright: C0/C1 controls (whitespace controls become a
-/// space first, see [`sanitize_text`]), zero-width and directional marks,
-/// bidi embeddings/overrides/isolates, and the BOM.
+/// space first, see [`sanitize_text`]), zero-width and directional marks
+/// (including the Arabic letter mark), the word joiner and invisible
+/// operators, bidi embeddings/overrides/isolates, and the BOM.
 fn stripped(c: char) -> bool {
     c.is_control()
+        || crate::terminal_text::is_format(c)
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
@@ -337,6 +345,17 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_text_strips_arabic_letter_mark_and_invisible_joiners() {
+        assert_eq!(
+            sanitize_text(
+                "a\u{061C}b\u{2060}c\u{2061}d\u{2062}e\u{2063}f\u{2064}g",
+                100
+            ),
+            "abcdefg"
+        );
+    }
+
+    #[test]
     fn sanitize_text_caps_by_characters() {
         assert_eq!(sanitize_text("abcdef", 3), "abc");
         assert_eq!(sanitize_text("ééééé", 2), "éé");
@@ -406,6 +425,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(blank_due.due, None);
+    }
+
+    #[test]
+    fn sanitize_item_strips_format_controls_from_title_and_url() {
+        let clean = sanitize_item(InboxItem {
+            title: "a\u{180E}b\u{206A}c".into(),
+            url: "https://example.com/\u{206F}path".into(),
+            ..item("1")
+        })
+        .unwrap();
+
+        assert_eq!(clean.title, "abc");
+        assert!(clean.url.is_empty());
     }
 
     #[test]

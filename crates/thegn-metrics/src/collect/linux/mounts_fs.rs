@@ -289,7 +289,7 @@ impl<F: FilesystemIo> FilesystemsCollector<F> {
         let source_path = PathBuf::from(std::ffi::OsStr::from_bytes(&source_bytes));
         Some((
             FilesystemRow {
-                mount_point: mount_point.clone(),
+                mount_point,
                 fstype,
                 source,
                 superblock_dev,

@@ -37,11 +37,13 @@ pub(crate) async fn get(svc: &DaemonService, req: serde_json::Value) -> JsonResu
         }
         facts
     };
-    let now = thegn_core::util::now();
+    let now_ms = thegn_core::util::now_ms();
+    let now = now_ms.div_euclid(1000);
     let calendar_cfg = svc.config.calendar.clone();
     let limit = req.effective_limit();
+    let ttl = svc.config.pipeline.supervisor.approval_ttl_secs;
     let inputs = svc
-        .with_db(move |db| Ok(gather(db, &facts, &calendar_cfg, now, limit)))
+        .with_db(move |db| Ok(gather(db, &facts, &calendar_cfg, now, now_ms, limit, ttl)))
         .await?;
     encode(&overview::assemble(inputs, &req, now))
 }
@@ -66,7 +68,9 @@ fn gather(
     facts: &SessionFacts,
     calendar_cfg: &thegn_core::config::CalendarConfig,
     now: i64,
+    now_ms: i64,
     limit: usize,
+    approval_ttl_secs: u64,
 ) -> OverviewInputs {
     let mut errors = vec!["activity: daemon-only view".to_owned()];
 
@@ -191,8 +195,11 @@ fn gather(
         })
         .collect();
 
+    // The configured TTL, exactly as `approvals.list` evaluates it: under the
+    // default TTL an approval the config keeps live reads expired (or the
+    // reverse), and the overview disagrees with the list.
     let approvals_pending = section(&mut errors, "approvals", || {
-        super::approvals::pending(db, now.saturating_mul(1000), limit)
+        super::approvals::pending_with_ttl(db, now_ms, approval_ttl_secs, limit)
     });
     let calendar_today = section(&mut errors, "calendar", || {
         calendar_today(db, calendar_cfg, now)
@@ -289,7 +296,7 @@ mod tests {
 
         let facts = SessionFacts::new();
         let cfg = thegn_core::config::CalendarConfig::default();
-        let inputs = gather(&db, &facts, &cfg, 1_700_000_000, 50);
+        let inputs = gather(&db, &facts, &cfg, 1_700_000_000, 1_700_000_000_000, 50, 86_400);
         let reply = overview::assemble(inputs, &OverviewRequest::default(), 1_700_000_000);
 
         assert_eq!(reply.worktrees.len(), 1);
@@ -299,5 +306,36 @@ mod tests {
         assert_eq!(reply.notifications.unread, 1);
         assert_eq!(reply.roster["code"].len(), 1);
         assert!(reply.partial.iter().any(|p| p.starts_with("activity:")));
+    }
+
+    #[test]
+    fn pending_approvals_compare_subsecond_expiry_at_millisecond_precision() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let sha = "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901";
+        let now: i64 = 1_700_000_000;
+        db.put_notification(
+            "agent_attention",
+            &thegn_core::approval_request::source_ref("linear:T-1", "code", sha),
+            "Approval requested",
+            "",
+        )
+        .expect("request");
+        db.grant_approval(&thegn_core::pipeline_approval::Approval {
+            issue_id: "linear:T-1".into(),
+            stage: "code".into(),
+            commit_sha: sha.into(),
+            approver: "owner".into(),
+            note: None,
+            granted_at_ms: now * 1000,
+            expires_at_ms: Some(now * 1000 + 500),
+            revoked_at_ms: None,
+        })
+        .expect("grant");
+        let facts = SessionFacts::new();
+        let cfg = thegn_core::config::CalendarConfig::default();
+        let pending = gather(&db, &facts, &cfg, now, now * 1000 + 750, 50, 86_400)
+            .approvals_pending;
+        assert_eq!(pending.len(), 1, "expiry at .500 precedes evaluation at .750");
     }
 }

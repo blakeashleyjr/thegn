@@ -32,7 +32,7 @@ startup.rs
 # portable unprivileged directory-symlink API, and non-Unix tests degrade to a plain tempdir.
 testenv.rs
 util.rs
-# config_repo.rs: two symlink-only tests (#[cfg(unix)] on std::os::unix::fs::symlink); no runtime cfg.
+# config_repo.rs: Unix-only symlink and FIFO fixtures for overlay discovery; no runtime cfg.
 config_repo.rs
 # git_config_heal.rs: TEST-ONLY cfg(unix) module (THE-371) creating symlink fixtures via
 # std::os::unix::fs::symlink; the production transaction is platform-neutral (fsperm seam).
@@ -57,6 +57,9 @@ db_tests.rs
 # TEST-ONLY cfg: Seatbelt's profile-rendering fixtures are Unix-specific, while
 # the profile parser and renderer stay platform-neutral.
 seatbelt_sbpl.rs
+# TEST-ONLY cfg: the bounded FIFO-open regression uses POSIX mkfifo and a
+# nonblocking writer for cleanup; production layout discovery stays portable.
+layout_import.rs
 # devcontainer_overlay.rs: TEST-ONLY cfg(unix) (THE-2144): one engine-socket symlink test via
 # std::os::unix::fs::symlink; the production socket-reach check is platform-neutral.
 devcontainer_overlay.rs

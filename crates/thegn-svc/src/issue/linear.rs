@@ -319,6 +319,16 @@ fn priority_to_int(p: IssuePriority) -> i64 {
     }
 }
 
+// ---- team key lookup -------------------------------------------------------
+
+/// Team keys are matched case-insensitively (the reply is re-checked with
+/// `eq_ignore_ascii_case`), so the server-side filter must be too: Linear's
+/// `eq` is case-sensitive and would drop `THE` for a typed `the-123`.
+const TEAM_KEY_QUERY: &str = concat!(
+    "query($key: String!) { teams(filter: { key: { eqIgnoreCase: $key } }) ",
+    "{ nodes { id key } } }"
+);
+
 // ---- team workflow-state resolution ----------------------------------------
 
 const TEAM_STATES_QUERY: &str = "query($id: String!) { issue(id: $id) { team { id states { nodes { id name type position } } } } }";
@@ -406,6 +416,10 @@ fn escape_graphql_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // Other C0 controls are not GraphQL `SourceCharacter`s (spec
+            // 2018: `[\u0009\u000A\u000D -￿]`), so a raw one makes
+            // the whole document unparseable. Emit a `\uXXXX` escape instead.
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
             _ => out.push(c),
         }
     }
@@ -942,44 +956,45 @@ where
             return Ok(all);
         }
         let query = build_query(after.as_deref(), first);
-        let data: IssueNodes = match LinearBackend::gql(op, &query, Vars {}).await {
-            Ok(data) => data,
-            Err(IssueError::Timeout(_)) if !all.is_empty() => {
-                return Err(IssueError::PartialList {
-                    issues: all,
-                    reason: reasons.deadline,
-                });
-            }
-            Err(IssueError::BodyLimit(why))
+        // The operation's deadline and byte budget are shared by issue pages
+        // and the blocker pages they trigger; running out in either keeps the
+        // rows of earlier, fully read pages as a partial list. Rows from the
+        // page being read are dropped: their blockers are unknown.
+        let budget_partial = |error: IssueError, all: Vec<Issue>| match error {
+            IssueError::Timeout(_) if !all.is_empty() => IssueError::PartialList {
+                issues: all,
+                reason: reasons.deadline,
+            },
+            IssueError::BodyLimit(why)
                 if why == super::http::OPERATION_BYTES_REASON && !all.is_empty() =>
             {
-                return Err(IssueError::PartialList {
+                IssueError::PartialList {
                     issues: all,
                     reason: reasons.byte_cap,
-                });
+                }
             }
-            Err(error) => return Err(error),
+            error => error,
+        };
+        let data: IssueNodes = match LinearBackend::gql(op, &query, Vars {}).await {
+            Ok(data) => data,
+            Err(error) => return Err(budget_partial(error, all)),
         };
         let page_info = data.issues.page_info;
-        let mut linear_issues = data.issues.nodes;
-        for issue in &mut linear_issues {
+        for mut issue in data.issues.nodes {
             let first_relations = issue
                 .inverse_relations
                 .take()
                 .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
-            issue.inverse_relations =
-                Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
+            match collect_relation_pages(op, &issue.identifier, first_relations).await {
+                Ok(relations) => issue.inverse_relations = Some(relations),
+                Err(error) => return Err(budget_partial(error, all)),
+            }
+            let issue = linear_issue_to_domain(issue)?;
+            // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
+            if seen_ids.insert(issue.id.clone()) {
+                all.push(issue);
+            }
         }
-        let nodes = linear_issues
-            .into_iter()
-            .map(linear_issue_to_domain)
-            .collect::<Result<Vec<_>, _>>()?;
-        // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
-        all.extend(
-            nodes
-                .into_iter()
-                .filter(|issue| seen_ids.insert(issue.id.clone())),
-        );
         let Some(info) = page_info else {
             return Err(IssueError::PartialList {
                 issues: all,
@@ -1640,11 +1655,7 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
             ensure_dynamic_input(key)?;
-            let query = concat!(
-                "query($key: String!) { teams(filter: { key: { eq: $key } }) ",
-                "{ nodes { id key } } }"
-            );
-            let data: Data = Self::gql(&mut op, query, Vars { key }).await?;
+            let data: Data = Self::gql(&mut op, TEAM_KEY_QUERY, Vars { key }).await?;
             Ok(data.teams.nodes.iter().any(|team| {
                 team.key.eq_ignore_ascii_case(key)
                     && self
@@ -3198,6 +3209,132 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn listing_deadline_on_a_blocker_page_keeps_earlier_pages_as_partial() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        // Page 1 and page 2 are read; the blocker page for ABC-2 times out.
+        budget.expire_after_responses_for_test(2);
+        let (result, queries) = run_list(
+            0,
+            vec![
+                json!({"data": {"issues": {
+                    "nodes": [list_item(1)],
+                    "pageInfo": {"hasNextPage": true, "endCursor": "c-1"}
+                }}}),
+                json!({"data": {"issues": {
+                    "nodes": [second],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}),
+            ],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn listing_deadline_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(1);
+        let (result, queries) = run_list(
+            0,
+            vec![json!({"data": {"issues": {
+                "nodes": [list_item(1), second],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_byte_cap_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let first_page = json!({"data": {"issues": {
+            "nodes": [list_item(1), second],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        }}});
+        let byte_cap = first_page.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list(
+            0,
+            vec![
+                first_page,
+                json!({"data": {"issue": {"inverseRelations": {
+                    "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-3"}}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}}),
+            ],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing response byte cap reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[test]
+    fn team_key_lookup_filters_case_insensitively() {
+        assert!(
+            TEAM_KEY_QUERY.contains("key: { eqIgnoreCase: $key }"),
+            "{TEAM_KEY_QUERY}"
+        );
+        assert!(!TEAM_KEY_QUERY.contains("eq: $key"), "{TEAM_KEY_QUERY}");
+    }
+
+    #[test]
+    fn escape_graphql_str_escapes_every_c0_control() {
+        let escaped = escape_graphql_str("a\u{0}b\u{8}c\u{1b}[0md\u{1f}e\u{7f}");
+        assert_eq!(escaped, "a\\u0000b\\u0008c\\u001B[0md\\u001Fe\u{7f}");
+        assert!(
+            escaped.chars().all(|c| c == '\t' || (c as u32) >= 0x20),
+            "{escaped:?}"
+        );
+        let query = build_search_query("bell\u{7}", 1);
+        assert!(
+            query.contains(r#"containsIgnoreCase: "bell\u0007""#),
+            "{query}"
+        );
     }
 
     #[test]

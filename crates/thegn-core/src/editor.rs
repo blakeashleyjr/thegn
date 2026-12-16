@@ -413,6 +413,14 @@ fn custom_program_launch(
     let prof = program_profile(prog_word);
     let target_path = target.path();
     let path = target_path.to_string_lossy();
+    let path = if target_path.is_relative() && path.starts_with('-') {
+        Path::new(".")
+            .join(&target_path)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        path.into_owned()
+    };
     let quoted = util::sh_quote(&path);
     let located = |sep: &str| match (target.line, target.col) {
         (Some(line), Some(col)) if prof.column => {
@@ -481,18 +489,13 @@ impl Editor for TemplateEditor {
 impl TemplateEditor {
     fn plan(&self, target: &EditorTarget) -> EditorLaunch {
         let target_path = target.path();
-        let path = target_path.to_string_lossy();
-        let command = self
-            .template
-            .replace("{path}", &util::sh_quote(&path))
-            .replace(
-                "{line}",
-                &target.line.map(|line| line.to_string()).unwrap_or_default(),
-            )
-            .replace(
-                "{col}",
-                &target.col.map(|col| col.to_string()).unwrap_or_default(),
-            );
+        let path = util::sh_quote(&target_path.to_string_lossy());
+        let line = target.line.map(|line| line.to_string()).unwrap_or_default();
+        let col = target.col.map(|col| col.to_string()).unwrap_or_default();
+        let command = render_template(
+            &self.template,
+            &[("{path}", &path), ("{line}", &line), ("{col}", &col)],
+        );
         EditorLaunch::shell("template", command, target, self.placement())
     }
 
@@ -506,6 +509,28 @@ impl TemplateEditor {
             },
         )
     }
+}
+
+/// Substitute every placeholder in one left-to-right pass, so a substituted
+/// value (a path holding a literal `{line}`) is never re-expanded.
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        for (placeholder, value) in values {
+            if let Some(after) = tail.strip_prefix(placeholder) {
+                out.push_str(value);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        out.push('{');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub struct ProgramEditor {
@@ -744,6 +769,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_launch_keeps_option_like_filename_as_path_operand() {
+        let request = OpenRequest {
+            path: "-dangerous name",
+            line: None,
+            col: None,
+        };
+        let normalized = Path::new(".").join(request.path);
+        assert_eq!(
+            launch_line("vim", &request).command,
+            format!("vim {}", util::sh_quote(&normalized.to_string_lossy()))
+        );
+    }
+
+    #[test]
     fn precedence_is_template_workspace_global_then_auto_ladder() {
         let mut cfg = Config::default();
         cfg.editor.provider = EditorProvider::Vscode;
@@ -831,6 +870,30 @@ mod tests {
         assert_eq!(launch.command, "myed --file /work/tree --at :");
         assert_eq!(launch.cwd, Path::new("/work/tree"));
         assert_eq!(launch.operation, EditorOperation::OpenDirectory);
+    }
+
+    #[test]
+    fn template_does_not_reexpand_placeholders_inside_the_path() {
+        let mut cfg = Config::default();
+        cfg.editor.command = "myed {path} +{line}:{col} {unknown} {".into();
+        let worktree = std::env::temp_dir().join("thegn-editor-template-test");
+        let target = EditorTarget::file(
+            worktree.clone(),
+            "gen/{line}-{col}.rs",
+            Some(7),
+            Some(3),
+        )
+        .unwrap();
+        let launch = editor_with_env(&cfg, |_| None)
+            .open_target(&target)
+            .unwrap();
+        assert_eq!(
+            launch.command,
+            format!(
+                "myed {} +7:3 {{unknown}} {{",
+                util::sh_quote(&target.path().to_string_lossy())
+            )
+        );
     }
 
     #[test]

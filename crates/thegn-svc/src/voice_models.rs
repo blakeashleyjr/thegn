@@ -55,9 +55,16 @@ pub fn model(name: &str) -> Result<&'static Model> {
         .context("unknown model; use voice model list")
 }
 pub fn store_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+    store_dir_from(std::env::var_os("XDG_DATA_HOME"), &thegn_core::util::home())
+}
+
+/// XDG: an empty or relative `XDG_DATA_HOME` is invalid and must be ignored,
+/// or models would land relative to whatever directory thegn runs in.
+fn store_dir_from(xdg_data_home: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    xdg_data_home
         .map(PathBuf::from)
-        .unwrap_or_else(|| thegn_core::util::home().join(".local/share"))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
         .join("thegn/voice/models")
 }
 pub fn path_in(dir: &Path, name: &str) -> Result<PathBuf> {
@@ -353,6 +360,21 @@ mod tests {
         cancelled.store(true, Ordering::Release);
         assert!(install(dir.path(), &m, &b"abc"[..], &cancelled, |_, _| {}).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+    #[test]
+    fn store_ignores_empty_and_relative_xdg_data_home() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let data = fixture.path().join("data");
+        let fallback = home.join(".local/share/thegn/voice/models");
+        for invalid in ["", "relative/data"] {
+            assert_eq!(store_dir_from(Some(invalid.into()), &home), fallback);
+        }
+        assert_eq!(store_dir_from(None, &home), fallback);
+        assert_eq!(
+            store_dir_from(Some(data.clone().into_os_string()), &home),
+            data.join("thegn/voice/models")
+        );
     }
     #[test]
     fn catalog_rejects_path_traversal() {

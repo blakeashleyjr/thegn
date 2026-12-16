@@ -46,6 +46,12 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting uses the shared UI-core cell measure, and the terminal
   frontend paints the surviving rows within the same measured cell budget
 
+#### Scenario: A badge followed by a widget keeps its spacer when fitting
+
+- **WHEN** a statusbar badge is followed by a widget such as the update chip
+- **THEN** fitting reserves the same one-cell separator that painting emits,
+  and the widget's hit span begins after that separator
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position
@@ -126,6 +132,32 @@ cursor with the cells it represents.
 - **WHEN** `cargo test` runs as part of `just ci`
 - **THEN** the render-plan invariant tests execute and a violation of the
   Skip/Panes/Full mapping causes CI to fail
+
+### Requirement: Pane overlays stay within content cells
+
+Prediction and selection overlays SHALL treat each painted grapheme as one
+unit, use the same terminal cell-width accounting for paint and caret placement,
+and SHALL NOT write outside a pane's content rectangle. Overlays SHALL do
+nothing when the content rectangle has collapsed to zero width or height.
+
+#### Scenario: Mixed-width predictions respect the pane edge
+
+- **WHEN** a pane has four cells remaining and predicts a wide glyph, a
+  separately written combining mark, and another wide glyph
+- **THEN** only predictions whose termwiz writes fit are painted, the border
+  cell remains untouched, and the caret advances by the width of the painted
+  predictions
+
+#### Scenario: Selecting a wide glyph preserves its text and highlight
+
+- **WHEN** a selection covers both cells of a wide grapheme
+- **THEN** the grapheme is repainted once as a unit and both occupied cells
+  retain the selection highlight
+
+#### Scenario: Collapsed content receives no overlay
+
+- **WHEN** a pane's content rectangle has zero columns or zero rows
+- **THEN** prediction and selection overlays leave neighboring cells unchanged
 
 ### Requirement: Chrome geometry is stable across tab and workspace switches
 

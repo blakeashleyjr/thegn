@@ -12,9 +12,11 @@ The bottom drawer SHALL host the built-in files occupant followed by each
 eligible `[[tools]]` entry in config order. A tool is eligible only when it
 has valid `drawer_scope = "worktree"` or `drawer_scope = "global"`; its
 existing `name`, `command`, and `env` remain authoritative, and `drawer_cwd`
-is optional. Tools without drawer metadata remain picker-only. Strict config
-validation SHALL report malformed drawer metadata, while normal loading SHALL
-omit only the invalid occupant and warn.
+is optional. For worktree scope, a provided `drawer_cwd` SHALL be relative to
+the worktree and SHALL not escape it; on Windows, rooted and drive-relative
+paths are invalid. Tools without drawer metadata remain picker-only. Strict
+config validation SHALL report malformed drawer metadata, while normal loading
+SHALL omit only the invalid occupant and warn.
 
 #### Scenario: A configured ATAC tool is listed
 
@@ -28,6 +30,13 @@ omit only the invalid occupant and warn.
   worktree
 - **THEN** cycle and picker include that tool and selection persists it under
   the fixed global state key
+
+#### Scenario: Windows worktree drawer paths stay rooted in the worktree
+
+- **WHEN** a worktree-scoped tool uses a rooted path such as `\escape` or a
+  drive-relative path such as `C:escape` for `drawer_cwd`
+- **THEN** strict validation reports the invalid path and normal loading omits
+  that tool from the eligible drawer registry with a warning
 
 ### Requirement: One visible occupant uses one runtime boundary
 
@@ -49,6 +58,12 @@ state.
 - **WHEN** `[drawer].prewarm = true` and a configured occupant is selected
 - **THEN** only the runtime's files-only prewarm path may request a files pane;
   no legacy drawer request or pool is used
+
+#### Scenario: Failed files prewarm preserves the selected worktree occupant
+
+- **WHEN** a files prewarm fails while a different worktree occupant is
+  selected
+- **THEN** the selected occupant remains selected in the worktree state slot
 
 ### Requirement: Scope and persistence are explicit
 

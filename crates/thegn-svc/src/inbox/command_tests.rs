@@ -153,6 +153,40 @@ fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
 }
 
 #[test]
+fn malformed_id_types_fail_the_message_but_missing_ids_are_dropped() {
+    let mut s = sink(false, 10);
+    assert!(s.line(r#"{"method":"items","params":{"items":[{}]}}"#));
+    assert!(finish(stream(s), false).unwrap().items.is_empty());
+
+    let mut s = sink(false, 10);
+    assert!(!s.line(r#"{"method":"items","params":{"items":[{"id":123}]}}"#));
+    assert!(matches!(s.error, Some(InboxError::Parse(_))));
+}
+
+#[test]
+fn himalaya_v3_json_shape_maps_into_the_command_items_protocol() {
+    let body = r#"printf '%s\n' '{"envelopes":[{"id":"1","subject":null,"from":[{"name":"Ann","email":"ann@example.org"}],"flags":[{"raw":"\\Seen","iana":"seen"}]},{"id":"2","subject":"Hello","from":[{"name":null,"email":"bob@example.org"}],"flags":[]}],"nextPage":null,"total":null,"errors":[]}' | jq -c '{method:"items", params:{mode:"snapshot", items:[.envelopes[] | {id:("msg-" + .id), title:(.subject // ""), from:([.from[]? | (.name // .email // "")] | join(", ")), labels:[.flags[]? | (.iana // .raw)]}]}}'"#;
+    let page = block_on(script(body, &[]).fetch("", 10)).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].id, "msg-1");
+    assert_eq!(page.items[0].title, "");
+    assert_eq!(page.items[0].from, "Ann");
+    assert_eq!(page.items[0].labels, ["seen"]);
+    assert_eq!(page.items[1].id, "msg-2");
+    assert_eq!(page.items[1].title, "Hello");
+    assert_eq!(page.items[1].from, "bob@example.org");
+}
+
+#[test]
+fn himalaya_partial_json_with_a_failed_exit_does_not_emit_a_snapshot() {
+    let body = r#"output="$(printf '%s' '{"envelopes":[{"id":"msg-1","subject":"Partial","from":[],"flags":[]}],"nextPage":null,"total":null,"errors":[{"id":"msg-2"}]}'; exit 3)" || exit $?; printf '%s\n' "$output" | jq -c '{method:"items", params:{items:[.envelopes[] | {id:.id}]}}'"#;
+    assert!(matches!(
+        block_on(script(body, &[]).fetch("", 10)),
+        Err(InboxError::Subprocess(_))
+    ));
+}
+
+#[test]
 fn a_snapshot_with_removed_ids_and_a_run_with_no_items_message_fail() {
     let mut s = sink(false, 10);
     assert!(s.line(r#"{"method":"items","params":{"removed":["x"]}}"#));
@@ -256,6 +290,7 @@ fn a_long_secret_cut_into_an_unknown_verb_quote_is_still_redacted() {
 }
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+static CAPTURED_ARGV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn counting_runner(
     _argv: &[String],
@@ -266,6 +301,20 @@ fn counting_runner(
     _cancel: &dyn Fn() -> bool,
 ) -> Result<StreamRun<ItemSink>, PluginError> {
     RUNS.fetch_add(1, Ordering::SeqCst);
+    let mut sink = sink;
+    sink.line(r#"{"method":"items","params":{}}"#);
+    Ok(stream(sink))
+}
+
+fn capturing_runner(
+    argv: &[String],
+    _env: &BTreeMap<String, String>,
+    _cwd: Option<&Path>,
+    _timeout: Duration,
+    sink: ItemSink,
+    _cancel: &dyn Fn() -> bool,
+) -> Result<StreamRun<ItemSink>, PluginError> {
+    *CAPTURED_ARGV.lock().unwrap() = argv.to_vec();
     let mut sink = sink;
     sink.line(r#"{"method":"items","params":{}}"#);
     Ok(stream(sink))
@@ -521,6 +570,45 @@ fn caps_kind_and_timeout_clamp() {
     assert_eq!(backend.kind(), "command");
     assert!(backend.caps().cursor);
     assert!(!backend.caps().mark_read);
+}
+
+#[test]
+fn the_probe_and_runner_share_program_path_normalization() {
+    let expanded_account = account(vec!["~/".into()], &[]);
+    let home = thegn_core::util::home();
+    let expected = home
+        .to_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "~/".to_string());
+    assert_eq!(availability(&expanded_account).is_ready(), Path::new(&expected).exists());
+    CAPTURED_ARGV.lock().unwrap().clear();
+    let backend = CommandBackend::new(&expanded_account).with_runner(capturing_runner);
+    block_on(backend.fetch("", 10)).unwrap();
+    let argv = CAPTURED_ARGV.lock().unwrap();
+    assert_eq!(argv.len(), 1);
+    assert_eq!(argv[0], expected);
+    drop(argv);
+
+    let bare_account = account(vec!["~".into()], &[]);
+    assert_eq!(
+        availability(&bare_account).is_ready(),
+        crate::seam::registry::binary_availability("~").is_ready()
+    );
+    CAPTURED_ARGV.lock().unwrap().clear();
+    let backend = CommandBackend::new(&bare_account).with_runner(capturing_runner);
+    block_on(backend.fetch("", 10)).unwrap();
+    let argv = CAPTURED_ARGV.lock().unwrap();
+    assert_eq!(argv.len(), 1);
+    assert_eq!(argv[0], "~");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_home_keeps_the_tilde_path_without_lossy_substitution() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/home-\xff"));
+    assert_eq!(normalize_program_path_in("~/bin/tool", home), "~/bin/tool");
 }
 
 #[test]

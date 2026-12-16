@@ -36,6 +36,36 @@ an event as Thegn-owned. Direction MUST be persisted at mutation time or
 derived transactionally once from the before/after state, never inferred later
 from mutable rows.
 
+### Requirement: No-movement reflog entries are transparent
+
+The undo and redo planner MUST treat non-checkout entries that leave HEAD at
+the same object ID as the next older entry as transparent, including rebase
+finish and reset entries. Persisted reset marks MUST NOT make a no-movement
+reset an undo or redo mark. A checkout between different branches MUST remain
+an action even when both branches resolve to the same object ID.
+
+#### Scenario: Rebase finish and a legacy marked reset do not hide a pick
+
+- GIVEN a rebase finish and its preceding pick both record object ID C
+- AND an older build persisted a reset-to-C mark for a reset that left HEAD at
+  C
+- WHEN undo and redo are planned from that history
+- THEN undo MUST target the pick whose pre-state is B
+- AND redo MUST return no action
+
+#### Scenario: Reset that leaves HEAD unchanged is transparent
+
+- GIVEN a reset entry and its next older entry record the same object ID
+- WHEN the planner classifies that reset
+- THEN it MUST NOT count the reset as an undo or redo mark, even if persisted
+
+#### Scenario: Checkout switches branches at the same object ID
+
+- GIVEN a checkout switches from one branch to another branch at the same
+  object ID
+- WHEN undo or redo is planned
+- THEN the checkout MUST remain an action and preserve its branch direction
+
 #### Scenario: Manual resets bracket a Thegn reset to the same SHA
 
 - GIVEN a manual reset to OID X, a Thegn reset, and another manual reset to

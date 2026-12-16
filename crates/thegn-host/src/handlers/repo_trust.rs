@@ -61,10 +61,7 @@ fn approved_canonical_for(db: &Db, repo_root: &str) -> Vec<String> {
     approved_canonical_from(db.repo_trust_approved(repo_root), repo_root)
 }
 
-fn approved_canonical_from(
-    result: anyhow::Result<Vec<String>>,
-    repo_root: &str,
-) -> Vec<String> {
+fn approved_canonical_from(result: anyhow::Result<Vec<String>>, repo_root: &str) -> Vec<String> {
     match result {
         Ok(list) => list,
         Err(e) => {
@@ -202,7 +199,8 @@ pub(crate) fn resolve_env_trusted(
     } else {
         None
     };
-    apply_zone(db, cfg, worktree, &mut env);
+    apply_zone(db, cfg, worktree, &mut env)
+        .map_err(|error| unreadable_worktree_isolation(worktree, &error))?;
     Ok(TrustedEnvironment {
         environment: env,
         devcontainer,
@@ -314,6 +312,7 @@ fn overlay_devcontainer(
         && !user_source_pinned
         && outcome.pending.is_empty()
         && outcome.substitution.blocked_local_env.is_empty()
+        && outcome.raw_cli_mount_eligibility.is_eligible()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
         && inventory.unknown.is_empty()
@@ -467,12 +466,29 @@ pub(crate) fn devcontainer_feature_steps(
 /// floor) to the resolved sandbox, and surface any egress entries the zone
 /// dropped. No-op for an unzoned worktree or a zone with no `[zone.<name>]`
 /// policy. Membership is DB-tracked (never path-inferred). See [`thegn_core::zone`].
-pub(crate) fn apply_zone(db: &Db, cfg: &Config, worktree: &str, env: &mut Environment) {
-    let Ok(Some(zrow)) = db.zone_of_worktree(worktree) else {
-        return;
+///
+/// An unreadable membership is an error, not "unzoned": the zone is a ceiling
+/// and a floor, so silently skipping it would hand a zoned worktree more
+/// egress and a weaker sandbox than its zone allows. With no `[zone.*]`
+/// policy configured nothing could apply, so the read is skipped.
+pub(crate) fn apply_zone(
+    db: &Db,
+    cfg: &Config,
+    worktree: &str,
+    env: &mut Environment,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if cfg.zone.is_empty() {
+        return Ok(());
+    }
+    let Some(zrow) = db
+        .zone_of_worktree(worktree)
+        .with_context(|| format!("thegn cannot read the zone membership of {worktree}"))?
+    else {
+        return Ok(());
     };
     let Some(zc) = cfg.zone.get(&zrow.name) else {
-        return;
+        return Ok(());
     };
     let dropped = thegn_core::zone::apply_zone_ceilings(&mut env.sandbox, &zrow.name, zc);
     for d in &dropped {
@@ -492,6 +508,7 @@ pub(crate) fn apply_zone(db: &Db, cfg: &Config, worktree: &str, env: &mut Enviro
             let _ = crate::automation_events::emit(db, "zone_egress", &issue, &msg, worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
+    Ok(())
 }
 
 /// Log every clamp event + pending request, and record one deduped notification
@@ -611,10 +628,10 @@ mod tests {
         );
         let cfg: thegn_core::config::Config = toml::from_str(&config_text).unwrap();
 
-        let source_db = thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db"))
-            .unwrap();
-        let target_db = thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db"))
-            .unwrap();
+        let source_db =
+            thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db")).unwrap();
+        let target_db =
+            thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db")).unwrap();
         let shared_path = shared.path().to_string_lossy().into_owned();
         let source_vars = [
             ("THEGN_SESSION", shared_path.as_str()),
@@ -624,9 +641,7 @@ mod tests {
             ("SSH_AUTH_SOCK", "/tmp/source-agent.sock"),
         ];
         let clear = thegn_core::profile::switch_env_vars_to_clear(
-            source_vars
-                .iter()
-                .map(|(name, _)| (*name).to_string()),
+            source_vars.iter().map(|(name, _)| (*name).to_string()),
         );
         let mut child = std::process::Command::new("thegn");
         for (name, value) in source_vars {
@@ -699,11 +714,15 @@ mod tests {
             thegn_core::identity::resolve(&cfg, &cfg.profiles["personal"].identity)
                 .expect("target profile has its named identity");
         assert_eq!(
-            thegn_core::identity::resolved(source_identity).git_config.as_deref(),
+            thegn_core::identity::resolved(source_identity)
+                .git_config
+                .as_deref(),
             Some(source_git_config.to_string_lossy().as_ref())
         );
         assert_eq!(
-            thegn_core::identity::resolved(target_identity).git_config.as_deref(),
+            thegn_core::identity::resolved(target_identity)
+                .git_config
+                .as_deref(),
             Some(target_git_config.to_string_lossy().as_ref())
         );
         let target_credentials = thegn_core::profile::credential_env(target_profile.path(), None);
@@ -817,6 +836,69 @@ mod tests {
         assert_eq!(environment.name, "box");
     }
 
+    fn zoned_config() -> thegn_core::config::Config {
+        thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "corp".into(),
+                thegn_core::zone::ZoneConfig {
+                    network_allow: vec!["corp.example".into()],
+                    ..Default::default()
+                },
+            )]),
+            ..thegn_core::config::Config::default()
+        }
+    }
+
+    fn plain_env(
+        cfg: &thegn_core::config::Config,
+        root: &std::path::Path,
+    ) -> thegn_core::env::Environment {
+        environment_from_reads(
+            cfg,
+            root,
+            root,
+            Ok(None),
+            Ok(EnvSelection::none()),
+            &thegn_core::config_resolve::Approvals::deny_all(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn apply_zone_refuses_an_unreadable_zone_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        // Break the membership read the way a damaged state DB would.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
+        let cfg = zoned_config();
+        let mut env = plain_env(&cfg, dir.path());
+        env.sandbox.network_allow = vec!["anywhere.example".into()];
+
+        let error = super::apply_zone(&db, &cfg, "/wt/zoned", &mut env)
+            .expect_err("an unreadable zone membership must not read as unzoned");
+        assert!(format!("{error:#}").contains("zone membership"));
+        assert_eq!(env.sandbox.network_allow, vec!["anywhere.example"]);
+    }
+
+    #[test]
+    fn apply_zone_without_zone_policy_skips_the_membership_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let mut env = plain_env(&cfg, dir.path());
+        super::apply_zone(&db, &cfg, "/wt/plain", &mut env)
+            .expect("no [zone.*] policy means nothing to read");
+    }
+
     #[test]
     fn named_profile_does_not_substitute_unshared_credential() {
         let allowed = vec!["ANTHROPIC_API_KEY".to_owned(), "SSH_AUTH_SOCK".to_owned()];
@@ -890,14 +972,14 @@ mod tests {
             data: thegn_core::config::DataMode::LocalExec,
             unresolved_selection: false,
         };
-        apply_zone(&db, &cfg, "/repo", &mut env);
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
         for index in 0..205 {
             db.put_notification("other", &format!("newer-{index}"), "newer", "/repo")
                 .unwrap();
         }
 
         env.sandbox.network_allow = vec!["blocked.example".into()];
-        apply_zone(&db, &cfg, "/repo", &mut env);
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
 
         let notes = db.get_all_notifications(usize::MAX).unwrap();
         let zone_notes = notes
@@ -969,11 +1051,13 @@ mod tests {
             .unwrap()
         });
 
-        assert!(!resolved
-            .environment
-            .sandbox
-            .network_allow
-            .contains(&"blocked.example".to_owned()));
+        assert!(
+            !resolved
+                .environment
+                .sandbox
+                .network_allow
+                .contains(&"blocked.example".to_owned())
+        );
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains("repo_trust read failed; deny-all"));
         assert!(log.contains("no such table: repo_trust"));

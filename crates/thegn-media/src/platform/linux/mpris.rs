@@ -42,6 +42,28 @@ fn first_playlist_failure(seen: &std::sync::Mutex<HashSet<String>>, bus: &str) -
     set.insert(bus.to_string())
 }
 
+trait PlaylistTransport: Sync {
+    fn get_playlists<'a>(
+        &'a self,
+        destination: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<(String, String)>, MediaError>>;
+
+    fn playlist_count<'a>(
+        &'a self,
+        destination: &'a str,
+    ) -> BoxFuture<'a, Result<Option<u32>, MediaError>>;
+}
+
+async fn playlist_page_with_transport<T: PlaylistTransport>(
+    transport: &T,
+    selection: &(String, String),
+) -> Result<PlaylistPage, MediaError> {
+    let destination = selection.1.as_str();
+    let rows = transport.get_playlists(destination).await?;
+    let reported = transport.playlist_count(destination).await?;
+    Ok(playlist_page_from(rows, reported))
+}
+
 /// A connected MPRIS controller. Holds one session-bus connection; the active
 /// player is re-resolved per call so launching/quitting a player is picked up.
 pub struct MprisZbus {
@@ -219,7 +241,7 @@ impl MprisZbus {
     }
 
     /// Resolve which player to control. Reads each present player's state once,
-    /// then delegates the choice to the pure [`choose_player`] (priority →
+    /// then delegates the choice to the pure `choose_player` function (priority →
     /// sticky-if-active → first-playing → sticky-if-present → first-present) and
     /// records the winner so the next call can stick to it.
     async fn active_player(&self) -> Result<Option<String>, MediaError> {
@@ -395,6 +417,75 @@ impl MprisZbus {
     }
 }
 
+impl PlaylistTransport for MprisZbus {
+    fn get_playlists<'a>(
+        &'a self,
+        destination: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<(String, String)>, MediaError>> {
+        Box::pin(async move {
+            // GetPlaylists(index, max, order, reverse) -> a(oss)
+            let reply = self
+                .conn
+                .call_method(
+                    Some(destination),
+                    MPRIS_PATH,
+                    Some(PLAYLISTS_IFACE),
+                    "GetPlaylists",
+                    &(
+                        0u32,
+                        u32::try_from(MAX_PLAYLISTS + 1).unwrap_or(u32::MAX),
+                        "Alphabetical",
+                        false,
+                    ),
+                )
+                .await
+                .map_err(|e| MediaError::Backend(e.to_string()))?;
+            let lists: Vec<(OwnedObjectPath, String, String)> = reply
+                .body()
+                .deserialize()
+                .map_err(|e| MediaError::Backend(e.to_string()))?;
+            Ok(lists
+                .into_iter()
+                .map(|(path, name, _icon)| (bound_playlist_id(destination, path.as_str()), name))
+                .collect())
+        })
+    }
+
+    fn playlist_count<'a>(
+        &'a self,
+        destination: &'a str,
+    ) -> BoxFuture<'a, Result<Option<u32>, MediaError>> {
+        Box::pin(async move {
+            let reported = match self.props_proxy(destination).await {
+                Ok(proxy) => match InterfaceName::try_from(PLAYLISTS_IFACE) {
+                    Ok(iface) => match proxy.get(iface, "PlaylistCount").await {
+                        Ok(value) => match u32::try_from(value) {
+                            Ok(count) => Some(count),
+                            Err(error) => {
+                                tracing::debug!(target: "thegn::media", %error, "MPRIS PlaylistCount was not a u32");
+                                None
+                            }
+                        },
+                        Err(error) => {
+                            tracing::debug!(target: "thegn::media", %error, "MPRIS PlaylistCount read failed");
+                            None
+                        }
+                    },
+                    Err(error) => {
+                        tracing::debug!(target: "thegn::media", %error, "MPRIS Playlists interface name was invalid");
+                        None
+                    }
+                },
+                Err(error) => {
+                    tracing::debug!(target: "thegn::media", %error, "MPRIS properties proxy unavailable for PlaylistCount");
+                    None
+                }
+            };
+            Ok(reported)
+        })
+    }
+}
+
 impl MediaBackend for MprisZbus {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
@@ -536,58 +627,8 @@ impl MediaBackend for MprisZbus {
 
     fn playlist_page(&self) -> BoxFuture<'_, Result<PlaylistPage, MediaError>> {
         Box::pin(async move {
-            let (_, owner) = self.selected_owner().await?;
-            // GetPlaylists(index, max, order, reverse) -> a(oss)
-            let reply = self
-                .conn
-                .call_method(
-                    Some(owner.as_str()),
-                    MPRIS_PATH,
-                    Some(PLAYLISTS_IFACE),
-                    "GetPlaylists",
-                    &(
-                        0u32,
-                        u32::try_from(MAX_PLAYLISTS + 1).unwrap_or(u32::MAX),
-                        "Alphabetical",
-                        false,
-                    ),
-                )
-                .await
-                .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let lists: Vec<(OwnedObjectPath, String, String)> = reply
-                .body()
-                .deserialize()
-                .map_err(|e| MediaError::Backend(e.to_string()))?;
-            let reported = match self.props_proxy(&owner).await {
-                Ok(proxy) => match InterfaceName::try_from(PLAYLISTS_IFACE) {
-                    Ok(iface) => match proxy.get(iface, "PlaylistCount").await {
-                        Ok(value) => match u32::try_from(value) {
-                            Ok(count) => Some(count),
-                            Err(error) => {
-                                tracing::debug!(target: "thegn::media", %error, "MPRIS PlaylistCount was not a u32");
-                                None
-                            }
-                        },
-                        Err(error) => {
-                            tracing::debug!(target: "thegn::media", %error, "MPRIS PlaylistCount read failed");
-                            None
-                        }
-                    },
-                    Err(error) => {
-                        tracing::debug!(target: "thegn::media", %error, "MPRIS Playlists interface name was invalid");
-                        None
-                    }
-                },
-                Err(error) => {
-                    tracing::debug!(target: "thegn::media", %error, "MPRIS properties proxy unavailable for PlaylistCount");
-                    None
-                }
-            };
-            let rows = lists
-                .into_iter()
-                .map(|(path, name, _icon)| (bound_playlist_id(&owner, path.as_str()), name))
-                .collect();
-            Ok(playlist_page_from(rows, reported))
+            let selection = self.selected_owner().await?;
+            playlist_page_with_transport(self, &selection).await
         })
     }
 
@@ -1581,6 +1622,61 @@ fn writable_property(xml: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PlaylistTransportFixture {
+        current_owner: std::sync::Mutex<String>,
+        destinations: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl PlaylistTransport for PlaylistTransportFixture {
+        fn get_playlists<'a>(
+            &'a self,
+            destination: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<(String, String)>, MediaError>> {
+            Box::pin(async move {
+                self.destinations
+                    .lock()
+                    .unwrap()
+                    .push(destination.to_string());
+                Ok(Vec::new())
+            })
+        }
+
+        fn playlist_count<'a>(
+            &'a self,
+            destination: &'a str,
+        ) -> BoxFuture<'a, Result<Option<u32>, MediaError>> {
+            Box::pin(async move {
+                self.destinations
+                    .lock()
+                    .unwrap()
+                    .push(destination.to_string());
+                Ok(Some(0))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn playlist_page_pins_both_requests_to_resolved_owner_after_name_swap() {
+        let resolved_owner = ":1.42".to_string();
+        let selection = (
+            "org.mpris.MediaPlayer2.example".to_string(),
+            resolved_owner.clone(),
+        );
+        // Resolution captured :1.42; the well-known name now belongs to :1.43.
+        let fixture = PlaylistTransportFixture {
+            current_owner: std::sync::Mutex::new(":1.43".to_string()),
+            destinations: std::sync::Mutex::new(Vec::new()),
+        };
+
+        playlist_page_with_transport(&fixture, &selection)
+            .await
+            .unwrap();
+
+        assert_eq!(fixture.current_owner.lock().unwrap().as_str(), ":1.43");
+        let destinations = fixture.destinations.lock().unwrap().clone();
+        assert_eq!(destinations, vec![resolved_owner.clone(), resolved_owner]);
+    }
 
     #[test]
     fn empty_priority_entry_does_not_pin_a_player() {

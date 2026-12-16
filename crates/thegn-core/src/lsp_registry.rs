@@ -386,6 +386,23 @@ mod tests {
     }
 
     #[test]
+    fn blank_only_builtin_extensions_keep_the_builtin_claims() {
+        // At runtime a built-in override whose `extensions` normalize to nothing
+        // keeps the built-in set (thegn_svc::lsp::registry), so `.rs` still
+        // resolves to `rust` and a second key claiming it collides.
+        let errs = validate_servers(&[
+            cfg("rust", "my-ra", &["", "."]),
+            cfg("myrust", "x", &["rs"]),
+        ]);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains(".rs"), "{errs:?}");
+        assert!(
+            errs[0].contains("rust,") && errs[0].contains("myrust"),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
     fn dotted_and_mixed_case_extensions_normalize() {
         let errs = validate_servers(&[cfg("foo", "a", &[".X"]), cfg("bar", "b", &["x"])]);
         assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");

@@ -173,6 +173,7 @@ fn list_tracker_issues(
     let statuses = status
         .as_deref()
         .map(parse_tracker_statuses)
+        .transpose()?
         .unwrap_or_default();
     let filter = thegn_core::issue::IssueFilter {
         statuses,
@@ -322,19 +323,44 @@ pub(crate) fn no_tracker_message(skipped: &[String]) -> String {
     }
 }
 
-/// Parse a comma-separated tracker status list (unknown names dropped).
-fn parse_tracker_statuses(s: &str) -> Vec<thegn_core::issue::IssueStatus> {
+/// Parse a comma-separated tracker status list. An unknown name is refused:
+/// dropping it could leave an empty filter, which lists every status.
+fn parse_tracker_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>> {
     use thegn_core::issue::IssueStatus::{Backlog, Cancelled, Done, InProgress, Todo};
-    s.split(',')
-        .filter_map(|p| match p.trim() {
-            "backlog" => Some(Backlog),
-            "todo" => Some(Todo),
-            "in_progress" => Some(InProgress),
-            "done" => Some(Done),
-            "cancelled" => Some(Cancelled),
-            _ => None,
+    let statuses = s
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| match p {
+            "backlog" => Ok(Backlog),
+            "todo" => Ok(Todo),
+            "in_progress" => Ok(InProgress),
+            "done" => Ok(Done),
+            "cancelled" => Ok(Cancelled),
+            other => Err(crate::public_refusal(format!(
+                "unknown --status {other:?}; expected backlog, todo, in_progress, done or cancelled"
+            ))),
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if statuses.is_empty() {
+        return Err(crate::public_refusal(
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled",
+        ));
+    }
+    Ok(statuses)
+}
+
+/// Split `--labels` on commas, dropping blank entries (`"a,,b"`, `"a,"`).
+fn parse_labels(labels: Option<String>) -> Vec<String> {
+    labels
+        .map(|l| {
+            l.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn print_issues(issues: &[Issue]) {
@@ -410,9 +436,7 @@ fn create_issue(
     let opts = CreateIssueOpts {
         title,
         body,
-        labels: labels
-            .map(|l| l.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default(),
+        labels: parse_labels(labels),
     };
     match forges().for_loc(&loc).issue_create(&loc, &opts) {
         Ok(issue) => outln!("{}", created_line(&issue.url)),
@@ -564,6 +588,37 @@ mod repo_scope_tests {
                 .len(),
             global
         );
+    }
+
+    #[test]
+    fn tracker_status_filter_refuses_unknown_names() {
+        use thegn_core::issue::IssueStatus::{InProgress, Todo};
+        assert_eq!(
+            parse_tracker_statuses("todo, in_progress").unwrap(),
+            [Todo, InProgress]
+        );
+        // A typo must not silently become "no filter" (every status listed).
+        let error = parse_tracker_statuses("in-progress")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("in-progress"), "{error}");
+        assert!(parse_tracker_statuses("todo,bogus").is_err());
+        assert_eq!(
+            crate::user_error_message(&parse_tracker_statuses("in-progress").unwrap_err()),
+            "unknown --status \"in-progress\"; expected backlog, todo, in_progress, done or cancelled"
+        );
+        let blank = parse_tracker_statuses(" , \t,").unwrap_err();
+        assert_eq!(
+            crate::user_error_message(&blank),
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled"
+        );
+    }
+
+    #[test]
+    fn issue_create_labels_drop_blank_entries() {
+        assert_eq!(parse_labels(Some("bug, ,ui,".into())), ["bug", "ui"]);
+        assert!(parse_labels(Some(String::new())).is_empty());
+        assert!(parse_labels(None).is_empty());
     }
 
     #[test]

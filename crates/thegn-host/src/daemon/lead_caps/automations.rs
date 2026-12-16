@@ -372,7 +372,7 @@ mod tests {
     use crate::daemon::session::IdleTransition;
     use crate::daemon::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
     use serde_json::json;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use thegn_core::config_automations::{
@@ -420,7 +420,7 @@ mod tests {
                 TOMBSTONE_TTL_MS,
             ))),
             native_ids: Mutex::new(HashMap::new()),
-            spawning_relaunches: Arc::new(Mutex::new(HashSet::new())),
+            spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),

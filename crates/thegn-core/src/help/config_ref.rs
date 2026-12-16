@@ -21,23 +21,56 @@ struct Section {
 }
 
 /// Wrap `[[...]]` occurrences in backticks so prose that *mentions* an
-/// array-of-tables header doesn't parse as an internal help link.
+/// array-of-tables header doesn't parse as an internal help link. A mention
+/// already inside a code span is left alone (re-wrapping it would render
+/// stray backticks around the code).
 fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let mut offset = 0;
     while let Some(start) = rest.find("[[") {
         if let Some(end) = rest[start..].find("]]") {
-            out.push_str(&rest[..start]);
-            out.push('`');
-            out.push_str(&rest[start..start + end + 2]);
-            out.push('`');
-            rest = &rest[start + end + 2..];
+            let before = &rest[..start];
+            let mention = &rest[start..start + end + 2];
+            out.push_str(before);
+            if is_page_link_at(line, offset + start, offset + start + end + 2) {
+                out.push('`');
+                out.push_str(mention);
+                out.push('`');
+            } else {
+                out.push_str(mention);
+            }
+            let consumed = start + end + 2;
+            rest = &rest[consumed..];
+            offset += consumed;
         } else {
             break;
         }
     }
     out.push_str(rest);
     out
+}
+
+/// Ask the Markdown parser whether this occurrence becomes an internal link.
+/// This follows its marker precedence, unlike counting every backtick (some
+/// backticks are consumed as part of bold or link markup before code parsing).
+fn is_page_link_at(line: &str, start: usize, end: usize) -> bool {
+    const PROBE_ID: &str = "thegn-wikilink-probe";
+    let mut probe = String::with_capacity(line.len());
+    probe.push_str(&line[..start]);
+    probe.push_str("[[");
+    probe.push_str(PROBE_ID);
+    probe.push_str("]]");
+    probe.push_str(&line[end..]);
+    crate::help::markdown::inlines(&probe).iter().any(|inline| {
+        matches!(
+            inline,
+            crate::help::Inline::Link {
+                target: crate::help::LinkTarget::Page(id),
+                ..
+            } if id.as_str() == PROBE_ID
+        )
+    })
 }
 
 fn strip_hash(line: &str) -> &str {
@@ -507,6 +540,54 @@ name = \"worker\"
         assert_eq!(escape_wikilinks("no links"), "no links");
         assert_eq!(escape_wikilinks("a [[b]] c [[d]]"), "a `[[b]]` c `[[d]]`");
         assert_eq!(escape_wikilinks("unclosed [[b"), "unclosed [[b");
+    }
+
+    /// Prose that already code-spans a header (`config.toml.example` does,
+    /// e.g. "NO `[[agents]]` are configured") must stay one clean code span.
+    /// Before the fix it became ``[[agents]]`` and rendered stray backticks.
+    #[test]
+    fn escape_wikilinks_leaves_code_spans_alone() {
+        assert_eq!(
+            escape_wikilinks("only when NO `[[agents]]` are configured"),
+            "only when NO `[[agents]]` are configured"
+        );
+        assert_eq!(
+            escape_wikilinks("`x` then [[a]] and `[[b]].forge` and [[c]]"),
+            "`x` then `[[a]]` and `[[b]].forge` and `[[c]]`"
+        );
+        let spans = markdown::inlines(&escape_wikilinks("NO `[[agents]]` set"));
+        assert_eq!(
+            spans,
+            vec![
+                crate::help::Inline::Text("NO ".into()),
+                crate::help::Inline::Code("[[agents]]".into()),
+                crate::help::Inline::Text(" set".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_page_escapes_mentions_after_backticks_consumed_by_bold() {
+        let src = page("# **a literal `** before [[actions]]`\n");
+        let (_, body) = frontmatter::parse(&src).expect("generated page must parse");
+        let blocks = markdown::parse(body);
+        assert!(
+            blocks.iter().any(|block| matches!(
+                block,
+                Block::Para(inlines)
+                    if inlines.iter().any(|inline| matches!(
+                        inline,
+                        crate::help::Inline::Code(text) if text == "[[actions]]"
+                    ))
+            )),
+            "the mention should render as a literal code span: {blocks:?}"
+        );
+        assert!(
+            markdown::links(&blocks)
+                .iter()
+                .all(|target| !matches!(target, crate::help::LinkTarget::Page(_))),
+            "the generated page must not contain an internal page link: {blocks:?}"
+        );
     }
 
     #[test]

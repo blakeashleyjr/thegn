@@ -388,6 +388,27 @@ pub fn check_pty_size(rows: u16, cols: u16) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// The sibling spec for a split of the live session `target`: the target's
+/// worktree when `spec` names none, and its cwd and rows/cols where `spec`
+/// leaves them unset (`None` / zero).
+pub fn split_spec(spec: OpenSpec, target: SessionInfo) -> OpenSpec {
+    OpenSpec {
+        cwd: spec.cwd.or(target.cwd),
+        worktree: spec.worktree.or(target.worktree),
+        rows: if spec.rows == 0 {
+            target.rows
+        } else {
+            spec.rows
+        },
+        cols: if spec.cols == 0 {
+            target.cols
+        } else {
+            spec.cols
+        },
+        ..spec
+    }
+}
+
 /// Launch a configured agent in a worktree.
 ///
 /// The point of this type is that a supervisor should say *what it wants*, not
@@ -506,6 +527,9 @@ pub enum AttachKind {
 /// stream (bounded; a lagging subscriber gets a fresh
 /// [`EventFrame::PaneSnapshot`] resync instead of blocking the PTY).
 pub struct AttachReply {
+    /// Identity of this exact subscription, used to avoid a stale reconnect
+    /// stream detaching its replacement.
+    pub attachment_id: u64,
     /// [`EventFrame::PaneSnapshot`] of the current screen — apply first.
     pub snapshot: EventFrame,
     /// Live frames from the snapshot's `seq + 1` on (deltas, resyncs, exit is
@@ -1496,6 +1520,14 @@ pub trait ControlApi: Send + Sync + 'static {
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>>;
 
+    /// Detach this exact attachment if it is still current for `client_id`.
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>>;
+
     fn send_input<'a>(
         &'a self,
         session: &'a str,
@@ -1609,13 +1641,26 @@ pub trait ControlApi: Send + Sync + 'static {
     /// places beside the target when it observes the new session; full in-layout
     /// placement over the API lands with server-side layout. `dir` is recorded
     /// for that future placement.
+    ///
+    /// The target must be a live session (`NotFound` otherwise, and nothing is
+    /// opened); the sibling inherits its worktree, and its cwd and geometry
+    /// where `spec` leaves them unset ([`split_spec`]). Every transport gets
+    /// this, not only the ones that resolve the target themselves.
     fn split<'a>(
         &'a self,
-        _session: &'a str,
+        session: &'a str,
         _dir: SplitDir,
         spec: OpenSpec,
     ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
-        self.open(spec)
+        Box::pin(async move {
+            let target = self
+                .list_sessions()
+                .await?
+                .into_iter()
+                .find(|info| info.id == session && info.exited_at_ms.is_none())
+                .ok_or_else(|| ControlError::NotFound(format!("session {session}")))?;
+            self.open(split_spec(spec, target)).await
+        })
     }
 
     /// Start/stop/query a daemon-side asciicast recording of `session`. The

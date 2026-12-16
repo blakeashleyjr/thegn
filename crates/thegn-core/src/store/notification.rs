@@ -111,6 +111,12 @@ pub trait NotificationStore {
     /// All unread notifications, newest first.
     fn get_unread_notifications(&self) -> Result<Vec<crate::notification::Notification>>;
 
+    /// Unread notifications, newest first, capped at `limit`.
+    fn get_unread_notifications_limited(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::notification::Notification>>;
+
     /// All notifications (read and unread), newest first, capped at `limit`.
     fn get_all_notifications(&self, limit: usize)
     -> Result<Vec<crate::notification::Notification>>;
@@ -122,6 +128,23 @@ pub trait NotificationStore {
         &self,
         limit: usize,
     ) -> Result<Vec<crate::notification::Notification>>;
+
+    /// List matching notifications newest first and count every unread row
+    /// from the same database snapshot. The count is independent of filters.
+    fn list_notifications(
+        &self,
+        kind: Option<&str>,
+        unread_only: bool,
+        since: Option<i64>,
+        worktree: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<crate::notification::Notification>, usize)>;
+
+    /// The newest notification matching a source reference, regardless of read state.
+    fn get_latest_notification_by_source(
+        &self,
+        source_ref: &str,
+    ) -> Result<Option<crate::notification::Notification>>;
 
     /// Unread first, then read; each newest first with an `id DESC` tie-break,
     /// capped at `limit`.

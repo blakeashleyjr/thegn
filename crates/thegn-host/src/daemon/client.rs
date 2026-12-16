@@ -24,6 +24,9 @@ use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
 use crate::pane_source::ExecSource;
 
 const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound best-effort orphan cleanup after an attach fails. A pane must report
+/// the attach error promptly even if the daemon accepts DELETE and then stalls.
+const ORPHAN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// One scope-probe budget shared by every startup candidate.
 const CONNECT_DAEMON_TOTAL_DEADLINE: Duration = SCOPE_PROBE_TIMEOUT;
 /// The spawn wait is bounded by the 3 s already promised by its timeout error.
@@ -513,6 +516,21 @@ pub(crate) async fn verify_local_daemon(
     }
 }
 
+/// Verify that an already reached daemon belongs to one of the expected
+/// state scopes. Unknown scope endpoints remain valid for pre-upgrade daemons.
+pub(crate) async fn verify_daemon_scope(client: &ControlClient, scopes: &[String]) -> Result<()> {
+    match check_daemon_scope(client, scopes).await {
+        ScopeCheck::Match | ScopeCheck::Unknown => Ok(()),
+        ScopeCheck::Mismatch(actual) => {
+            Err(scope_mismatch_error(&client_socket_label(client), &actual))
+        }
+        ScopeCheck::NotOurs => Err(no_daemon_error()),
+        ScopeCheck::TimedOut => Err(anyhow!(
+            "pane daemon scope probe timed out; endpoint remains unverified"
+        )),
+    }
+}
+
 /// Find a live daemon for this state dir WITHOUT spawning one: probe the
 /// configured socket, then registry discovery. `None` = no daemon is
 /// running (so there is nothing to kill/list — callers must not spawn one as
@@ -971,9 +989,31 @@ impl DaemonSource {
             .await?;
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
-        let session = self
+        let session = match self
             .attach_session(&info.id, spec.cols, spec.rows, true)
-            .await?;
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                // The pane fails with no session id to resume, so nothing
+                // would ever reattach or reap the shell just opened.
+                match tokio::time::timeout(ORPHAN_CLEANUP_TIMEOUT, self.client.kill(&info.id)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(kill_error)) => tracing::warn!(
+                        target: "thegn::daemon",
+                        session = %info.id,
+                        "attach after open failed and the orphaned session could not be killed: {kill_error:#}"
+                    ),
+                    Err(_) => tracing::warn!(
+                        target: "thegn::daemon",
+                        session = %info.id,
+                        "attach after open failed and orphan cleanup exceeded its deadline"
+                    ),
+                }
+                return Err(error);
+            }
+        };
         self.attached_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(session)
@@ -1347,16 +1387,11 @@ impl LazyDaemonSource {
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
-            let _admission = crate::worktree_admission::admit_pane_open(
-                self.admission_root.as_deref(),
-            )
-            .map_err(anyhow::Error::msg)?;
+            let _admission =
+                crate::worktree_admission::admit_pane_open(self.admission_root.as_deref())
+                    .map_err(anyhow::Error::msg)?;
             let phase = self.pane_request_id.map_or_else(
-                || {
-                    crate::perf_timing::LaunchPhase::start(
-                        "pane.daemon_discovery_and_session_open",
-                    )
-                },
+                || crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open"),
                 |value| {
                     crate::perf_timing::LaunchPhase::start_for(
                         crate::perf_timing::PaneRequestId::from_value(value),
@@ -1438,7 +1473,10 @@ mod tests {
             Err(error) => error,
         };
 
-        assert_eq!(error.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert_eq!(
+            error.to_string(),
+            crate::worktree_admission::REMOVING_MESSAGE
+        );
         assert!(
             source.last_client.lock().unwrap().is_none(),
             "admission is checked before daemon discovery or session creation"
@@ -2571,6 +2609,138 @@ mod tests {
             client_id: pane_client_id(),
         };
         assert!(source.session_absent("live").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_attach_after_open_kills_the_orphaned_session() {
+        use axum::{
+            Router,
+            routing::{delete, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = killed.clone();
+        // No attach route: the websocket handshake is refused after the open.
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(SessionInfo {
+                        id: "opened".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            axum::Json(serde_json::json!({"ok": true}))
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = DaemonSource {
+            client: ControlClient::new(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            pane_request_id: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["sh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(source.open_and_attach(&spec).await.is_err());
+        assert_eq!(*killed.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_attach_returns_promptly_when_orphan_delete_stalls() {
+        use axum::{
+            Router,
+            routing::{delete, post},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = deleted.clone();
+        // No attach route: the websocket handshake is refused after the open.
+        // DELETE is observed but never answered to model a stalled daemon.
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(SessionInfo {
+                        id: "opened".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            std::future::pending::<axum::Json<serde_json::Value>>().await
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = DaemonSource {
+            client: ControlClient::new(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            pane_request_id: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["sh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+            cwd: None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1),
+            source.open_and_attach(&spec),
+        )
+        .await;
+        assert!(
+            result
+                .expect("orphan cleanup deadline bounds the pane")
+                .is_err()
+        );
+        assert!(
+            tokio::time::Instant::now() - started < ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1)
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
     }
 
     #[tokio::test]

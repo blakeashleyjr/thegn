@@ -500,11 +500,37 @@ pub(crate) fn drive_queue(
                     step(PrqStatus::NeedsHuman.as_str(), &detail, &mut progress);
                     continue;
                 }
-                if let Err(refusal) = reattest(db, forge, &loc, &item, &fetched) {
-                    let (status, detail, needs_human) = reattest_hold(db, &item, &refusal, "merge");
+                let fresh = match reattest(db, forge, &loc, &item, &fetched) {
+                    Ok(fresh) => fresh,
+                    Err(refusal) => {
+                        let (status, detail, needs_human) =
+                            reattest_hold(db, &item, &refusal, "merge");
+                        out.warnings.push(format!("PR #{}: {detail}", item.number));
+                        if needs_human {
+                            out.needs_human.push(item.number);
+                        } else {
+                            out.blocked.push(item.number);
+                        }
+                        step(status.as_str(), &detail, &mut progress);
+                        continue;
+                    }
+                };
+                let fresh_blocker = pr_queue::classify(&fresh, cfg);
+                if fresh_blocker != Blocker::None {
+                    let status = PrqStatus::for_blocker(&fresh_blocker);
+                    let detail = format!("merge held: {}", fresh_blocker.as_str());
+                    if let Err(error) = db.update_pr_status(
+                        &item.key,
+                        status.as_str(),
+                        Some(fresh_blocker.as_str()),
+                        Some(&detail),
+                        Some(&fresh.head_ref_oid),
+                    ) {
+                        tracing::debug!(target: "thegn::prq", %error, "could not persist fresh merge blocker");
+                    }
                     out.warnings.push(format!("PR #{}: {detail}", item.number));
-                    if needs_human {
-                        out.needs_human.push(item.number);
+                    if matches!(fresh_blocker, Blocker::Closed) {
+                        out.dropped.push(item.number);
                     } else {
                         out.blocked.push(item.number);
                     }
@@ -1170,7 +1196,7 @@ pub(crate) fn reattest(
     loc: &GitLoc,
     item: &PrItem,
     expected: &FetchedPr,
-) -> Result<(), ReattestRefusal> {
+) -> Result<thegn_core::forge::model::PrStatus, ReattestRefusal> {
     let fresh = forge
         .pr_status(loc, PrRef::Number(item.number))
         .map_err(|error| format!("could not re-attest PR before effect: {}", describe(&error)))?;
@@ -1246,7 +1272,7 @@ pub(crate) fn reattest(
             generation: view.generation,
         });
     }
-    Ok(())
+    Ok(fresh)
 }
 
 /// Why `reattest` refused an effect. Callers branch on the variant, never on
@@ -1485,8 +1511,8 @@ fn refresh_review_tasks(
     }
     for upsert in upserts {
         let revised = upsert.existing_id.is_some();
-        match db.upsert_review_task(&upsert) {
-            Ok(_) => {
+        match db.upsert_review_task_with_change(&upsert) {
+            Ok((_, true)) => {
                 if let Err(error) = db.put_review_task_queued_notification(&upsert.event, revised) {
                     tracing::warn!(target: "thegn::prq", %error, source = %upsert.source_key, "review task notification failed");
                 }
@@ -1499,6 +1525,7 @@ fn refresh_review_tasks(
                 );
                 out.review_events.push((upsert.event, revised));
             }
+            Ok((_, false)) => {}
             Err(error) => out.warnings.push(format!(
                 "PR #{} review task could not be persisted: {error}",
                 item.number
@@ -4001,6 +4028,45 @@ mod tests {
     }
 
     #[test]
+    fn direct_merge_rechecks_approval_before_requesting_merge() {
+        let (dir, db) = temp_db("prq-review-dismissed-before-merge");
+        let row = enqueue_merge_test_row(&dir, &db);
+        let mut approval_dismissed = green_pr();
+        approval_dismissed.review_decision = None;
+        let forge = FakeForge::new(Some(green_pr()))
+            .with_status_sequence(vec![green_pr(), approval_dismissed]);
+        let mut config = cfg();
+        config.merge_mode = thegn_core::config::PrMergeMode::Thegn;
+
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            Path::new("/repo"),
+            &db,
+            vec![PrItem::from(&row)],
+            |_| {},
+        );
+
+        assert!(out.merged.is_empty());
+        assert!(out.merge_requested.is_empty());
+        assert_eq!(out.blocked, vec![7]);
+        assert!(
+            !forge
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("merge Number(7)"))
+        );
+        let persisted = db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(persisted.status, PrqStatus::BlockedReview.as_str());
+        assert_eq!(persisted.blocker.as_deref(), Some("awaiting_review"));
+        assert_eq!(
+            persisted.detail.as_deref(),
+            Some("merge held: awaiting_review")
+        );
+    }
+
+    #[test]
     fn direct_merge_without_confirmation_is_requested_not_merged() {
         let (dir, db) = temp_db("prq-merge-requested");
         let row = enqueue_merge_test_row(&dir, &db);
@@ -4967,7 +5033,7 @@ mod tests {
 
         let result = reattest(&db, &forge, &GitLoc::from_db("/repo", None), &item, &moved);
 
-        assert_eq!(result, Err(ReattestRefusal::HeadMoved));
+        assert!(matches!(result, Err(ReattestRefusal::HeadMoved)));
         assert_eq!(
             ReattestRefusal::HeadMoved.detail("merge"),
             "head moved before merge; refreshing"

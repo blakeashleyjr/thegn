@@ -405,8 +405,11 @@ fn apply_launch_with(
         return (None, Vec::new());
     }
     // Make the launched group the active one so the new tab is what the user
-    // sees (relevant for an `open --preset` into a background workspace).
-    session.active = gi;
+    // sees (relevant for an `open --preset` into a background workspace) —
+    // but only once something actually spawned: the loop refreshes the tab
+    // model only for a launch that returns a focus, so switching on a launch
+    // that spawned nothing left `session.active` on a group the chrome never
+    // showed.
     let worktree = apply.worktree.clone();
 
     if apply.split && apply.specs.len() > 1 {
@@ -433,6 +436,7 @@ fn apply_launch_with(
         let Some((tree, focus)) = built else {
             return (None, Vec::new());
         };
+        session.active = gi;
         let ti = session.worktrees[gi].add_tab();
         let g = &mut session.worktrees[gi];
         let mut replaced = Vec::new();
@@ -449,6 +453,7 @@ fn apply_launch_with(
         for spec in apply.specs {
             match spawn(&spec) {
                 Ok(id) => {
+                    session.active = gi;
                     let ti = session.worktrees[gi].add_tab();
                     let g = &mut session.worktrees[gi];
                     if let Some(tab) = g.tabs.get_mut(ti) {
@@ -773,6 +778,47 @@ mod tests {
         assert!(replaced.is_empty());
         assert_eq!(session.worktrees[0].tabs.len(), 1);
         assert_eq!(posted.into_inner().len(), 1);
+    }
+
+    fn two_group_session() -> Session {
+        Session {
+            id: "test".into(),
+            worktrees: vec![
+                WorktreeGroup::new("app/home", GroupKind::Home, "/wt/home"),
+                WorktreeGroup::new("app/wt", GroupKind::Branch, "/wt/a"),
+            ],
+            active: 0,
+        }
+    }
+
+    #[test]
+    fn launch_that_spawns_nothing_keeps_the_active_worktree() {
+        for split in [false, true] {
+            let mut session = two_group_session();
+            let mut next_id = 100;
+            let (focus, _) = apply_launch_with(
+                launch_apply(split, &["bad", "bad"]),
+                &mut session,
+                &mut fake_spawn(&mut next_id),
+                |_, _| {},
+            );
+            assert_eq!(focus, None);
+            assert_eq!(session.active, 0, "split={split}: no switch to app/wt");
+        }
+    }
+
+    #[test]
+    fn launch_into_a_background_worktree_switches_to_it() {
+        let mut session = two_group_session();
+        let mut next_id = 100;
+        let (focus, _) = apply_launch_with(
+            launch_apply(false, &["bad", "ok"]),
+            &mut session,
+            &mut fake_spawn(&mut next_id),
+            |_, _| {},
+        );
+        assert!(focus.is_some());
+        assert_eq!(session.active, 1);
     }
 
     #[test]

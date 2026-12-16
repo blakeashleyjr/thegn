@@ -98,7 +98,10 @@ pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64) -> String {
     let name_q = util::sh_quote(name);
     let glob_q = util::sh_quote(sweep_glob());
     let mins = keep_minutes(keep_hours);
-    // `d=<expr>` resolves once; every later use is the quoted `"$d"`.
+    // `d=<expr>` resolves once; every later use is the quoted `"$d"`. A dir
+    // that cannot be created or made owner-only (someone else's pre-created
+    // dir under /tmp) aborts the whole drop, matching the local path: the
+    // image must never land in a directory other users can traverse.
     format!(
         "d={dir_expr} && mkdir -p \"$d\" && chmod 700 \"$d\" && \
          d=$(CDPATH= cd -P -- \"$d\" && pwd -P) && \

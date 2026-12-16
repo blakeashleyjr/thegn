@@ -749,33 +749,46 @@ fn is_wired(
     env: &dyn Fn(&str) -> Option<String>,
     command: &str,
 ) -> bool {
-    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    let read = |p: &std::path::Path| match std::fs::read_to_string(p) {
+        Ok(body) => Ok(body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    };
     // A file thegn cannot wire (unparseable, foreign entry) counts as done: an
     // offer to wire it could only fail.
-    let mcp_ok = match wire::apply_all(
-        a.format,
-        &read(&settings_path(a, home, env)),
-        a.container,
-        command,
-        &[],
-        false,
-    ) {
-        Ok((_, outcomes)) => outcomes.iter().all(|(_, o)| *o == WireOutcome::Unchanged),
+    let mcp_ok = match read(&settings_path(a, home, env)) {
+        Ok(body) => match wire::apply_all(a.format, &body, a.container, command, &[], false) {
+            Ok((_, outcomes)) => outcomes.iter().all(|(_, o)| *o == WireOutcome::Unchanged),
+            Err(_) => true,
+        },
         Err(_) => true,
     };
+    // Same rule for the hooks file: `wire_hooks_file` refuses an unparseable
+    // one, so treating it as empty here would offer a wire that always fails.
     let hooks_ok = hooks_path(a, home, env).is_none_or(|p| {
-        let body = read(&p);
-        match a.kind {
+        let Ok(body) = read(&p) else {
+            return true;
+        };
+        let outcome = match a.kind {
             "claude" => {
-                let mut v: Value =
-                    serde_json::from_str(&body).unwrap_or_else(|_| Value::Object(Map::new()));
-                wire::apply_claude_hooks(&mut v, command, false) == Ok(WireOutcome::Unchanged)
+                let parsed = if body.trim().is_empty() {
+                    Ok(Value::Object(Map::new()))
+                } else {
+                    serde_json::from_str::<Value>(&body)
+                };
+                let Ok(mut v) = parsed else {
+                    return true;
+                };
+                wire::apply_claude_hooks(&mut v, command, false)
             }
             _ => {
-                let mut doc: toml_edit::DocumentMut = body.parse().unwrap_or_default();
-                wire::apply_codex_notify(&mut doc, command, false) == Ok(WireOutcome::Unchanged)
+                let Ok(mut doc) = body.parse::<toml_edit::DocumentMut>() else {
+                    return true;
+                };
+                wire::apply_codex_notify(&mut doc, command, false)
             }
-        }
+        };
+        matches!(outcome, Ok(WireOutcome::Unchanged) | Err(_))
     });
     mcp_ok && hooks_ok
 }
@@ -1859,6 +1872,80 @@ mod wire_tests {
         assert!(is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
         wire_target(claude, tmp.path(), &no_env, "/bin/thegn", true);
         assert!(!is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn unparseable_hooks_file_counts_as_wired_so_the_tour_does_not_offer_a_failing_wire() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = adapter("claude").unwrap();
+        // MCP entries wired; the hooks file is not JSON, so wiring would refuse it.
+        wire_file(
+            claude,
+            &tmp.path().join(".claude.json"),
+            "/bin/thegn",
+            false,
+        )
+        .unwrap();
+        let hooks = tmp.path().join(".claude/settings.json");
+        std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, "{ not json").unwrap();
+        assert!(wire_hooks_file(claude, &hooks, "/bin/thegn", false).is_err());
+        assert!(is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
+
+        let codex = adapter("codex").unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(codex_home.join("config.toml"), "model = [").unwrap();
+        let env = |k: &str| (k == "CODEX_HOME").then(|| codex_home.display().to_string());
+        assert!(is_wired(codex, tmp.path(), &env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn invalid_utf8_hooks_file_is_not_offered_but_missing_file_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = adapter("claude").unwrap();
+        wire_file(
+            claude,
+            &tmp.path().join(".claude.json"),
+            "/bin/thegn",
+            false,
+        )
+        .unwrap();
+        assert!(
+            !is_wired(claude, tmp.path(), &no_env, "/bin/thegn"),
+            "a missing settings file is eligible for wiring"
+        );
+
+        let hooks = tmp.path().join(".claude/settings.json");
+        std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, b"{\xff\xfe}").unwrap();
+        assert!(wire_hooks_file(claude, &hooks, "/bin/thegn", false).is_err());
+        assert!(
+            is_wired(claude, tmp.path(), &no_env, "/bin/thegn"),
+            "an unreadable settings file must not be offered for wiring"
+        );
+    }
+
+    #[test]
+    fn preset_append_refuses_an_unreadable_config_instead_of_replacing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        // Not UTF-8: `read_to_string` fails with InvalidData, not NotFound.
+        let original: &[u8] = b"[ui]\ntitle = \"\xff\xfe\"\n";
+        std::fs::write(&path, original).unwrap();
+        let preset = &thegn_core::mcp::presets::PRESETS[0];
+        let err = append_preset_to_config(&path, preset).unwrap_err();
+        assert!(err.to_string().contains("cannot read"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // A missing file is still created with just the preset.
+        let fresh = tmp.path().join("new/config.toml");
+        append_preset_to_config(&fresh, preset).unwrap();
+        assert!(
+            std::fs::read_to_string(&fresh)
+                .unwrap()
+                .contains(preset.toml)
+        );
     }
 
     #[test]

@@ -202,6 +202,36 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
+fn focused_project_removal_refusal_cannot_schedule_active_project_removal() {
+    use crate::sidebar::{RowKind, SidebarRow};
+    let model = FrameModel {
+        sidebar_workspaces: vec![(
+            "terminals".into(),
+            "terminals".into(),
+            "repo".into(),
+            "/projects/terminals".into(),
+        )],
+        sidebar_rows: vec![
+            SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
+            SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+            SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
+        ],
+        ..Default::default()
+    };
+    for cursor in [1, 2] {
+        let sb = crate::handlers::sidebar_persist::SidebarState {
+            focused: true,
+            cursor,
+            ..Default::default()
+        };
+        assert!(matches!(
+            focused_sidebar_project_removal(&sb, &model),
+            Some(Err(()))
+        ));
+    }
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));
@@ -2247,6 +2277,28 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
+}
+
+#[test]
+fn sidebar_width_nudge_safely_clamps_a_huge_restored_width() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state_home = std::env::temp_dir().join(format!("tg-host-whuge-{}", std::process::id()));
+    // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
+    let _xdg = XdgGuard::set(&state_home);
+    crate::layout::set_window_cols(80);
+
+    let mut sb = SidebarState {
+        width: Some(usize::MAX),
+        ..SidebarState::default()
+    };
+    let nudged = sb.adjust_width(2);
+    let width = sb.width;
+
+    crate::layout::set_window_cols(0);
+    // SAFETY: test is single-threaded.
+    let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup
+    assert_eq!(nudged, 40);
+    assert_eq!(width, Some(40));
 }
 
 #[test]

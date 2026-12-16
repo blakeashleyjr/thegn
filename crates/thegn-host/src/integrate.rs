@@ -76,10 +76,31 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
         {
             validate_driver_name(name)?;
             out.names.insert(name.to_owned());
+        } else if let Some(name) = key
+            .strip_prefix("merge.")
+            .and_then(|key| key.strip_suffix(".name"))
+        {
+            // Git registers a custom driver when its subsection has metadata,
+            // even if the `driver` command is missing. In particular, this
+            // takes precedence over a built-in named by `merge.default`.
+            validate_driver_name(name)?;
+            out.names.insert(name.to_owned());
         } else if key == "merge.default" {
             validate_driver_name(value)?;
             out.default = Some(value.to_owned());
         }
+    }
+    // Git resolves `merge.default` to a configured custom driver first and
+    // otherwise to a built-in (`text`, `binary`, `union`) or plain 3-way merge.
+    // Only a configured driver is repository-controlled; overriding any other
+    // name would define a new always-failing `false` driver and turn every
+    // both-sides edit into a conflict.
+    if out
+        .default
+        .as_ref()
+        .is_some_and(|name| !out.names.contains(name))
+    {
+        out.default = None;
     }
     Ok(out)
 }
@@ -644,18 +665,22 @@ fn configured_conflict_drivers(
         matches!((&result.end, &result.leader), (End::LeaderExited, Leader::Reaped(status)) if status.success()),
         "git check-attr failed"
     );
-    let fields: Vec<&[u8]> = result
-        .stdout
-        .bytes
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty())
-        .collect();
+    // `-z` emits `<path> NUL <attr> NUL <value> NUL` per path, and a value can
+    // legitimately be empty (`merge=`). Split on every terminator instead of
+    // dropping empty fields, which would misalign every following record.
+    let bytes = &result.stdout.bytes;
+    let fields: Vec<&[u8]> = match bytes.split_last() {
+        None => Vec::new(),
+        Some((0, body)) => body.split(|byte| *byte == 0).collect(),
+        Some(_) => anyhow::bail!("truncated git check-attr output"),
+    };
     anyhow::ensure!(
         fields.len().is_multiple_of(3),
         "invalid git check-attr output"
     );
     let mut matches = BTreeMap::new();
     for item in fields.as_chunks::<3>().0 {
+        anyhow::ensure!(!item[0].is_empty(), "invalid git check-attr output");
         let path = std::str::from_utf8(item[0])?.to_owned();
         let value = std::str::from_utf8(item[2])?;
         if refused.names.contains(value) || (value == "unspecified" && refused.default.is_some()) {
@@ -1008,7 +1033,7 @@ fn regenerate_merge(
             scratch.verify().ok()?;
             thegn_core::util::note_core_git_spawn_at_site();
             let _ = git_fence::cmd(&tmp) // best-effort: regenerate paths are rewritten below; the unmerged check catches the rest
-                .args(["checkout", "--theirs", "--", p])
+                .args(["--literal-pathspecs", "checkout", "--theirs", "--", p])
                 .output();
         }
         // Resolve only the declared conflict entries to establish the clean
@@ -2009,9 +2034,16 @@ struct DiagnosisBudget {
 
 impl DiagnosisBudget {
     fn new(gates: usize, duration: Duration) -> Self {
+        let now = Instant::now();
+        // `diagnosis_timeout_secs` is user config: a huge value means
+        // "effectively unbounded" and must not overflow `Instant` (a panic).
+        let deadline = now
+            .checked_add(duration)
+            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
+            .unwrap_or(now);
         Self {
             gates_left: gates,
-            deadline: Instant::now() + duration,
+            deadline,
             base_verdicts: HashMap::new(),
             exhausted_recorded: false,
         }
@@ -3451,12 +3483,23 @@ mod tests {
 
     #[test]
     fn parse_merge_config_collects_driver_names_and_default() {
-        let parsed = parse_merge_config(b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.default\nfallback\0").unwrap();
+        let parsed = parse_merge_config(
+            b"merge.foo.driver\ncommand\0merge.dotted.name.driver\nother\0merge.metadata-only.name\nMetadata only\0merge.default\nfallback\0",
+        )
+        .unwrap();
         assert_eq!(
             parsed.names,
-            HashSet::from(["foo".into(), "dotted.name".into()])
+            HashSet::from(["foo".into(), "dotted.name".into(), "metadata-only".into()])
         );
-        assert_eq!(parsed.default.as_deref(), Some("fallback"));
+        // `fallback` names no configured driver, so Git falls back to its
+        // built-in merge and there is nothing to refuse.
+        assert_eq!(parsed.default, None);
+        let custom =
+            parse_merge_config(b"merge.default\nfoo\0merge.foo.driver\ncommand\0").unwrap();
+        assert_eq!(custom.default.as_deref(), Some("foo"));
+        let builtin = parse_merge_config(b"merge.default\ntext\0").unwrap();
+        assert!(builtin.is_empty(), "{builtin:?}");
+        assert!(builtin.overrides().is_empty());
         assert!(parse_merge_config(b"").unwrap().is_empty());
         assert!(parse_merge_config(b"merge.bad=name.driver\ncmd\0").is_err());
         assert!(parse_merge_config(b"merge.bad.driver\ncmd\0merge.bad.driver\ncmd=evil\0").is_ok());
@@ -4709,6 +4752,87 @@ mod tests {
                 .out(&["worktree", "list", "--porcelain"])
                 .contains("tg-drivermerge-")
         );
+    }
+
+    /// `merge.default = text` names Git's built-in merge, not a custom driver.
+    /// Refusing it used to inject `merge.text.driver=false`, which defines a
+    /// user driver that always fails, so a clean both-sides edit was deferred.
+    #[test]
+    fn builtin_merge_default_does_not_turn_clean_merges_into_conflicts() {
+        let repo = Repo::new("builtin-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit("data.txt", "one\ntwo\nthree\nfour\nfive\n", "seed");
+        repo.feature("feat", "data.txt", "ONE\ntwo\nthree\nfour\nfive\n");
+        repo.commit("data.txt", "one\ntwo\nthree\nfour\nFIVE\n", "main edit");
+        git(&repo.dir, &["config", "merge.default", "text"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced, "{report:?}");
+        assert_eq!(report.landed.len(), 1, "{report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn metadata_only_custom_driver_with_builtin_default_defers_branch() {
+        let repo = Repo::new("metadata-only-driver-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit("data.txt", "base\n", "seed");
+        repo.feature("feat", "data.txt", "feature\n");
+        repo.commit("data.txt", "main\n", "main edit");
+        git(&repo.dir, &["config", "merge.default", "text"]);
+        git(&repo.dir, &["config", "merge.text.name", "Text driver"]);
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced, "{report:?}");
+        assert!(report.landed.is_empty(), "{report:?}");
+        assert_eq!(report.deferred.len(), 1, "{report:?}");
+        assert!(
+            report.deferred[0]
+                .driver_refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("data.txt") && reason.contains("text")),
+            "{report:?}"
+        );
+    }
+
+    /// An empty attribute value (`merge=`) is a real `-z` field. Dropping it
+    /// misaligned the records, so the probe failed (or misread later paths)
+    /// and an ordinary conflict was reported as a refused custom driver.
+    #[test]
+    fn conflict_driver_probe_keeps_empty_attribute_values_aligned() {
+        let repo = Repo::new("empty-merge-attr");
+        git(&repo.dir, &["config", "merge.custom.driver", "false"]);
+        repo.commit(
+            ".gitattributes",
+            "a.txt merge=\nb.txt merge=\nc.txt merge=\nd.txt merge=custom\n",
+            "attrs",
+        );
+        let refused = configured_merge_drivers(&repo.dir).unwrap();
+        let one = configured_conflict_drivers(&repo.dir, &["a.txt".into()], &refused).unwrap();
+        assert!(one.is_empty(), "{one:?}");
+        let paths: Vec<String> = ["a.txt", "b.txt", "c.txt", "d.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let all = configured_conflict_drivers(&repo.dir, &paths, &refused).unwrap();
+        assert_eq!(
+            all,
+            BTreeMap::from([("d.txt".to_string(), "custom".to_string())])
+        );
+    }
+
+    #[test]
+    fn huge_diagnosis_timeout_is_unbounded_not_a_panic() {
+        let max_toml = Duration::from_secs(i64::MAX as u64);
+        let budget = DiagnosisBudget::new(1, max_toml);
+        assert!(!budget.exhausted());
+        assert!(!budget.deadline_reached());
+        let budget = DiagnosisBudget::new(1, Duration::MAX);
+        assert!(!budget.exhausted());
     }
 
     #[test]
@@ -6312,6 +6436,63 @@ mod tests {
         assert!(
             !worktrees.contains("tg-foldregen-"),
             "regeneration scratch worktree leaked: {worktrees}"
+        );
+    }
+
+    #[test]
+    fn regeneration_checkout_treats_pathspec_magic_filename_literally() {
+        let repo = Repo::new("regen-literal-pathspec");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        let path = ":(glob)*.lock";
+        std::fs::write(repo.dir.join(path), "base\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"],
+        );
+        git(&repo.dir, &["checkout", "-q", "-b", "incoming"]);
+        std::fs::write(repo.dir.join(path), "incoming\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "incoming",
+            ],
+        );
+        let theirs = repo.out(&["rev-parse", "HEAD"]);
+        git(&repo.dir, &["checkout", "-q", "main"]);
+        std::fs::write(repo.dir.join(path), "ours\n").unwrap();
+        git(&repo.dir, &["--literal-pathspecs", "add", "--", path]);
+        git(
+            &repo.dir,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "ours"],
+        );
+        let ours = repo.out(&["rev-parse", "HEAD"]);
+
+        let tree = regenerate_merge(
+            &repo.dir,
+            &ours,
+            &theirs,
+            &[path.into()],
+            // Output must stay inside the conflict set (regenerate_merge
+            // refuses untracked output), so rewrite the conflicted file itself.
+            "test \"$(cat -- ':(glob)*.lock')\" = incoming && printf 'regenerated\\n' > ':(glob)*.lock'",
+            DRIVER_SUBPROCESS_TIMEOUT,
+            &[],
+            // Host execution: the sealed default needs an admitted gate config.
+            thegn_core::config::GateSandbox::Off,
+        );
+        let tree = tree.expect("regeneration should observe the incoming file");
+        assert_eq!(
+            repo.out(&["show", &format!("{tree}:{path}")]),
+            "regenerated"
         );
     }
 
