@@ -598,12 +598,6 @@ it cannot carry phone approvals.
 - **THEN** ordinary notifications remain configured, the daemon skips phone
   approval delivery, and Lead readiness reports the approval limitation
 
-#### Scenario: Approval controls are visible in Full view
-
-- **WHEN** an approval request is visible in the Full Notifications section
-- **THEN** the list labels the Approvals group and the hint row shows `y`
-  approve and `n` reject
-
 ### Requirement: Notice frames are opt-in
 
 The event stream SHALL deliver `Notice` frames only to subscribers whose
