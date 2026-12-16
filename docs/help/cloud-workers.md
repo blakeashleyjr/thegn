@@ -110,6 +110,12 @@ The ledger's `workers.status` read reports recorded lifecycle state even when
 provider-side status (`STATUS`) is absent. Collection still requires an
 integrated provider that supports results.
 
+`thegn doctor` checks whether the local `codex` executable supports the
+non-interactive Cloud resume CLI surface. It requires Codex CLI 0.175.0 or
+newer and both `--cloud` and `--json` in `codex exec resume --help`. This local
+check reports CLI readiness; it does not register or enable a Codex worker
+provider.
+
 ## Results and trust
 
 Collect a completed worker before archiving it. Collection records the result

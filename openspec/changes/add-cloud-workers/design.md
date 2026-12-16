@@ -170,3 +170,9 @@ operator surfaces and MUST NOT be exposed through MCP or plugins. When its
 operator route is registered, integration checks MUST prove operator
 authorization is required there; an HTTP or CLI projection alone does not
 establish authorization.
+
+`thegn doctor` probes the local Codex CLI's `exec resume` help with bounded
+`codex --version` and `codex exec resume --help` invocations. It reports the
+Cloud exec surface available only for version 0.175.0 or newer when both
+`--cloud` and `--json` are declared. This probe is diagnostic and does not by
+itself register or enable the Codex worker provider.

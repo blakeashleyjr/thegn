@@ -2,6 +2,33 @@
 
 ## ADDED Requirements
 
+### Requirement: Doctor reports local Codex Cloud exec resume support
+
+`thegn doctor` SHALL probe the local Codex CLI with bounded `codex --version`
+and `codex exec resume --help` commands. It SHALL report the Cloud exec resume
+surface as supported only for version 0.175.0 or newer when both `--cloud` and
+`--json` are declared options. Text and JSON output SHALL report the same
+support decision and, when unavailable, the same reason. The probe SHALL be
+diagnostic only and SHALL NOT register or enable a worker provider.
+
+#### Scenario: Supported Codex CLI exposes the required options
+
+- **WHEN** the local CLI is version 0.175.0 or newer and declares both options
+- **THEN** doctor reports Cloud exec resume as available with no unavailable
+  reason
+
+#### Scenario: Codex executable or required option is unavailable
+
+- **WHEN** Codex is missing, below the minimum version, or its resume help does
+  not declare either required option
+- **THEN** text and JSON doctor output report unavailable with the same reason
+
+#### Scenario: Codex probe times out
+
+- **WHEN** a bounded version or help command exceeds its timeout
+- **THEN** doctor reports the surface as unavailable with a timeout reason in
+  both text and JSON output
+
 ### Requirement: Worker failures have stable codes
 
 Worker lifecycle failures SHALL expose a stable machine-readable code and an
