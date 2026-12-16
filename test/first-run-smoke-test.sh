@@ -52,9 +52,11 @@ make_fixture "$TMP/thegn" ':'
 expect_pass "$TMP/thegn"
 
 make_fixture "$TMP/thegn-write" 'printf x > "$PWD/empty-path/git" || exit 8'
-expect_fail_for "$TMP/thegn-write" 'write outside XDG directories|Permission denied'
+expect_fail_for "$TMP/thegn-write" 'write outside XDG directories|Permission denied|Operation not permitted'
 
-make_fixture "$TMP/thegn-child" '/usr/bin/setsid -f /bin/sleep 60 >/dev/null 2>&1 </dev/null'
+# script(1) hangs up its session on exit. Detach with setsid where it exists;
+# macOS has none, so ignore SIGHUP before forking (nohup races the hangup).
+make_fixture "$TMP/thegn-child" 'if [[ -x /usr/bin/setsid ]]; then /usr/bin/setsid -f /bin/sleep 60 >/dev/null 2>&1 </dev/null; else trap "" HUP; /bin/sleep 60 >/dev/null 2>&1 </dev/null & fi'
 expect_fail_for "$TMP/thegn-child" 'run-owned processes survived quit'
 
 echo "first-run smoke harness tests passed"
