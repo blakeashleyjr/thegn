@@ -66,8 +66,70 @@ fn failures() -> &'static Mutex<HashMap<String, Instant>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn record_failure(worktree: &str) {
+    if let Ok(mut failures) = failures().lock() {
+        failures.insert(worktree.to_string(), Instant::now());
+    }
+}
+
+fn is_in_failure_backoff(worktree: &str) -> bool {
+    failures()
+        .lock()
+        .ok()
+        .and_then(|failures| failures.get(worktree).map(|at| at.elapsed() < FAILURE_BACKOFF))
+        .unwrap_or(false)
+}
+
+fn healable_destroying_row(rows: Vec<HibernationRow>, now: i64) -> Option<HibernationRow> {
+    // Keep the full diagnostic sweep even if an eligible row appears early.
+    // The DB returns newest-first, while recovery historically chose the
+    // oldest eligible row after examining every timestamp.
+    for row in &rows {
+        if thegn_core::time_policy::age_seconds(now, row.updated_at).is_none() {
+            tracing::warn!(
+                target: "thegn::hibernate",
+                worktree = %row.worktree_path,
+                "quarantined hibernation state with invalid/future update time; reconcile state; no destructive recovery attempted"
+            );
+        }
+    }
+    rows.into_iter()
+        .filter(|row| {
+            row.state == "destroying"
+                && thegn_core::time_policy::age_seconds(now, row.updated_at)
+                    .is_some_and(|age| age >= HEAL_AFTER_SECS)
+                && !is_in_failure_backoff(&row.worktree_path)
+        })
+        .min_by_key(|row| row.updated_at)
+}
+
 /// One hibernation cycle at a time, process-wide.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+enum SchedulingDecision {
+    FinishDestroy(HibernationRow),
+    Hibernate(String),
+    None,
+}
+
+fn scheduling_decision(
+    rows: Vec<HibernationRow>,
+    now: i64,
+    has_hibernate_enabled_env: bool,
+    candidates: &[HibernateCandidate],
+) -> SchedulingDecision {
+    if let Some(row) = healable_destroying_row(rows, now) {
+        return SchedulingDecision::FinishDestroy(row);
+    }
+    if !has_hibernate_enabled_env {
+        return SchedulingDecision::None;
+    }
+    decide_hibernate(candidates)
+        .into_iter()
+        .next()
+        .map(SchedulingDecision::Hibernate)
+        .unwrap_or(SchedulingDecision::None)
+}
 
 /// Sidebar cache of worktrees currently in a hibernation cycle (any row
 /// state). Refreshed on the hydration cadence; read at render time (a mutex
@@ -81,14 +143,30 @@ fn hibernated_cache() -> &'static Mutex<std::collections::BTreeSet<String>> {
 /// Refresh the render cache from the DB; returns the set for `SidebarStatus`
 /// (whose equality diff drives the repaint when the set changes).
 pub(crate) fn refresh_hibernated(db: &thegn_core::db::Db) -> std::collections::BTreeSet<String> {
-    let set: std::collections::BTreeSet<String> = db
-        .hibernations()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.worktree_path)
-        .collect();
-    if let Ok(mut c) = hibernated_cache().lock() {
-        *c = set.clone();
+    refresh_hibernated_from(db.hibernations())
+}
+
+fn refresh_hibernated_from(
+    read: anyhow::Result<Vec<HibernationRow>>,
+) -> std::collections::BTreeSet<String> {
+    let rows = match read {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::hibernate",
+                error = %format!("{error:#}"),
+                "keeping cached hibernation state because the database read failed"
+            );
+            return hibernated_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
+    };
+    let set: std::collections::BTreeSet<String> =
+        rows.into_iter().map(|row| row.worktree_path).collect();
+    if let Ok(mut cache) = hibernated_cache().lock() {
+        *cache = set.clone();
     }
     set
 }
@@ -158,10 +236,7 @@ pub(crate) fn open_store(cfg: &SnapshotStoreConfig) -> anyhow::Result<Box<dyn Sn
 /// Throttled entry, called from the hydration thread next to the reapers.
 /// Cheap when nothing is eligible; the actual cycle runs on its own thread.
 pub fn tick(session: &crate::session::Session, cfg: &Config) {
-    // A host with no hibernate-eligible env pays nothing here.
-    if !cfg.env.values().any(|e| e.provider.hibernate_enabled()) {
-        return;
-    }
+    let has_hibernate_enabled_env = cfg.env.values().any(|e| e.provider.hibernate_enabled());
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST
@@ -182,30 +257,31 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
     // Healing sweep for rows a crash left mid-cycle (cheap DB reads; any
     // provider work happens in the spawned cycle below).
     let now = thegn_core::util::now();
-    let mut heal: Option<HibernationRow> = None;
-    for row in db.hibernations().unwrap_or_default() {
-        let Some(age) = thegn_core::time_policy::age_seconds(now, row.updated_at) else {
-            tracing::warn!(target: "thegn::hibernate", worktree = %row.worktree_path, "quarantined hibernation state with invalid/future update time; reconcile state; no destructive recovery attempted");
-            continue;
-        };
-        match row.state.as_str() {
-            // Crashed mid-capture: the VM is alive and the snapshot never
-            // verified — drop the row so a later pass recaptures fresh.
-            "capturing" if age >= HEAL_AFTER_SECS => {
-                tracing::warn!(
-                    target: "thegn::hibernate",
-                    worktree = %row.worktree_path,
-                    "discarding stale mid-capture hibernation intent (crash?)"
-                );
-                let _ = db.delete_hibernation(&row.worktree_path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            }
-            // Snapshot verified but the destroy never confirmed: finish it.
-            "destroying" if age >= HEAL_AFTER_SECS => heal = Some(row),
-            _ => {}
+    let rows = db.hibernations().unwrap_or_default();
+    for row in &rows {
+        // Crashed mid-capture: the VM is alive and the snapshot never
+        // verified — drop the row so a later pass recaptures fresh.
+        if row.state == "capturing"
+            && thegn_core::time_policy::age_seconds(now, row.updated_at)
+                .is_some_and(|age| age >= HEAL_AFTER_SECS)
+        {
+            tracing::warn!(
+                target: "thegn::hibernate",
+                worktree = %row.worktree_path,
+                "discarding stale mid-capture hibernation intent (crash?)"
+            );
+            let _ = db.delete_hibernation(&row.worktree_path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
-    if let Some(row) = heal {
-        spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+    // Recovery is independent of whether any current environment can start a
+    // new hibernation. Check only after stale persisted rows have been swept.
+    if !has_hibernate_enabled_env {
+        match scheduling_decision(rows, now, false, &[]) {
+            SchedulingDecision::FinishDestroy(row) => {
+                spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+            }
+            SchedulingDecision::Hibernate(_) | SchedulingDecision::None => {}
+        }
         return;
     }
 
@@ -237,11 +313,7 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             .provider
             .hibernate_idle(cfg.lifecycle.hibernate_after_secs);
         let busy = states.get(&g.name).map(|s| s == "active").unwrap_or(false);
-        let in_backoff = failures()
-            .lock()
-            .ok()
-            .and_then(|f| f.get(&g.path).map(|t| t.elapsed() < FAILURE_BACKOFF))
-            .unwrap_or(false);
+        let in_backoff = is_in_failure_backoff(&g.path);
         let Some(already_hibernated) = hibernated_state(&g.path, db.hibernation_for(&g.path))
         else {
             continue;
@@ -261,15 +333,15 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             already_hibernated,
         });
     }
-    if let Some(wt) = decide_hibernate(&cands).into_iter().next() {
-        let env_name = envs.remove(&wt).unwrap_or_default();
-        spawn_cycle(
-            cfg.clone(),
-            Cycle::Hibernate {
-                worktree: wt,
-                env_name,
-            },
-        );
+    match scheduling_decision(rows, now, true, &cands) {
+        SchedulingDecision::FinishDestroy(row) => {
+            spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+        }
+        SchedulingDecision::Hibernate(worktree) => {
+            let env_name = envs.remove(&worktree).unwrap_or_default();
+            spawn_cycle(cfg.clone(), Cycle::Hibernate { worktree, env_name });
+        }
+        SchedulingDecision::None => {}
     }
 }
 
@@ -316,10 +388,13 @@ fn note_cycle_failure(worktree: &str, backend: SnapshotBackend, error: &anyhow::
             format!("hibernate {worktree}: {error}; the sandbox is kept (will retry later)")
         }
     };
-    if let Ok(mut f) = failures().lock() {
-        f.insert(worktree.to_string(), Instant::now());
-    }
+    record_failure(worktree);
     warning
+}
+
+fn note_finish_destroy_failure(worktree: &str, warning: String) {
+    record_failure(worktree);
+    thegn_core::msg::warn(&warning);
 }
 
 fn spawn_cycle(cfg: Config, cycle: Cycle) {
@@ -363,9 +438,23 @@ fn spawn_cycle(cfg: Config, cycle: Cycle) {
 /// instance teardown is outstanding. Destroy is idempotent (404 = gone).
 fn finish_destroy(cfg: &Config, row: &HibernationRow) {
     let Some(env) = cfg.env.get(&row.env_name) else {
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: cannot finish destroying {} for {}: env {} is no longer configured; will retry after backoff",
+                row.sandbox_name, row.worktree_path, row.env_name
+            ),
+        );
         return;
     };
     let Some(provider) = crate::agent::provider_for_named(&env.provider, &row.sandbox_name) else {
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: cannot finish destroying {} for {}: provider is not configured or credentials are unavailable; will retry after backoff",
+                row.sandbox_name, row.worktree_path
+            ),
+        );
         return;
     };
     if let Err(error) = crate::remote_enqueue_auth::revoke_for_sandbox(
@@ -373,14 +462,20 @@ fn finish_destroy(cfg: &Config, row: &HibernationRow) {
         &row.sandbox_name,
         Some(&row.worktree_path),
     ) {
-        thegn_core::msg::warn(&format!(
-            "hibernate: refusing to destroy {} because route-to-host credential revocation failed: {error:#}",
-            row.sandbox_name
-        ));
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: refusing to destroy {} because route-to-host credential revocation failed: {error:#}; will retry after backoff",
+                row.sandbox_name
+            ),
+        );
         return;
     }
     match block_on_provider(|| async { provider.destroy(&row.sandbox_name).await }) {
         Ok(()) => {
+            if let Ok(mut failures) = failures().lock() {
+                failures.remove(&row.worktree_path);
+            }
             if let Ok(db) = thegn_core::db::Db::open() {
                 let _ = db.set_hibernation_state(&row.worktree_path, "hibernated", None); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 // best-effort: a claimed spare's pool row must not linger.
@@ -404,10 +499,13 @@ fn finish_destroy(cfg: &Config, row: &HibernationRow) {
                 row.worktree_path, row.snapshot_id
             ));
         }
-        Err(e) => thegn_core::msg::warn(&format!(
-            "hibernate: destroy {} failed: {e}; will retry",
-            row.sandbox_name
-        )),
+        Err(e) => note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: destroy {} failed: {e}; will retry after backoff",
+                row.sandbox_name
+            ),
+        ),
     }
 }
 
@@ -1295,6 +1393,102 @@ mod tests {
         assert!(warning.contains("will retry later"));
         assert!(failures().lock().unwrap().contains_key(&ordinary_worktree));
         failures().lock().unwrap().remove(&ordinary_worktree);
+    }
+
+    #[test]
+    fn heal_selection_skips_backed_off_rows_and_keeps_scanning() {
+        let first = format!("/wt/hibernator-heal-backed-off-{}", std::process::id());
+        let second = format!("/wt/hibernator-heal-ready-{}", std::process::id());
+        record_failure(&first);
+        let mut backed_off = row("destroying", "snapshot-1");
+        backed_off.worktree_path = first.clone();
+        backed_off.updated_at = 1;
+        let mut ready = row("destroying", "snapshot-2");
+        ready.worktree_path = second.clone();
+        ready.updated_at = 1;
+
+        let selected = healable_destroying_row(vec![backed_off.clone(), ready], i64::MAX);
+        assert_eq!(selected.map(|r| r.worktree_path), Some(second.clone()));
+        assert!(healable_destroying_row(vec![backed_off], i64::MAX).is_none());
+
+        failures().lock().unwrap().remove(&first);
+    }
+
+    #[test]
+    fn missing_environment_recovery_backs_off_then_scheduling_selects_other_worktree() {
+        let failed_worktree = format!("/wt/hibernator-missing-env-{}", std::process::id());
+        let eligible_worktree = format!("/wt/hibernator-eligible-{}", std::process::id());
+        let mut failed = row("destroying", "snapshot-missing-env");
+        failed.worktree_path = failed_worktree.clone();
+        failed.updated_at = 1;
+
+        let recovery = scheduling_decision(vec![failed.clone()], i64::MAX, false, &[]);
+        assert!(matches!(recovery, SchedulingDecision::FinishDestroy(_)));
+
+        // This is the production recovery path: an absent configured env must
+        // warn and record failure instead of leaving the row silently stuck.
+        finish_destroy(&Config::default(), &failed);
+        assert!(is_in_failure_backoff(&failed_worktree));
+
+        // The next scheduler pass sees the persisted destroying row, skips it
+        // during backoff, and still runs ordinary candidate selection.
+        let decision = scheduling_decision(
+            vec![failed],
+            i64::MAX,
+            true,
+            &[HibernateCandidate {
+                worktree: eligible_worktree.clone(),
+                is_active: false,
+                has_pane: false,
+                busy: false,
+                idle_secs: 60,
+                hibernate_enabled: true,
+                after_secs: 30,
+                already_hibernated: false,
+            }],
+        );
+        assert!(matches!(
+            decision,
+            SchedulingDecision::Hibernate(worktree) if worktree == eligible_worktree
+        ));
+        failures().lock().unwrap().remove(&failed_worktree);
+    }
+
+    #[test]
+    fn heal_selection_keeps_oldest_eligible_row_order() {
+        let mut newer = row("destroying", "snapshot-newer");
+        newer.worktree_path = "/wt/newer".into();
+        newer.updated_at = 20;
+        let mut older = row("destroying", "snapshot-older");
+        older.worktree_path = "/wt/older".into();
+        older.updated_at = 10;
+
+        let selected = healable_destroying_row(vec![newer, older], i64::MAX);
+
+        assert_eq!(selected.map(|row| row.worktree_path), Some("/wt/older".into()));
+    }
+
+    #[test]
+    fn hibernated_cache_survives_a_transient_database_read_error() {
+        let original = hibernated_cache().lock().unwrap().clone();
+        let cached = std::collections::BTreeSet::from(["/wt/hibernated".to_string()]);
+        *hibernated_cache().lock().unwrap() = cached.clone();
+
+        let refreshed = refresh_hibernated_from(Err(anyhow::anyhow!("database is locked")));
+
+        assert_eq!(refreshed, cached);
+        assert_eq!(*hibernated_cache().lock().unwrap(), cached);
+        *hibernated_cache().lock().unwrap() = original;
+    }
+
+    #[test]
+    fn failed_heal_records_a_retry_backoff() {
+        let worktree = format!("/wt/hibernator-destroy-failure-{}", std::process::id());
+
+        note_finish_destroy_failure(&worktree, "destroy failed".to_string());
+
+        assert!(is_in_failure_backoff(&worktree));
+        failures().lock().unwrap().remove(&worktree);
     }
 
     #[test]
