@@ -2898,7 +2898,7 @@ mod tests {
             DrawerScope::Worktree,
             FILES_OCCUPANT_ID,
             a,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2929,7 +2929,7 @@ mod tests {
             DrawerScope::Worktree,
             "tool:db",
             b,
-            None,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
@@ -2988,9 +2988,10 @@ mod tests {
         );
         assert!(runtime.visible.is_none());
 
-        runtime.reconcile(
+        runtime.reconcile_with_identity(
             &cfg,
             a,
+            Some(&identity),
             &mut panes,
             Rect {
                 x: 0,
