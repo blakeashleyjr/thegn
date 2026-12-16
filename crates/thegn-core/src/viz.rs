@@ -349,12 +349,24 @@ impl UnitFmt {
         }
         match unit {
             // 0–100 is the common case ("42%"), but a per-core sum is unbounded.
-            Unit::Percent if v.abs() < 10_000.0 => format!("{v:.0}%"),
+            Unit::Percent if v.abs() < 10_000.0 => {
+                let label = format!("{v:.0}%");
+                if label.chars().count() <= 5 {
+                    label
+                } else {
+                    si(v, 1000.0, &["%", "k%", "M%"])
+                }
+            }
             Unit::Percent => si(v, 1000.0, &["%", "k%", "M%"]),
             Unit::Celsius => {
                 let c = self.display_temp(v);
                 if c.abs() < 10_000.0 {
-                    format!("{c:.0}°")
+                    let label = format!("{c:.0}°");
+                    if label.chars().count() <= 5 {
+                        label
+                    } else {
+                        si(c, 1000.0, &["°", "k°"])
+                    }
                 } else {
                     si(c, 1000.0, &["°", "k°"])
                 }
@@ -367,11 +379,32 @@ impl UnitFmt {
             // Bit rates are decimal by universal convention (100 Mbps is 10^8
             // bits), regardless of how the user likes byte *totals* counted.
             Unit::BitsPerSec => si(v * 8.0, 1000.0, &["b", "K", "M", "G", "T", "P"]),
-            Unit::Ratio if v.abs() < 100.0 => format!("{v:.2}"),
-            Unit::Ratio if v.abs() < 100_000.0 => format!("{v:.0}"),
+            Unit::Ratio if v.abs() < 100.0 => {
+                let label = format!("{v:.2}");
+                if label.chars().count() <= 5 {
+                    label
+                } else {
+                    si(v, 1000.0, &["", "k", "M", "G"])
+                }
+            }
+            Unit::Ratio if v.abs() < 100_000.0 => {
+                let label = format!("{v:.0}");
+                if label.chars().count() <= 5 {
+                    label
+                } else {
+                    si(v, 1000.0, &["", "k", "M", "G"])
+                }
+            }
             Unit::Ratio => si(v, 1000.0, &["", "k", "M", "G"]),
             Unit::Megahertz => self.fmt_freq(v),
-            Unit::Watts if v.abs() < 1000.0 => format!("{v:.0}W"),
+            Unit::Watts if v.abs() < 1000.0 => {
+                let label = format!("{v:.0}W");
+                if label.chars().count() <= 5 {
+                    label
+                } else {
+                    si(v, 1000.0, &["W", "kW", "MW"])
+                }
+            }
             Unit::Watts => si(v, 1000.0, &["W", "kW", "MW"]),
         }
     }
@@ -443,13 +476,26 @@ impl UnitFmt {
             FreqMode::Auto => si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"]),
             // Past 9999 MHz the plain form is 6 cells; fall back rather than
             // overflow the gutter.
-            FreqMode::Mhz if mhz.abs() < 10_000.0 => format!("{mhz:.0}M"),
+            FreqMode::Mhz if mhz.abs() < 10_000.0 => {
+                let label = format!("{mhz:.0}M");
+                if label.chars().count() <= 5 {
+                    label
+                } else {
+                    si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"])
+                }
+            }
             FreqMode::Mhz => si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"]),
             FreqMode::Ghz => {
-                let g = (mhz / 1000.0).abs();
-                if g < 10.0 {
-                    format!("{g:.1}G")
-                } else if g < 10_000.0 {
+                let g = mhz / 1000.0;
+                let magnitude = g.abs();
+                if magnitude < 10.0 {
+                    let label = format!("{g:.1}G");
+                    if label.chars().count() <= 5 {
+                        label
+                    } else {
+                        format!("{g:.0}G")
+                    }
+                } else if magnitude < 10_000.0 {
                     format!("{g:.0}G")
                 } else {
                     si(mhz * 1e6, 1000.0, &["Hz", "k", "M", "G", "T"])
@@ -480,6 +526,7 @@ impl ByteBase {
 /// still fits the five-cell budget. Raising it to the divisor would admit
 /// `1023Kb`.
 fn si(v: f32, step: f32, suffixes: &[&str]) -> String {
+    let negative = v < 0.0;
     let mut v = v.abs();
     let mut i = 0;
     // Every threshold here is the ROUNDED boundary, not the arithmetic one:
@@ -490,6 +537,21 @@ fn si(v: f32, step: f32, suffixes: &[&str]) -> String {
     while v >= 999.5 && i + 1 < suffixes.len() {
         v /= step;
         i += 1;
+    }
+    if negative {
+        let suffix = suffixes[i];
+        if v < 9.95 {
+            let precise = format!("-{v:.1}{suffix}");
+            if precise.chars().count() <= 5 {
+                return precise;
+            }
+        }
+        let rounded = format!("-{v:.0}{suffix}");
+        if rounded.chars().count() <= 5 {
+            return rounded;
+        }
+        let digits = 5usize.saturating_sub(1 + suffix.chars().count());
+        return format!("-{}{suffix}", "9".repeat(digits));
     }
     if i == 0 {
         format!("{v:.0}{}", suffixes[0])
@@ -773,6 +835,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_negative_units_keep_their_sign_within_the_gutter_budget() {
+        assert_eq!(Unit::Watts.fmt(-1500.0), "-2kW");
+        assert_eq!(Unit::Watts.fmt(-999.9), "-1kW");
+        assert_eq!(Unit::Percent.fmt(-9999.0), "-10k%");
+        assert_eq!(Unit::Celsius.fmt(-9999.0), "-10k°");
+        assert_eq!(Unit::Ratio.fmt(-99.99), "-100");
+
+        let ghz = UnitFmt {
+            freq: FreqMode::Ghz,
+            ..UnitFmt::RAW
+        };
+        assert_eq!(ghz.fmt(Unit::Megahertz, -3200.0), "-3.2G");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -800.0), "-0.8G");
+        assert_eq!(ghz.fmt(Unit::Megahertz, -9999.0), "-10G");
+        assert_eq!(Unit::Megahertz.fmt(-3200.0), "-3.2G");
+        let mhz = UnitFmt {
+            freq: FreqMode::Mhz,
+            ..UnitFmt::RAW
+        };
+        assert_eq!(mhz.fmt(Unit::Megahertz, -3200.0), "-3.2G");
+        for s in [
+            Unit::Watts.fmt(-1500.0),
+            ghz.fmt(Unit::Megahertz, -3200.0),
+            ghz.fmt(Unit::Megahertz, -800.0),
+        ] {
+            assert!(s.chars().count() <= 5, "{s:?} exceeds the gutter budget");
+        }
+    }
+
     /// Every context a user can configure.
     fn every_context() -> Vec<UnitFmt> {
         let mut out = Vec::new();
@@ -797,6 +889,11 @@ mod tests {
                 for v in [
                     0.0_f32,
                     -1.0,
+                    -1500.0,
+                    -9999.0,
+                    -1e6,
+                    -1e12,
+                    -f32::MAX,
                     1.0,
                     9.99,
                     999.0,

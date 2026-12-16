@@ -207,6 +207,18 @@ show a misleading minus sign.
   available display width
 - **THEN** it displays zero without overflow marks or a negative sign
 
+### Requirement: Compact monitor units preserve negative readings
+
+Compact monitor unit labels SHALL retain a negative reading's sign when
+applying SI prefixes, including GHz frequency labels, and SHALL remain within
+the five-cell graph gutter budget.
+
+#### Scenario: A negative reading uses a compact unit
+
+- **WHEN** a negative watt or frequency reading is rendered with an SI prefix
+- **THEN** the compact label retains its negative sign and uses no more than
+  five terminal cells
+
 ### Requirement: Linux monitor collectors preserve partial readings
 
 Linux PSI sampling SHALL keep successfully read resources when another

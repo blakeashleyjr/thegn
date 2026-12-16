@@ -305,8 +305,9 @@ unless the owner overrides.
   `vercel.app` is never a default: any Vercel user can deploy there. A refusal
   degrades to the stream mode and never breaks the lane.
 - **OIDC has no refresh.** thegn reads the token's `exp` locally without
-  verifying it. `thegn doctor` shows "OIDC, expires in Xh". With under 5
-  minutes left, requests are refused: use a Vercel access token instead.
+  verifying it. `thegn doctor` shows the remaining time; under one minute is
+  shown as "OIDC, expires in under 1m". With under 5 minutes left, requests
+  are refused: use a Vercel access token instead.
 - **429.** A `Retry-After` of 20 s or less is honoured on retried operations;
   longer waits are refused with "rate limited by Vercel; retry after Ns".
   Create and run-wait are never retried after a 429.
