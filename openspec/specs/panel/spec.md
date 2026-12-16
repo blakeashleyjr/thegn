@@ -173,17 +173,23 @@ When the loaded issues span more than one team key (`THE` in `THE-12`), the Issu
 
 ### Requirement: Cross-repo "My Work" surface
 
-The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications); selecting a row MUST jump to its linked worktree, or offer to create one from the issue when none is linked.
+The panel SHALL provide a cross-repo `Mine` section listing actionable work (assigned issues, review-requested PRs, high-priority unread notifications). Enter MUST jump to a linked worktree; when none is linked, it MUST open the in-app PR view for a same-repo PR, otherwise open the browser when the row has a URL. Pressing `b` on an issue row MUST branch from that issue when a local checkout is available.
 
 #### Scenario: Row links to an existing worktree
 
 - **WHEN** the user selects a My Work row whose issue is linked to a worktree
 - **THEN** the session switches to that worktree
 
-#### Scenario: Row has no worktree yet
+#### Scenario: Enter opens an unlinked row
 
-- **WHEN** the selected row's issue has no linked worktree
-- **THEN** the panel offers to create a worktree from the issue
+- **WHEN** the selected row has no linked worktree
+- **THEN** Enter opens the in-app PR view for a same-repo PR, otherwise opens
+  the browser when the row has a URL
+
+#### Scenario: `b` branches an issue row
+
+- **WHEN** the selected row is an issue and a local checkout is available
+- **THEN** pressing `b` branches from that issue
 
 ### Requirement: Panel data hydrates off the event loop
 
