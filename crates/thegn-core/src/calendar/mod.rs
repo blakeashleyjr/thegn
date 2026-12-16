@@ -881,7 +881,7 @@ fn span_dates(
     let ordered = match (start, end) {
         (EventTime::Date { date: a }, EventTime::Date { date: b }) => a <= b,
         (EventTime::Zoned { local: a, zone: za }, EventTime::Zoned { local: b, zone: zb })
-            if za == zb =>
+            if za.same_zone(zb) =>
         {
             a <= b
         }
@@ -1134,7 +1134,7 @@ fn nominal_span(e: &CalEvent) -> Option<chrono::Duration> {
             Some(b.signed_duration_since(*a))
         }
         (EventTime::Zoned { local: a, zone: za }, EventTime::Zoned { local: b, zone: zb })
-            if za == zb && b >= a =>
+            if za.same_zone(zb) && b >= a =>
         {
             Some(b.signed_duration_since(*a))
         }

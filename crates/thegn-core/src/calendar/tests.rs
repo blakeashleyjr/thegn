@@ -1398,6 +1398,54 @@ fn zoned_series_with_utc_exdate_is_home_zone_invariant() {
 }
 
 #[test]
+fn recurring_case_variant_zone_endpoints_keep_local_duration_across_dst() {
+    let event = recurring(
+        zoned(2026, 3, 7, 9, 0, "America/New_York"),
+        zoned(2026, 3, 7, 9, 30, "america/new_york"),
+        "FREQ=DAILY;COUNT=4",
+    );
+    let occurrences = event.occurrences(d(2026, 3, 7), d(2026, 3, 10), Tz::UTC);
+
+    assert_eq!(occurrences.len(), 4);
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        let expected_date = d(2026, 3, 7)
+            .checked_add_days(Days::new(index as u64))
+            .unwrap();
+        let (EventTime::Zoned { local: start, .. }, EventTime::Zoned { local: end, .. }) =
+            (&occurrence.start, &occurrence.end)
+        else {
+            panic!("zoned recurrence changed its endpoint shape");
+        };
+        assert_eq!(start.date(), expected_date);
+        assert_eq!((start.hour(), start.minute()), (9, 0));
+        assert_eq!(end.signed_duration_since(*start), chrono::Duration::minutes(30));
+    }
+}
+
+#[test]
+fn recurring_spring_gap_start_can_resolve_past_its_wall_time_end() {
+    let event = recurring(
+        zoned(2026, 3, 7, 2, 30, "America/New_York"),
+        zoned(2026, 3, 7, 3, 10, "america/new_york"),
+        "FREQ=DAILY;COUNT=2",
+    );
+    let occurrences = event.occurrences(d(2026, 3, 7), d(2026, 3, 8), Tz::UTC);
+
+    assert_eq!(occurrences.len(), 2);
+    let gap_day = &occurrences[1];
+    assert_eq!(gap_day.start, zoned(2026, 3, 8, 2, 30, "America/New_York"));
+    assert_eq!(gap_day.end, zoned(2026, 3, 8, 3, 10, "America/New_York"));
+    assert_eq!(
+        gap_day.start.instant_in(Tz::UTC, GapPolicy::ShiftForward),
+        Some(utc(2026, 3, 8, 7, 30))
+    );
+    assert_eq!(
+        gap_day.end.instant_in(Tz::UTC, GapPolicy::ShiftForward),
+        Some(utc(2026, 3, 8, 7, 10))
+    );
+}
+
+#[test]
 fn instant_duration_remains_elapsed_time_across_spring_and_fall_transitions() {
     for (start, end, date) in [
         (
@@ -2141,6 +2189,23 @@ fn a_dst_gap_start_before_a_valid_end_is_a_point_not_an_error() {
         .occupied_dates_in(d(2026, 3, 1), d(2026, 3, 31), home)
         .unwrap()
         .collect();
+    assert_eq!(got, vec![d(2026, 3, 8)]);
+}
+
+#[test]
+fn case_variant_zone_gap_span_uses_wall_time_order_for_occupied_dates() {
+    let e = CalEvent::new(
+        "g-case",
+        "gap",
+        zoned(2026, 3, 8, 2, 30, "America/New_York"),
+        zoned(2026, 3, 8, 3, 10, "america/new_york"),
+    );
+    let home: Tz = "America/New_York".parse().unwrap();
+    let got: Vec<_> = e
+        .occupied_dates_in(d(2026, 3, 1), d(2026, 3, 31), home)
+        .unwrap()
+        .collect();
+
     assert_eq!(got, vec![d(2026, 3, 8)]);
 }
 
