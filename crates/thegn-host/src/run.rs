@@ -9853,7 +9853,7 @@ async fn event_loop<T: Terminal>(
                             },
                         );
                         let orphaned_sids =
-                            workspace_pool.retain_groups_for_removed_workspace(&slug);
+                            workspace_pool.retain_groups_for_removed_workspace(&slug, &mut panes);
                         crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                             current_config.daemon.clone(),
                             orphaned_sids,
@@ -16541,6 +16541,7 @@ async fn event_loop<T: Terminal>(
         let applied = crate::worktree_lifecycle::apply_completions(
             &mut session,
             &mut panes,
+            &mut workspace_pool,
             &mut model,
             &mut sb,
             &mut crate::handlers::tab_keys::GroupIndexedState {
@@ -16548,6 +16549,10 @@ async fn event_loop<T: Terminal>(
                 shell_watchdog_fired: &mut shell_watchdog_fired,
                 shell_watchdog_extended: &mut shell_watchdog_extended,
             },
+        );
+        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
+            current_config.daemon.clone(),
+            applied.orphaned_daemon_sessions,
         );
         sb.stamp_deleted(hydration_gen);
         dirty |= applied.changed;
@@ -24353,9 +24358,9 @@ async fn event_loop<T: Terminal>(
                                         shell_watchdog_extended: &mut shell_watchdog_extended,
                                     },
                                 );
-                                if !model.status.contains("failed to start") {
-                                    let orphaned_sids =
-                                        workspace_pool.retain_groups_for_removed_workspace(&slug);
+                                if keep_files && !model.status.contains("failed to start") {
+                                    let orphaned_sids = workspace_pool
+                                        .retain_groups_for_removed_workspace(&slug, &mut panes);
                                     crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
                                         current_config.daemon.clone(),
                                         orphaned_sids,
@@ -32207,14 +32212,6 @@ async fn event_loop<T: Terminal>(
                                                     &mut shell_watchdog_extended,
                                             },
                                         );
-                                    if !model.status.contains("failed to start") {
-                                        let orphaned_sids = workspace_pool
-                                            .retain_groups_for_removed_workspace(&slug);
-                                        crate::handlers::daemon_lifecycle::kill_orphaned_daemon_sessions(
-                                            current_config.daemon.clone(),
-                                            orphaned_sids,
-                                        );
-                                    }
                                     sb.marked.clear();
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     sb.focus_active_row(&mut model);

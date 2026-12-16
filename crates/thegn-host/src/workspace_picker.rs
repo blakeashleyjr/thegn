@@ -360,6 +360,8 @@ pub(crate) struct WorkspacePicker {
     #[cfg(test)]
     ranked_haystacks: usize,
     selected: usize,
+    /// Keep an offer selection stable while a config reload recomputes its destination.
+    offer_selected_refresh: bool,
     scroll_offset: usize,
     /// True while the off-loop `discover_repos` scan is in flight.
     scanning: bool,
@@ -482,6 +484,7 @@ impl WorkspacePicker {
             #[cfg(test)]
             ranked_haystacks: 0,
             selected: 0,
+            offer_selected_refresh: false,
             scroll_offset: 0,
             scanning: false,
             db_pending: false,
@@ -731,6 +734,16 @@ impl WorkspacePicker {
         cfg: thegn_core::config::Config,
         waker: TerminalWaker,
     ) {
+        // The create offer resolves bare names under `projects_dir`; a live
+        // reload of `workspaces_dir` must retarget it, or the offer keeps
+        // creating repos in the old directory until the picker is reopened.
+        if cfg.workspaces_dir != self.projects_dir {
+            self.offer_selected_refresh = self.selected == self.matches.len()
+                && self.create_offer().is_some();
+            self.projects_dir.clone_from(&cfg.workspaces_dir);
+            self.request_offer_lookup();
+            self.clamp_selection_and_scroll();
+        }
         if self.discovery_config_changed(&cfg) {
             self.spawn_discovery(cfg, waker);
         }
@@ -876,6 +889,10 @@ impl WorkspacePicker {
                 && event.query == self.query.as_str().trim()
             {
                 self.offer_lookup = Some((event.query, event.destination));
+                if self.offer_selected_refresh && self.create_offer().is_some() {
+                    self.selected = self.matches.len();
+                }
+                self.offer_selected_refresh = false;
                 self.clamp_selection_and_scroll();
                 changed = true;
             }
@@ -999,6 +1016,11 @@ impl WorkspacePicker {
     }
 
     fn clamp_selection_and_scroll(&mut self) {
+        if self.offer_selected_refresh {
+            self.selected = self.matches.len();
+            self.clamp_scroll();
+            return;
+        }
         let count = self.selectable_count();
         if self.selected >= count {
             self.selected = count.saturating_sub(1);
@@ -1037,6 +1059,7 @@ impl WorkspacePicker {
 
     /// Re-filter after a query edit (fuzzy mode) — resets the cursor row.
     fn on_query_edit(&mut self) {
+        self.offer_selected_refresh = false;
         self.selected = 0;
         self.scroll_offset = 0;
         self.request_offer_lookup();
@@ -1132,6 +1155,9 @@ impl WorkspacePicker {
         match self.mode {
             PickerMode::Fuzzy => match key {
                 KeyCode::Enter => {
+                    if self.offer_selected_refresh {
+                        return PickerOutcome::Pending;
+                    }
                     if self.selected < self.matches.len() {
                         self.selected_path()
                             .map(|p| PickerOutcome::OpenRepo(p.to_string()))
@@ -2868,6 +2894,53 @@ mod tests {
             p.live_workers.load(Ordering::SeqCst),
             MAX_LIVE_DISCOVERY_WORKERS - 1
         );
+    }
+
+    #[test]
+    fn config_reload_retargets_the_create_offer_at_the_new_projects_dir() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let old_dir = tempfile::tempdir().expect("old projects dir");
+        let new_dir = tempfile::tempdir().expect("new projects dir");
+        let mut p = picker(&["/code/foo-tool"]);
+        p.set_projects_dir(old_dir.path().to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        cache_offer(&mut p);
+        let (_, stale) = p.create_offer().expect("offer under the old dir");
+        assert!(stale.starts_with(&*old_dir.path().to_string_lossy()));
+        assert_eq!(p.selectable_count(), 2);
+        key(&mut p, KeyCode::DownArrow);
+        assert_eq!(p.selected, p.matches.len());
+
+        let cfg = thegn_core::config::Config {
+            repo_roots: p.scan_roots.clone(),
+            repo_scan_depth: p.scan_depth,
+            workspaces_dir: new_dir.path().to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        p.config_reloaded(cfg, waker);
+
+        assert_eq!(p.projects_dir, new_dir.path().to_string_lossy());
+        assert_eq!(key(&mut p, KeyCode::Enter), PickerOutcome::Pending);
+        assert!(
+            p.create_offer().is_none(),
+            "the old-dir offer must not survive a projects_dir reload"
+        );
+        let query = p.query.as_str().trim().to_string();
+        p.offer_lookup_tx
+            .send(OfferLookupEvent {
+                generation: p.offer_lookup_generation,
+                query: query.clone(),
+                destination: resolve_offer_destination(&query, &p.projects_dir),
+            })
+            .unwrap();
+        assert!(p.drain_offer_lookup());
+        assert_eq!(p.selected, p.matches.len());
+        let (_, fresh) = p.create_offer().expect("offer under the new dir");
+        assert!(fresh.starts_with(&*new_dir.path().to_string_lossy()));
+        assert_eq!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(fresh));
     }
 
     #[test]

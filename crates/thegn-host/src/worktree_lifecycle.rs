@@ -79,6 +79,7 @@ pub fn take_completions() -> Vec<LifecycleCompletion> {
 pub struct AppliedCompletions {
     pub changed: bool,
     pub land_on: Option<String>,
+    pub orphaned_daemon_sessions: Vec<String>,
 }
 
 /// Apply worker outcomes on the compositor loop. No hook, git, or filesystem
@@ -87,11 +88,20 @@ pub struct AppliedCompletions {
 pub fn apply_completions(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
     group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> AppliedCompletions {
-    apply_completion_batch(take_completions(), session, panes, model, sb, Some(group_indexed_state))
+    apply_completion_batch(
+        take_completions(),
+        session,
+        panes,
+        workspace_pool,
+        model,
+        sb,
+        Some(group_indexed_state),
+    )
 }
 
 /// Apply a supplied batch of worker outcomes on the compositor loop. Keeping
@@ -101,12 +111,14 @@ fn apply_completion_batch(
     completions: Vec<LifecycleCompletion>,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
     mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> AppliedCompletions {
     let mut changed = false;
     let mut emptied_active: Option<String> = None;
+    let mut orphaned_daemon_sessions = Vec::new();
     let mut workspace_failures: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();
     // One landing for the whole batch, planned while the rows still show every
@@ -205,6 +217,11 @@ fn apply_completion_batch(
             } => {
                 let key = (repo_path.clone(), slug.clone());
                 if success {
+                    orphaned_daemon_sessions.extend(workspace_pool.retain_removed_workspace_paths(
+                        &slug,
+                        std::slice::from_ref(&path),
+                        panes,
+                    ));
                     if let Some(gi) = session.worktrees.iter().position(|g| g.path == path) {
                         let gone = session.worktrees[gi].path.clone();
                         // Focus lands when the workspace finishes
@@ -279,7 +296,11 @@ fn apply_completion_batch(
         crate::run::refresh_tab_model(model, session, sb);
         landing.place_cursor(model, sb);
     }
-    AppliedCompletions { changed, land_on }
+    AppliedCompletions {
+        changed,
+        land_on,
+        orphaned_daemon_sessions,
+    }
 }
 
 #[cfg(test)]
@@ -290,7 +311,8 @@ fn apply_completions_from(
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
 ) -> bool {
-    apply_completion_batch(completions, session, panes, model, sb, None).changed
+    let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+    apply_completion_batch(completions, session, panes, &mut workspace_pool, model, sb, None).changed
 }
 
 fn complete(completion: LifecycleCompletion, waker: Option<termwiz::terminal::TerminalWaker>) {
@@ -4161,6 +4183,76 @@ mod tests {
     }
 
     #[test]
+    fn workspace_completion_prunes_only_successful_parked_paths() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        panes.insert_test_pane(40);
+        panes.insert_test_pane(41);
+        let mut removed = crate::session::WorktreeGroup::new(
+            "lib/removed",
+            crate::session::GroupKind::Home,
+            "/repo/removed",
+        );
+        removed.tabs[0].center = crate::center::CenterTree::Leaf(40);
+        let mut refused = crate::session::WorktreeGroup::new(
+            "lib/refused",
+            crate::session::GroupKind::Branch,
+            "/repo/refused",
+        );
+        refused.tabs[0].center = crate::center::CenterTree::Leaf(41);
+        let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+        workspace_pool.stash(
+            "repo".into(),
+            crate::workspace_pool::ResidentWorkspace {
+                worktrees: vec![removed, refused],
+                active: 0,
+            },
+            &mut panes,
+        );
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+
+        apply_completion_batch(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/removed".into(),
+                    success: true,
+                    message: String::new(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/refused".into(),
+                    success: false,
+                    message: "locked".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    failed_paths: vec!["/repo/refused".into()],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut workspace_pool,
+            &mut model,
+            &mut sb,
+        );
+
+        let parked: Vec<_> = workspace_pool
+            .resident_groups()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(parked, ["lib/refused"]);
+        assert!(!panes.table.contains_key(&40));
+        assert!(panes.table.contains_key(&41));
+        assert!(model.status.contains("kept"));
+    }
+
+    #[test]
     fn delete_completion_drops_the_registry_ghost_even_when_the_group_was_already_reaped() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut panes = crate::panes::Panes::new(tx);
@@ -4195,6 +4287,7 @@ mod tests {
                 }],
                 &mut session,
                 &mut panes,
+                &mut crate::workspace_pool::WorkspacePool::default(),
                 &mut model,
                 &mut sb,
                 None,
@@ -4227,6 +4320,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,
@@ -4259,6 +4353,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,
@@ -4288,6 +4383,7 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
             None,
