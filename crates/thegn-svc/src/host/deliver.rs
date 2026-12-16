@@ -10,7 +10,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -333,6 +333,18 @@ fn cat_append(
     total: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
+    cat_append_with_limit(runner, tar, remote_partial, offset, total, progress, STALL_LIMIT)
+}
+
+fn cat_append_with_limit(
+    runner: &OciRunner,
+    tar: &Path,
+    remote_partial: &str,
+    offset: u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    stall_limit: Duration,
+) -> Result<(), ClassifiedErr> {
     use std::process::{Command, Stdio};
     let argv =
         runner.control_shell_argv(&format!("cat -- >> {}", remote_path_expr(remote_partial)));
@@ -348,35 +360,46 @@ fn cat_append(
         .take()
         .ok_or_else(|| ClassifiedErr::permanent("transfer: no stdin"))?;
 
+    let stderr = child.stderr.take().ok_or_else(|| ClassifiedErr::permanent("transfer: no stderr"))?;
+    let stderr_thread = thegn_core::thread_name::spawn_named("thegn-dlv-stderr", move || {
+        let mut reader = stderr;
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => kept.extend_from_slice(&buf[..n.min(8192usize.saturating_sub(kept.len()))]),
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    });
+    let child = Arc::new(Mutex::new(child));
     // Stall watchdog: a side thread kills the child when the byte counter
     // hasn't moved for STALL_LIMIT (a blocked write can't time itself out).
     let sent = Arc::new(AtomicU64::new(offset));
-    let done = Arc::new(AtomicU64::new(0));
     // Set by the watchdog when it kills the child, so the resulting broken
     // pipe / signal exit is reported as the retryable stall it is.
     let stalled = Arc::new(AtomicBool::new(false));
-    let pid = child.id();
     let watchdog = {
         let sent = Arc::clone(&sent);
-        let done = Arc::clone(&done);
+        let child = Arc::clone(&child);
         let stalled = Arc::clone(&stalled);
         thegn_core::thread_name::spawn_named("thegn-dlv-wdog", move || {
             let mut last = sent.load(Ordering::Relaxed);
             let mut last_change = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_secs(2));
-                if done.load(Ordering::Relaxed) == 1 {
-                    return;
-                }
+                std::thread::sleep(Duration::from_millis(10));
+                let Ok(mut child) = child.lock() else { return };
+                if child.try_wait().ok().flatten().is_some() { return; }
                 let now = sent.load(Ordering::Relaxed);
                 if now != last {
                     last = now;
                     last_change = Instant::now();
-                } else if last_change.elapsed() >= STALL_LIMIT {
+                } else if last_change.elapsed() >= stall_limit {
                     stalled.store(true, Ordering::Relaxed);
                     // best-effort: kill the stalled ssh child; the write side
                     // then errors out and reports the stall.
-                    let _ = Command::new("kill").arg(pid.to_string()).status(); // best-effort: kill the stalled ssh child (see above)
+                    let _ = child.kill();
                     return;
                 }
             }
@@ -414,26 +437,30 @@ fn cat_append(
         Ok(())
     })();
     drop(stdin); // close the pipe so the remote cat finishes
-    done.store(1, Ordering::Relaxed);
-    let status = child
-        .wait()
-        .map_err(|e| ClassifiedErr::permanent(format!("transfer: wait: {e}")))?;
+    let status = loop {
+        let status = child
+            .lock()
+            .map_err(|_| ClassifiedErr::permanent("transfer: child lock poisoned"))?
+            .try_wait()
+            .map_err(|e| ClassifiedErr::permanent(format!("transfer: wait: {e}")))?;
+        if let Some(status) = status {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let _ = watchdog.join(); // best-effort: join failure (thread panic) must not mask the transfer error
     if stalled.load(Ordering::Relaxed) {
         return Err(ClassifiedErr::transient(format!(
             "transfer stalled: no progress for {}s at {}/{total} bytes",
-            STALL_LIMIT.as_secs(),
+            stall_limit.as_secs(),
             sent.load(Ordering::Relaxed)
         )));
     }
     // A remote append that exited on its own (unwritable path, disk full,
     // ssh refusal) is the real cause of any broken pipe on our side: report
     // its exit and stderr, not a generic transient "channel died".
+    let err = stderr_thread.join().unwrap_or_default();
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut r) = child.stderr.take() {
-            let _ = r.read_to_string(&mut err); // best-effort: read error just truncates captured output
-        }
         return Err(ClassifiedErr {
             class: classify_exec(status.code(), false, &err),
             msg: describe_exec_failure("transfer: remote append", status.code(), false, &err),
