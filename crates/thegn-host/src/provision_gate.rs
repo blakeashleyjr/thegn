@@ -871,11 +871,7 @@ pub fn claim_spare(
     // claiming row before any worktree binding is published.
     if let Some(provider) = crate::agent::provider_for_named(&env.provider, &name) {
         if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
-            let wd = thegn_core::util::sh_quote(&workdir);
-            let bq = thegn_core::util::sh_quote(b);
-            let script = format!(
-                "cd {wd} 2>/dev/null && (git checkout {bq} 2>/dev/null || git checkout -b {bq}) 2>&1"
-            );
+            let script = branch_checkout_script(&workdir, b);
             let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
             let checkout = crate::agent::block_on_provider(|| async {
                 provider.run_exec(&name, &argv, None, &[]).await
@@ -1047,6 +1043,16 @@ fn remote_marker_present(
         Ok((1, _)) => Some(false),
         _ => None,
     }
+}
+
+/// The in-sandbox script that settles a claimed spare on `branch`.
+fn branch_checkout_script(workdir: &str, branch: &str) -> String {
+    let wd = thegn_core::util::sh_quote(workdir);
+    let bq = thegn_core::util::sh_quote(branch);
+    let refq = thegn_core::util::sh_quote(&format!("refs/heads/{branch}"));
+    format!(
+        "cd {wd} 2>/dev/null && (git switch {bq} 2>/dev/null || git switch -c {bq}) && test \"$(git symbolic-ref --quiet HEAD)\" = {refq} 2>&1"
+    )
 }
 
 fn restore_claim_rebinds(
@@ -1663,6 +1669,49 @@ mod tests {
             claim_publish_decision(&Ok(()), &Err(tenancy_error)),
             ClaimPublish::Quarantine(_)
         ));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture commands")]
+    fn branch_checkout_script_switches_even_when_branch_names_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(repo)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}: {status:?}");
+            String::from_utf8_lossy(&status.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        // A same-named tag must not satisfy the warm-pool branch requirement.
+        git(&["tag", "src"]);
+        // `src` is a tracked path and no `src` branch exists in the spare's clone.
+        let script = branch_checkout_script(&repo.to_string_lossy(), "src");
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
+        // An existing branch is checked out, not recreated.
+        git(&["checkout", "-q", "main"]);
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
     }
 
     #[test]
