@@ -660,13 +660,14 @@ memory-check *args:
 
 # Run on the integrator's checkout as soon as the two dependent lane tips meet.
 [positional-arguments]
-integration-check crate filter first_tip second_tip:
+integration-check crate filter first_tip second_tip release_binary:
     @git merge-base --is-ancestor -- "$3" HEAD || { echo "Cannot verify first tip $3 in HEAD" >&2; exit 1; }
     @git merge-base --is-ancestor -- "$4" HEAD || { echo "Cannot verify second tip $4 in HEAD" >&2; exit 1; }
     @git log -1 --format='Combined checkout HEAD: %H'
     @if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then echo "Local edits included. Repeat on the clean combined commit for handoff evidence."; fi
     cargo clippy -p "$1" -- -D warnings
     cargo nextest run -p "$1" --no-tests=fail -E "$2"
+    just release-gate binary="$5"
 
 [positional-arguments]
 agent-metrics csv:
@@ -705,6 +706,21 @@ ci: lint deps-audit build check-cross check-features check-msrv test test-doc do
 # re-recorded — so `ci` itself stays green-able on a clean checkout.
 ci-local: ci e2e
     @echo "ci-local: all green"
+
+# Shared integration and pre-tag gate. The caller supplies the release-configured
+# candidate so the first-run smoke checks the same feature set that will ship.
+[positional-arguments]
+release-gate binary:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    candidate="{{binary}}"
+    [ -x "$candidate" ] || { echo "release-gate: candidate is missing or not executable: $candidate" >&2; exit 1; }
+    cargo clippy --locked -p thegn-host --no-default-features --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
+    just test
+    just smoke
+    just release-smoke binary="$candidate"
 
 # Feature matrix: every named feature compiles alone and all together, so a
 # feature nobody enables by default (`control-grpc`, `test-utils`, `profiling`,

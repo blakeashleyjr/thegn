@@ -33,6 +33,23 @@ thegn targets Linux, macOS and Windows and every terminal from kitty to a bare `
 - **WHEN** code behind `control-grpc` no longer compiles
 - **THEN** `check-features` fails
 
+### Requirement: Release candidates pass the shared integration gate
+
+`just release-gate binary=<candidate>` SHALL run clippy for each feature set
+built by the release workflow, all shell legs of `just test`, `just smoke`,
+and the release first-run smoke against the supplied candidate. The combined
+lane `integration-check` and the Linux pre-tag CI job SHALL use this gate.
+
+#### Scenario: Release-only feature code breaks
+
+- **WHEN** the release-only `iroh` code does not compile cleanly
+- **THEN** `release-gate` fails before integration evidence or a tag is accepted
+
+#### Scenario: A shell gate regresses
+
+- **WHEN** a shell leg of `just test`, `just smoke`, or first-run smoke fails
+- **THEN** `release-gate` fails before integration evidence or a tag is accepted
+
 ### Requirement: The local gate is green-able
 
 `just ci` SHALL contain only gates that pass on a clean checkout; the e2e suite SHALL live in `just ci-local` until its baselines are current.
