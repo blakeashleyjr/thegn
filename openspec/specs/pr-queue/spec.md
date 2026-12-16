@@ -442,6 +442,26 @@ feature is disabled.
 - **THEN** the command refuses with guidance, no polling occurs, and the panel
   section, badge, and palette actions are hidden
 
+#### Scenario: A failed mutation does not end an active refresh
+
+- **WHEN** a one-shot queue mutation is refused while a refresh pass is in flight
+- **THEN** the UI shows an informational refusal toast and keeps the refresh
+  latch set until the refresh reports its own terminal result
+
+#### Scenario: A refused re-watch is informational
+
+- **WHEN** a user tries to re-watch a PR that is missing or belongs to another
+  repository
+- **THEN** the UI shows the refusal in an informational toast and does not report
+  the re-watch as successful
+
+#### Scenario: A refresh reports rows that left the queue visibly
+
+- **WHEN** a refresh finds rows that merged or closed on the forge and no other
+  outcome
+- **THEN** the completion toast shows how many rows left the queue within its
+  visible text
+
 ### Requirement: Authenticate own-PR handoff authorship
 
 When own-only PR policy is enabled, automatic agent handoffs SHALL require current provider-authenticated author and viewer stable identities for the selected location's repository and PR head. Missing or inconsistent proof SHALL hold without launching an agent or consuming an attempt or candidate claim. Repository namespaces and review-comment authors SHALL NOT substitute for PR authorship.

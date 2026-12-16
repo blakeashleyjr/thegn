@@ -50,6 +50,18 @@ pub(crate) enum PrqMsg {
     },
     /// The pass (or a pre-pass step) failed outright.
     Failed(String),
+    /// A one-shot mutation (add / remove / clear / re-watch) failed or was
+    /// refused. Unlike [`PrqMsg::Failed`] it never ends a refresh pass: a
+    /// mutation can fail while a pass is still running.
+    Refused(String),
+}
+
+impl PrqMsg {
+    /// Whether this message ends the in-flight refresh pass (clears the
+    /// loop's one-pass-at-a-time latch). Only the pass itself may end it.
+    pub(crate) fn ends_refresh(&self) -> bool {
+        matches!(self, PrqMsg::Done(_) | PrqMsg::Failed(_))
+    }
 }
 
 /// The loop locals the channel drain mutates, borrowed for one pass.
@@ -358,46 +370,50 @@ pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, worktree: PathBuf) {
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let send = |m: PrqMsg| {
+        add_blocking(&worktree, |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
-        };
-        let Some(root) = crate::integrate::main_checkout(&worktree) else {
-            send(PrqMsg::Failed("not inside a git repository".into()));
-            return;
-        };
-        let wt = worktree.to_string_lossy().into_owned();
-        let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
-        let forges = crate::forge_handle::get();
-        let forge = forges.for_loc(&loc);
-        let pr = match forge.pr_status(&loc, thegn_core::forge::PrRef::Current) {
-            Ok(pr) => pr,
-            Err(e) => {
-                send(PrqMsg::Failed(e.describe()));
-                return;
-            }
-        };
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send(PrqMsg::Failed(format!("db: {e}")));
-                return;
-            }
-        };
-        match db.enqueue_bound_pr(
-            &root.to_string_lossy(),
-            pr.number,
-            Some(&wt),
-            &pr.head_ref_name,
-            &pr.base_ref_name,
-            forge.id(),
-            &pr.url,
-        ) {
-            Ok(()) => send(PrqMsg::Note(format!("Queued PR #{}", pr.number))),
-            Err(e) => send(PrqMsg::Failed(format!("could not queue: {e}"))),
-        }
+        });
     });
+}
+
+/// The blocking body of [`spawn_add`], separated so its reports are testable.
+fn add_blocking(worktree: &std::path::Path, send: impl Fn(PrqMsg)) {
+    let Some(root) = crate::integrate::main_checkout(worktree) else {
+        send(PrqMsg::Refused("not inside a git repository".into()));
+        return;
+    };
+    let wt = worktree.to_string_lossy().into_owned();
+    let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
+    let forges = crate::forge_handle::get();
+    let forge = forges.for_loc(&loc);
+    let pr = match forge.pr_status(&loc, thegn_core::forge::PrRef::Current) {
+        Ok(pr) => pr,
+        Err(e) => {
+            send(PrqMsg::Refused(e.describe()));
+            return;
+        }
+    };
+    let db = match Db::open() {
+        Ok(d) => d,
+        Err(e) => {
+            send(PrqMsg::Refused(format!("db: {e}")));
+            return;
+        }
+    };
+    match db.enqueue_bound_pr(
+        &root.to_string_lossy(),
+        pr.number,
+        Some(&wt),
+        &pr.head_ref_name,
+        &pr.base_ref_name,
+        forge.id(),
+        &pr.url,
+    ) {
+        Ok(()) => send(PrqMsg::Note(format!("Queued PR #{}", pr.number))),
+        Err(e) => send(PrqMsg::Refused(format!("could not queue: {e}"))),
+    }
 }
 
 fn pr_removal_message(number: u64, outcome: thegn_core::store::PrRemoval) -> String {
@@ -432,97 +448,110 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let send = |m: PrqMsg| {
+        mutate_blocking(&any_path, what, |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
-        };
-        let status_line = matches!(&what, Mutation::Remove { .. } | Mutation::Clear);
-        let send_result = |message: String, failed: bool| {
-            let msg = match (status_line, failed) {
-                (true, false) => PrqMsg::ActionResult(message),
-                (true, true) => PrqMsg::ActionFailed(message),
-                (false, false) => PrqMsg::Note(message),
-                (false, true) => PrqMsg::Failed(message),
-            };
-            send(msg);
-        };
-        let Some(root) = crate::integrate::main_checkout(&any_path) else {
-            send_result("not inside a git repository".into(), true);
+        });
+    });
+}
+
+/// The blocking body of [`spawn_mutate`], separated so its reports are
+/// testable. Every failure or refusal goes out as [`PrqMsg::ActionFailed`]
+/// (remove/clear) or [`PrqMsg::Refused`] (re-watch), never as a success and
+/// never as a pass-ending `Failed`.
+fn mutate_blocking(any_path: &std::path::Path, what: Mutation, send: impl Fn(PrqMsg)) {
+    // A sidebar remove/clear result belongs in the status line as well as a
+    // toast; a re-watch reports through a toast only. Neither ends a pass.
+    let status_line = matches!(&what, Mutation::Remove { .. } | Mutation::Clear);
+    let refuse = |message: String| {
+        send(if status_line {
+            PrqMsg::ActionFailed(message)
+        } else {
+            PrqMsg::Refused(message)
+        })
+    };
+    let Some(root) = crate::integrate::main_checkout(any_path) else {
+        refuse("not inside a git repository".into());
+        return;
+    };
+    let db = match Db::open() {
+        Ok(d) => d,
+        Err(e) => {
+            refuse(format!("db: {e}"));
             return;
-        };
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send_result(format!("db: {e}"), true);
+        }
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let msg = match what {
+        Mutation::Remove { key, number } => match db.remove_pr_entry(&key) {
+            Ok(
+                outcome @ (thegn_core::store::PrRemoval::AgentRunning
+                | thegn_core::store::PrRemoval::Missing),
+            ) => {
+                refuse(pr_removal_message(number, outcome));
                 return;
             }
-        };
-        let root_s = root.to_string_lossy().into_owned();
-        let msg = match what {
-            Mutation::Remove { key, number } => match db.remove_pr_entry(&key) {
-                Ok(
-                    outcome @ (thegn_core::store::PrRemoval::AgentRunning
-                    | thegn_core::store::PrRemoval::Missing),
-                ) => {
-                    send_result(pr_removal_message(number, outcome), true);
-                    return;
-                }
-                Ok(outcome) => pr_removal_message(number, outcome),
-                Err(error) => {
-                    send_result(format!("remove failed: {error}"), true);
-                    return;
-                }
-            },
-            Mutation::Clear => match db.clear_pr_queue(&root_s) {
-                Ok(outcome) if outcome.kept_running.is_empty() => pr_clear_message(&outcome),
-                Ok(outcome) => {
-                    send_result(pr_clear_message(&outcome), true);
-                    return;
-                }
-                Err(error) => {
-                    send_result(format!("clear failed: {error}"), true);
-                    return;
-                }
-            },
-            // Re-queue: the same "watch it again" reset the CLI's `add` performs,
-            // which is how a `needs_human` row is re-armed.
-            Mutation::Rewatch { key, number } => {
-                let rows = match db.list_pr_queue() {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        send_result(format!("re-watch failed: {error}"), true);
-                        return;
-                    }
-                };
-                let Some(row) = rows.iter().find(|row| row.key == key) else {
-                    send_result(format!("PR #{number} is no longer queued"), false);
-                    return;
-                };
-                if row.repo_root != root_s || row.number != number {
-                    send_result(
-                        format!(
-                            "re-watch refused: PR #{number} is not queued for this repository"
-                        ),
-                        false,
-                    );
-                    return;
-                }
-                if !matches!(row.status.as_str(), "needs_human" | "merged" | "closed") {
-                    send_result(
-                        format!("re-watch refused: PR #{number} is no longer settled"),
-                        false,
-                    );
-                    return;
-                }
-                let loc = thegn_core::remote::GitLoc::from_db(&root_s, None);
-                let forges = crate::forge_handle::get();
-                let forge = forges.for_loc(&loc);
-                let fetched = forge.pr_status(&loc, thegn_core::forge::PrRef::Number(number));
-                rewatch_row(&db, row, forge.id(), fetched).unwrap_or_else(|message| message)
+            Ok(outcome) => pr_removal_message(number, outcome),
+            Err(error) => {
+                refuse(format!("remove failed: {error}"));
+                return;
             }
-        };
-        send_result(msg, false);
+        },
+        Mutation::Clear => match db.clear_pr_queue(&root_s) {
+            Ok(outcome) if outcome.kept_running.is_empty() => pr_clear_message(&outcome),
+            Ok(outcome) => {
+                refuse(pr_clear_message(&outcome));
+                return;
+            }
+            Err(error) => {
+                refuse(format!("clear failed: {error}"));
+                return;
+            }
+        },
+        // Re-queue: the same "watch it again" reset the CLI's `add` performs,
+        // which is how a `needs_human` row is re-armed.
+        Mutation::Rewatch { key, number } => {
+            let rows = match db.list_pr_queue() {
+                Ok(rows) => rows,
+                Err(error) => {
+                    refuse(format!("re-watch failed: {error}"));
+                    return;
+                }
+            };
+            let Some(row) = rows.iter().find(|row| row.key == key) else {
+                refuse(format!("PR #{number} is no longer queued"));
+                return;
+            };
+            if row.repo_root != root_s || row.number != number {
+                refuse(format!(
+                    "re-watch refused: PR #{number} is not queued for this repository"
+                ));
+                return;
+            }
+            if !matches!(row.status.as_str(), "needs_human" | "merged" | "closed") {
+                refuse(format!(
+                    "re-watch refused: PR #{number} is no longer settled"
+                ));
+                return;
+            }
+            let loc = thegn_core::remote::GitLoc::from_db(&root_s, None);
+            let forges = crate::forge_handle::get();
+            let forge = forges.for_loc(&loc);
+            let fetched = forge.pr_status(&loc, thegn_core::forge::PrRef::Number(number));
+            match rewatch_row(&db, row, forge.id(), fetched) {
+                Ok(message) => message,
+                Err(message) => {
+                    refuse(message);
+                    return;
+                }
+            }
+        }
+    };
+    send(if status_line {
+        PrqMsg::ActionResult(msg)
+    } else {
+        PrqMsg::Note(msg)
     });
 }
 
@@ -656,6 +685,9 @@ pub(crate) fn drain_msgs(
     for msg in batch {
         ctx.loop_perf.tick(crate::perf::WakeSource::Fold);
         let now = std::time::Instant::now();
+        if msg.ends_refresh() {
+            *ctx.inflight = false;
+        }
         match msg {
             PrqMsg::Step {
                 key,
@@ -713,35 +745,11 @@ pub(crate) fn drain_msgs(
                 }
             }
             PrqMsg::Done(out) => {
-                *ctx.inflight = false;
                 for w in &out.warnings {
                     ctx.toasts
                         .info_ttl(w.clone(), now, std::time::Duration::from_secs(8));
                 }
-                let total = out.merged.len()
-                    + out.merge_requested.len()
-                    + out.auto_merge_armed.len()
-                    + out.queued.len()
-                    + out.merge_unknown.len()
-                    + out.ready.len()
-                    + out.blocked.len()
-                    + out.needs_human.len()
-                    + out.dropped.len();
-                let msg = if total == 0 {
-                    "PR queue: nothing to refresh".to_string()
-                } else {
-                    format!(
-                        "PR queue: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} blocked, {} need a human",
-                        out.merged.len(),
-                        out.merge_requested.len(),
-                        out.auto_merge_armed.len(),
-                        out.queued.len(),
-                        out.merge_unknown.len(),
-                        out.ready.len(),
-                        out.blocked.len(),
-                        out.needs_human.len()
-                    )
-                };
+                let msg = done_summary(&out);
                 if out.needs_human.is_empty()
                     && out.merge_requested.is_empty()
                     && out.merge_unknown.is_empty()
@@ -804,8 +812,7 @@ pub(crate) fn drain_msgs(
                     .info_ttl(message, now, std::time::Duration::from_secs(6));
                 *ctx.want_model_refresh = true;
             }
-            PrqMsg::Failed(m) => {
-                *ctx.inflight = false;
+            PrqMsg::Failed(m) | PrqMsg::Refused(m) => {
                 ctx.toasts
                     .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
@@ -813,6 +820,32 @@ pub(crate) fn drain_msgs(
         }
     }
     more_pending
+}
+
+/// The toast line for a finished pass. Every non-empty bucket is named, so a
+/// pass that only dropped rows (merged or closed on the forge) never reads as
+/// all zeros or hides its outcome past the toast's visible width.
+fn done_summary(out: &PrOutcome) -> String {
+    let mut outcomes = Vec::new();
+    for (count, label) in [
+        (out.dropped.len(), "left the queue"),
+        (out.merged.len(), "merged (confirmed)"),
+        (out.merge_requested.len(), "merge requested"),
+        (out.auto_merge_armed.len(), "auto-merge armed"),
+        (out.queued.len(), "queued"),
+        (out.merge_unknown.len(), "unknown"),
+        (out.ready.len(), "ready"),
+        (out.blocked.len(), "blocked"),
+        (out.needs_human.len(), "need a human"),
+    ] {
+        if count > 0 {
+            outcomes.push(format!("{count} {label}"));
+        }
+    }
+    if outcomes.is_empty() {
+        return "PR queue: nothing to refresh".to_string();
+    }
+    format!("PR queue: {}", outcomes.join(", "))
 }
 
 /// Patch one panel row in place. Pure over `PanelData` so it is unit-testable
@@ -1870,6 +1903,163 @@ mod tests {
                 kept_running: vec![3, 8],
             }),
             "PR queue cleared (2 removed). kept PR #3, #8: a PR agent is running for them"
+        );
+    }
+
+    fn collect(f: impl FnOnce(&dyn Fn(PrqMsg))) -> Vec<PrqMsg> {
+        let sent = std::cell::RefCell::new(Vec::new());
+        f(&|m| sent.borrow_mut().push(m));
+        sent.into_inner()
+    }
+
+    #[test]
+    fn a_failed_mutation_never_ends_the_running_refresh_pass() {
+        // A `D` pass is in flight (the loop's latch is set); an `x`/`c`/`a`
+        // that fails meanwhile must not clear it, or the next `D` or ticker
+        // starts a second pass racing the same rows and forge.
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_repo = dir.path().to_path_buf();
+        let mut sent = collect(|send| mutate_blocking(&not_a_repo, Mutation::Clear, send));
+        sent.extend(collect(|send| {
+            mutate_blocking(
+                &not_a_repo,
+                Mutation::Remove {
+                    key: "k".into(),
+                    number: 1,
+                },
+                send,
+            )
+        }));
+        sent.extend(collect(|send| add_blocking(&not_a_repo, send)));
+        assert_eq!(sent.len(), 3);
+        for msg in &sent {
+            assert!(
+                matches!(
+                    msg,
+                    PrqMsg::Refused(m) | PrqMsg::ActionFailed(m)
+                        if m.contains("not inside a git repository")
+                ),
+                "a mutation failure is reported as a refusal"
+            );
+            assert!(!msg.ends_refresh(), "only the pass itself ends the pass");
+        }
+        assert!(PrqMsg::Failed("pass failed".into()).ends_refresh());
+        assert!(PrqMsg::Done(Box::default()).ends_refresh());
+
+        with_prq_ctx(|ctx| {
+            *ctx.inflight = true;
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(sent.remove(0)).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(*ctx.inflight, "a mutation refusal must not end the refresh");
+
+            assert!(tx.send(PrqMsg::Done(Box::default())).is_ok());
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(!*ctx.inflight, "the refresh terminal message ends the pass");
+        });
+    }
+
+    #[test]
+    fn a_refused_rewatch_is_not_reported_as_success() {
+        let (_state, repo) = refused_acme();
+        let db = Db::open().unwrap();
+        db.enqueue_pr("/some/other/repo", 7, None, "feature", "main", "github")
+            .unwrap();
+        let other_key = db.list_pr_queue().unwrap().remove(0).key;
+        let missing = collect(|send| {
+            mutate_blocking(
+                &repo,
+                Mutation::Rewatch {
+                    key: "no-such-key".into(),
+                    number: 7,
+                },
+                send,
+            )
+        });
+        let foreign = collect(|send| {
+            mutate_blocking(
+                &repo,
+                Mutation::Rewatch {
+                    key: other_key,
+                    number: 7,
+                },
+                send,
+            )
+        });
+        assert_eq!(missing.len(), 1);
+        assert!(
+            matches!(&missing[0], PrqMsg::Refused(m) if m.contains("no longer queued")),
+            "a missing row must not toast as a success note"
+        );
+        assert_eq!(foreign.len(), 1);
+        assert!(
+            matches!(&foreign[0], PrqMsg::Refused(m) if m.contains("not queued for this repository")),
+            "a refused re-watch must not toast as a success note"
+        );
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(foreign.into_iter().next().unwrap()).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let lines = ctx.toasts.lines();
+            let crate::seg::Line::Segs(segs) = &lines[0] else {
+                panic!("a refused re-watch should produce a toast line");
+            };
+            assert_eq!(segs[0].fg, crate::toast::INFO);
+        });
+    }
+
+    #[test]
+    fn done_summary_names_rows_that_left_the_queue() {
+        let out = PrOutcome {
+            dropped: vec![4, 5],
+            ..Default::default()
+        };
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(PrqMsg::Done(Box::new(out))).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let mut surface = termwiz::surface::Surface::new(80, 24);
+            ctx.toasts.render(
+                &mut surface,
+                crate::compositor::Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(
+                rendered.contains("2 left the queue"),
+                "the dropped-only pass outcome must fit in the rendered toast: {rendered}"
+            );
+        });
+        assert_eq!(
+            done_summary(&PrOutcome::default()),
+            "PR queue: nothing to refresh"
         );
     }
 }

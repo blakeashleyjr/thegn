@@ -95,6 +95,7 @@ pub(crate) fn tick_pr_queue(ctx: &TickCtx) -> TickOutcome {
             PrqMsg::Note(_)
             | PrqMsg::ActionResult(_)
             | PrqMsg::ActionFailed(_)
+            | PrqMsg::Refused(_)
             | PrqMsg::ReviewTask { .. } => {}
         });
     }
