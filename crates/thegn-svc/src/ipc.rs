@@ -922,34 +922,48 @@ fn bind_lock(sock: &Path) -> io::Result<std::fs::File> {
     bind_lock_with_wait(sock, BIND_LOCK_WAIT)
 }
 
-/// Remove a Unix socket only when it is still the bound endpoint identified by
-/// `dev` and `ino`. The identity check and unlink share the bind lock with
-/// endpoint creation, so cleanup cannot remove a replacement daemon's socket.
+/// Remove a bound Unix socket only when the path still names the captured
+/// socket, serialized with binders' probe→unlink→bind critical section.
+/// Callers must run this blocking filesystem operation off their async loop.
 #[cfg(unix)]
-pub async fn remove_bound_unix_socket_if_unchanged(
+pub fn remove_bound_unix_socket_if_unchanged(
     sock: &Path,
-    dev: u64,
-    ino: u64,
+    identity: (u64, u64, i64, i64),
 ) -> io::Result<bool> {
-    let sock = sock.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    remove_bound_unix_socket_if_unchanged_with(sock, identity, || {})
+}
 
-        let _lock = bind_parent_and_lock(&sock)?;
-        let metadata = match std::fs::symlink_metadata(&sock) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if metadata.file_type().is_socket() && metadata.dev() == dev && metadata.ino() == ino {
-            std::fs::remove_file(&sock)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    })
-    .await
-    .map_err(io::Error::other)?
+#[cfg(unix)]
+fn remove_bound_unix_socket_if_unchanged_with(
+    sock: &Path,
+    identity: (u64, u64, i64, i64),
+    after_identity_check: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let _lock = bind_parent_and_lock(sock)?;
+    let Ok(metadata) = std::fs::symlink_metadata(sock) else {
+        return Ok(false);
+    };
+    let current = metadata.file_type().is_socket().then_some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ));
+    if current != Some(identity) {
+        return Ok(false);
+    }
+    after_identity_check();
+    match std::fs::remove_file(sock) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error_with_path_context(
+            error,
+            "remove control socket",
+            sock,
+        )),
+    }
 }
 
 /// Verify the control socket's parent directory, then take the bind lock. An
@@ -2120,15 +2134,19 @@ mod tests {
         let sock = dir.path().join("daemon.sock");
         let original = std::os::unix::net::UnixListener::bind(&sock).expect("original bind");
         let metadata = std::fs::symlink_metadata(&sock).expect("original socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
 
         // Model the daemon dropping its listener while a competing binder
         // replaces the stale path before teardown gets the bind lock.
         std::fs::remove_file(&sock).expect("unlink original socket");
         let replacement = std::os::unix::net::UnixListener::bind(&sock).expect("replacement bind");
         assert!(
-            !remove_bound_unix_socket_if_unchanged(&sock, identity.0, identity.1)
-                .await
+            !remove_bound_unix_socket_if_unchanged(&sock, identity)
                 .expect("identity-checked cleanup")
         );
         // The probe blocks on the runtime handle, so run it where production does.
@@ -2140,6 +2158,60 @@ mod tests {
 
         drop(replacement);
         drop(original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn teardown_socket_cleanup_serializes_identity_check_with_production_binder() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::time::Duration;
+
+        let dir = private_tempdir();
+        let sock = dir.path().join("daemon.sock");
+        let ep = IpcEndpoint::for_socket_path(&sock);
+        let old = match IpcListener::bind_exclusive(&ep).await.unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => panic!("fresh socket must bind"),
+        };
+        let metadata = std::fs::symlink_metadata(&sock).unwrap();
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
+        drop(old);
+
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let cleanup_sock = sock.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            remove_bound_unix_socket_if_unchanged_with(&cleanup_sock, identity, || {
+                checked_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            })
+        });
+        checked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup reaches its locked identity check");
+
+        let mut successor_bind = tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut successor_bind)
+                .await
+                .is_err(),
+            "the production binder must wait while teardown owns the sidecar lock"
+        );
+        continue_tx.send(()).unwrap();
+        assert!(cleanup.await.unwrap().unwrap());
+        let successor = match successor_bind.await.unwrap().unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => {
+                panic!("teardown removes the old socket before successor bind")
+            }
+        };
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        drop(successor);
     }
 
     #[test]

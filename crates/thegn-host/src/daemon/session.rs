@@ -124,6 +124,11 @@ pub(crate) enum SessionMsg {
         spec: RecordSpec,
         reply: oneshot::Sender<Result<RecordStatus, ControlError>>,
     },
+    /// Reap a lease that expired in storage. The actor serializes this check
+    /// with Attach, so a warm interactive reconnect wins if already accepted.
+    ReapExpiredLease {
+        reply: oneshot::Sender<bool>,
+    },
     Kill,
 }
 
@@ -569,6 +574,16 @@ impl SessionActor {
                     }
                     Some(SessionMsg::Record { spec, reply }) => {
                         let _ = reply.send(self.on_record(spec)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
+                    Some(SessionMsg::ReapExpiredLease { reply }) => {
+                        let should_reap = !self
+                            .subs
+                            .iter()
+                            .any(|sub| sub.kind == AttachKind::Interactive);
+                        let _ = reply.send(should_reap); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        if should_reap {
+                            break (None, false);
+                        }
                     }
                     Some(SessionMsg::Kill) | None => break (None, false),
                 },
@@ -2570,6 +2585,50 @@ mod tests {
             h.idle_rx.try_recv().is_err(),
             "observer churn while idle must not signal transitions"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_retry_keeps_a_warm_interactive_reconnect_alive() {
+        let mut h = spawn_actor("cat", None);
+
+        // Model a reconnect whose lease-release write failed: Attach still
+        // succeeds, while the persisted lease remains available to a later
+        // successful reaper pass.
+        let _attached = attach(&h, "reconnected", AttachKind::Interactive, 24, 80).await;
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::ReapExpiredLease { reply })
+            .await
+            .expect("actor accepts the retry");
+        assert!(!result.await.expect("actor replies"));
+        let (snapshot, snapshot_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snapshot })
+            .await
+            .expect("reconnected session remains alive");
+        snapshot_rx.await.expect("snapshot after failed expiry");
+
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                client_id: "reconnected".into(),
+            })
+            .await
+            .expect("actor accepts detach");
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::ReapExpiredLease { reply })
+            .await
+            .expect("actor accepts expiry after detach");
+        assert!(result.await.expect("actor replies"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if matches!(h.feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("successful expiry retry kills the detached session");
     }
 
     /// The `include_history` seam: a no-history snapshot omits the scrollback

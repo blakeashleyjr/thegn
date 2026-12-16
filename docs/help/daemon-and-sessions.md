@@ -510,12 +510,13 @@ Set it to `0` to keep retrying indefinitely; retries still use increasing
 backoff delays.
 
 `[daemon] idle_exit_secs` (default 30 minutes) exits the daemon once it
-holds no sessions at all. An admitted session resets the idle window even if
-it exits before the next check. Idle exit checks admission under the same
-registration locks used by opens: an open that wins keeps the daemon running;
-if idle exit closes admission first, the open gets "daemon is shutting down".
-A daemon started by `thegn serve` ignores it — it keeps its listener up for
-clients that have not attached yet.
+holds no sessions at all and has no armed automation schedule or headless
+producer. An admitted session resets the idle window even if it exits before
+the next check. Idle exit checks admission under the same registration locks
+used by opens: an open that wins keeps the daemon running; if idle exit closes
+admission first, the open gets "daemon is shutting down". A daemon started by
+`thegn serve` ignores it — it keeps its listener up for clients that have not
+attached yet.
 
 ## Turning it off
 

@@ -1766,20 +1766,10 @@ async fn run(
             return Ok(());
         }
     };
-
-    #[cfg(unix)]
-    let socket_identity = match std::fs::symlink_metadata(&sock) {
-        Ok(metadata) => Some((
-            std::os::unix::fs::MetadataExt::dev(&metadata),
-            std::os::unix::fs::MetadataExt::ino(&metadata),
-        )),
-        Err(error) => {
-            tracing::warn!(target: "thegn::daemon", %error, path = %sock.display(), "could not capture bound socket identity");
-            None
-        }
-    };
-    #[cfg(not(unix))]
-    let socket_identity = None;
+    // Remember which socket file this daemon bound: once the listener closes,
+    // a client can spawn a successor that rebinds the same path, and teardown
+    // must not unlink that successor's socket.
+    let bound_socket = BoundSocketFile::capture(&sock);
 
     let daemon_id = {
         let mut b = [0u8; 8];
@@ -2280,7 +2270,7 @@ async fn run(
             }
         }
     };
-    with_daemon_teardown(body, &svc, &sock, socket_identity).await
+    with_daemon_teardown(body, &svc, bound_socket).await
 }
 
 /// Run the daemon's post-bind body, then retire everything the daemon
@@ -2289,8 +2279,7 @@ async fn run(
 async fn with_daemon_teardown(
     body: impl std::future::Future<Output = Result<()>>,
     svc: &DaemonService,
-    _sock: &std::path::Path,
-    _socket_identity: Option<(u64, u64)>,
+    bound_socket: BoundSocketFile,
 ) -> Result<()> {
     let result = body.await;
 
@@ -2312,16 +2301,67 @@ async fn with_daemon_teardown(
         let _ = db.clear_daemon_leases(&svc.daemon_id); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
         let _ = db.del_daemon(&svc.daemon_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
-    // On Unix, unlink only our socket inode while holding the same lock as
-    // binders. On Windows `sock` is a path seed, not a filesystem entry.
-    #[cfg(unix)]
-    if let Some((dev, ino)) = _socket_identity
-        && let Err(error) =
-            thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(_sock, dev, ino).await
-    {
-        tracing::warn!(target: "thegn::daemon", %error, path = %_sock.display(), "could not remove bound control socket during teardown");
-    }
+    // best-effort: unlink the unix socket file, but only while it is still the
+    // one this daemon bound (checked under the binders' lock); on Windows
+    // `sock` is only the pipe-name seed (no fs entry), so there is nothing to
+    // remove.
+    let _ = tokio::task::spawn_blocking(move || bound_socket.remove_if_unchanged()).await;
     result
+}
+
+/// The socket file a daemon bound, identified by inode and change time so
+/// teardown can tell it apart from a successor bound at the same path.
+struct BoundSocketFile {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64, i64, i64)>,
+}
+
+impl BoundSocketFile {
+    fn capture(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            #[cfg(unix)]
+            identity: Self::identity_of(path),
+        }
+    }
+
+    #[cfg(unix)]
+    fn identity_of(path: &std::path::Path) -> Option<(u64, u64, i64, i64)> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        metadata.file_type().is_socket().then(|| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        })
+    }
+
+    /// Unlink the socket only while the path still names the bound file.
+    /// Returns whether it was removed.
+    fn remove_if_unchanged(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(identity) = self.identity else {
+                return false;
+            };
+            match thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(&self.path, identity) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::daemon", path = %self.path.display(), %error, "could not remove control socket under bind lock");
+                    false
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.path;
+            false
+        }
+    }
 }
 
 fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
@@ -2482,6 +2522,46 @@ async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     }
 }
 
+/// Retry delay after a failed lease read or reap. Without it a transient
+/// database error would leave the loop with no wake deadline, so a timed lease
+/// would outlive its grace until some unrelated session transition.
+const LEASE_RETRY_MS: i64 = 5_000;
+
+fn lease_retry_at(failed_at: i64) -> i64 {
+    failed_at.saturating_add(LEASE_RETRY_MS)
+}
+
+/// One lease-supervision pass: reap the relay leases that are due and return
+/// them with the next wake deadline. A store error is logged and turns into a
+/// bounded retry deadline instead of an empty plan.
+fn lease_pass(
+    store: &dyn ControlStore,
+    daemon_id: &str,
+    now: i64,
+    failure_clock: impl Fn() -> i64,
+) -> (Vec<thegn_core::store::LeaseRow>, Option<i64>) {
+    let leases = match store.leases(daemon_id) {
+        Ok(leases) => leases,
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, "could not read relay leases; retrying");
+            return (Vec::new(), Some(lease_retry_at(failure_clock())));
+        }
+    };
+    let plan = plan_leases(&leases, now);
+    if plan.reap.is_empty() {
+        return (Vec::new(), plan.next_wake_at);
+    }
+    match store.reap_expired_leases(daemon_id, now) {
+        Ok(due) => (due, plan.next_wake_at),
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, "could not reap expired relay leases; retrying");
+            let retry_at = lease_retry_at(failure_clock());
+            let wake = plan.next_wake_at.map_or(retry_at, |at| at.min(retry_at));
+            (Vec::new(), Some(wake))
+        }
+    }
+}
+
 /// Lease supervision: consume idle/busy transitions from session actors and
 /// reap sessions whose relay grace expired. Event-driven — sleeps until the
 /// earliest pending expiry or the next transition, never polls.
@@ -2495,28 +2575,19 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
         svc.tombs.lock().await.sweep(now_ms());
 
         // Decide: reap what's due, then sleep until the next expiry (if any).
-        // The DB mutex can be held for a long Git/DB operation on the
-        // blocking pool; waiting for it here must not park an async worker
-        // (control requests and session actors share them).
-        let db = svc.db.clone();
+        let db = Arc::clone(&svc.db);
         let daemon_id = svc.daemon_id.clone();
-        let Ok((due, next_wake_at)) = tokio::task::spawn_blocking(move || {
+        let pass = tokio::task::spawn_blocking(move || {
             let db = db.lock().expect("daemon db lock");
-            let leases = db.leases(&daemon_id).unwrap_or_default();
-            let plan = plan_leases(&leases, now_ms());
-            let due = if plan.reap.is_empty() {
-                Vec::new()
-            } else {
-                db.reap_expired_leases(&daemon_id, now_ms())
-                    .unwrap_or_default()
-            };
-            (due, plan.next_wake_at)
+            lease_pass(&*db, &daemon_id, now_ms(), now_ms)
         })
-        .await
-        else {
-            // The runtime is shutting down (or the pass panicked); nothing
-            // left to supervise.
-            return;
+        .await;
+        let (due, next_wake_at) = match pass {
+            Ok(pass) => pass,
+            Err(error) => {
+                tracing::warn!(target: "thegn::daemon", %error, "lease supervision worker failed; retrying");
+                (Vec::new(), Some(lease_retry_at(now_ms())))
+            }
         };
         for lease in due {
             // Reap the PTY: the grace period ended with no client returning.
@@ -2526,8 +2597,15 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
                 .await
                 .get(&lease.session_id)
                 .map(|e| e.msg_tx.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let Some(tx) = tx else { continue };
+            let (reply, result) = tokio::sync::oneshot::channel();
+            if tx
+                .send(SessionMsg::ReapExpiredLease { reply })
+                .await
+                .is_err()
+                || !result.await.unwrap_or(false)
+            {
+                continue;
             }
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = svc.events.send(Arc::new(EventFrame::Lease {
@@ -2829,6 +2907,99 @@ mod tests {
             command,
             "THEGN_CHANNEL=dev '/nix/store/dev package/bin/thegn-dev' --profile 'work profile' pair direct new --endpoint-id 'peer-id' --address '192.0.2.7:4567' --address '[fd00::1]:4568' --scope read --out invite.json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_keeps_a_successor_socket_bound_at_the_same_path() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let old = UnixListener::bind(&socket).unwrap();
+        let bound = BoundSocketFile::capture(&socket);
+        // The old listener closes; a successor finds the stale file, unlinks
+        // it and binds its own socket at the same path.
+        drop(old);
+        std::fs::remove_file(&socket).unwrap();
+        let successor = UnixListener::bind(&socket).unwrap();
+
+        assert!(!bound.remove_if_unchanged());
+        assert!(
+            std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+            "old daemon teardown must not strand the successor's socket"
+        );
+
+        let own = BoundSocketFile::capture(&socket);
+        drop(successor);
+        assert!(own.remove_if_unchanged());
+        assert!(std::fs::symlink_metadata(&socket).is_err());
+    }
+
+    fn lease_test_db(dir: &std::path::Path) -> (Db, std::path::PathBuf) {
+        let path = dir.join("leases.sqlite");
+        (Db::open_at(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn lease_pass_retries_when_the_lease_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE session_leases")
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
+        assert!(due.is_empty());
+        assert_eq!(
+            wake,
+            Some(15_000 + LEASE_RETRY_MS),
+            "a failed lease read must schedule a retry, not sleep without a deadline"
+        );
+    }
+
+    #[test]
+    fn lease_pass_retries_when_the_reap_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_reap BEFORE DELETE ON session_leases \
+                 BEGIN SELECT RAISE(ABORT, 'reap refused'); END",
+            )
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
+        assert!(due.is_empty());
+        assert_eq!(wake, Some(15_000 + LEASE_RETRY_MS));
+    }
+
+    #[test]
+    fn lease_pass_reaps_due_leases_and_wakes_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        db.put_lease("s2", "d1", None, "relay", Some(20_000), 1_000)
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
+        assert_eq!(
+            due.iter()
+                .map(|l| l.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+        assert_eq!(wake, Some(20_000));
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
+        assert!(due.is_empty());
+        assert_eq!(wake, Some(20_000));
     }
 
     #[test]

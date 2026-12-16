@@ -7325,7 +7325,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_teardown_runs_when_post_bind_startup_fails() {
-        use std::os::unix::fs::MetadataExt as _;
         use thegn_core::store::ControlStore as _;
 
         let _state = crate::testenv::IsolatedState::new();
@@ -7333,8 +7332,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bound socket");
-        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let bound = super::super::BoundSocketFile::capture(&sock);
         {
             let db = svc.db.lock().expect("db lock");
             db.put_daemon(&thegn_core::store::DaemonRow {
@@ -7357,8 +7355,7 @@ mod tests {
         let result = super::super::with_daemon_teardown(
             async { Err(anyhow::anyhow!("bind 127.0.0.1:7777: address in use")) },
             &svc,
-            &sock,
-            Some(identity),
+            bound,
         )
         .await;
 
@@ -7382,20 +7379,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_teardown_preserves_replacement_socket() {
-        use std::os::unix::fs::MetadataExt as _;
-
         let _state = crate::testenv::IsolatedState::new();
         let (svc, _rx) = service(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
         let original = std::os::unix::net::UnixListener::bind(&sock).expect("original socket");
-        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let bound = super::super::BoundSocketFile::capture(&sock);
         std::fs::remove_file(&sock).expect("unlink old path");
         let replacement =
             std::os::unix::net::UnixListener::bind(&sock).expect("replacement socket");
 
-        super::super::with_daemon_teardown(async { Ok(()) }, &svc, &sock, Some(identity))
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, bound)
             .await
             .expect("teardown succeeds");
 
