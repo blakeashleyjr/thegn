@@ -988,6 +988,8 @@ mod hook_tests {
         let mut cfg = Config::default();
         let mut role = thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "coder".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -1003,6 +1005,11 @@ mod hook_tests {
         };
         role.backends = vec![
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "claude-a".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1010,6 +1017,11 @@ mod hook_tests {
                 account: Some("/accounts/a".into()),
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "codex".into(),
                 harness: "codex".into(),
                 model: Some("gpt-6-luna".into()),
@@ -1126,6 +1138,11 @@ mod hook_tests {
     fn automatic_backend_selection_prefers_known_headroom_then_unknown_order() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "first".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1133,6 +1150,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "second".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1163,6 +1185,11 @@ mod hook_tests {
     fn automatic_backend_selection_skips_exhausted_for_unknown_usage() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "exhausted".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1170,6 +1197,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "unknown".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1196,6 +1228,11 @@ mod hook_tests {
     fn quota_retry_requires_known_headroom_and_skips_excluded_backends() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "attempted".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1203,6 +1240,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "unknown".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1234,6 +1276,11 @@ mod hook_tests {
 
         let db = Db::open_memory().expect("in-memory db");
         let backend = thegn_core::config::AgentBackend {
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
             name: "claude-a".into(),
             harness: "claude".into(),
             model: None,

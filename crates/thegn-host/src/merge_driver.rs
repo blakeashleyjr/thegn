@@ -4063,6 +4063,8 @@ mod tests {
             let full = Config {
                 agents: vec![thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "fixer".into(),
                     command: FIXER.into(),
                     hints: Vec::new(),

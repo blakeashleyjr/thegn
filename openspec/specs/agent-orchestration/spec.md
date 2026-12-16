@@ -41,6 +41,59 @@ remain properties of legacy pipeline stages rather than workflow steps.
 - **THEN** the reserved chart contains implement, review, gate, and land in that
   order, with each step transitioning to the next and land terminal
 
+### Requirement: Agent roles define typed backend launch and failover policy
+
+An `[[agents]]` role MAY define a `[agents.failover]` policy and ordered
+`[[agents.backends]]` entries. Existing roles without a chain SHALL continue to
+load as single-backend roles. Backend entries MAY declare typed effort,
+headroom policy, timeout, billing class, and a per-backend metered opt-in.
+`allow_metered` SHALL default to false, and headroom policy SHALL default to
+`unknown_ok` for untracked harness usage. A backend marked `metered` SHALL
+require its own `allow_metered = true` before selection. This lane stores these
+settings as configuration; it does not enforce eligibility at launch. Live
+metered and headroom enforcement belongs to the backend-selector lane, and
+these settings SHALL NOT be described as enforced until that lane lands.
+
+Failover policy SHALL default to disabled, with triggers `quota`, `rate_limit`,
+`auth_expired`, and `model_unavailable`; timeout SHALL require explicit
+opt-in. The remaining defaults SHALL be `max_switches = 1`,
+`cooldown = "provider_reset"`, `cooldown_secs = 300`,
+`recover = "after_cooldown"`, `carry_context = false`, and
+`signatures = true` (a boolean toggle). Trigger precedence SHALL be exposed by
+one shared policy API taking the role trigger list and an optional override,
+independent of whether the caller is a pipeline stage or a future workflow
+step. An explicit stage or step trigger override SHALL replace the role trigger
+set, including an explicit empty list; a stage can opt into timeout without
+changing the role's other stages. Supported effort values SHALL map through
+the selected harness to native command arguments, and unsupported mappings
+for the selected model SHALL produce a clear launch incompatibility. Role-level
+`params` are not a configuration key; effort belongs to backend configuration.
+
+#### Scenario: Existing roles keep their no-chain configuration
+
+- **WHEN** a role has no `[[agents.backends]]` or `[agents.failover]` table
+- **THEN** it loads unchanged with an empty backend list and failover disabled
+
+#### Scenario: Timeout failover is explicit at the stage
+
+- **WHEN** a role uses the default trigger list and a stage sets
+  `failover_triggers = ["timeout"]`
+- **THEN** that stage uses only the timeout trigger while sibling stages keep
+  the role defaults
+
+#### Scenario: Stage and step trigger precedence share one policy
+
+- **WHEN** a stage or future workflow step passes no override, an explicit
+  empty override, or an explicit timeout override
+- **THEN** the shared resolver respectively returns the role list, an empty
+  list, or only timeout, independently of a `PipelineStage` value
+
+#### Scenario: Unsupported effort is refused
+
+- **WHEN** a backend requests an effort value its harness does not support
+- **THEN** launch command construction returns an incompatibility naming the
+  harness and requested effort
+
 ### Requirement: MCP can launch and durably track one configured agent
 
 thegn SHALL expose a write-scoped `agent.dispatch` MCP action that accepts a

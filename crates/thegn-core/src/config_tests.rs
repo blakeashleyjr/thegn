@@ -39,6 +39,113 @@ fn agent_backends_parse_in_order_without_changing_single_backend_defaults() {
 }
 
 #[test]
+fn backend_params_and_role_failover_default_and_round_trip() {
+    let plain: Config = toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
+    let role = &plain.agents[0];
+    assert!(role.backends.is_empty());
+    assert!(!role.failover.enabled);
+    assert_eq!(role.failover.max_switches, 1);
+    assert_eq!(role.failover.cooldown, AgentFailoverCooldown::ProviderReset);
+    assert_eq!(role.failover.cooldown_secs, 300);
+    assert_eq!(role.failover.recover, AgentFailoverRecover::AfterCooldown);
+    assert!(!role.failover.carry_context);
+    assert!(role.failover.signatures);
+    assert_eq!(
+        role.failover.triggers,
+        vec![
+            AgentFailoverTrigger::Quota,
+            AgentFailoverTrigger::RateLimit,
+            AgentFailoverTrigger::AuthExpired,
+            AgentFailoverTrigger::ModelUnavailable,
+        ]
+    );
+
+    let pi_legacy: Config = toml::from_str(
+        "[[agents]]\nname='pi-role'\ncommand='pi'\n\
+         [[agents.backends]]\nname='pi-defaults'\nharness='pi'\n",
+    )
+    .unwrap();
+    let pi_backend = &pi_legacy.agents[0].backends[0];
+    assert_eq!(pi_backend.headroom, BackendHeadroomPolicy::UnknownOk);
+    assert!(!pi_backend.allow_metered);
+    assert_eq!(pi_backend.cost_class, BackendCostClass::Subscription);
+    assert_eq!(pi_backend.params.effort, None);
+    assert_eq!(pi_backend.timeout_secs, None);
+
+    let configured: Config = toml::from_str(
+        "[[agents]]\nname='coder'\ncommand='codex'\n\
+         [agents.failover]\nenabled=true\ntriggers=['quota','timeout']\n\
+         max_switches=4\ncooldown='fixed'\ncooldown_secs=90\n\
+         recover='manual'\ncarry_context=true\nsignatures=false\n\
+         [[agents.backends]]\nname='codex'\nharness='codex'\n\
+         headroom='ignore'\ntimeout_secs=600\ncost_class='metered'\nallow_metered=true\n\
+         [agents.backends.params]\neffort='xhigh'\n",
+    )
+    .unwrap();
+    let backend = &configured.agents[0].backends[0];
+    assert_eq!(backend.params.effort, Some(AgentEffort::Xhigh));
+    assert_eq!(backend.headroom, BackendHeadroomPolicy::Ignore);
+    assert_eq!(backend.timeout_secs, Some(600));
+    assert_eq!(backend.cost_class, BackendCostClass::Metered);
+    assert!(backend.allow_metered);
+    assert_eq!(
+        configured.agents[0].failover.triggers,
+        vec![AgentFailoverTrigger::Quota, AgentFailoverTrigger::Timeout]
+    );
+    let encoded = toml::to_string(&configured).unwrap();
+    let round_trip: Config = toml::from_str(&encoded).unwrap();
+    assert_eq!(toml::to_string(&round_trip).unwrap(), encoded);
+}
+
+#[test]
+fn backend_and_failover_enum_typos_are_rejected_by_config_validation() {
+    let errors = crate::config_validate::validate_str(
+        "[[agents]]\nname='coder'\ncommand='codex'\n\
+         [agents.failover]\ntriggers=['quota','expired']\n\
+         [[agents.backends]]\nname='codex'\nharness='codex'\nheadroom='always'\n",
+    );
+    assert!(errors.iter().any(|error| error.contains("expired")), "{errors:?}");
+    assert!(errors.iter().any(|error| error.contains("always")), "{errors:?}");
+}
+
+#[test]
+fn failover_stage_trigger_override_replaces_role_triggers_and_timeout_is_opt_in() {
+    use crate::config_pipeline::resolve_failover_triggers;
+
+    let mut role = AgentFailoverConfig::default();
+    role.triggers.push(AgentFailoverTrigger::Timeout);
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, None),
+        role.triggers
+    );
+    assert!(resolve_failover_triggers(&role.triggers, Some(&[])).is_empty());
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Timeout])),
+        vec![AgentFailoverTrigger::Timeout]
+    );
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Quota])),
+        vec![AgentFailoverTrigger::Quota]
+    );
+
+    let cfg: Config = toml::from_str(
+        "[[pipeline.stages]]\nname='slow'\nagent='coder'\nprompt='work'\n\
+         failover_triggers=['quota']\n",
+    )
+    .unwrap();
+    let stage = cfg.pipeline.stages[0].clone();
+    assert_eq!(
+        stage.effective_failover_triggers(&role),
+        vec![AgentFailoverTrigger::Quota]
+    );
+
+    let mut stage = crate::config_pipeline::PipelineStage::default();
+    assert_eq!(stage.effective_failover_triggers(&role), role.triggers);
+    stage.failover_triggers = Some(Vec::new());
+    assert!(stage.effective_failover_triggers(&role).is_empty());
+}
+
+#[test]
 fn forward_reverse_tunnel_caps_default_to_shipped_limits_and_parse() {
     let defaults = ForwardConfig::default();
     assert_eq!(defaults.reverse_max_connections, 256);
@@ -2463,6 +2570,8 @@ fn agent_command() {
     let mut cfg = Config::default();
     cfg.agents.push(crate::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],
@@ -2487,6 +2596,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     let mut cfg = Config {
         agents: vec![NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "shell".into(),
             command: "__shell__".into(),
             hints: vec![],
@@ -2506,6 +2617,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     // The first real agent wins, even when the shell precedes it.
     cfg.agents.push(NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "codex".into(),
         command: "codex".into(),
         hints: vec![],
@@ -2521,6 +2634,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     });
     cfg.agents.push(NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "claude".into(),
         command: "claude".into(),
         hints: vec![],
@@ -2542,6 +2657,8 @@ fn tool_command() {
     let mut cfg = Config::default();
     cfg.tools.push(crate::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],

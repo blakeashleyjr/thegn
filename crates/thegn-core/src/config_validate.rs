@@ -2630,9 +2630,11 @@ mod tests {
         // placement of detected harness-owned worktrees in the sidebar.
         // 119 -> 120 (fint-2 merge of trial-f1): both slices pinned 119; the
         // union carries HarnessWorktrees and NativePaneCredentialCategory.
+        // 120 -> 126 (THE-2834-S1): agent backend effort, headroom, cost,
+        // failover trigger, cooldown, and recovery enums.
         assert_eq!(
             defs.len(),
-            120,
+            126,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );

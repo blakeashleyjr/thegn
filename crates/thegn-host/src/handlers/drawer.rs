@@ -87,6 +87,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "db".into(),
             command: "psql".into(),
             hints: Vec::new(),

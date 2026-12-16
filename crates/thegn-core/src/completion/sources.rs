@@ -1000,6 +1000,8 @@ mod tests {
         cfg.mcp_servers.insert("git".into(), Default::default());
         let named = |name: &str, command: &str| crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: Vec::new(),

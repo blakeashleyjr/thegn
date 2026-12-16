@@ -2407,6 +2407,11 @@ mod tests {
     fn backend_selection_preserves_order_and_requires_known_headroom() {
         let backend =
             |name: &str, harness: &str, account: Option<&str>| crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: name.into(),
                 harness: harness.into(),
                 model: None,
@@ -2464,6 +2469,11 @@ mod tests {
     #[test]
     fn backend_is_exhausted_when_any_quota_window_is_full() {
         let backend = crate::config::AgentBackend {
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
             name: "claude-a".into(),
             harness: "claude".into(),
             model: None,

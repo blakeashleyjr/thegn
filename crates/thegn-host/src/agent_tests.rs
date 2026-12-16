@@ -1919,6 +1919,8 @@ fn cfg_with(agents: &[(&str, &str)], tools: &[(&str, &str)]) -> Config {
     let mut cfg = Config::default();
     let mk = |(n, c): &(&str, &str)| thegn_core::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: n.to_string(),
         command: c.to_string(),
         hints: Vec::new(),
@@ -2185,6 +2187,8 @@ fn resolve_command_maps_agent_tool_and_shell() {
     // quietly launching the raw command under an unrequested policy.
     cfg.agents.push(thegn_core::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         permissions: vec!["Read".into()],
         ..cfg_with(&[("coder", "pi")], &[]).agents.remove(0)
     });
@@ -3481,6 +3485,7 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
         command: "codex".into(),
         harness: "codex".into(),
         model: None,
+        params: Default::default(),
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,
@@ -3512,6 +3517,7 @@ fn provider_home_mounts_ignores_relative_and_absent_entries() {
         command: "codex".into(),
         harness: "codex".into(),
         model: None,
+        params: Default::default(),
         env: Default::default(),
         permissions: vec![],
         route_via_proxy: false,

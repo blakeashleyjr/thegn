@@ -572,6 +572,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -587,6 +589,8 @@ mod tests {
         });
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "lazygit".into(),
             command: "lazygit".into(),
             hints: Vec::new(),

@@ -1611,6 +1611,8 @@ mod tests {
             tools: vec![
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "db".into(),
                     command: "psql".into(),
                     hints: Vec::new(),
@@ -1626,6 +1628,8 @@ mod tests {
                 },
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "local".into(),
                     command: "atac".into(),
                     hints: Vec::new(),
@@ -1996,6 +2000,8 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "db".into(),
             command: "psql".into(),
             hints: Vec::new(),

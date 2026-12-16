@@ -390,6 +390,8 @@ mod tests {
     ) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: harness.unwrap_or("claude").into(),
             hints: Vec::new(),
