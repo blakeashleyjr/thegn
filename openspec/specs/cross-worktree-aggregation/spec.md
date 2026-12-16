@@ -70,8 +70,9 @@ to.
 #### Scenario: Duplicate worktree labels remain distinguishable
 
 - **WHEN** two worktrees with the same display label have attention items
-- **THEN** each group header includes its worktree directory name in every
-  panel view
+- **THEN** each group header includes a short distinguishing directory or path
+  component in every panel view, and the Full view keeps that hint visible
+  when clipping the header
 
 #### Scenario: Section is empty when nothing needs attention
 

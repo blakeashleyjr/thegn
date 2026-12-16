@@ -8,7 +8,7 @@
 //! or registered worktree.
 
 use thegn_core::aggregate::{AggRow, Aggregation, ExcerptKind};
-use thegn_core::pipeline_report::display_cell;
+use thegn_core::pipeline_report::{display_cell, display_clip};
 use thegn_core::theme::Hue;
 
 use crate::seg::{Line, Seg, seg};
@@ -35,15 +35,20 @@ fn scope_hint(all: bool) -> &'static str {
     }
 }
 
-/// Add the worktree directory when a display label belongs to multiple
-/// worktrees, so group dividers remain distinguishable in every view.
-fn group_label(agg: &Aggregation, label: &str, worktree: &str) -> String {
+/// Add a short path hint when a display label belongs to multiple worktrees,
+/// keeping the distinguishing suffix visible in the Full view's clipped list.
+fn group_label(
+    agg: &Aggregation,
+    label: &str,
+    worktree: &str,
+    width: Option<usize>,
+) -> String {
     if !agg
         .excerpts()
         .iter()
         .any(|excerpt| excerpt.worktree_label == label && excerpt.worktree != worktree)
     {
-        return label.to_string();
+        return width.map_or_else(|| label.to_string(), |width| display_clip(label, width));
     }
 
     let directory = std::path::Path::new(worktree)
@@ -59,11 +64,45 @@ fn group_label(agg: &Aggregation, label: &str, worktree: &str) -> String {
             .is_some_and(|name| name.to_string_lossy().as_ref() == directory.as_str())
     });
     let disambiguator = if directory_collides {
-        worktree
+        let parent = std::path::Path::new(worktree)
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        match parent {
+            Some(parent)
+                if !agg.excerpts().iter().any(|excerpt| {
+                    excerpt.worktree_label == label
+                        && excerpt.worktree != worktree
+                        && std::path::Path::new(&excerpt.worktree)
+                            .parent()
+                            .and_then(std::path::Path::file_name)
+                            .is_some_and(|name| name.to_string_lossy().as_ref() == parent.as_str())
+                }) =>
+            {
+                parent
+            }
+            _ => worktree.to_string(),
+        }
     } else {
-        &directory
+        directory
     };
-    format!("{label} · {disambiguator}")
+    let Some(width) = width else {
+        return format!("{label} · {disambiguator}");
+    };
+    let total_width = unicode_width::UnicodeWidthStr::width(label)
+        + 3
+        + unicode_width::UnicodeWidthStr::width(disambiguator.as_str());
+    if total_width <= width {
+        return format!("{label} · {disambiguator}");
+    }
+    let hint_width = unicode_width::UnicodeWidthStr::width(disambiguator.as_str());
+    let hint_budget = hint_width.min(width.saturating_sub(3) / 2);
+    let label_budget = width.saturating_sub(hint_budget + 3);
+    format!(
+        "{} · {}",
+        display_clip(label, label_budget),
+        display_clip(&disambiguator, hint_budget)
+    )
 }
 
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
@@ -79,6 +118,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     use super::{g2, list_detail, rule, t, wrap_text};
     let agg = &ctx.model.panel.across;
     let cols = ctx.cols;
+    let list_w = 45_usize.min(cols / 2);
     let all = crate::panel::scope::across_all();
     let mut rows: Vec<PanelRow> = Vec::new();
 
@@ -112,14 +152,21 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
                 let worktree = agg
                     .jump_target(group_start)
                     .map(|excerpt| excerpt.worktree.as_str());
+                let count_text = format!(" ·{count}");
+                let count_width = unicode_width::UnicodeWidthStr::width(count_text.as_str());
                 list_rows.push(vec![
                     seg(
                         hue(Hue::Blue),
                         display_cell(&worktree.map_or(label.clone(), |worktree| {
-                            group_label(agg, &label, worktree)
+                            group_label(
+                                agg,
+                                &label,
+                                worktree,
+                                Some(list_w.saturating_sub(count_width)),
+                            )
                         })),
                     ),
-                    seg(d(), format!(" ·{count}")),
+                    seg(d(), count_text),
                 ]);
                 list_hits.push(None);
                 group_start += count;
@@ -143,7 +190,6 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         }
     }
 
-    let list_w = 45_usize.min(cols / 2);
     let detail_w = cols.saturating_sub(list_w + 2);
     let cursor = ctx.ui.cursor.min(excerpts.len().saturating_sub(1));
     let detail: Vec<Vec<Seg>> = match excerpts.get(cursor).and_then(|&i| agg.jump_target(i)) {
@@ -243,7 +289,7 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
                     seg(
                         hue(Hue::Blue),
                         worktree.map_or(label.clone(), |worktree| {
-                            group_label(agg, &label, worktree)
+                            group_label(agg, &label, worktree, None)
                         }),
                     ),
                     seg(d(), format!(" ·{count}")),
@@ -379,5 +425,29 @@ mod tests {
         let rendered = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("main · one"), "{rendered}");
         assert!(rendered.contains("main · two"), "{rendered}");
+    }
+
+    #[test]
+    fn full_view_keeps_same_basename_worktree_hints_visible_after_clipping() {
+        let mut one = ex("main", ExcerptKind::CiFailure, "", "build");
+        one.worktree = "/home/example-host/projects/shared-monorepo-checkouts/team-one/main".into();
+        let mut two = ex("main", ExcerptKind::CiFailure, "", "test");
+        two.worktree = "/home/example-host/projects/shared-monorepo-checkouts/team-two/main".into();
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.across = Aggregation::from_excerpts(vec![one, two]);
+        let ui = crate::panel::PanelUi {
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+
+        let rows = full_view(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 120,
+            rows: 20,
+        });
+        let rendered = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("main · team-one"), "{rendered}");
+        assert!(rendered.contains("main · team-two"), "{rendered}");
     }
 }

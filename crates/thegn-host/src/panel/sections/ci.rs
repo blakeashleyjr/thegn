@@ -86,7 +86,7 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     // Summary row: current state (latest run per workflow), not history,
     // stamped with the cache's fetch age so stale data is visibly stale.
-    rows.push(PanelRow::plain(summary_line("CI ", data, now)));
+    rows.push(PanelRow::plain(summary_line("CI", data, now)));
     if let Some(note) = &data.ci_note {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
             hue(Hue::Amber),
@@ -160,7 +160,7 @@ fn full(ctx: &SectionCtx) -> Vec<PanelRow> {
             )])),
         ];
     }
-    let mut rows = vec![PanelRow::plain(summary_line("CI RUNS ", data, now))];
+    let mut rows = vec![PanelRow::plain(summary_line("CI RUNS", data, now))];
     if let Some(note) = &data.ci_note {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
             hue(Hue::Amber),
@@ -346,7 +346,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let line = summary_line("CI ", &data, 0);
+        let line = summary_line("CI", &data, 0);
         let rendered = match line {
             Line::Split { l, .. } => l
                 .iter()
