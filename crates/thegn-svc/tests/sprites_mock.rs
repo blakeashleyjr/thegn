@@ -349,22 +349,25 @@ fn start_probe_delete_mock(
 /// `fail_first` calls, then a valid create body — the create analogue of
 /// [`start_delete_mock`], for the transient-create retry (a cold-booting control
 /// plane can 5xx before it settles; an unretried create strands provisioning).
-/// Returns the base URL and a shared counter of create POSTs seen.
-fn start_create_mock(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
+/// Returns the base URL, a create-POST counter, and a total-request counter.
+fn start_create_mock(fail_first: usize) -> (String, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
     start_create_mock_with_echo(fail_first, "newone")
 }
 
 fn start_create_mock_with_echo(
     fail_first: usize,
     echoed_name: &'static str,
-) -> (String, Arc<Mutex<usize>>) {
+) -> (String, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let posts = Arc::new(Mutex::new(0usize));
+    let requests = Arc::new(Mutex::new(0usize));
     let p = posts.clone();
+    let r = requests.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let p = p.clone();
+            let r = r.clone();
             thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 let mut reader = stream;
@@ -373,6 +376,7 @@ fn start_create_mock_with_echo(
                     return;
                 }
                 let method = line.split_whitespace().next().unwrap_or("").to_string();
+                *r.lock().unwrap() += 1;
                 let mut content_length = 0usize;
                 loop {
                     let mut h = String::new();
@@ -417,7 +421,7 @@ fn start_create_mock_with_echo(
             });
         }
     });
-    (format!("http://127.0.0.1:{port}/v1"), posts)
+    (format!("http://127.0.0.1:{port}/v1"), posts, requests)
 }
 
 /// A mock that answers `GET /fs/list` with `404` for the first `fail_first`
@@ -481,7 +485,7 @@ fn start_flaky_list_mock(fail_first: usize) -> (String, Arc<Mutex<usize>>) {
 fn create_retries_transient_500_then_succeeds() {
     // 500 twice, then 200: create must ride out the transient errors (a cold
     // control plane) and succeed — hitting POST /sprites exactly 3×.
-    let (base, posts) = start_create_mock(2);
+    let (base, posts, _) = start_create_mock(2);
     let (p, _ledger) = scoped(&base, "newone");
     let h = rt().block_on(p.create()).unwrap();
     assert_eq!(h.id, "newone");
@@ -496,7 +500,7 @@ fn create_retries_transient_500_then_succeeds() {
 fn create_gives_up_bounded_on_persistent_500() {
     // Always 500: create errors after a BOUNDED attempt budget (never hangs the
     // provisioning thread) and surfaces the status.
-    let (base, posts) = start_create_mock(usize::MAX);
+    let (base, posts, _) = start_create_mock(usize::MAX);
     let (p, _ledger) = scoped(&base, "newone");
     let err = rt().block_on(p.create()).unwrap_err();
     assert!(err.to_string().contains("500"), "surfaced status: {err}");
@@ -511,7 +515,7 @@ fn create_gives_up_bounded_on_persistent_500() {
 fn create_without_a_scope_is_refused_before_any_request() {
     // No controller id ⇒ no ledger record ⇒ no create: refused with zero HTTP
     // requests, so an unrecorded (unreapable, undeletable) sprite never exists.
-    let (base, posts) = start_create_mock(0);
+    let (base, posts, _) = start_create_mock(0);
     let unscoped = SpritesProvider::new(&base, "tok", "newone");
     let err = rt().block_on(unscoped.create()).unwrap_err();
     assert!(
@@ -523,8 +527,48 @@ fn create_without_a_scope_is_refused_before_any_request() {
 }
 
 #[test]
+fn create_refused_at_concurrent_cap_without_api_call() {
+    let (base, posts, requests) = start_create_mock(0);
+    let (provider, ledger) = scoped(&base, "newone");
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "existing", 1)
+        .unwrap()
+        .preserve();
+
+    let error = rt()
+        .block_on(provider.with_max_instances(1).create())
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
+    assert_eq!(*posts.lock().unwrap(), 0, "refused before POST /sprites");
+    assert_eq!(*requests.lock().unwrap(), 0, "refused before any HTTP request");
+    let ledger_view = thegn_svc::sprites::ledger::owned_at(ledger.path(), &scope()).unwrap();
+    assert!(
+        !ledger_view.recorded.iter().any(|record| record.name == "newone"),
+        "refusal must not leave a reservation"
+    );
+}
+
+#[test]
+fn limits_message_names_the_cap() {
+    let (base, posts, _) = start_create_mock(0);
+    let (provider, ledger) = scoped(&base, "newone");
+    thegn_svc::sprites::ledger::reserve_at(ledger.path(), &scope(), "existing", 1)
+        .unwrap()
+        .preserve();
+
+    let error = rt()
+        .block_on(provider.with_max_instances(1).create())
+        .unwrap_err();
+    let message = format!("{error:#}");
+
+    assert!(message.contains("cap 1"), "{message}");
+    assert!(message.contains("refusing to create newone"), "{message}");
+    assert_eq!(*posts.lock().unwrap(), 0, "refused before POST /sprites");
+}
+
+#[test]
 fn create_with_a_scope_sends_exactly_one_post() {
-    let (base, posts) = start_create_mock(0);
+    let (base, posts, _) = start_create_mock(0);
     let (p, _ledger) = scoped(&base, "newone");
     let handle = rt().block_on(p.create()).unwrap();
     assert_eq!(handle.id, "newone");
@@ -1309,7 +1353,7 @@ fn create_with_a_dropped_connection_keeps_the_creating_record() {
 #[test]
 fn create_refuses_an_echoed_name_that_differs() {
     let ledger = tempfile::tempdir().unwrap();
-    let (base, _posts) = start_create_mock_with_echo(0, "other");
+    let (base, _posts, _) = start_create_mock_with_echo(0, "other");
     let p = SpritesProvider::new(&base, "tok", "newone")
         .with_scope(scope())
         .with_ledger_dir(ledger.path().to_path_buf());

@@ -126,7 +126,7 @@ async fn inspect_over_http_reads_the_documented_body() {
 }
 
 #[tokio::test]
-async fn usage_without_observation_is_not_reported() {
+async fn usage_fixture_unreported_is_unknown_not_zero() {
     let value: serde_json::Value = serde_json::from_str(USAGE_UNREPORTED).unwrap();
     let pure = parse_usage_reading(&value).unwrap();
     assert!(!pure.reported);
