@@ -185,11 +185,16 @@ mkdir -p "$isolated/scripts" "$isolated/mobile/tools" "$isolated/mobile"
 cp "$repo/scripts/mobile-remote.sh" "$repo/scripts/test-remote.sh" "$isolated/scripts/"
 cp "$repo/mobile/tools/step.sh" "$repo/mobile/tools/bootstrap.sh" "$isolated/mobile/tools/"
 cp "$repo/mobile/README.md" "$isolated/mobile/README.md"
-(cd "$isolated" && git init -q)
-THEGN_MOBILE_FETCH=src/mobile/README.md FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" \
+(cd "$isolated" && git init -q && git add -A &&
+  git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
+    commit -q -m fixture)
+# Run from inside the isolated checkout: the script resolves "the current
+# checkout" from the working directory, and running it from the caller's
+# repository would write into that repository's target/.
+(cd "$isolated" && THEGN_MOBILE_FETCH=src/mobile/README.md FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" \
   THEGN_REMOTE_DIR=isolated THEGN_REMOTE_OS=unix PATH="$tmp/bin:$PATH" \
   ANDROID_HOME="$tmp/sdk" ANDROID_NDK_ROOT="$tmp/sdk/ndk/28.2.13676358" \
-  "$isolated/scripts/mobile-remote.sh" host=fake step=doctor >"$tmp/default-fetch" 2>&1 || \
+  "$isolated/scripts/mobile-remote.sh" host=fake step=doctor) >"$tmp/default-fetch" 2>&1 || \
   fail "default fetch destination failed: $(cat "$tmp/default-fetch")"
 cmp "$tmp/isolated/target/mobile/README.md" "$repo/mobile/README.md" || \
   fail "default target/mobile fetch differs from worktree"
