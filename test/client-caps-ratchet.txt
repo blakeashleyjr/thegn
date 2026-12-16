@@ -1,2 +1,0 @@
-# Control handlers and daemon modules cannot reach UI-owned client capabilities.
-# This list is shrink-only; capability use belongs in the client UI owner.

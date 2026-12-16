@@ -51,7 +51,6 @@ mod chrome_text;
 mod ci_flight;
 mod ci_refresh;
 mod cli_help;
-mod client_caps;
 mod clipboard;
 mod close_teardown;
 mod cmd;

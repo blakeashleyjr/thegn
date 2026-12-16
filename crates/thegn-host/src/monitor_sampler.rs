@@ -63,7 +63,7 @@ pub(crate) const fn mode_for(open: bool, paused: bool, obscured: bool) -> Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+enum Phase {
     Starting,
     Parked,
     Waiting,
@@ -147,8 +147,7 @@ type Spawn = Arc<
     dyn Fn(&'static str, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> + Send + Sync,
 >;
 
-#[derive(Clone)]
-pub(crate) struct SpawnInputs {
+struct SpawnInputs {
     factory: Factory,
     clock: Arc<dyn Clock>,
     wake: Wake,
@@ -182,7 +181,7 @@ impl MonitorSampler {
         })
     }
 
-    pub(crate) fn with_inputs(inputs: SpawnInputs) -> Self {
+    fn with_inputs(inputs: SpawnInputs) -> Self {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
@@ -272,7 +271,7 @@ impl MonitorSampler {
     }
 
     fn reap_finished(&mut self) {
-        if self.handle.as_ref().is_some_and(JoinHandle::is_finished)
+        if matches!(self.shared.lock().phase, Phase::Stopped | Phase::Failed)
             && let Some(handle) = self.handle.take()
         {
             if let Err(error) = handle.join() {
@@ -283,16 +282,6 @@ impl MonitorSampler {
                 self.failed = true;
             }
         }
-    }
-
-    pub(crate) fn retirement_complete(&mut self) -> bool {
-        self.reap_finished();
-        self.handle.is_none() && matches!(self.shared.lock().phase, Phase::Stopped | Phase::Failed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn phase(&self) -> Phase {
-        self.shared.lock().phase
     }
 
     fn start_worker(&mut self, mode: Mode, demand: Demand) {
@@ -326,15 +315,11 @@ impl MonitorSampler {
                     });
                     shared.changed.notify_all();
                     drop(state);
-                }
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(())) => shared.announce(Phase::Failed),
-                    Err(error) => tracing::debug!(
-                        target: "thegn::monitor",
-                        ?error,
-                        "monitor completion wake panicked"
-                    ),
+                    if let Err(error) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()))
+                    {
+                        tracing::debug!(target: "thegn::monitor", ?error, "monitor panic wake panicked");
+                    }
                 }
             }),
         ) {
@@ -415,6 +400,9 @@ fn worker(shared: &Shared, clock: &dyn Clock, factory: Factory, wake: &Wake) {
                 shared.announce(Phase::Failed);
             } else {
                 shared.announce(Phase::Stopped);
+                if wake().is_err() {
+                    shared.announce(Phase::Failed);
+                }
             }
             return;
         }

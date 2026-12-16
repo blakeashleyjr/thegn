@@ -19,9 +19,8 @@
 //! # Live, but not a wake source
 //!
 //! [`MonitorOverlay::refresh`] rides the loop's existing stats drain, so an open
-//! monitor adds no timer or wake source to the loop. The deep sampler starts
-//! on visible demand, parks while paused or covered, and retires on close or
-//! when placement moves off this host.
+//! monitor adds no timer or wake source to the loop. The deep sampler thread
+//! exists only while the monitor is open and parks while paused or covered.
 //! Pausing freezes the *view* only: masthead history keeps filling underneath,
 //! so resuming shows a continuous timeline rather than a gap.
 
