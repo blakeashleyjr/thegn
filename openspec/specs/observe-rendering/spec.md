@@ -33,17 +33,6 @@ Rendering turns frames into terminal charts within Observe's cost and responsive
 - **WHEN** a query is slow to return
 - **THEN** the tile stays responsive and repaints when the result arrives
 
-### Requirement: Chart unit labels preserve signs within the gutter budget
-
-Chart unit formatting SHALL preserve the sign of negative readings and SHALL
-keep axis gutter labels within five character cells, including values that
-round across a mantissa-width boundary.
-
-#### Scenario: A negative watts value rounds across the plain-label cutoff
-
-- **WHEN** a chart formats `-999.5 W`
-- **THEN** its label SHALL retain the negative sign and fit within five cells
-
 ### Requirement: Dashboard panels are keyboard navigable
 
 The Observe dashboard SHALL expose its focused panel in the status line, move
