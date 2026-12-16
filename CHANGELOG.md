@@ -7,6 +7,21 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.172] — 2026-12-16
+
+Integrates about 240 reviewed fix lanes from the bug hunts and the Linear
+board (three integration batches, each gated on the full test suite).
+
+### Fixed
+
+- VPS destroy fails closed when the provider still lists the machine after a
+  404, refuses a provider or account mismatch, and no longer waits on the
+  custody lock when no custody row exists.
+- Sprites file writes return a typed HTTP status, so a missing parent
+  directory is created instead of the write failing.
+- Many fixes across the merge queue, sandboxing, SSH config handling, phone
+  pairing, plugins, the sidebar and panels, remote hosts and agent launches.
+
 ## [0.1.0-alpha.171] — 2026-12-16
 
 Ships everything listed under 0.1.0-alpha.170 and earlier unpublished tags back
