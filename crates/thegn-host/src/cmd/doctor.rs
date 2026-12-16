@@ -2720,7 +2720,10 @@ fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
             row["source"].as_str().unwrap_or(""),
         );
         if let Some(status) = row["status"].as_str().filter(|status| *status != "ok") {
-            outln!("    finding: {status}");
+            let safe = thegn_core::msg::terminal_safe(status);
+            let single_line = safe.replace(['\n', '\r', '\t'], " ");
+            let bounded: String = single_line.chars().take(200).collect();
+            outln!("    finding: {bounded}");
         }
     }
 }

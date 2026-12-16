@@ -612,20 +612,6 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
         }
         cmd.current_dir(d);
     }
-    if program.contains('/') || program.contains(std::path::MAIN_SEPARATOR) {
-        let candidate = Path::new(program);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            cwd.unwrap_or(Path::new(".")).join(candidate)
-        };
-        if !resolved.is_file() {
-            return Err(PluginError::Spawn(format!(
-                "{MISSING_EXECUTABLE_PREFIX}{}",
-                resolved.display()
-            )));
-        }
-    }
     // Inherited git state would make a plugin that shells out to git operate on
     // whatever repo thegn happened to be looking at — the same scrub
     // `agent_run` does.

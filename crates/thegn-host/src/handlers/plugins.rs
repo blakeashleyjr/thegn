@@ -859,7 +859,7 @@ pub(crate) fn invoke_palette_action(
     let (plugin, contribution) = rest.split_once(':')?;
     let entry = state.plugins.get(plugin)?;
     if entry.disabled {
-        return Some(format!("Plugin {plugin} is disabled (restart cap)"));
+        return Some(format!("Plugin {plugin} is disabled until config reload"));
     }
     let owns = entry.contributions.iter().any(|c| {
         c.extension_point == ExtensionPoint::PaletteAction && c.id.as_str() == contribution
@@ -1230,7 +1230,8 @@ fn drain_with_responder(
                         one_shot_failure_status(&plugin, &e)
                     };
                     let should_report = state.plugins.get(&plugin).is_some_and(|entry| {
-                        invoked || entry.last_one_shot_failure.as_deref() != Some(text.as_str())
+                        entry.last_one_shot_failure.as_deref() != Some(text.as_str())
+                            || (invoked && !permanently_missing)
                     });
                     if should_report {
                         model.status = text.clone();

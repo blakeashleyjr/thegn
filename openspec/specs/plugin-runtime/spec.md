@@ -94,8 +94,9 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** a one-shot launch cannot find its configured executable or exits
   with code 127
 - **THEN** the host disables that plugin until config reload and reports one
-  clear notice
-- **AND** `thegn doctor` reports the configured executable as missing
+  clear notice that the launch exited 127 or could not start
+- **AND** `thegn doctor` reports a safe runtime launch failure when available,
+  or a statically detected missing configured executable
 - **AND** the scheduler does not retry the plugin
 
 #### Scenario: An exit observation error is not a timeout
