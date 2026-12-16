@@ -89,3 +89,10 @@ completion/sources.rs
 # lifecycle commands to prove the bounded runner times out and reaps. No
 # production cfg.
 placement.rs
+# editor.rs (fint-5 integration): shell_path keeps raw Unix path bytes for the
+# legacy shell editor ladder via OsStrExt (printf octal escapes); std has no
+# portable byte view of an OsStr, and non-Unix falls back to the lossy string.
+editor.rs
+# usage.rs: TEST-ONLY `#[cfg(unix)]` symlinked-parent fixture for hidden
+# account homes; std::os::unix::fs::symlink has no portable equivalent.
+usage.rs

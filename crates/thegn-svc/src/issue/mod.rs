@@ -3859,10 +3859,7 @@ mod tests {
         use axum::routing::any;
         use thegn_core::store::CacheStore;
 
-        let state = tempfile::tempdir().unwrap();
-        let state_home = state.path().to_string_lossy().into_owned();
-        let _env =
-            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
+        let _state = thegn_core::testenv::IsolatedState::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let base = format!("http://{address}");
@@ -3939,9 +3936,14 @@ mod tests {
             Some(std::thread::current().id()),
             "stored-token SQLite lookup must run off the runtime thread"
         );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            ["Bearer stored-fixture-token", "Bearer stored-fixture-token"]
+        // Every request the listing made carried the stored token; how many
+        // requests one listing needs is the provider's business.
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|header| header == "Bearer stored-fixture-token"),
+            "{seen:?}"
         );
         server.abort();
     }
