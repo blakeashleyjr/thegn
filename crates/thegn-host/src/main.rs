@@ -1749,6 +1749,29 @@ mod user_error_tests {
     }
 
     #[test]
+    fn queue_preparation_errors_use_the_public_hold_message() {
+        for (message, cause) in [
+            (
+                "Integration held during preparation because the target guard database could not be opened.",
+                "target guard database open detail",
+            ),
+            (
+                "Integration held during preparation because the merge queue database could not be opened.",
+                "merge queue database open detail",
+            ),
+            (
+                "Integration held during preparation because the merge queue could not be read.",
+                "merge queue read detail",
+            ),
+        ] {
+            let error = super::public_refusal(message).context(anyhow::anyhow!(cause));
+
+            assert_eq!(user_error_message(&error), message);
+            assert!(error.chain().any(|item| item.to_string() == cause));
+        }
+    }
+
+    #[test]
     fn partial_clear_progress_is_shown_with_a_safe_cause_summary() {
         let error = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
             removed: 2,
