@@ -1223,7 +1223,12 @@ fn drain_with_responder(
                 }
                 Err(e) => {
                     tracing::warn!(target: "thegn::plugin", plugin = %plugin, error = %e, "one-shot run failed");
-                    let text = one_shot_failure_status(&plugin, &e);
+                    let permanently_missing = one_shot_executable_missing(&e);
+                    let text = if permanently_missing {
+                        format!("plugin {plugin}: executable missing — disabled until config reload")
+                    } else {
+                        one_shot_failure_status(&plugin, &e)
+                    };
                     let should_report = state.plugins.get(&plugin).is_some_and(|entry| {
                         invoked || entry.last_one_shot_failure.as_deref() != Some(text.as_str())
                     });
@@ -1233,6 +1238,15 @@ fn drain_with_responder(
                     }
                     if let Some(entry) = state.plugins.get_mut(&plugin) {
                         entry.last_one_shot_failure = Some(text);
+                        if permanently_missing {
+                            entry.disabled = true;
+                        }
+                    }
+                    if permanently_missing {
+                        if let Some(host) = host {
+                            host.set_disabled(&plugin);
+                        }
+                        sync_provider_registry(state);
                     }
                 }
             },
@@ -1350,6 +1364,15 @@ fn one_shot_failure_status(plugin: &str, error: &thegn_svc::plugin::PluginError)
         .chars()
         .take(200)
         .collect()
+}
+
+fn one_shot_executable_missing(error: &thegn_svc::plugin::PluginError) -> bool {
+    match error {
+        thegn_svc::plugin::PluginError::Exit { code: Some(127), .. } => true,
+        thegn_svc::plugin::PluginError::Spawn(message) => message
+            .starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX),
+        _ => false,
+    }
 }
 
 fn answer_rejected(
@@ -5171,6 +5194,42 @@ mod tests {
         model.status = "other".into();
         drain_one(&mut state, &mut model, failed(false, 2, ""));
         assert_eq!(model.status, "other");
+    }
+
+    #[test]
+    fn missing_one_shot_executable_disables_plugin_and_reports_once() {
+        let mut state = state_with(vec![seg_spec("p")]);
+        let mut model = FrameModel::default();
+        let missing = || PluginMsg::OneShot {
+            plugin: "p".into(),
+            invoked: false,
+            run: Err(thegn_svc::plugin::PluginError::Exit {
+                code: Some(127),
+                stderr: String::new(),
+            }),
+        };
+
+        drain_one(&mut state, &mut model, missing());
+        assert!(state.plugins["p"].disabled);
+        assert!(model.status.contains("executable missing"));
+        assert!(model.status.contains("disabled until config reload"));
+
+        model.status = "other".into();
+        drain_one(&mut state, &mut model, missing());
+        assert_eq!(model.status, "other");
+    }
+
+    #[test]
+    fn spawn_enoent_is_classified_as_a_permanent_missing_executable() {
+        assert!(one_shot_executable_missing(
+            &thegn_svc::plugin::PluginError::Spawn(format!(
+                "{}missing",
+                thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX
+            ))
+        ));
+        assert!(!one_shot_executable_missing(
+            &thegn_svc::plugin::PluginError::Spawn("permission denied".into())
+        ));
     }
 
     #[test]

@@ -62,6 +62,9 @@ dropped because the plugin's previous run was still going) and `deferred` (a
 tick retried next interval because the global one-shot cap was full); JSON
 names them `sched_skipped` and `sched_overloaded`. This reads `GET /v1/plugins/status` from the daemon; counters
 are available while the UI is running with `[daemon] enabled`.
+`thegn doctor` reports configured plugin commands that are missing. A one-shot
+plugin that cannot start its executable, or exits with code 127, is disabled
+until config reload and reported once in the status line.
 For each enabled plugin, `check` prints the negotiated plugin/host API versions,
 host-call scopes, granted and missing capabilities, and every accepted or
 rejected contribution with its rejection reason. Inspection never starts the

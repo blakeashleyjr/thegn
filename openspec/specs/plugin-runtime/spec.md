@@ -89,6 +89,15 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** a one-shot plugin exits non-zero after writing more than 8 KiB of stderr
 - **THEN** the error carries the last 8 KiB of stderr, so a fatal message printed last is shown
 
+#### Scenario: A one-shot plugin with a missing executable is disabled
+
+- **WHEN** a one-shot launch cannot find its configured executable or exits
+  with code 127
+- **THEN** the host disables that plugin until config reload and reports one
+  clear notice
+- **AND** `thegn doctor` reports the configured executable as missing
+- **AND** the scheduler does not retry the plugin
+
 #### Scenario: An exit observation error is not a timeout
 
 - **WHEN** the operation that observes a one-shot plugin's exit status returns an error before the run deadline
