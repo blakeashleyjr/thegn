@@ -24,13 +24,12 @@ pub(super) fn row_count(ctx: &SectionCtx) -> usize {
 
 fn all_rows(ctx: &SectionCtx) -> Vec<PanelRow> {
     let s = &ctx.model.stats;
-    if s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none() {
-        return vec![PanelRow::plain(Line::segs(vec![seg(
+    let mut rows = if s.cpu_pct.is_none() && s.mem_gib.is_none() && s.net_bps.is_none() {
+        vec![PanelRow::plain(Line::segs(vec![seg(
             g(),
             "sampling system stats…",
-        )]))];
-    }
-    let mut rows = if ctx.full() {
+        )]))]
+    } else if ctx.full() {
         full(ctx)
     } else if ctx.deep() {
         half(ctx)
@@ -285,7 +284,11 @@ fn half(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     rows.push(PanelRow::plain(Line::split(
         vec![seg(g2(), "CPU").bold()],
-        vec![seg(d(), format!("{}%", s.cpu_pct.unwrap_or(0))).bold()],
+        vec![seg(
+            d(),
+            s.cpu_pct.map_or_else(|| "—".to_string(), |cpu| format!("{cpu}%")),
+        )
+        .bold()],
     )));
     for row in viz::braille_graph(&h.cpu_series(gw * 2), gw, 3) {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -342,14 +345,18 @@ fn full(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     // CPU: headline + 5-row braille area (top teal, mid accent, low ghost).
     let cores = &s.cpu_cores;
-    let cur = s.cpu_pct.unwrap_or(0);
+    let cur = s.cpu_pct;
     let mut head = vec![seg(g2(), "CPU").bold()];
     if !cores.is_empty() {
         head.push(seg(g3(), format!(" · {} cores", cores.len())));
     }
     rows.push(PanelRow::plain(Line::split(
         head,
-        vec![seg(d(), format!("{cur}%")).bold()],
+        vec![seg(
+            d(),
+            cur.map_or_else(|| "—".to_string(), |cpu| format!("{cpu}%")),
+        )
+        .bold()],
     )));
     let axis = ["100", "", " 50", "", "  0"];
     for (i, row) in viz::braille_graph(&h.cpu_series(gw * 2), gw, 5)
@@ -595,7 +602,7 @@ fn disk_rows(ctx: &SectionCtx, meter_w: usize) -> Vec<PanelRow> {
         let used_pct = 100u8.saturating_sub(disk.free_pct);
         let mut l = vec![
             sp(1),
-            seg(d(), format!("{} ", trunc_pad(&disk.mount, 10))),
+            seg(d(), format!("{} ", trunc_pad(&display_cell(&disk.mount), 10))),
             seg(t(), format!("{:>3}% ", used_pct)),
         ];
         l.extend(bar_segs(used_pct as f32 / 100.0, meter_w, tone));
@@ -875,6 +882,110 @@ mod tests {
         // format!("{} ", ...) call site — proving downstream clusters stay aligned.
         let full = format!("{out} ");
         assert_eq!(UnicodeWidthStr::width(full.as_str()), 11);
+    }
+
+    #[test]
+    fn disk_mount_with_control_character_keeps_column_width() {
+        let (mut model, ui) = fixture(0);
+        model.stats.disks = vec![thegn_metrics::DiskInfo {
+            name: "device-control".into(),
+            mount: "/media/a\u{0001}b".into(),
+            free_pct: 20,
+            read_bps: 0,
+            write_bps: 0,
+            kind: thegn_metrics::DiskKind::Ssd,
+            extra_mounts: 0,
+        }]
+        .into();
+        let rows = disk_rows(
+            &SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 30,
+            },
+            8,
+        );
+        let Line::Split { l, .. } = &rows[1].line else {
+            panic!("disk row should be split into left and right clusters");
+        };
+        assert_eq!(UnicodeWidthStr::width(l[1].text.as_str()), 11);
+        assert!(l[1].text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn half_and_full_views_do_not_invent_zero_cpu_without_a_sample() {
+        let (mut model, _) = fixture(0);
+        model.stats.cpu_pct = None;
+        model.stats.mem_gib = Some((2.0, 8.0));
+        for width in [PanelWidth::Half, PanelWidth::Full] {
+            let ui = PanelUi {
+                open: Section::Telemetry,
+                width,
+                ..Default::default()
+            };
+            let rendered = text(&content(&SectionCtx {
+                model: &model,
+                ui: &ui,
+                cols: 150,
+                rows: 30,
+            }));
+            let cpu_row = rendered
+                .lines()
+                .find(|line| line.contains("CPU"))
+                .expect("CPU headline");
+            assert!(cpu_row.contains('—'), "{width:?}: {cpu_row}");
+            assert!(!cpu_row.contains("0%"), "{width:?}: {cpu_row}");
+        }
+    }
+
+    #[test]
+    fn local_sampling_placeholder_does_not_hide_loop_or_remote_rows() {
+        use thegn_core::remote_health::{HealthSample, global};
+
+        let (mut model, mut ui) = fixture(0);
+        model.stats.cpu_pct = None;
+        let path = format!("/tmp/thegn-telemetry-test-{}", std::process::id());
+        model.worktree = "test/remote".into();
+        model.sidebar_db_worktrees.push(crate::sidebar::DbWorktree {
+            slug: "test".into(),
+            branch: "remote".into(),
+            folder_gone: false,
+            repo_path: "/repo".into(),
+            tab_name: model.worktree.clone(),
+            path: path.clone(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        });
+        global().record(
+            &path,
+            HealthSample::default(),
+            0,
+            Some("likely out of memory".into()),
+            None,
+        );
+        ui.docs.loop_perf.push(&crate::perf::PerfSnapshot {
+            frame_samples: 3,
+            render_p99_us: 8192,
+            ..Default::default()
+        });
+        let rendered = text(&content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 30,
+        }));
+        global().remove(&path);
+        assert!(rendered.contains("sampling system stats"), "{rendered}");
+        assert!(rendered.contains("LOOP"), "{rendered}");
+        assert!(
+            rendered.contains("REMOTE") && rendered.contains("likely out of memory"),
+            "{rendered}"
+        );
     }
 
     fn loop_rows(snap: crate::perf::PerfSnapshot) -> String {

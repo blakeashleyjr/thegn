@@ -544,7 +544,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     let list_w = 45_usize.min(cols / 2);
 
     // Left column: compact list
-    let list_rows: Vec<(Vec<Seg>, Option<usize>)> = items
+    let mut list_rows: Vec<(Vec<Seg>, Option<usize>)> = items
         .iter()
         .enumerate()
         .map(|(i, n)| {
@@ -570,6 +570,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             )
         })
         .collect();
+    let has_approvals = items.first().is_some_and(|n| is_approval(n));
 
     // Right column: detail for cursor item
     let detail_rows: Vec<Vec<Seg>> = if let Some(n) = items.get(cursor) {
@@ -582,26 +583,36 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         vec![vec![seg(f(), "select a notification")]]
     };
 
-    rows.extend(list_detail(
+    let mut list = list_detail(
         Section::Notifications,
         &list_rows,
         &detail_rows,
         cursor,
         list_w,
-        ctx.rows.saturating_sub(rows.len() + 2),
-    ));
+        ctx.rows.saturating_sub(rows.len() + 2 + if has_approvals { 1 } else { 0 }),
+    );
+    if has_approvals {
+        list.insert(0, approvals_header());
+    }
+    rows.extend(list);
 
     rows.push(rule());
-    rows.push(hint_row(&[
+    let mut hints = vec![
         ("↵", "jump"),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
+    ];
+    if items.iter().any(|n| is_approval(n)) {
+        hints.extend([("y", "approve"), ("n", "reject")]);
+    }
+    hints.extend([
         ("x", "read"),
         ("d", "delete"),
         ("a", "clear all"),
         ("A", "show all"),
-    ]));
+    ]);
+    rows.push(hint_row(&hints));
     rows
 }
 
@@ -981,5 +992,82 @@ mod tests {
             .map(|part| part.text.as_str())
             .collect::<String>();
         assert!(chip.contains("⚑ 2"));
+    }
+
+    #[test]
+    fn full_view_groups_approvals_and_shows_approval_hints() {
+        let mut model = crate::chrome::FrameModel::default();
+        let approval = approval_row(1, &"a".repeat(64), "untrusted message");
+        model
+            .panel
+            .approval_descriptions
+            .insert(approval.source_ref.clone(), "trusted description".into());
+        model.panel.notifications = vec![approval];
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let text = rendered_text(&rows);
+        assert!(text.contains("Approvals  y approve · n reject"), "{text}");
+        assert!(text.contains("trusted description"), "{text}");
+        assert!(!text.contains("untrusted message"), "{text}");
+        let footer = rows.last().expect("footer hint row");
+        let Line::Segs(footer_segs) = &footer.line else {
+            panic!("footer hint row should contain segments");
+        };
+        let footer_text = footer_segs
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<String>();
+        assert!(footer_text.contains("y approve"), "{footer_text}");
+        assert!(footer_text.contains("n reject"), "{footer_text}");
+        let header = rows
+            .iter()
+            .find(|row| match &row.line {
+                Line::Segs(segs) => segs.iter().any(|part| part.text.contains("Approvals")),
+                _ => false,
+            })
+            .expect("approvals group header");
+        assert!(header.hit.is_none());
+    }
+
+    #[test]
+    fn full_view_keeps_approval_heading_when_list_scrolls() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = (1..=30)
+            .map(|id| approval_row(id, &format!("{id:064x}"), "approval"))
+            .collect();
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            notifications_cursor: 20,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let header_index = rows
+            .iter()
+            .position(|row| match &row.line {
+                Line::Segs(segs) => segs.iter().any(|part| part.text.contains("Approvals")),
+                _ => false,
+            })
+            .expect("Approvals heading remains visible");
+        let selected_index = rows
+            .iter()
+            .position(|row| matches!(row.hit, Some(PanelHit::Row(Section::Notifications, 20))))
+            .expect("selected approval remains visible with its hit index");
+        assert!(header_index < selected_index, "{rows:?}");
+        assert!(rows[header_index].hit.is_none());
     }
 }
