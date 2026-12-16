@@ -437,7 +437,14 @@ fn subscribe(tx: tokio::sync::mpsc::Sender<()>) -> Result<Subscription, MediaErr
     });
     let session_changed_token = crate::smtc_decode::register_before_initialize(
         || manager.CurrentSessionChanged(&handler),
-        || rebind(&manager, &bind, &tx),
+        || {
+            rebind(
+                &manager,
+                &bind,
+                &tx,
+                session_generation.load(Ordering::Acquire),
+            )
+        },
         |token| manager.RemoveCurrentSessionChanged(token),
         || {
             let old = lock_unpoisoned(&bind).close();
