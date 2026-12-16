@@ -156,6 +156,15 @@ fn channel_from_scope_reply(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn verify_daemon_channel(actual: Option<&str>, expected: &str) -> Result<()> {
+    if let Some(actual) = actual.filter(|actual| *actual != expected) {
+        anyhow::bail!(
+            "this thegn CLI uses the {expected} channel but reached a {actual} channel daemon; restart the daemon with THEGN_CHANNEL={expected} or use the matching CLI"
+        );
+    }
+    Ok(())
+}
+
 /// Ask a running daemon which release channel it runs on. `None` covers a
 /// legacy daemon without the field or the route, a timeout and any error; it
 /// never spawns anything (callers pass a client they already found).
@@ -168,6 +177,23 @@ pub(crate) async fn daemon_channel(client: &ControlClient) -> Option<String> {
     .ok()?
     .ok()?;
     channel_from_scope_reply(&reply)
+}
+
+/// Ask a running daemon for the identity it reports on its local scope route.
+/// The scope value identifies the state directory without exposing its path.
+pub(crate) async fn daemon_instance(client: &ControlClient) -> Option<Value> {
+    let reply = tokio::time::timeout(
+        SCOPE_PROBE_TIMEOUT,
+        client.call_raw("GET", super::SCOPE_PATH, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let state_scope = reply.get("scope")?.as_str()?;
+    Some(serde_json::json!({
+        "state_scope": state_scope,
+        "channel": channel_from_scope_reply(&reply),
+    }))
 }
 
 fn client_socket_label(client: &ControlClient) -> String {
@@ -502,7 +528,13 @@ pub(crate) async fn verify_local_daemon(
         return Err(no_daemon_error());
     }
     match check_daemon_scope(&client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => Ok(client),
+        ScopeCheck::Match | ScopeCheck::Unknown => {
+            if let Some(actual) = daemon_channel(&client).await {
+                let expected = crate::channel_state::current().as_str();
+                verify_daemon_channel(Some(&actual), expected)?;
+            }
+            Ok(client)
+        }
         ScopeCheck::Mismatch(actual) => {
             Err(scope_mismatch_error(&client_socket_label(&client), &actual))
         }
@@ -1882,6 +1914,14 @@ mod tests {
             channel_from_scope_reply(&serde_json::json!({ "scope": "v1-a", "channel": 7 })),
             None
         );
+    }
+
+    #[test]
+    fn daemon_channel_mismatch_is_refused_and_legacy_channel_is_accepted() {
+        let mismatch = verify_daemon_channel(Some("stable"), "dev").unwrap_err();
+        assert!(mismatch.to_string().contains("reached a stable channel daemon"));
+        assert!(verify_daemon_channel(Some("dev"), "dev").is_ok());
+        assert!(verify_daemon_channel(None, "dev").is_ok());
     }
 
     #[test]

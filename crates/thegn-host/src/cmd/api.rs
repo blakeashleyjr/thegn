@@ -294,6 +294,13 @@ fn guard_host_owned(cap: &str, inside_sandbox: bool) -> Result<()> {
     Ok(())
 }
 
+fn call_reply(instance: Option<serde_json::Value>, result: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "instance": instance,
+        "result": result,
+    })
+}
+
 fn call(cfg: &Config, cap: &str, params: Option<&str>) -> Result<()> {
     guard_host_owned(cap, std::env::var_os("THEGN_SANDBOX").is_some())?;
     let params: serde_json::Map<String, serde_json::Value> = match params {
@@ -311,11 +318,13 @@ fn call(cfg: &Config, cap: &str, params: Option<&str>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let out = rt.block_on(async {
+    let (out, instance) = rt.block_on(async {
         let client = super::session::connect(cfg).await?;
-        client.call_raw(method, &path, body).await
+        let instance = crate::daemon::client::daemon_instance(&client).await;
+        let out = client.call_raw(method, &path, body).await?;
+        Ok::<_, anyhow::Error>((out, instance))
     })?;
-    super::emit_json(&out)
+    super::emit_json(&call_reply(instance, out))
 }
 
 #[cfg(test)]
@@ -342,6 +351,20 @@ mod tests {
                 assert!(matches!(method, "GET" | "POST" | "DELETE" | "WS"));
             }
         }
+    }
+
+    #[test]
+    fn api_call_json_reply_identifies_the_daemon_instance() {
+        let reply = call_reply(
+            Some(serde_json::json!({
+                "channel": "dev",
+                "state_scope": "v1-example-scope",
+            })),
+            serde_json::json!([{"id": "session-1"}]),
+        );
+        assert_eq!(reply["instance"]["channel"], "dev");
+        assert_eq!(reply["instance"]["state_scope"], "v1-example-scope");
+        assert_eq!(reply["result"][0]["id"], "session-1");
     }
 
     #[test]

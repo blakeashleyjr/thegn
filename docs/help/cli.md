@@ -175,7 +175,10 @@ Remote offload verbs (`host`, `placement`, `serve --iroh-direct`,
 capability (scope, surfaces), `api schema` the control wire contract, and
 `api call <cap> --params '{…}'` calls a nonstreaming HTTP capability over the
 control socket. `--params` takes a JSON object. Streaming routes such as
-`sessions.attach` cannot be called this way; use their streaming client.
+`sessions.attach` cannot be called this way; use their streaming client. The
+JSON reply wraps the capability value in `result` and identifies the daemon in
+`instance`, with its release `channel` and opaque `state_scope` when reported.
+Local calls refuse a daemon whose reported channel differs from this CLI.
 For `issues.comment` and `issues.update`, include `account` and, when needed,
 `repo` in `--params` to select the configured tracker account and repo overlay;
 the client sends both in the route's query string on the POST request.
