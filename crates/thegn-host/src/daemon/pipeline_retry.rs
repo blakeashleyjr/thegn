@@ -1006,6 +1006,7 @@ mod tests {
                 id: session.into(),
                 worktree: None,
                 program: "aider".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
