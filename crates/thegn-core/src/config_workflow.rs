@@ -96,6 +96,10 @@ pub enum WorkflowStepKind {
 
 #[derive(schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[expect(
+    dead_code,
+    reason = "schema-only mirror of WorkflowStepKind; never constructed"
+)]
 enum WorkflowStepKindSchema {
     Implement,
     Review,
