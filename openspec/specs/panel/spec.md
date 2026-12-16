@@ -486,8 +486,9 @@ and MUST NOT offer or submit a partial line patch.
 
 The Full Git frame SHALL keep region content within its allocated rows. The
 Files summary SHALL retain its staging hint when its diff is clipped, stash
-patches SHALL not exceed the main-region budget, and compact commit statistics
-SHALL display paths decoded from Git's C-quoted diff headers.
+patches SHALL not exceed the main-region budget, and the Half-width Commits
+view's compact statistics SHALL display the changed destination path, decoded
+from Git's C-quoted diff headers when needed.
 
 #### Scenario: A long Files summary is clipped
 
@@ -499,10 +500,11 @@ SHALL display paths decoded from Git's C-quoted diff headers.
 - **WHEN** the stash main region has three rows
 - **THEN** the three stash header rows consume its budget without an extra patch row
 
-#### Scenario: A commit changes a quoted path
+#### Scenario: Half-width Commits shows the changed destination path
 
-- **WHEN** Git quotes a changed path containing whitespace or non-ASCII bytes
-- **THEN** compact commit statistics show the decoded path
+- **WHEN** a changed path contains spaces, control characters, or non-ASCII
+  bytes in the patch headers
+- **THEN** compact commit statistics show its safe destination path
 
 ### Requirement: Compact test failures retain typed source locations
 

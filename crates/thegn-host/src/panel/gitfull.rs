@@ -760,7 +760,7 @@ fn staging_region(
                     let hint = PanelRow::plain(Line::segs(vec![seg(
                         g2(),
                         "enter to stage lines",
-                    )])));
+                    )]));
                     // The Files summary is a region in both the fused Full
                     // frame and the stacked Half frame. Reserve its final
                     // row for the staging hint so a tall diff cannot push it
@@ -921,7 +921,43 @@ fn unquote_git_path(path: &str) -> Option<String> {
             _ => return None,
         }
     }
-    String::from_utf8(bytes).ok()
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parse one path field from a `---`/`+++` patch header.
+fn git_path_field(path: &str) -> Option<String> {
+    let path = if path.starts_with('"') {
+        unquote_git_path(path.strip_prefix('"')?.strip_suffix('"')?)?
+    } else {
+        path.to_string()
+    };
+    Some(path)
+}
+
+fn patch_path(path: &str, prefix: &str) -> Option<String> {
+    git_path_field(path)?
+        .strip_prefix(prefix)
+        .map(|path| path.to_string())
+}
+
+/// The `diff --git` header is a fallback for binary and header-only patches.
+/// Prefer a boundary that yields the same old and new path, which handles
+/// unquoted spaces without splitting inside either path.
+fn diff_header_path(rest: &str) -> String {
+    if let Some((_, path)) = rest.rsplit_once(" \"b/")
+        && let Some(path) = path.strip_suffix('"')
+        && let Some(path) = unquote_git_path(path)
+    {
+        return path;
+    }
+
+    let mut candidates = rest.match_indices(" b/").filter_map(|(index, _)| {
+        let (source, destination) = rest.split_at(index);
+        let source = source.strip_prefix("a/")?;
+        let destination = destination.strip_prefix(" b/")?;
+        (source == destination).then(|| destination.to_string())
+    });
+    candidates.next().unwrap_or_else(|| rest.to_string())
 }
 
 /// Compact the selected commit's patch into one file/stat row per changed path.
@@ -935,18 +971,30 @@ fn commit_stat_rows(text: &str, avail: usize) -> Vec<PanelRow> {
             if let Some(file) = current.take() {
                 files.push(file);
             }
-            let quoted = rest
-                .rsplit_once(" \"b/")
-                .and_then(|(_, path)| path.strip_suffix('"'))
-                .and_then(unquote_git_path);
-            let path = quoted
-                .or_else(|| rest.rsplit_once(" b/").map(|(_, path)| path.to_string()))
-                .unwrap_or_else(|| rest.to_string());
+            let path = diff_header_path(rest);
             current = Some((path, 0, 0));
-        } else if let Some((_, added, deleted)) = current.as_mut() {
-            if header {
-                continue;
+        } else if let Some(destination) = line.strip_prefix("rename to ") {
+            if let Some(destination) = git_path_field(destination)
+                && let Some((path, _, _)) = current.as_mut()
+            {
+                *path = destination;
             }
+        } else if header {
+            if let Some((path, _, _)) = current.as_mut() {
+                if let Some(destination) = line.strip_prefix("+++ ") {
+                    if destination != "/dev/null"
+                        && let Some(destination) = patch_path(destination, "b/")
+                    {
+                        *path = destination;
+                    }
+                } else if let Some(source) = line.strip_prefix("--- ")
+                    && source != "/dev/null"
+                    && let Some(source) = patch_path(source, "a/")
+                {
+                    *path = source;
+                }
+            }
+        } else if let Some((_, added, deleted)) = current.as_mut() {
             if line.starts_with('+') {
                 *added = added.saturating_add(1);
             } else if line.starts_with('-') {
@@ -1194,12 +1242,15 @@ fn stash_region(data: &PanelData, ui: &PanelUi, avail: usize) -> Vec<PanelRow> {
         PanelRow::plain(Line::segs(vec![seg(d(), s.message.clone())])),
         PanelRow::blank(),
     ];
-    match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
-        Some((_, text)) => {
-            let body = avail.saturating_sub(out.len());
-            out.extend(diff_text_rows(text, ui.scroll, body));
+    out.truncate(avail);
+    if out.len() < avail {
+        match ui.git.stash_diff.as_ref().filter(|(sha, _)| *sha == s.sha) {
+            Some((_, text)) => {
+                let body = avail.saturating_sub(out.len());
+                out.extend(diff_text_rows(text, ui.scroll, body));
+            }
+            None => out.push(spinner(ui.docs.tick, "stash diff")),
         }
-        None => out.push(spinner(ui.docs.tick, "stash diff")),
     }
     out
 }
@@ -1744,9 +1795,8 @@ pub(super) fn build_git_full(
         if ui.width == crate::layout::PanelWidth::Half && cols < SIDE_W + 40 {
             let side_rows_count = (body / 3).max(4).min(body.saturating_sub(1));
             let main_avail = body.saturating_sub(side_rows_count);
-            // Clamp each stack to its share: some regions (the Files summary's
-            // hunk lines) are not windowed, and an overflow here would push
-            // the help bar past the final `truncate`.
+            // Clamp each stack to its share so an overflowing region cannot
+            // push the help bar past the final `truncate`.
             let mut side = side_rows(model, ui, focused, side_rows_count, cols);
             side.truncate(side_rows_count);
             out.extend(side);
@@ -2318,8 +2368,9 @@ mod tests {
 
     #[test]
     fn files_summary_respects_region_budget_and_keeps_stage_hint() {
-        let mut m = model();
-        m.panel.hunks.insert(
+        let m = model();
+        let mut u = ui(GitView::Files);
+        u.hunks.insert(
             "src/a.rs".into(),
             vec![thegn_svc::git::Hunk {
                 header: "@@ -1 +1 @@".into(),
@@ -2331,10 +2382,14 @@ mod tests {
             }],
         );
 
-        let rows = staging_region(&m.panel, &ui(GitView::Files), true, 120, 5);
+        let rows = staging_region(&m.panel, &u, true, 120, 5);
         let rendered = rows.iter().map(|row| text_of(&row.line)).collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 5, "summary fits its region: {rendered:?}");
+        assert!(
+            rendered.iter().any(|row| row == "+line 0"),
+            "summary includes a real diff row: {rendered:?}"
+        );
         assert_eq!(rendered.last().map(String::as_str), Some("enter to stage lines"));
     }
 
@@ -3051,11 +3106,21 @@ mod tests {
     fn stash_patch_does_not_exceed_three_row_region() {
         let m = model();
         let mut u = ui(GitView::Stash);
-        u.git.stash_diff = Some((m.panel.stashes[0].sha.clone(), "+patch line".into()));
+        for avail in 1..=3 {
+            u.git.stash_diff = Some((m.panel.stashes[0].sha.clone(), "+patch line".into()));
+            let loaded = stash_region(&m.panel, &u, avail);
+            assert_eq!(loaded.len(), avail, "loaded stash at budget {avail}");
 
-        let rows = stash_region(&m.panel, &u, 3);
-
-        assert_eq!(rows.len(), 3, "stash region must stay within budget");
+            u.git.stash_diff = None;
+            let pending = stash_region(&m.panel, &u, avail);
+            assert_eq!(pending.len(), avail, "pending stash at budget {avail}");
+            assert!(
+                pending
+                    .iter()
+                    .all(|row| !text_of(&row.line).contains("stash diff")),
+                "no spinner can exceed the three-row header budget: {pending:?}"
+            );
+        }
     }
 
     #[test]
@@ -3107,8 +3172,70 @@ mod tests {
 
         assert_eq!(rendered[0], "FILES · 3", "{rendered:?}");
         assert_eq!(rendered[1], "space name.rs|+1 −0", "{rendered:?}");
-        assert_eq!(rendered[2], "tab\tname.rs|+1 −0", "{rendered:?}");
+        assert_eq!(rendered[2], "tab�name.rs|+1 −0", "{rendered:?}");
         assert_eq!(rendered[3], "café.rs|+1 −0", "{rendered:?}");
+        assert_eq!(
+            unquote_git_path(r"tab\tname.rs").as_deref(),
+            Some("tab\tname.rs"),
+            "decoder retains the tab before terminal-boundary sanitizing"
+        );
+    }
+
+    #[test]
+    fn commit_stat_uses_patch_destination_for_unquoted_space_path() {
+        let text = concat!(
+            "commit abc\n",
+            "diff --git a/dir b/file.rs b/dir b/file.rs\n",
+            "--- a/dir b/file.rs\n",
+            "+++ b/dir b/file.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "dir b/file.rs|+1 −0", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_falls_back_to_unquoted_space_path_in_header_only_patch() {
+        let text = concat!(
+            "diff --git a/dir b/file.rs b/dir b/file.rs\n",
+            "diff --git a/deleted dir.rs b/deleted dir.rs\n",
+            "--- a/deleted dir.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-removed\n",
+            "diff --git a/old name.rs b/new name.rs\n",
+            "similarity index 100%\n",
+            "rename from old name.rs\n",
+            "rename to new name.rs\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "dir b/file.rs|+0 −0", "{rendered:?}");
+        assert_eq!(rendered[2], "deleted dir.rs|+0 −1", "{rendered:?}");
+        assert_eq!(rendered[3], "new name.rs|+0 −0", "{rendered:?}");
+    }
+
+    #[test]
+    fn commit_stat_preserves_invalid_utf8_destination_as_safe_display() {
+        let text = concat!(
+            "commit abc\n",
+            "diff --git \"a/bad\\377.rs\" \"b/bad\\377.rs\"\n",
+            "--- \"a/bad\\377.rs\"\n",
+            "+++ \"b/bad\\377.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+        );
+
+        let rows = commit_stat_rows(text, 8);
+        let rendered: Vec<String> = rows.iter().map(|row| text_of(&row.line)).collect();
+
+        assert_eq!(rendered[1], "bad�.rs|+1 −0", "{rendered:?}");
     }
 
     #[test]
