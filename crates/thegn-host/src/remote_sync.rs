@@ -704,8 +704,22 @@ pub(crate) fn sync_worktree(
         .ok_or_else(|| "could not determine local HEAD for remote sync".to_string())?;
     let key = sync_key(canonical, authority, slug, &head);
     let identity = attempt_identity(canonical, authority, slug, &head);
+    let target = format!("{authority}|{slug}");
     sync_once(&SYNCED, &key, || {
-        sync_worktree_uncached(
+        let journal_dir = thegn_svc::sync_journal::dir();
+        let mut entry = thegn_svc::sync_journal::SshStagingEntry {
+            version: thegn_svc::sync_journal::SSH_STAGING_VERSION,
+            transfer_kind: thegn_svc::sync_journal::SshTransferKind::SshStaging,
+            worktree: canonical.to_owned(),
+            target: target.clone(),
+            staging_identity: identity.clone(),
+            retry_class: thegn_svc::sync_journal::SshRetryClass::Retryable,
+            updated_at_ms: thegn_core::util::now_ms(),
+        };
+        thegn_svc::sync_journal::record_ssh_staging_at(&journal_dir, &entry)
+            .map_err(|error| format!("could not persist SSH staging attempt: {error}"))?;
+
+        let result = sync_worktree_uncached(
             runner,
             worktree,
             slug,
@@ -713,8 +727,39 @@ pub(crate) fn sync_worktree(
             &head,
             recursive_submodules,
             warnings,
-        )
+        );
+        match &result {
+            Ok(_) => {
+                if let Err(error) =
+                    thegn_svc::sync_journal::remove_ssh_staging_at(&journal_dir, canonical, &target)
+                {
+                    warnings.push(format!(
+                        "could not clear completed SSH staging record: {error}"
+                    ));
+                }
+            }
+            Err(error) => {
+                entry.retry_class = ssh_retry_class(error);
+                entry.updated_at_ms = thegn_core::util::now_ms();
+                thegn_svc::sync_journal::record_ssh_staging_at(&journal_dir, &entry).map_err(
+                    |journal_error| {
+                        format!(
+                            "{error}; could not persist SSH staging classification: {journal_error}"
+                        )
+                    },
+                )?;
+            }
+        }
+        result
     })
+}
+
+fn ssh_retry_class(error: &str) -> thegn_svc::sync_journal::SshRetryClass {
+    if error.contains("(retryable)") {
+        thegn_svc::sync_journal::SshRetryClass::Retryable
+    } else {
+        thegn_svc::sync_journal::SshRetryClass::Fatal
+    }
 }
 
 fn sync_worktree_uncached(
@@ -978,9 +1023,12 @@ mod tests {
         let thegn_dir = dir.path().join("thegn-home");
         std::fs::create_dir_all(thegn_dir.join("run")).expect("create isolated SSH control dir");
         let thegn_dir = thegn_dir.to_str().expect("UTF-8 test home");
+        let state_home = dir.path().join("state");
+        let state_home = state_home.to_str().expect("UTF-8 test state home");
         let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
             ("PATH", Some(&path)),
             ("THEGN_DIR", Some(thegn_dir)),
+            ("XDG_STATE_HOME", Some(state_home)),
         ]);
         let ssh = thegn_core::placement::SshPlacement::plain(
             "build-host-1".into(),
@@ -1123,13 +1171,11 @@ mod tests {
         let source = local_sync_source();
         let (runner, fake_dir, env) = fake_ssh_runner(script);
         let worktree = source.path().to_str().expect("UTF-8 source path");
-        let head = super::local_git(worktree, &["rev-parse", "HEAD"]).expect("source HEAD");
-        let error = sync_worktree_uncached(
+        let error = super::sync_worktree(
             &runner,
             worktree,
+            "fake-authority",
             "fake-sandbox",
-            "fake-attempt",
-            &head,
             false,
             &mut Vec::new(),
         )
@@ -1233,7 +1279,13 @@ mod tests {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let path = format!("{}:{old_path}", bin.display());
         let home_string = home.to_string_lossy().into_owned();
-        let _env = crate::testenv::EnvVarGuard::set(&[("HOME", &home_string), ("PATH", &path)]);
+        let state_home = home.join("state");
+        let state_home_string = state_home.to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[
+            ("HOME", &home_string),
+            ("PATH", &path),
+            ("XDG_STATE_HOME", &state_home_string),
+        ]);
         let runner = thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(
             thegn_core::placement::SshPlacement::plain(
                 "build-host-1".into(),
@@ -1273,6 +1325,19 @@ mod tests {
         assert_eq!(std::fs::read(&marker).unwrap(), identity.as_bytes());
         assert!(!destination.exists());
         assert!(!synced.exists());
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            "fake-ssh-authority|resume-transfer-test",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged.staging_identity, identity);
+        assert_eq!(staged.target, "fake-ssh-authority|resume-transfer-test");
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        );
 
         let second = super::sync_worktree(
             &runner,
@@ -1819,11 +1884,33 @@ mod tests {
         if !cfg!(unix) {
             return;
         }
-        let (error, _runner, _source, _dir, _env) =
+        let (error, _runner, source, _dir, _env) =
             sync_error_with_fake_ssh("printf 'Permission denied: sentinel-auth-ssh' >&2; exit 255");
         assert!(error.contains("authentication rejected"), "{error}");
         assert!(error.contains("not retryable"), "{error}");
         assert!(!error.contains("sentinel-auth-ssh"), "{error}");
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            "fake-authority|fake-sandbox",
+        )
+        .unwrap()
+        .unwrap();
+        let head =
+            super::local_git(source.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let expected_identity = super::attempt_identity(
+            canonical.to_str().unwrap(),
+            "fake-authority",
+            "fake-sandbox",
+            &head,
+        );
+        assert_eq!(staged.staging_identity, expected_identity);
+        assert_eq!(staged.target, "fake-authority|fake-sandbox");
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Fatal
+        );
     }
 
     #[test]
