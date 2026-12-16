@@ -29,11 +29,7 @@ fn row_to_zone(r: &rusqlite::Row) -> rusqlite::Result<ZoneRow> {
     })
 }
 
-fn delete_zone_in_transaction(
-    db: &Db,
-    zone_id: i64,
-    force: bool,
-) -> Result<ZoneDeleteOutcome> {
+fn delete_zone_in_transaction(db: &Db, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome> {
     // Count → unassign → delete must be atomic: a concurrent process (a CLI
     // `thegn` subcommand shares this DB file with the live compositor by
     // design) that runs `assign_workspace_zone` between the count and the
@@ -417,6 +413,68 @@ mod tests {
         assert!(delete_error.to_string().contains("no zone named"));
         assert_eq!(db.list_zones().unwrap()[0].name, "replacement");
         assert!(db.zone_of_workspace("/r").unwrap().is_none());
+    }
+
+    #[test]
+    fn zone_removal_waits_for_competing_replacement_commit_before_name_lookup() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tg-db-zone-removal-contention-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let zone = db.create_zone("requested", 1).unwrap();
+
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let writer_db = Db::open_at(&writer_path).unwrap();
+            writer_db
+                .transaction_immediate(|writer_db| {
+                    writer_db
+                        .conn()
+                        .execute("DELETE FROM zones WHERE zone_id=?1", params![zone])?;
+                    writer_db.conn().execute(
+                        "INSERT INTO zones(name, created_at) VALUES(?1, ?2)",
+                        params!["replacement", 2],
+                    )?;
+                    assert_eq!(writer_db.conn().last_insert_rowid(), zone);
+                    staged_tx.send(()).unwrap();
+                    commit_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        staged_rx.recv().unwrap();
+
+        // WAL readers still see the committed name while the writer's
+        // deletion and replacement remain uncommitted.
+        assert_eq!(db.list_zones().unwrap()[0].name, "requested");
+
+        let (removing_tx, removing_rx) = mpsc::channel();
+        let removal_path = path.clone();
+        let removal = std::thread::spawn(move || {
+            let removal_db = Db::open_at(&removal_path).unwrap();
+            removing_tx.send(()).unwrap();
+            removal_db.delete_zone_by_name("requested", true)
+        });
+        removing_rx.recv().unwrap();
+        commit_tx.send(()).unwrap();
+
+        let error = removal.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("no zone named"), "{error:#}");
+        writer.join().unwrap();
+        let zones = db.list_zones().unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].zone_id, zone);
+        assert_eq!(zones[0].name, "replacement");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

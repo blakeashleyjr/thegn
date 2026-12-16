@@ -53,14 +53,12 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             db.rename_zone_by_name(&name, &new_name)?;
             outln!("renamed {name} → {new_name}");
         }
-        Action::Rm { name, force } => {
-            match db.delete_zone_by_name(&name, force)? {
-                ZoneDeleteOutcome::Deleted => outln!("deleted zone {name}"),
-                ZoneDeleteOutcome::RefusedNonEmpty(n) => {
-                    bail!("zone {name} still has {n} member(s); reassign them or pass --force")
-                }
+        Action::Rm { name, force } => match db.delete_zone_by_name(&name, force)? {
+            ZoneDeleteOutcome::Deleted => outln!("deleted zone {name}"),
+            ZoneDeleteOutcome::RefusedNonEmpty(n) => {
+                bail!("zone {name} still has {n} member(s); reassign them or pass --force")
             }
-        }
+        },
         Action::Assign { repo, zone } => {
             let root = repo_root_arg(repo);
             let root_s = root.to_string_lossy().to_string();

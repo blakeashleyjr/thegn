@@ -305,9 +305,10 @@ members is refused unless forced (which unassigns its members first).
 #### Scenario: Removing a deleted zone does not target its replacement
 
 - **WHEN** `thegn zone rm clientA` races with deletion and recreation of a zone
-  using the same database id
+  using the same database id, and the competing writer commits first
 - **THEN** it reports that `clientA` no longer exists and leaves the replacement
-  zone untouched
+  zone untouched. If removal acquires the write lock first, it may successfully
+  remove the original zone.
 
 #### Scenario: Membership is not path-inferred
 

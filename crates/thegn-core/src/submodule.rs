@@ -194,18 +194,21 @@ pub fn parse_submodule_status_line(line: &str) -> Result<SubmoduleState, String>
     if !matches!(marker, ' ' | '-' | '+' | 'U') {
         return Err(format!("unknown submodule status marker {marker:?}"));
     }
-    let rest = &line[1..];
-    let oid_end = rest
-        .find(char::is_whitespace)
+    let rest = line[1..].trim_start_matches(char::is_whitespace);
+    let (oid_end, delimiter_len) = rest
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(index, character)| (index, character.len_utf8()))
         .ok_or("submodule status has no path")?;
     let sha = &rest[..oid_end];
     if !is_object_id(sha) {
         return Err(format!("invalid submodule object id {sha:?}"));
     }
-    let path_and_decoration = rest[oid_end..].trim();
+    let path_and_decoration = &rest[oid_end + delimiter_len..];
     let path = path_and_decoration
         .rfind(" (")
-        .filter(|open| path_and_decoration.ends_with(')'))
+        .filter(|_| matches!(marker, ' ' | '+'))
+        .filter(|_| path_and_decoration.ends_with(')'))
         .map(|open| &path_and_decoration[..open])
         .unwrap_or(path_and_decoration);
     if path.is_empty() {
@@ -650,11 +653,15 @@ mod tests {
         .unwrap();
         assert_eq!(state.path, "my lib");
 
+        let state = parse_submodule_status_line(" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib")
+            .unwrap();
+        assert_eq!(state.path, "my lib");
+
         let state = parse_submodule_status_line(
-            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib",
+            "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  my lib (legacy) ",
         )
         .unwrap();
-        assert_eq!(state.path, "my lib");
+        assert_eq!(state.path, " my lib (legacy) ");
     }
 
     #[test]
