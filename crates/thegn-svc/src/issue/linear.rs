@@ -1126,12 +1126,7 @@ where
                 Ok(relations) => issue.inverse_relations = Some(relations),
                 Err(error) => return Err(budget_partial(error, all)),
             }
-            let issue = linear_issue_to_domain(issue)?;
-            // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
-            if seen_ids.insert(issue.id.clone()) {
-                all.push(issue);
-            }
-            match complete_attachment_pages(op, issue).await {
+            match complete_attachment_pages(op, &mut issue).await {
                 Err(IssueError::Timeout(_)) if !all.is_empty() => {
                     return Err(IssueError::PartialList {
                         issues: all,
@@ -1148,6 +1143,11 @@ where
                 }
                 Err(error) => return Err(error),
                 Ok(()) => {}
+            }
+            let issue = linear_issue_to_domain(issue)?;
+            // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
+            if seen_ids.insert(issue.id.clone()) {
+                all.push(issue);
             }
         }
         let Some(info) = page_info else {
@@ -1661,6 +1661,7 @@ impl IssueBackend for LinearBackend {
                 .issue_create
                 .issue
                 .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))?;
+            complete_attachment_pages(&mut op, &mut created).await?;
             linear_issue_to_domain(created)
         })
     }
@@ -2347,7 +2348,13 @@ mod tests {
         for omitted in [true, false] {
             let mut issue = list_item(1);
             if omitted {
-                assert!(issue.as_object_mut().unwrap().remove("attachments").is_some());
+                assert!(
+                    issue
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attachments")
+                        .is_some()
+                );
             } else {
                 issue["attachments"] = serde_json::Value::Null;
             }
