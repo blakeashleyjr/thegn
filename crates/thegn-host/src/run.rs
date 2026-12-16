@@ -1456,7 +1456,7 @@ pub async fn main(
     let result = event_loop(
         resident_supervisor.clone(),
         &mut buf,
-        session,
+        crate::session_handle::LocalSession::new(session),
         seeded,
         model,
         model_tx,
@@ -7772,7 +7772,7 @@ fn classify_poll_wake_source(
 async fn event_loop<T: Terminal>(
     resident_supervisor: thegn_svc::plugin::ResidentSupervisor,
     buf: &mut BufferedTerminal<T>,
-    mut session: crate::session::Session,
+    mut session: crate::session_handle::LocalSession,
     seeded: bool,
     mut model: FrameModel,
     model_tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
@@ -7828,6 +7828,8 @@ async fn event_loop<T: Terminal>(
         tokio::task::JoinHandle<thegn_core::help::HelpRegistry>,
     ),
 ) -> Result<()> {
+    use crate::session_handle::SessionHandle;
+
     crate::worktree_lifecycle::install_refresh(refresh_tx.clone());
     // The worker may have failed before the loop started (including a startup
     // spawn failure, where there is no Control to query). Keep that terminal
@@ -9341,7 +9343,7 @@ async fn event_loop<T: Terminal>(
                     .get(session.active)
                     .map(|g| g.name.clone());
                 if let Some(gi) = worktree_landing(&session, region_last_w.as_deref()) {
-                    session.switch_to(gi);
+                    SessionHandle::switch_to_group(&mut session, gi);
                 }
             }
         };
@@ -11899,7 +11901,7 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
             }
         }
-        let focused = session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
+        let focused = session.focused_pane().unwrap_or(0);
         // The drain below only needs the visible pane ids; the tree itself is
         // cloned inside the render block — only on dirty frames (most wakes
         // aren't), and after the drain, so an exit-mutated tree renders fresh
@@ -12318,7 +12320,7 @@ async fn event_loop<T: Terminal>(
                                 .iter()
                                 .position(|g| g.kind != crate::session::GroupKind::Terminal)
                         {
-                            session.switch_to(index);
+                            SessionHandle::switch_to_group(&mut session, index);
                         }
                         let after = crate::workspace_switch_prep::after_switch_effects(
                             &request.after,
@@ -12547,7 +12549,10 @@ async fn event_loop<T: Terminal>(
                                         {
                                             model.status = reason;
                                         } else {
-                                            session.switch_to(current_index);
+                                            SessionHandle::switch_to_group(
+                                                &mut session,
+                                                current_index,
+                                            );
                                             refresh_tab_model(&mut model, &session, &mut sb);
                                             need_relayout = true;
                                             reconcile_drawer_runtime(
@@ -12874,7 +12879,10 @@ async fn event_loop<T: Terminal>(
                             spec,
                             &fallback_commands,
                         );
-                        session.switch_to(plan.target);
+                        SessionHandle::switch_to_group(
+                            &mut session,
+                            plan.target,
+                        );
                         if let Some(spec) = plan.spec {
                             apply_layout_to_active_tab(
                                 &spec,
@@ -12895,7 +12903,10 @@ async fn event_loop<T: Terminal>(
                         if let Some(restore) = plan.restore
                             && restore < session.worktrees.len()
                         {
-                            session.switch_to(restore);
+                            SessionHandle::switch_to_group(
+                                &mut session,
+                                restore,
+                            );
                         }
                         refresh_tab_model(&mut model, &session, &mut sb);
                         persist_session_layout(&mut session, &panes);
@@ -15911,7 +15922,10 @@ async fn event_loop<T: Terminal>(
                             .iter()
                             .position(|group| group.name == payload.tab)
                         {
-                            session.switch_to(target);
+                            SessionHandle::switch_to_group(
+                                &mut session,
+                                target,
+                            );
                         }
                         // A template `preset` ref (item 165) supplies the initial
                         // shape in place of the template's own layout/commands
@@ -16045,7 +16059,10 @@ async fn event_loop<T: Terminal>(
                         // Restore the user's tab unless the new worktree is still the one
                         // they're looking at.
                         if !is_active_new && previous_active < session.worktrees.len() {
-                            session.switch_to(previous_active);
+                            SessionHandle::switch_to_group(
+                                &mut session,
+                                previous_active,
+                            );
                         }
                         if !has_named_layout {
                             refresh_tab_model(&mut model, &session, &mut sb);
@@ -20132,11 +20149,13 @@ async fn event_loop<T: Terminal>(
                 let (hit_pane, frames) = match pre {
                     crate::handlers::overlay::MousePre::Consumed => continue,
                     crate::handlers::overlay::MousePre::StackBar(id) => {
-                        crate::handlers::pane_zoom::activate_stack_member(
-                            &mut session,
-                            &mut focus,
-                            id,
-                        );
+                        if !session.focus_pane(id) {
+                            tracing::debug!(
+                                pane = id,
+                                "session model rejected focus for a missing pane"
+                            );
+                        }
+                        focus.zone = crate::focus::Zone::Center;
                         need_relayout = true;
                         dirty = true;
                         continue;
@@ -20738,7 +20757,11 @@ async fn event_loop<T: Terminal>(
                             ticks.max(1),
                         ) {
                             let active_group = session.active;
-                            session.switch_to_tab(active_group, target);
+                            SessionHandle::switch_to_tab(
+                                &mut session,
+                                active_group,
+                                target,
+                            );
                             refresh_tab_model(&mut model, &session, &mut sb);
                             reconcile_drawer_runtime(
                                 &session,
@@ -21276,7 +21299,11 @@ async fn event_loop<T: Terminal>(
                             crate::chrome::center_tab_action(&model, chrome.center_tabs, mx, my)
                         {
                             let active_group = session.active;
-                            session.switch_to_tab(active_group, target);
+                            SessionHandle::switch_to_tab(
+                                &mut session,
+                                active_group,
+                                target,
+                            );
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
                             reconcile_drawer_runtime(
@@ -30012,12 +30039,8 @@ async fn event_loop<T: Terminal>(
                                             };
                                             match spawned {
                                                 Ok(new) => {
-                                                    if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.split_focused(split_dir, new) {
-                                                            need_relayout = true;
-                                                        } else {
-                                                            panes.table.remove(&new);
-                                                        }
+                                                    if session.split(split_dir, new) {
+                                                        need_relayout = true;
                                                     } else {
                                                         panes.table.remove(&new);
                                                     }
@@ -31416,7 +31439,10 @@ async fn event_loop<T: Terminal>(
                                                     &session,
                                                     region_last_w.as_deref(),
                                                 ) {
-                                                    session.switch_to(gi);
+                                                    SessionHandle::switch_to_group(
+                                                        &mut session,
+                                                        gi,
+                                                    );
                                                 }
                                                 focus.zone = crate::focus::Zone::Center;
                                                 region_last_w = session
@@ -31650,7 +31676,10 @@ async fn event_loop<T: Terminal>(
                                         std::time::Instant::now(),
                                         crate::perf::SwitchKind::Worktree,
                                     ));
-                                    session.switch_to(g);
+                                    SessionHandle::switch_to_group(
+                                        &mut session,
+                                        g,
+                                    );
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
@@ -31751,13 +31780,8 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) = session.active_tab_mut() {
-                                    if tab.split_focused(dir, new) {
-                                        need_relayout = true;
-                                    } else {
-                                        panes.table.remove(&new);
-                                        panes.leaf_request_ids.remove(&new);
-                                    }
+                                if session.split(dir, new) {
+                                    need_relayout = true;
                                 } else {
                                     panes.table.remove(&new);
                                     panes.leaf_request_ids.remove(&new);
@@ -32022,15 +32046,10 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) = session.active_tab_mut() {
-                                    if tab.split_focused(dir, new) {
-                                        need_relayout = true;
-                                    } else {
-                                        // Target missing or pane id already owned: reap it.
-                                        panes.table.remove(&new);
-                                        panes.leaf_request_ids.remove(&new);
-                                    }
+                                if session.split(dir, new) {
+                                    need_relayout = true;
                                 } else {
+                                    // Target missing or pane id already owned: reap it.
                                     panes.table.remove(&new);
                                     panes.leaf_request_ids.remove(&new);
                                 }
@@ -32203,11 +32222,13 @@ async fn event_loop<T: Terminal>(
                                     };
                                     match crate::focus::route(focus.zone, mv, &ctx) {
                                         FocusMove::CenterPane(n) => {
-                                            crate::handlers::pane_zoom::activate_stack_member(
-                                                &mut session,
-                                                &mut focus,
-                                                n,
-                                            );
+                                            if !session.focus_pane(n) {
+                                                tracing::debug!(
+                                                    pane = n,
+                                                    "session rejected focus for a missing pane"
+                                                );
+                                            }
+                                            focus.zone = Zone::Center;
                                             // Follow-focus while grown: the newly
                                             // focused pane must fill the screen.
                                             if crate::handlers::pane_zoom::active_grow(&session)
@@ -32730,9 +32751,7 @@ async fn event_loop<T: Terminal>(
                                 // shared with the new tab if we don't override it.
                                 tab_lift = None;
                                 crate::chrome::clear_tab_drag_hint(&mut model.status);
-                                if let Some(g) = session.active_group_mut() {
-                                    g.add_tab();
-                                }
+                                let _ = session.add_tab();
                                 // D4: a fresh reserved leaf (never pane-0) overrides
                                 // the Tab::new Leaf(0) placeholder; the active-tab
                                 // materialize opens the shell off-thread (no on-loop
@@ -32745,11 +32764,9 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) =
-                                    session.active_group_mut().and_then(|g| g.active_tab_mut())
-                                {
-                                    tab.center = crate::center::CenterTree::Leaf(new);
-                                    tab.focus_pane(new);
+                                if !session.open_pane(new) {
+                                    panes.table.remove(&new);
+                                    panes.leaf_request_ids.remove(&new);
                                 }
                                 refresh_tab_model(&mut model, &session, &mut sb);
                                 need_relayout = true;
