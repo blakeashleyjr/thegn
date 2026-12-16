@@ -1117,6 +1117,11 @@ impl WorktreeAuxStore for Db {
         identity: &MergeEnqueueIdentity,
     ) -> Result<()> {
         Self::validate_merge_candidate(branch, candidate)?;
+        anyhow::ensure!(
+            valid_claim_text(&identity.common_dir, 4096)
+                && valid_claim_text(&identity.admin_dir, 4096),
+            "invalid merge enqueue identity"
+        );
         enqueue_merge_row(
             self,
             worktree,

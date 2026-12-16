@@ -1949,10 +1949,15 @@ mod tests {
 
     #[test]
     fn enqueue_refuses_checkout_moved_outside_git_registration() {
-        let (temp, _repo, worktree, db, _cfg) = local_candidate_fixture();
+        let (temp, repo, worktree, db, _cfg) = local_candidate_fixture();
         let moved = temp.path().join("moved-feature");
         std::fs::rename(&worktree, &moved).unwrap();
         let moved = moved.canonicalize().unwrap().to_string_lossy().into_owned();
+        // Register the moved path in thegn's registry so the refusal under test
+        // is Git's missing reciprocal registration, not the registry check.
+        let repo_s = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        db.put_worktree("feat", &repo_s, &moved, "feat", None, None)
+            .unwrap();
         let error = enqueue_bound_local(&db, &moved, "feat", "main").unwrap_err();
         assert!(
             error.to_string().contains("reciprocal registration"),
