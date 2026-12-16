@@ -685,6 +685,20 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
 
 A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted read-only while objects, refs, index, and the per-worktree `worktrees/<name>/config` stay writable, so commits work but no sandboxed process can pollute the shared config.
 
+Host-side automatic fetch SHALL treat the worktree configuration as untrusted
+input. It MUST NOT execute `core.sshCommand` from a writable repository or
+worktree config; SSH identity commands may come from user-owned global Git
+configuration (including `includeIf`) or another explicitly approved source.
+The fetch MUST force non-interactive OpenSSH options ahead of user options and
+finish within a finite deadline. An unsupported Git SSH variant SHALL be
+reported as a failed automatic fetch without executing its repository-configured
+command.
+
+Remote worktree sync SHALL count every archive entry, including directories,
+before streaming untracked files. Its local pre-stream scan MUST stop when the
+entry limit is exceeded and MUST interpret Git's NUL-delimited path output as
+raw OS path bytes where supported.
+
 #### Scenario: In-sandbox commit works
 
 - **WHEN** a sandboxed process commits
@@ -695,6 +709,19 @@ A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted 
 - **WHEN** a sandboxed process runs `git config`/`git remote add` against the
   shared config
 - **THEN** the write fails by design
+
+#### Scenario: Automatic fetch rejects a worktree SSH command
+
+- **WHEN** a sandboxed process writes a command to the worktree's Git config
+  and a host-side automatic fetch runs
+- **THEN** the fetch uses only an approved user-owned SSH command and the
+  worktree-configured executable is not started
+
+#### Scenario: Remote sync refuses a directory-heavy untracked tree before streaming
+
+- **WHEN** an untracked nested repository exceeds the archive-entry limit
+- **THEN** the local scan stops at the first exceeded entry and refuses the
+  sync before starting the tar stream
 
 ### Requirement: Host-executed agent config stays read-only in sandboxes
 

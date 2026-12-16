@@ -42,7 +42,10 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use termwiz::terminal::TerminalWaker;
 use thegn_core::config::GitConfig;
@@ -350,8 +353,84 @@ fn remote_for(loc: &GitLoc) -> Result<Option<String>, thegn_core::git_run::GitTe
 /// low-speed abort — so an unreachable or credential-hungry remote fails in
 /// seconds instead of parking a background-lane thread indefinitely. Returns
 /// `Ok(())` or the first stderr line.
-fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
-    run_fetch_with_timeout(loc, remote, FETCH_DEADLINE)
+/// The `-c core.sshCommand=…` value for the background fetch: the repo's own
+/// configured ssh command (a per-identity `ssh -i ~/.ssh/work`, say) with the
+/// non-interactive options appended, or plain `ssh` with them when none is
+/// configured. Replacing a configured command outright would fetch with the
+/// wrong identity and fail every round.
+fn batch_ssh_config(configured: Option<&str>) -> String {
+    let configured = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
+    let (program, args) = configured
+        .and_then(split_ssh_command)
+        .or_else(|| configured.map(|program| (program, "")))
+        .unwrap_or(("ssh", ""));
+    if args.is_empty() {
+        format!("{program} -o BatchMode=yes -o ConnectTimeout=10")
+    } else {
+        // OpenSSH uses the first value for most options, so put enforced values
+        // before user-supplied arguments.
+        format!("{program} -o BatchMode=yes -o ConnectTimeout=10 {args}")
+    }
+}
+
+fn split_ssh_command(command: &str) -> Option<(&str, &str)> {
+    let first = command.chars().next()?;
+    if first == '\'' || first == '"' {
+        let end = command
+            .char_indices()
+            .skip(1)
+            .find_map(|(index, value)| (value == first).then_some(index + first.len_utf8()))?;
+        return Some((&command[..end], command[end..].trim()));
+    }
+    command
+        .split_once(char::is_whitespace)
+        .map(|(program, args)| (program, args.trim()))
+}
+
+/// Read only user-owned global SSH configuration. Worktree config is writable
+/// from a sandbox and therefore cannot supply a host-side executable.
+fn fetch_ssh_config(loc: &GitLoc) -> Result<String, String> {
+    let configured = loc
+        .git_text(&["config", "--global", "--get", "core.sshCommand"])
+        .ok();
+    let variant = loc
+        .git_text(&["config", "--global", "--get", "ssh.variant"])
+        .ok();
+    let explicit_unsupported_variant = variant
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty() && value.trim() != "ssh");
+    let command_names_other_client = configured
+        .as_deref()
+        .and_then(split_ssh_command)
+        .is_some_and(|(program, _)| {
+            let program = program.trim_matches(|ch| ch == '\'' || ch == '"');
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "plink"
+                            | "plink.exe"
+                            | "putty"
+                            | "putty.exe"
+                            | "tortoiseplink"
+                            | "tortoiseplink.exe"
+                    )
+                })
+        });
+    if explicit_unsupported_variant || command_names_other_client {
+        return Err("automatic fetch supports only the OpenSSH Git SSH variant".into());
+    }
+    Ok(batch_ssh_config(configured.as_deref()))
+}
+
+/// `ssh_config` is the batch-mode ssh command from [`fetch_ssh_config`], or
+/// `None` when [`batch_ssh_override`] leaves the host's `GIT_SSH` in charge.
+fn run_fetch(loc: &GitLoc, remote: &str, ssh_config: Option<&str>) -> Result<(), String> {
+    run_fetch_with_timeout(loc, remote, ssh_config, FETCH_DEADLINE)
 }
 
 const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
@@ -363,23 +442,24 @@ const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 fn run_fetch_with_timeout(
     loc: &GitLoc,
     remote: &str,
+    ssh_config: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<(), String> {
-    let mut args: Vec<&str> = Vec::with_capacity(6);
-    if batch_ssh_override(loc) {
-        args.extend(["-c", BATCH_SSH_COMMAND]);
+    let args = ["fetch", "--quiet", "--prune", remote];
+    let mut env = vec![
+        // Never stop for a username/password prompt on a background fetch.
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // …and abort an http transfer that has stalled rather than hanging.
+        ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+        ("GIT_HTTP_LOW_SPEED_TIME", "20"),
+    ];
+    if let Some(ssh_config) = ssh_config {
+        // This environment override takes precedence over every repository
+        // config scope, including the writable worktree config.
+        env.push(("GIT_SSH_COMMAND", ssh_config));
+        env.push(("GIT_SSH_VARIANT", "ssh"));
     }
-    args.extend(["fetch", "--quiet", "--prune", remote]);
-    let mut cmd = loc.git_command_env(
-        &[
-            // Never stop for a username/password prompt on a background fetch.
-            ("GIT_TERMINAL_PROMPT", "0"),
-            // …and abort an http transfer that has stalled rather than hanging.
-            ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
-            ("GIT_HTTP_LOW_SPEED_TIME", "20"),
-        ],
-        &args,
-    );
+    let mut cmd = loc.git_command_env(&env, &args);
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
     if loc.is_remote() {
         thegn_core::util::note_core_git_spawn();
@@ -450,11 +530,9 @@ fn run_fetch_with_timeout(
 
 /// The non-interactive ssh the background fetch selects through
 /// `core.sshCommand`.
-const BATCH_SSH_COMMAND: &str = "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10";
-
-/// Whether the fetch may select its batch-mode ssh through `-c core.sshCommand`.
+/// Whether the fetch selects its batch-mode ssh through `GIT_SSH_COMMAND`.
 ///
-/// Git prefers `core.sshCommand` over `GIT_SSH`, so the override would silently
+/// Git prefers `GIT_SSH_COMMAND` over `GIT_SSH`, so the override would silently
 /// replace an ssh program the user picked with `GIT_SSH`. A local fetch keeps
 /// that program when `GIT_SSH` is set and neither `GIT_SSH_COMMAND` (which beats
 /// the override anyway) nor a configured `core.sshCommand` is. The
@@ -823,7 +901,13 @@ fn poll_one(
     let result = match remote_for(&loc) {
         Ok(Some(remote)) => {
             let before = remote_ref_fingerprint(&loc, &common_dir);
-            let result = run_fetch(&loc, &remote);
+            let ssh_config = if batch_ssh_override(&loc) {
+                fetch_ssh_config(&loc).map(Some)
+            } else {
+                Ok(None)
+            };
+            let result = ssh_config
+                .and_then(|ssh_config| run_fetch(&loc, &remote, ssh_config.as_deref()));
             let ok = result.is_ok();
             let after = remote_ref_fingerprint(&loc, &common_dir);
             (result, fetch_outcome(ok, before, after))
@@ -1374,7 +1458,7 @@ mod tests {
 
         // One background fetch and the count behind the badge is honest.
         let git_spawns_before_fetch = thegn_core::util::core_git_spawn_count();
-        run_fetch(&loc, "origin").unwrap();
+        run_fetch(&loc, "origin", Some(&batch_ssh_config(None))).unwrap();
         assert_eq!(
             thegn_core::util::core_git_spawn_count() - git_spawns_before_fetch,
             1,
@@ -1652,6 +1736,92 @@ mod tests {
         }
         let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["GIT_SSH"]);
         assert!(batch_ssh_override(&loc));
+    }
+
+    #[test]
+    fn background_fetch_ignores_worktree_ssh_command_and_keeps_global_identity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "ssh://build-host-1/srv/repo.git"],
+        );
+        let log = fixture.path().join("ssh-args");
+        let fake_ssh = fixture.path().join("identity-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&fake_ssh).is_err() {
+            return;
+        }
+        let global_config = fixture.path().join("global-config");
+        let configured = format!(
+            "{} -i work-key -o BatchMode=no -o ConnectTimeout=99",
+            fake_ssh.display()
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "--file",
+                global_config.to_str().unwrap(),
+                "core.sshCommand",
+                &configured,
+            ],
+        );
+        let hostile = fixture.path().join("hostile-ssh");
+        std::fs::write(&hostile, "#!/bin/sh\ntouch hostile-ran\nexit 0\n").unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&hostile).is_err() {
+            return;
+        }
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &repo,
+            &[
+                "config",
+                "--worktree",
+                "core.sshCommand",
+                hostile.to_str().unwrap(),
+            ],
+        );
+        let loc = GitLoc::Local(repo.clone());
+
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("GIT_CONFIG_GLOBAL", Some(global_config.to_str().unwrap())),
+            ("GIT_CONFIG_NOSYSTEM", Some("1")),
+            ("GIT_SSH_COMMAND", Some("")),
+        ]);
+        let ssh_config = fetch_ssh_config(&loc).unwrap();
+        assert!(run_fetch(&loc, "origin", Some(&ssh_config)).is_err());
+
+        let args = std::fs::read_to_string(&log).expect("the configured ssh command ran");
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            &args[..6],
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-i",
+                "work-key"
+            ],
+            "{args:?}"
+        );
+        assert!(args.contains(&"BatchMode=yes"), "{args:?}");
+        assert!(args.contains(&"ConnectTimeout=10"), "{args:?}");
+        assert!(!fixture.path().join("repo/hostile-ran").exists());
+        assert_eq!(
+            batch_ssh_config(None),
+            "ssh -o BatchMode=yes -o ConnectTimeout=10"
+        );
     }
 
     #[test]
