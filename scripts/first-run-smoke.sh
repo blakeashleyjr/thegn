@@ -9,6 +9,7 @@ source "$HERE/test/lib/pty.sh"
 
 TG="${1:?usage: first-run-smoke.sh /path/to/thegn}"
 TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
+[[ $TG == /* ]] || { echo "cannot resolve an absolute path for the binary (unreadable working directory?): $TG" >&2; exit 1; }
 [[ -x $TG ]] || { echo "not executable: $TG" >&2; exit 1; }
 command -v script >/dev/null 2>&1 || { echo "first-run smoke requires script(1)" >&2; exit 1; }
 TIMEOUT="$(pty_timeout_bin)"
