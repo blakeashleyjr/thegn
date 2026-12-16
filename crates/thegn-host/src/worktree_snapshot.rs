@@ -188,11 +188,16 @@ const HEAD_READ_CAP: usize = 4096;
 
 /// Path-keyed memo of local `current_branch` answers, including failures and
 /// detached/unborn results so a broken row does not re-read every tick.
+///
+/// `clear` bumps a generation; a read started before a clear is not stored
+/// after it, so a ref move racing an in-flight hydration read cannot leave the
+/// pre-move answer memoised for a whole TTL.
 #[derive(Default)]
 struct HeadReadState {
     map: HashMap<String, (BranchObservation, Instant)>,
     puts_since_prune: usize,
     prune_after: usize,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -210,8 +215,17 @@ impl HeadReadCache {
             .map(|(obs, _)| obs.clone())
     }
 
-    fn put(&self, path: &str, obs: BranchObservation, ttl: Duration) {
+    /// The generation a read must quote to [`Self::put`]; take it before the read.
+    fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    fn put(&self, path: &str, obs: BranchObservation, ttl: Duration, read_generation: u64) {
         let mut state = self.state.lock().unwrap();
+        if state.generation != read_generation {
+            // Invalidated while this read was in flight: the answer may predate it.
+            return;
+        }
         let exists = state.map.contains_key(path);
         if !exists {
             state.puts_since_prune = state.puts_since_prune.saturating_add(1);
@@ -238,6 +252,7 @@ impl HeadReadCache {
         state.map.clear();
         state.puts_since_prune = 0;
         state.prune_after = 0;
+        state.generation = state.generation.wrapping_add(1);
     }
 }
 
@@ -269,11 +284,12 @@ fn observe_rows_cheap_in(
             } else if let Some(hit) = memo.get(&row.worktree, ttl) {
                 hit
             } else {
+                let generation = memo.generation();
                 let obs = read_local(&loc)
                     .ok()
                     .map(|branch| from_branch_name(&branch))
                     .unwrap_or(BranchObservation::Unavailable);
-                memo.put(&row.worktree, obs.clone(), ttl);
+                memo.put(&row.worktree, obs.clone(), ttl, generation);
                 obs
             };
             (row.worktree.clone(), observed)
@@ -620,6 +636,7 @@ mod tests {
                 &format!("/repo/wt-{index}"),
                 BranchObservation::Branch(format!("branch-{index}")),
                 ttl,
+                0,
             );
         }
 
@@ -667,6 +684,33 @@ mod tests {
             "the second scan should reuse every live cached observation"
         );
         assert!(memo.state.lock().unwrap().map.len() <= HEAD_READ_CAP);
+    }
+
+    #[test]
+    fn head_read_racing_an_invalidation_is_not_memoised() {
+        use std::cell::Cell;
+        let memo = HeadReadCache::default();
+        let gix = crate::git_handle::get();
+        let rows = [row("/not/on/disk", "registry")];
+        let reads = Cell::new(0);
+        // The ref moves (invalidation) while the first read is in flight.
+        let read = |_: &thegn_core::remote::GitLoc| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                memo.clear();
+                return Ok("before-move".to_string());
+            }
+            Ok("after-move".to_string())
+        };
+        let ttl = Duration::from_secs(60);
+        observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        let next = observe_rows_cheap_in(&memo, ttl, &rows, |_| None, &*gix, read);
+        assert_eq!(
+            next["/not/on/disk"],
+            BranchObservation::Branch("after-move".into()),
+            "a pre-invalidation read must not survive the invalidation"
+        );
+        assert_eq!(reads.get(), 2);
     }
 
     fn provider_location() -> String {

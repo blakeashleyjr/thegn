@@ -2649,7 +2649,12 @@ pub(crate) fn build_initial_model(
                 .map(|(_, _, _, repo)| repo.as_str()),
         )
     });
-    let zone_catalog = db.map_or_else(ZoneCatalog::default, ZoneCatalog::read);
+    let active_repo = session
+        .repo_root()
+        .map(|root| root.to_string_lossy().into_owned());
+    let zone_catalog = db.map_or_else(ZoneCatalog::default, |db| {
+        ZoneCatalog::read(db, active_repo.as_deref())
+    });
     // Policy is unknown here (no config in this seed pass): leave
     // `zones_unpoliced` empty so no `!` shows until the first full hydrate.
     let sidebar_status = crate::sidebar::SidebarStatus {
@@ -3325,7 +3330,10 @@ pub(crate) fn build_model(
             .iter()
             .map(|(_, _, _, repo)| repo.as_str()),
     );
-    let zone_catalog = ZoneCatalog::read(db);
+    let active_repo = session
+        .repo_root()
+        .map(|root| root.to_string_lossy().into_owned());
+    let zone_catalog = ZoneCatalog::read(db, active_repo.as_deref());
     // Folders for every workspace shown in the sidebar (not just the active
     // tab's): the sidebar filters this list per-workspace by `repo_path`, so a
     // worktree filed into a folder stays visible whichever tab is active.
