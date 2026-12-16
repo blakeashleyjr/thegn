@@ -1675,8 +1675,9 @@ fn summon_pin(
     match crate::pins::spawn_pin(&pin, panes, supervisor, active_dir, center) {
         Ok(_) => Some(format!("Launched pin '{}'", pin.display_label())),
         Err(error) => Some(format!(
-            "Pin '{}' failed to launch: {error}",
-            pin.display_label()
+            "Pin '{}' failed to launch: {}",
+            pin.display_label(),
+            crate::pins::safe_spawn_diagnostic(&error)
         )),
     }
 }
@@ -10382,7 +10383,7 @@ async fn event_loop<T: Terminal>(
                 tracing::warn!(
                     target: "thegn::pins",
                     pin = %pin.name,
-                    error = %error,
+                    error = %crate::pins::safe_spawn_diagnostic(&error),
                     "pin launch failed"
                 );
             }
@@ -16053,7 +16054,7 @@ async fn event_loop<T: Terminal>(
                                     tracing::warn!(
                                         target: "thegn::pins",
                                         pin = %pin.name,
-                                        error = %error,
+                                        error = %crate::pins::safe_spawn_diagnostic(&error),
                                         "pin launch failed"
                                     );
                                 }

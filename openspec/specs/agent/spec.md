@@ -750,6 +750,9 @@ record remains present.
 The board SHALL be read-only over dispatch state: rendering or activating it
 MUST NOT advance a stage or enforce a concurrency policy.
 
+When finished rows are hidden, a same-column child of a hidden finished parent
+SHALL be rendered without a tree connector to that parent.
+
 #### Scenario: Wide and narrow layouts preserve stage meaning
 
 - **WHEN** the same roster is rendered at wide and narrow terminal widths
@@ -760,6 +763,12 @@ MUST NOT advance a stage or enforce a concurrency policy.
 
 - **WHEN** roster ordering changes but the selected dispatch ID remains present
 - **THEN** the board keeps that dispatch selected
+
+#### Scenario: Hiding a finished parent detaches its visible child
+
+- **WHEN** finished rows are hidden and a running child shares a stage with a
+  finished parent
+- **THEN** the child is shown without a tree connector to the hidden parent
 
 #### Scenario: Empty configured stages communicate pipeline shape
 

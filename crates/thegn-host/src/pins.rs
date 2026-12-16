@@ -518,6 +518,21 @@ pub(crate) fn spawn_pin(
     }
 }
 
+/// Describe a failed child spawn without rendering backend error text that can
+/// include the full command line (and positional secrets on Windows).
+pub(crate) fn safe_spawn_diagnostic(error: &anyhow::Error) -> String {
+    let os_error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    match os_error {
+        Some(error) => match error.raw_os_error() {
+            Some(code) => format!("spawn child: {:?} (os error {code})", error.kind()),
+            None => format!("spawn child: {:?}", error.kind()),
+        },
+        None => "spawn child: backend error".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,17 +560,16 @@ mod tests {
     }
 
     #[test]
-    fn spawn_pin_returns_the_spawn_error_for_a_missing_working_directory() {
+    fn spawn_pin_returns_the_spawn_error_for_a_missing_executable() {
         let workdir = tempfile::tempdir().unwrap();
-        let missing = workdir.path().join("removed-cwd");
-        std::fs::create_dir(&missing).unwrap();
-        std::fs::remove_dir(&missing).unwrap();
+        let missing = workdir.path().join("missing-pin-executable");
 
         let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(1);
         let mut panes = crate::panes::Panes::new(pane_tx);
         let mut supervisor = PinSupervisor::new(true, 0.2);
-        let mut configured = pin("broken-cwd", PinLocation::Strip);
-        configured.cwd = Some(missing.to_string_lossy().into_owned());
+        let mut configured = pin("broken-executable", PinLocation::Strip);
+        configured.command = missing.to_string_lossy().into_owned();
+        configured.args = vec!["credential-positional-argument".into()];
 
         let result = spawn_pin(
             &configured,
@@ -570,7 +584,11 @@ mod tests {
             },
         );
 
-        assert!(result.is_err(), "the caller must receive the PTY spawn cause");
+        let error = result.expect_err("the caller must receive the PTY spawn cause");
+        let io_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+        assert_eq!(io_error.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
         assert!(supervisor.instances().is_empty(), "failed spawns are not attached");
     }
 

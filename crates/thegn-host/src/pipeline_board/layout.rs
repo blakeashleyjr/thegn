@@ -294,7 +294,9 @@ pub(crate) fn board(
                         && r.depth > 0
                         && !(hide_finished && parent.status.is_terminal()) =>
                 {
-                    last: last_child.get(&p) == Some(&r.id),
+                    Edge::Child {
+                        last: last_child.get(&p) == Some(&r.id),
+                    }
                 },
                 _ => Edge::None,
             },

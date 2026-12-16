@@ -31,8 +31,10 @@ The tabbar chip for a pin SHALL show its current health: `●` while an instance
 is running, `○` when it is stopped, and `✖` when its latest down outcome is a
 failure. A configured respawn that fails to create a new pane SHALL be shown as
 failed, and the status line and host log SHALL include the pin name and spawn
-error. A live instance SHALL take precedence over down instances when a pin
-allows multiple instances.
+error. A failed pin summon SHALL also identify the pin and spawn error in its
+status feedback. Spawn diagnostics SHALL preserve a useful cause without
+exposing command-line arguments. A live instance SHALL take precedence over
+down instances when a pin allows multiple instances.
 
 #### Scenario: Toggle a pin
 
@@ -49,6 +51,11 @@ allows multiple instances.
 - **WHEN** a pin is configured to restart after an exit but its respawn fails
 - **THEN** its tabbar chip shows the failed `✖` glyph
 - **AND** the status line and host log identify the pin and spawn error
+
+#### Scenario: A failed summon reports the spawn cause
+
+- **WHEN** the user summons a pin and creating its pane fails
+- **THEN** the status feedback identifies the pin and a safe spawn cause
 
 #### Scenario: Pin chip shows the latest down outcome
 
