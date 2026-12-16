@@ -801,6 +801,9 @@ pub enum Command {
         /// Exit nonzero when a launch-claim precondition is false.
         #[arg(long)]
         strict: bool,
+        /// Remove registry rows proven stale after showing the dry-run plan by default.
+        #[arg(long)]
+        fix: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -2385,9 +2388,14 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Doctor {
             json,
             strict,
+            fix,
             full,
             action,
-        } => match action {
+        } => {
+            if fix && action.is_some() {
+                anyhow::bail!("--fix cannot be combined with a doctor subcommand");
+            }
+            match action {
             Some(DoctorAction::Bundle { args }) => {
                 cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
             }
@@ -2395,11 +2403,13 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 &cfg,
                 json,
                 strict,
+                fix,
                 full,
                 config_path,
                 repo_context,
                 &cli.overrides,
             ),
+            }
         },
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.

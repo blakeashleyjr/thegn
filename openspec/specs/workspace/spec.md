@@ -839,6 +839,34 @@ pending status with an error.
 - **WHEN** the user chooses **Forget all gone worktrees** from a project's menu
 - **THEN** only that repo's confirmed gone local rows are removed
 
+### Requirement: Doctor previews and removes stale worktree registry rows
+
+`thegn doctor` SHALL preview local worktree registry rows whose repository is
+not registered as a workspace in this instance and whose checkout is not under
+this instance's managed worktree directory, or whose checkout
+path is missing or is not a directory and whose repository's successful
+`git worktree list` omits it.
+`thegn doctor --fix` SHALL remove only the unchanged rows from that preview,
+under the shared database maintenance lock, and SHALL report the rows actually
+removed. Remote rows, unreadable paths, failed Git probes, and missing paths
+with a successful Git listing that still names them SHALL be retained. A row
+with no recorded repository path SHALL be eligible only when its checkout path
+is confirmed missing.
+
+#### Scenario: Doctor previews stale rows without writing
+
+- **WHEN** `thegn doctor` finds a row whose owning repo is not a workspace in
+  this instance or whose local checkout is missing and no longer Git-listed
+- **THEN** the text and JSON reports identify it as a stale-row candidate
+  without changing the registry
+
+#### Scenario: Doctor removes only unchanged stale rows
+
+- **WHEN** `thegn doctor --fix` revalidates stale-row candidates under the
+  maintenance lock
+- **THEN** it removes unchanged candidates and reports the paths actually
+  removed while preserving rows that changed during the check
+
 ### Requirement: Dirty stale worktrees preserve changes before pruning
 
 `thegn wt prune --stale-days N` SHALL require `--wip`. With both options, a
