@@ -7,6 +7,23 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.176] — 2026-12-16
+
+### Added
+
+- Click the CPU or memory widget for a breakdown by project, worktree and process.
+- `thegn doctor` checks the non-interactive Codex Cloud CLI.
+
+### Fixed
+
+- The daemon now ends its sessions on SIGTERM even while an events client is connected. Control requests keep being answered until shutdown starts.
+- Logs (stderr, tracing and audit) are created and reopened with owner-only permissions.
+- Control gRPC authentication runs asynchronously; a broken control-store lock returns an error instead of crashing the daemon.
+- Local OCI archive staging is serialized per digest, so parallel creates no longer race.
+- Pipeline roster retention is bounded, and dispatch no longer scans the whole table.
+- The statusbar and the masthead tab strip keep their fit and truncation priorities; stale repaints and overflow are fixed.
+- Fixes from bug hunts in toolchain and theme trust detection, SSH credentials, snapshot metadata, plugin sync, the usage overlay and panel caches, panel sections and telemetry, the VPS registry, Jira issues, the pool reconcile and loading splash, pipeline reaping and merge admission, and zone and parity capture.
+
 ## [0.1.0-alpha.175] — 2026-12-16
 
 ### Fixed
