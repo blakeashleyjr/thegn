@@ -11,8 +11,8 @@ use thegn_metrics::collect::{
     frame::{FramePool, MonitorFrame, Parts},
     health::Health,
     registry::Registry,
-    schedule::Mode,
 };
+pub(crate) use thegn_metrics::collect::schedule::Mode;
 
 const THREAD_NAME: &str = "thegn-monitor";
 

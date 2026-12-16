@@ -42,6 +42,7 @@ mod calendar_docs;
 mod canonical_history;
 mod caps;
 mod caret;
+mod client_caps;
 #[cfg(test)]
 mod caret_ratchet_tests;
 mod center;
