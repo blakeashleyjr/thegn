@@ -30,8 +30,9 @@ A pin keybind SHALL launch the pin if not running or focus it if running, and on
 The tabbar chip for a pin SHALL show its current health: `●` while an instance
 is running, `○` when it is stopped, and `✖` when its latest down outcome is a
 failure. A configured respawn that fails to create a new pane SHALL be shown as
-failed. A live instance SHALL take precedence over down instances when a pin
-allows multiple instances.
+failed, and its spawn cause SHALL be logged and shown in the status line with
+the pin name. A live instance SHALL take precedence over down instances when a
+pin allows multiple instances.
 
 #### Scenario: Toggle a pin
 
@@ -47,6 +48,7 @@ allows multiple instances.
 
 - **WHEN** a pin is configured to restart after an exit but its respawn fails
 - **THEN** its tabbar chip shows the failed `✖` glyph
+- **AND** the status line names the pin and shows the spawn error
 
 #### Scenario: Pin chip shows the latest down outcome
 

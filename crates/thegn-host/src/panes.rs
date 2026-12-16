@@ -85,8 +85,30 @@ fn strip_git_scrub_prefix(argv: &[String]) -> Option<&[String]> {
     (!tail.is_empty()).then_some(tail)
 }
 
-fn spawn_failure_line(err: &anyhow::Error) -> String {
-    thegn_core::log_redact::redact_text_line(&format!("{err:#}"))
+pub(crate) fn spawn_failure_line(err: &anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    // portable-pty 0.9 includes the complete CreateProcessW command line in
+    // its error string. Pattern redaction cannot catch positional secrets, so
+    // remove the embedded command and cwd while retaining the OS failure cause.
+    let message = if let Some(start) = message.find("CreateProcessW `") {
+        let error_start = start + "CreateProcessW ".len();
+        if let Some(relative_cause) = message[error_start..].rfind(" failed: ") {
+            let cause_start = error_start + relative_cause + " failed: ".len();
+            format!(
+                "{}CreateProcessW [command line redacted] failed: {}",
+                &message[..start],
+                &message[cause_start..]
+            )
+        } else {
+            format!(
+                "{}CreateProcessW [command line redacted]",
+                &message[..start]
+            )
+        }
+    } else {
+        message
+    };
+    thegn_core::log_redact::redact_text_line(&message)
 }
 
 /// Which pane-daemon fallback a notice describes.
@@ -4079,6 +4101,19 @@ mod tests {
         let line = spawn_failure_line(&err);
         assert!(!line.contains("ghp_secret"));
         assert!(line.contains("spawn child"));
+    }
+
+    #[test]
+    fn spawn_failure_line_redacts_embedded_command_line_and_keeps_os_cause() {
+        let err = anyhow::anyhow!(
+            "CreateProcessW `\"C:\\tools\\watcher.exe\" --token positional-secret in cwd failed: injected` in cwd `C:\\work` failed: The system cannot find the file specified (os error 2)"
+        );
+        let line = spawn_failure_line(&err);
+        assert!(line.contains("The system cannot find the file specified"));
+        assert!(line.contains("os error 2"));
+        assert!(line.contains("command line redacted"));
+        assert!(!line.contains("positional-secret"));
+        assert!(!line.contains("watcher.exe"));
     }
 
     #[test]
