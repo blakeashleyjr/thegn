@@ -302,6 +302,13 @@ members is refused unless forced (which unassigns its members first).
 - **WHEN** `thegn zone rm clientA` is run while `clientA` has members
 - **THEN** the deletion is refused with a message, unless `--force` is given
 
+#### Scenario: Removing a deleted zone does not target its replacement
+
+- **WHEN** `thegn zone rm clientA` races with deletion and recreation of a zone
+  using the same database id
+- **THEN** it reports that `clientA` no longer exists and leaves the replacement
+  zone untouched
+
 #### Scenario: Membership is not path-inferred
 
 - **WHEN** a worktree's filesystem path resembles a zone name

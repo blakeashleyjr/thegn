@@ -54,8 +54,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             outln!("renamed {name} → {new_name}");
         }
         Action::Rm { name, force } => {
-            let z = find_zone(&db, &name)?;
-            match db.delete_zone(z, force)? {
+            match db.delete_zone_by_name(&name, force)? {
                 ZoneDeleteOutcome::Deleted => outln!("deleted zone {name}"),
                 ZoneDeleteOutcome::RefusedNonEmpty(n) => {
                     bail!("zone {name} still has {n} member(s); reassign them or pass --force")
@@ -78,16 +77,6 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn find_zone(db: &Db, name: &str) -> Result<i64> {
-    db.list_zones()?
-        .into_iter()
-        .find(|z| z.name == name)
-        .map(|z| z.zone_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("no zone named {name:?} (create it with `zone create {name}`)")
-        })
 }
 
 fn repo_root_arg(path: Option<String>) -> PathBuf {
