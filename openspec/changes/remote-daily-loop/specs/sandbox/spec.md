@@ -21,7 +21,13 @@ the sprite.
 With `lifetime_reap = true` and `max_lifetime_secs > 0`, a running client SHALL
 destroy only recorded sprites older than the lifetime whose API status is not
 `running`, after a complete listing. It MUST NOT create, resume or exec, and
-MUST do no I/O when no env opts in.
+MUST do no I/O when no env opts in. If an environment's provider or ownership
+scope cannot be resolved and that environment lacks a valid opt-in, the reaper
+MUST veto lifetime destroys for every resolved account because the unknown
+environment could share any account. A valid opt-in from an unresolved
+environment MUST NOT change a resolved account's lifetime ceiling. After a
+complete listing, stale ledger records MAY still be removed while lifetime
+destroys are vetoed.
 
 #### Scenario: Partial listing
 

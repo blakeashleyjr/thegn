@@ -258,7 +258,8 @@ pub fn run_detach(cfg: &Config, id: &str, cmd: &[String], max: Option<Duration>)
 
 /// `thegn sprite-exec <id> --attach <session>`: stream a detached session's
 /// output from its start, reattaching across dropped streams, and exit with its
-/// code. Never runs the command again.
+/// code in `0..=255`, or 1 for an out-of-range code. Never runs the command
+/// again.
 pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
     let (provider, env_name) = select_provider(cfg, id)?;
     let rt = crate::agent::provider_runtime()?;
@@ -299,7 +300,10 @@ pub(crate) fn status_line(session: &str, state: ExecSessionState) -> (String, i3
         ExecSessionState::Running => (format!("session {session} running"), 0),
         ExecSessionState::Finished {
             exit_code: Some(code),
-        } => (format!("session {session} finished exit {code}"), code),
+        } => (
+            format!("session {session} finished exit {code}"),
+            process_exit_code(code),
+        ),
         ExecSessionState::Finished { exit_code: None } => {
             (format!("session {session} finished exit unknown"), 0)
         }
@@ -1305,6 +1309,25 @@ mod tests {
         let (line, code) = super::status_line("7", S::Absent);
         assert!(line.contains("not found"), "{line}");
         assert_eq!(code, EXIT_REMOTE_LOST);
+    }
+
+    /// THE-3476: a remote code outside 0..=255 must not exit as its low 8 bits
+    /// (256 would read as success).
+    #[test]
+    fn exit_codes_outside_a_byte_exit_nonzero() {
+        use thegn_svc::provider::ExecSessionState as S;
+        for (remote, exit) in [(0, 0), (3, 3), (255, 255), (256, 1), (512, 1), (-1, 1)] {
+            assert_eq!(super::process_exit_code(remote), exit, "{remote}");
+        }
+        assert_eq!(
+            super::status_line(
+                "7",
+                S::Finished {
+                    exit_code: Some(256)
+                }
+            ),
+            ("session 7 finished exit 256".to_owned(), 1)
+        );
     }
 
     #[test]

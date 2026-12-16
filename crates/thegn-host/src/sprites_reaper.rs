@@ -1158,6 +1158,44 @@ mod tests {
         assert_eq!(summary, Summary::default());
     }
 
+    /// THE-3476: a sibling env that does not opt in and whose provider (or
+    /// scope) cannot be resolved may share the account, so the opted-in env's
+    /// lifetime must not destroy anything; stale records are still dropped.
+    #[test]
+    fn pass_unresolved_non_opted_in_sibling_blocks_lifetime_destroys() {
+        for b_api in ["no provider", "no scope"] {
+            let _state = crate::testenv::IsolatedState::new();
+            write("sx-old", "ready", NOW_S - 7200, "ctl-a");
+            write("sx-gone", "ready", NOW_S - 600, "ctl-a");
+            let fake = fake(Listing::Complete(vec![row("sx-old", Some("warm"))]));
+            let unscoped = Arc::new(Fake {
+                scope: None,
+                listing: Mutex::new(None),
+                destroys: Mutex::new(Vec::new()),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let b = if b_api == "no provider" {
+                ReapEnv {
+                    name: "b".into(),
+                    api: None,
+                    lifetime_reap: false,
+                    max_lifetime_secs: 0,
+                }
+            } else {
+                reap_env("b", &unscoped, false, 0)
+            };
+            let summary = pass(
+                &[reap_env("a", &fake, true, 3600), b],
+                &BoundSet::default(),
+                NOW_MS,
+            );
+            assert!(fake.destroys.lock().unwrap().is_empty(), "{b_api}");
+            assert!(summary.destroyed.is_empty(), "{b_api}");
+            assert_eq!(summary.forgotten, vec!["sx-gone".to_string()], "{b_api}");
+            assert!(registry::read_checked("sx-old").unwrap().is_some());
+        }
+    }
+
     #[test]
     fn pass_keeps_a_bound_over_lifetime_sprite() {
         let _state = crate::testenv::IsolatedState::new();

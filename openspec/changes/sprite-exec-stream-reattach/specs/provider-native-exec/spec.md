@@ -28,13 +28,24 @@ announced a session id, thegn SHALL reattach to that session with backoff
 (1, 2, 4, 8 and 15 s, the budget renewed after a stream that lived 60 s),
 asking the server to resume after the stdout and stderr payload bytes already
 received. A reattach MUST NOT start the command again, and stdout MUST carry
-only the remote's bytes; progress notices go to stderr.
+only the remote's bytes; progress notices go to stderr. For normal exec and
+`--attach`, a remote exit code in `0..=255` SHALL be the process exit status;
+an out-of-range code SHALL map to process status `1`. `--status` SHALL apply
+the same process exit policy to a finished session while printing the original
+remote code in its status line.
 
 #### Scenario: A dropped held run resumes
 
 - **WHEN** a held `sprite-exec` stream drops mid-build and the session survives
 - **THEN** thegn reattaches with `output_offset` equal to the bytes received,
   and the run ends with the remote's exit status
+
+#### Scenario: Remote exit code is outside the process status range
+
+- **WHEN** normal exec, `--attach`, or `--status` receives a remote exit code
+  outside `0..=255`
+- **THEN** the process exits with status `1`, and `--status` prints the
+  original remote code
 
 #### Scenario: Reattach is exhausted
 
