@@ -8140,6 +8140,9 @@ mod tests {
                 let identity = crate::store::MergeEnqueueIdentity {
                     common_dir: "/repo/.git".into(),
                     admin_dir: "/repo/.git/worktrees/race".into(),
+                    common_dir_identity: "repo-id".into(),
+                    admin_dir_identity: "race-id".into(),
+                    worktree_root_identity: "root-id".into(),
                 };
                 let queue_result = db.enqueue_merge_candidate_with_identity_and_lead(
                     "/wt/race",
@@ -8277,6 +8280,9 @@ mod tests {
             &crate::store::MergeEnqueueIdentity {
                 common_dir: "/repo/.git".into(),
                 admin_dir: "/repo/.git/worktrees/race".into(),
+                common_dir_identity: "repo-id".into(),
+                admin_dir_identity: "race-id".into(),
+                worktree_root_identity: "root-id".into(),
             },
             "linear:RACE",
             LeadProof::Fenced {
@@ -8331,6 +8337,9 @@ mod tests {
         let identity = crate::store::MergeEnqueueIdentity {
             common_dir: "/repo/.git".into(),
             admin_dir: "/repo/.git/worktrees/enroll".into(),
+            common_dir_identity: "repo-id".into(),
+            admin_dir_identity: "enroll-id".into(),
+            worktree_root_identity: "root-id".into(),
         };
         let error = db
             .enqueue_merge_candidate_with_identity_and_lead(
@@ -8392,6 +8401,9 @@ mod tests {
         let identity = crate::store::MergeEnqueueIdentity {
             common_dir: "/repo/.git".into(),
             admin_dir: "/repo/.git/worktrees/foreign".into(),
+            common_dir_identity: "repo-id".into(),
+            admin_dir_identity: "foreign-id".into(),
+            worktree_root_identity: "root-id".into(),
         };
         let error = db
             .enqueue_merge_candidate_with_identity_and_lead(

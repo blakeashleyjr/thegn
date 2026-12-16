@@ -1137,7 +1137,11 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 note.send(
                     match Db::open().and_then(|db| {
                         if location.trim().is_empty() || location.trim() == "local" {
-                            crate::merge_ops::enqueue_bound_local(&db, &wt, &branch, &target)
+                            if db.merge_enqueue_identity(&wt)?.is_none() {
+                                db.enqueue_merge(&wt, &branch, &target)
+                            } else {
+                                crate::merge_ops::enqueue_bound_local(&db, &wt, &branch, &target)
+                            }
                         } else {
                             db.enqueue_merge(&wt, &branch, &target)
                         }

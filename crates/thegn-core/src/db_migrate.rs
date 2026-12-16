@@ -3626,6 +3626,36 @@ pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v135: physical root/common/admin directory identities for local merge enqueue snapshots.
+pub(crate) fn migrate_v135(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            conn.execute(
+                &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v135_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            bail!("schema v135 migration did not add merge_queue.{column}");
+        }
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -4898,6 +4928,110 @@ mod tests {
                 .merge_enqueue_identity("/private/repo/feature")
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn v135_adds_physical_merge_enqueue_identities_idempotently() {
+        let fresh = Db::open_memory().unwrap();
+        super::verify_v135_schema(fresh.conn()).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY, branch TEXT NOT NULL);
+             PRAGMA user_version = 134;",
+        )
+        .unwrap();
+        let columns = [
+            "enqueue_root_identity",
+            "enqueue_common_identity",
+            "enqueue_admin_identity",
+        ];
+        for column in columns {
+            assert!(!has_column(&conn, "merge_queue", column));
+        }
+        assert!(super::verify_v135_schema(&conn).is_err());
+        super::migrate_v135(&conn).unwrap();
+        super::migrate_v135(&conn).unwrap();
+        super::verify_v135_schema(&conn).unwrap();
+        for column in columns {
+            assert!(has_column(&conn, "merge_queue", column));
+        }
+    }
+
+    #[test]
+    fn populated_v124_path_only_enqueue_remains_legacy_until_reenqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v124.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.enqueue_merge_candidate(
+                "/legacy/repo/feature",
+                "feature",
+                "main",
+                &crate::store::MergeCandidate {
+                    branch_ref: "refs/heads/feature".into(),
+                    candidate_oid: "a".repeat(40),
+                },
+            )
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE merge_queue SET enqueue_common_dir='/legacy/repo/.git', \
+                     enqueue_admin_dir='/legacy/repo/.git/worktrees/feature' \
+                     WHERE worktree='/legacy/repo/feature'",
+                    [],
+                )
+                .unwrap();
+            db.conn()
+                .execute_batch(
+                    "ALTER TABLE merge_queue DROP COLUMN enqueue_root_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_common_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_admin_identity;
+                     PRAGMA user_version=134;",
+                )
+                .unwrap();
+        }
+        {
+            let upgraded = Db::open_at(&path).unwrap();
+            assert_eq!(
+                upgraded
+                    .merge_enqueue_identity("/legacy/repo/feature")
+                    .unwrap(),
+                None
+            );
+            let identity = crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            };
+            upgraded
+                .enqueue_merge_candidate_with_identity(
+                    "/legacy/repo/feature",
+                    "feature",
+                    "main",
+                    &crate::store::MergeCandidate {
+                        branch_ref: "refs/heads/feature".into(),
+                        candidate_oid: "b".repeat(40),
+                    },
+                    &identity,
+                )
+                .unwrap();
+        }
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened
+                .merge_enqueue_identity("/legacy/repo/feature")
+                .unwrap(),
+            Some(crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            })
         );
     }
 

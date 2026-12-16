@@ -2398,6 +2398,8 @@ mod tests {
         let identity = thegn_core::store::MergeEnqueueIdentity {
             common_dir: real.common_dir.clone(),
             admin_dir: "/not/the/original/registration".into(),
+            admin_dir_identity: "changed-admin".into(),
+            ..real.clone()
         };
         let commit = record_private_land_with_identity(&db, &root, &feat_s, "feat", &identity);
         let before = db.list_merge_queue().unwrap();
@@ -2430,7 +2432,9 @@ mod tests {
         let real = crate::merge_ops::local_enqueue_identity(&feat).unwrap();
         let identity = thegn_core::store::MergeEnqueueIdentity {
             common_dir: "/elsewhere/.git".into(),
-            admin_dir: real.admin_dir,
+            admin_dir: real.admin_dir.clone(),
+            common_dir_identity: "elsewhere-id".into(),
+            ..real
         };
         let commit = record_private_land_with_identity(&db, &root, &feat_s, "feat", &identity);
 
