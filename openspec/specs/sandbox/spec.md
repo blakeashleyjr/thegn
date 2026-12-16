@@ -1661,6 +1661,13 @@ active `make-synth-toolchain-transactional` change.
   pane opens inside it; a second worktree on the same host reuses the warm
   volume without rebuilding
 
+#### Scenario: A stale synth lease is reclaimed exclusively
+
+- **WHEN** a synth lease owner is gone and multiple provisioners contend for
+  the same package-set digest
+- **THEN** reclaim keeps the lease path occupied, only one provisioner enters
+  the cache at a time, and the lease is reusable after release
+
 #### Scenario: Explicit pins win over synthesis
 
 - **WHEN** the repo carries `.tool-versions`/mise pins
@@ -2072,6 +2079,18 @@ diagnostics.
 - **WHEN** a target worktree contains only `.config/mise/config.toml`
 - **THEN** both local and remote detection classify it as mise-managed and
   include that relative path in the identity
+
+#### Scenario: Every env-scoped config mise loads joins the identity
+
+- **WHEN** `MISE_ENV` is an ordered, comma-separated list that may contain
+  dotted environment names and the worktree contains any env-scoped file mise
+  loads for an entry `E` (`mise.E.toml`, `.mise.E.toml`, `.config/mise.E.toml`,
+  `mise/config.E.toml`, `.mise/config.E.toml`, `.config/mise/config.E.toml`,
+  the `.local.toml` form of each, or enabled env-scoped fragments under
+  `conf.d` and the corresponding mise config directories)
+- **THEN** both local and remote detection include it, so an edit to it
+  invalidates an earlier `mise.env` approval; reversing environment order also
+  invalidates the cached resolution and approval identity
 
 ### Requirement: Launch activation never waits for mise
 
