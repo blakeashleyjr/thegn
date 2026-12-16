@@ -10023,6 +10023,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 0,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),

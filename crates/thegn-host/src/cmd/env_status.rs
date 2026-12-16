@@ -633,6 +633,7 @@ mod tests {
                 instance_id: String::new(),
                 ip: String::new(),
                 created_at: created_secs,
+                intent_id: None,
                 owner: owner.into(),
                 account: "acct-status".into(),
                 worktree: String::new(),

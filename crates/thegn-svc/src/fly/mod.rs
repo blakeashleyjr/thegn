@@ -655,6 +655,7 @@ impl FlyProvider {
                     instance_id: String::new(),
                     ip: cache_ip.clone(),
                     created_at: thegn_core::util::now(),
+                    intent_id: None,
                     owner: owner.clone(),
                     account: cache_account.clone(),
                     worktree: String::new(),
@@ -1127,6 +1128,7 @@ impl RemoteProvider for FlyProvider {
                 instance_id: String::new(),
                 ip: String::new(),
                 created_at: thegn_core::util::now(),
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
                 worktree: String::new(),
@@ -1140,6 +1142,10 @@ impl RemoteProvider for FlyProvider {
             let key_path = self.spec.key_path.clone();
             let pubkey = self.spec.pubkey.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
+                let mut intent = intent;
+                intent.intent_id = Some(
+                    registry::new_intent_id().map_err(registry::ReserveError::Store)?,
+                );
                 registry::reserve_new(
                     &intent,
                     cap,
@@ -1272,6 +1278,7 @@ impl RemoteProvider for FlyProvider {
                 instance_id: machine_id,
                 ip: ip.clone(),
                 created_at: thegn_core::util::now(),
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
                 worktree: String::new(),
@@ -1520,6 +1527,7 @@ mod tests {
             instance_id: "machine-b".into(),
             ip: "198.51.100.2".into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -1569,6 +1577,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -1612,6 +1621,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -1627,6 +1637,7 @@ mod tests {
                     instance_id: "new-machine".into(),
                     ip: "203.0.113.10".into(),
                     created_at: 2,
+                    intent_id: None,
                     owner: String::new(),
                     account: String::new(),
                     worktree: String::new(),
@@ -1662,6 +1673,7 @@ mod tests {
             instance_id: "foreign-instance".into(),
             ip: "192.0.2.4".into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: "acct-current".into(),
             worktree: String::new(),
@@ -1685,6 +1697,7 @@ mod tests {
             instance_id: "foreign-machine".into(),
             ip: "203.0.113.9".into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -1812,6 +1825,7 @@ mod tests {
             instance_id: "machine-stuck".into(),
             ip: "192.0.2.81".into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2897,6 +2911,7 @@ mod tests {
             instance_id: "machine-1".into(),
             ip: "192.0.2.1".into(),
             created_at: 1,
+            intent_id: None,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
             worktree: String::new(),

@@ -92,6 +92,7 @@ fn configured_cap_refuses_create_before_http_or_ledger_reservation() {
             instance_id: String::new(),
             ip: String::new(),
             created_at: thegn_core::util::now(),
+            intent_id: None,
             owner: String::new(),
             account,
             worktree: String::new(),

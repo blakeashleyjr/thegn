@@ -312,6 +312,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: account.to_string(),
             worktree: String::new(),

@@ -1109,6 +1109,16 @@ and credential-bearing authority inputs refused. Migration SHALL durably sync
 the scoped directory and its parent before retiring the legacy row, including
 when retrying an already published destination. Strict scoped reads SHALL take
 the shared registry lock so they cannot observe an in-progress migration.
+VPS and Sprites registry intent guards SHALL remove records through the
+registry lock only while the record still exactly matches the reserved intent.
+New guarded intents SHALL carry a unique identity so same-second replacements
+remain distinguishable, while older rows without one remain readable.
+Replacing an existing Sprites record owned by the same controller and account
+SHALL exclude that record from the capacity count.
+SSH-backed remote file writes SHALL decode and chmod a same-directory
+temporary file before atomically renaming it over the destination. Remote
+directory listings SHALL use NUL-delimited entries so names containing
+newlines remain intact.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -1155,6 +1165,26 @@ the shared registry lock so they cannot observe an in-progress migration.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: A stale intent guard preserves a replacement record
+
+- **WHEN** another create replaces the same-name intent before an armed guard
+  is dropped
+- **THEN** the guard removes the record only if it still equals the intent it
+  reserved, under the registry lock
+
+#### Scenario: Re-reserving an owned Sprites name at the cap
+
+- **WHEN** a controller with two recorded Sprites at `max_instances = 2`
+  re-reserves one of those names
+- **THEN** the reservation succeeds without counting the same record twice
+
+#### Scenario: SSH file writes and listings preserve existing data and names
+
+- **WHEN** an SSH file write is interrupted before its temporary file is
+  complete, or a listed filename contains a newline
+- **THEN** the destination remains intact until a complete chmodded file is
+  renamed into place, and the listing returns the filename as one entry
 
 #### Scenario: Scoped VPS capacity is shared across controllers
 
