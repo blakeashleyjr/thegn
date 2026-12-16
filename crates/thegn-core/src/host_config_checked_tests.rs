@@ -229,6 +229,22 @@ fn final_semantics_schema_and_debug_are_checked_without_echoing_inputs() {
 }
 
 #[test]
+fn checked_host_admission_rejects_invalid_zone_compute_cap_with_key_diagnostic() {
+    let invalid: Config = toml::from_str("[zone.clientA.budget]\nlimit_compute_cost = -1.0\n")
+        .unwrap();
+    let refusal = compose(invalid).unwrap_err();
+    let diagnostic = refusal.to_string();
+    assert!(
+        diagnostic.contains("zone.clientA.budget.limit_compute_cost"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("-1.0"),
+        "the configured cap value must not appear in the refusal: {diagnostic}"
+    );
+}
+
+#[test]
 fn disabled_sections_and_non_pane_hosts_are_not_new_global_restrictions() {
     let mut cfg = config();
     cfg.model_proxy.enabled = false;

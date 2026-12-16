@@ -561,6 +561,11 @@ underflows to zero is rejected. The CLI SHALL reject simultaneous `--kill` and
 `--unkill` flags so one invocation cannot both enable and release the
 kill-switch.
 
+A zone's `budget.limit_compute_cost` is optional. When present, it MUST be a
+finite, non-negative amount in USD; zero means uncapped. Config validation and
+checked host config admission MUST reject negative or non-finite values and
+name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
@@ -578,6 +583,12 @@ kill-switch.
   `--kill`/`--unkill`) names a scope that is not `global`, a configured zone,
   or a configured provider
 - **THEN** the command fails without writing a cap, unless `--force` is given
+
+#### Scenario: Invalid zone compute caps are refused during config admission
+
+- **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
+- **THEN** config validation and checked host config admission reject it with
+  `zone.<name>.budget.limit_compute_cost` in the diagnostic
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 
