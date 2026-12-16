@@ -1900,22 +1900,31 @@ pub(super) async fn zone_assign(
 /// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
 /// filters a batch by, plus optional repo context. Statuses is a
 /// comma-separated list of the snake_case status ids (`todo,in_progress`), or
-/// `open` for backlog, todo, and in-progress issues. Unknown query parameters
-/// and status names are rejected. `repo`, when present, applies that
-/// repository's `[issues]` overlay (a filesystem path on the daemon host).
-/// `cursor`, when present, continues a previous page with the same filters.
+/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
+/// Unknown query parameters and status names are rejected. `repo`, when
+/// present, applies that repository's `[issues]` overlay (a filesystem path on
+/// the daemon host).
+/// `team` selects a Linear team key or ID within the configured team pin;
+/// `label` accepts comma-separated Linear label names and matches any supplied
+/// name. Cursor continuation is currently unsupported by the daemon route.
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IssuesQuery {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
     project: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    /// Opaque cursor returned by the previous `issues.list` page.
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    /// Reserved continuation cursor; nonempty values are currently rejected.
     #[serde(default)]
     cursor: Option<String>,
     /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
@@ -1982,13 +1991,44 @@ pub(super) async fn issues_list(
     if q.cursor.as_deref() == Some("") {
         return ControlError::InvalidArgument("cursor must not be empty".into()).into_response();
     }
-    let statuses = match q.status.as_deref().map(parse_issue_statuses).transpose() {
+    if q.status.is_some() && q.state.is_some() {
+        return ControlError::InvalidArgument(
+            "issues.list accepts either `status` or `state`, not both".into(),
+        )
+        .into_response();
+    }
+    let statuses = match q
+        .state
+        .as_deref()
+        .or(q.status.as_deref())
+        .map(parse_issue_statuses)
+        .transpose()
+    {
         Ok(statuses) => statuses.unwrap_or_default(),
         Err(error) => return ControlError::InvalidArgument(error).into_response(),
+    };
+    let labels = match q.label {
+        Some(labels) => {
+            let labels = labels
+                .split(',')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if labels.iter().any(String::is_empty) {
+                return ControlError::InvalidArgument(
+                    "issues.list label names must not be empty".into(),
+                )
+                .into_response();
+            }
+            labels
+        }
+        None => Vec::new(),
     };
     let filter = thegn_core::issue::IssueFilter {
         statuses,
         project_id: q.project,
+        team: q.team,
+        labels,
         query: q.query,
         limit: q.limit.unwrap_or(0),
         cursor: q.cursor,
@@ -2065,10 +2105,14 @@ mod issue_status_filter_tests {
     fn unsupported_issue_list_parameters_are_rejected() {
         assert!(
             serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
-                "team": "THE"
+                "unexpected": "value"
             }))
             .is_err()
         );
+        assert!(serde_json::from_value::<super::IssuesQuery>(serde_json::json!({
+            "team": "THE"
+        }))
+        .is_ok());
     }
 }
 

@@ -2103,6 +2103,14 @@ fn merge_issue_accounts(
     }
     if limit > 0 && issues.len() > limit {
         issues.truncate(limit);
+        incomplete.push(IssueListGap {
+            account: "aggregate".into(),
+            provider: "thegn".into(),
+            kind: "partial".into(),
+            reason: format!(
+                "merged issue listing was truncated to {limit} rows; cursor continuation is unsupported"
+            ),
+        });
     }
     Ok(IssueListing {
         complete: incomplete.is_empty(),
@@ -5182,6 +5190,11 @@ impl ControlApi for DaemonService {
                     "issues.list cursor must not be empty".into(),
                 ));
             }
+            if filter.cursor.is_some() {
+                return Err(ControlError::InvalidArgument(
+                    "issues.list cursor continuation is not supported by the multi-account daemon route".into(),
+                ));
+            }
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
             if !router.is_configured() {
@@ -5190,7 +5203,26 @@ impl ControlApi for DaemonService {
                 ));
             }
             // Partial accounts keep their rows and every gap is reported.
-            merge_issue_accounts(router.list_per_provider(filter).await, filter.limit)
+            let mut per_provider = router
+                .list_per_provider_for_filter(filter)
+                .await
+                .map_err(|error| issue_router_control_error("list", "filters", error))?;
+            let has_linear_filter = filter.team.is_some() || !filter.labels.is_empty();
+            if has_linear_filter {
+                per_provider.retain(|(_, _, result)| {
+                    !matches!(result, Err(thegn_svc::issue::IssueError::Unsupported(_)))
+                });
+                if per_provider.is_empty() {
+                    return Err(issue_router_control_error(
+                        "list",
+                        "filters",
+                        thegn_svc::issue::IssueError::unsupported(
+                            "no configured Linear account permits the requested team pin",
+                        ),
+                    ));
+                }
+            }
+            merge_issue_accounts(per_provider, filter.limit)
         })
     }
 
@@ -8795,27 +8827,37 @@ mod tests {
     }
 
     #[test]
-    fn issues_list_complete_when_every_account_answers() {
-        let a1 = thegn_core::issue::Issue {
-            id: "linear:A-1".into(),
-            ..Default::default()
-        };
-        let b1 = thegn_core::issue::Issue {
-            id: "jira:B-1".into(),
-            ..Default::default()
-        };
+    fn issues_list_aggregate_limit_is_reported_as_incomplete() {
+        let the_rows = (1..=120)
+            .map(|index| thegn_core::issue::Issue {
+                provider: "linear".into(),
+                id: format!("linear:THE-{index}"),
+                number: format!("THE-{index}"),
+                ..Default::default()
+            })
+            .collect();
+        let age_rows = (1..=40)
+            .map(|index| thegn_core::issue::Issue {
+                provider: "linear".into(),
+                id: format!("linear:AGE-{index}"),
+                number: format!("AGE-{index}"),
+                ..Default::default()
+            })
+            .collect();
         let listing = merge_issue_accounts(
             vec![
-                ("work".into(), "linear", Ok(vec![a1])),
-                ("home".into(), "jira", Ok(vec![b1])),
+                ("the".into(), "linear", Ok(the_rows)),
+                ("age".into(), "linear", Ok(age_rows)),
             ],
-            1,
+            150,
         )
         .unwrap();
 
-        assert_eq!(listing.issues.len(), 1);
-        assert!(listing.complete);
-        assert!(listing.incomplete.is_empty());
+        assert_eq!(listing.issues.len(), 150);
+        assert!(!listing.complete);
+        assert_eq!(listing.incomplete.len(), 1);
+        assert_eq!(listing.incomplete[0].account, "aggregate");
+        assert!(listing.incomplete[0].reason.contains("truncated to 150 rows"));
     }
 
     #[tokio::test]
@@ -9195,6 +9237,22 @@ mod tests {
                 !matches!(e, ControlError::NotFound(ref m) if m.contains("not registered")),
                 "registered repo must pass confinement: {e:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn issues_list_rejects_nonempty_cursor_explicitly() {
+        let (svc, _rx) = service(0);
+        let filter = thegn_core::issue::IssueFilter {
+            cursor: Some("next-page".into()),
+            ..Default::default()
+        };
+
+        match svc.issues_list(&filter, None).await {
+            Err(ControlError::InvalidArgument(message)) => {
+                assert!(message.contains("cursor continuation is not supported"));
+            }
+            other => panic!("expected explicit cursor rejection, got {other:?}"),
         }
     }
 

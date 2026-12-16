@@ -949,13 +949,50 @@ impl IssueRouter {
         &self,
         filter: &IssueFilter,
     ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>)> {
+        self.list_per_provider_inner(filter, false).await
+    }
+
+    /// List only accounts that can implement the requested provider-specific
+    /// filters. Team and label filters are Linear-only; unrelated configured
+    /// providers must not turn a valid Linear listing into an error.
+    pub async fn list_per_provider_for_filter(
+        &self,
+        filter: &IssueFilter,
+    ) -> Result<Vec<(String, &str, Result<Vec<Issue>, IssueError>)>, IssueError> {
+        let linear_filter = filter.team.is_some() || !filter.labels.is_empty();
+        if linear_filter
+            && !self
+                .inner
+                .iter()
+                .any(|backend| backend.inner.provider_id() == "linear")
+        {
+            return Err(IssueError::unsupported(
+                "team and label filters require a configured Linear account",
+            ));
+        }
+        Ok(self.list_per_provider_inner(filter, linear_filter).await)
+    }
+
+    async fn list_per_provider_inner(
+        &self,
+        filter: &IssueFilter,
+        linear_filter: bool,
+    ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>)> {
         let futures = self
             .inner
             .iter()
+            .filter(|backend| !linear_filter || backend.inner.provider_id() == "linear")
             .map(|b| {
                 let metadata = (b.display_account.clone(), b.inner.provider_id());
                 let account = b.account.clone();
+                let unsupported_scope = (filter.team.is_some() || !filter.labels.is_empty())
+                    && b.inner.provider_id() != "linear";
                 (metadata, async move {
+                    if unsupported_scope {
+                        return Err(IssueError::unsupported(
+                            "team and label filters for non-Linear providers",
+                        ));
+                    }
                     // Keep PartialList as an error so cache refreshes never persist it as complete.
                     // A listing that lost a malformed row is no longer complete:
                     // keep the good rows but report it as partial.
@@ -2462,6 +2499,63 @@ mod tests {
         assert_send(&router.list_per_provider(&filter));
         assert_send(&router.list_issues(&filter));
         assert_send(&router.search("query", 10));
+    }
+
+    #[test]
+    fn team_filter_skips_non_linear_accounts_but_keeps_linear_results() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for (account, provider, number) in
+            [("linear", "linear", "THE-1"), ("jira", "jira", "AGE-1")]
+        {
+            let issue = Issue {
+                id: format!("{provider}:{number}"),
+                number: number.into(),
+                provider: provider.into(),
+                url: format!("https://example.com/{number}"),
+                ..Default::default()
+            };
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(FixedBackend {
+                        id: provider.into(),
+                        issues: vec![issue],
+                    }),
+                )
+                .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listed = runtime
+            .block_on(router.list_per_provider_for_filter(&IssueFilter {
+                team: Some("THE".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, "linear");
+        assert_eq!(listed[0].2.as_ref().unwrap()[0].number, "THE-1");
+
+        let mut jira_only = IssueRouter::from_config(&IssuesConfig::default());
+        jira_only
+            .push_backend(
+                "jira".into(),
+                Box::new(FixedBackend {
+                    id: "jira".into(),
+                    issues: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(jira_only.list_per_provider_for_filter(&IssueFilter {
+                team: Some("THE".into()),
+                ..Default::default()
+            })),
+            Err(IssueError::Unsupported(_))
+        ));
     }
 
     #[test]

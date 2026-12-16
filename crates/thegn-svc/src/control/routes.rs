@@ -439,13 +439,21 @@ pub fn build_call(
     mut params: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(&'static str, String, Option<serde_json::Value>), String> {
     if cap == "issues.list" {
-        const FIELDS: &[&str] = &["status", "limit", "project", "query", "cursor", "repo"];
+        if let Some(state) = params.remove("state") {
+            if params.contains_key("status") {
+                return Err("issues.list accepts either `status` or `state`, not both".into());
+            }
+            params.insert("status".into(), state);
+        }
+        const FIELDS: &[&str] = &[
+            "status", "limit", "project", "query", "cursor", "repo", "team", "label",
+        ];
         for key in params.keys() {
             if !FIELDS.contains(&key.as_str()) {
                 return Err(format!("unknown issues.list filter `{key}`"));
             }
         }
-        for key in ["status", "project", "query", "cursor", "repo"] {
+        for key in ["status", "project", "query", "cursor", "repo", "team", "label"] {
             if params.get(key).is_some_and(|value| !value.is_string()) {
                 return Err(format!("issues.list filter `{key}` must be a string"));
             }
@@ -1162,9 +1170,30 @@ mod tests {
             serde_json::json!({"cursor": false}),
             serde_json::json!({"limit": "abc"}),
             serde_json::json!({"cursor": ""}),
+            serde_json::json!({"state": "todo", "status": "backlog"}),
         ] {
             assert!(build_call("issues.list", params.as_object().unwrap().clone()).is_err());
         }
+    }
+
+    #[test]
+    fn issues_list_build_call_maps_state_and_preserves_team_and_label_filters() {
+        let params = serde_json::json!({
+            "state": "backlog,todo",
+            "limit": 2000,
+            "team": "THE",
+            "label": "Dogfood,triage"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (method, path, body) = build_call("issues.list", params).unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(
+            path,
+            "/v1/issues?label=Dogfood%2Ctriage&limit=2000&status=backlog%2Ctodo&team=THE"
+        );
+        assert!(body.is_none());
     }
 
     #[test]

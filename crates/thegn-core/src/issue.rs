@@ -249,8 +249,12 @@ pub struct IssueFilter {
     pub assignee_me: bool,
     /// Restrict to specific statuses; empty means all active statuses.
     pub statuses: Vec<IssueStatus>,
-    /// Optional project / team scope (provider-specific id).
+    /// Optional project scope (provider-specific id).
     pub project_id: Option<String>,
+    /// Optional Linear team key or ID; overrides the configured team.
+    pub team: Option<String>,
+    /// Optional provider-specific labels; an issue may match any supplied label.
+    pub labels: Vec<String>,
     /// Optional repository scope as `"owner/repo"` — used by the GitHub Issues
     /// backend to restrict to one repo (the repo-scoped "My Work" feed). Other
     /// providers ignore it (they scope via `project_id` / config team/project).
