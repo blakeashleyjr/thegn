@@ -1149,6 +1149,13 @@
             }
           ],
           "description": "Automation ancestry for sessions opened by a rule. Daemons preserve\nthis on activity/exit facts so generated sessions cannot re-trigger\ntheir own rule chain."
+        },
+        "secret_env_file_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Owner-only path for the private fallback env-file used by a pane spawn.\nThe daemon validates and adopts it before acknowledging the open."
         }
       },
       "required": [

@@ -386,7 +386,7 @@ mod tests {
     fn worktree_root_placeholder_expands_to_absolute_root() {
         assert_eq!(
             expand_placeholders("{worktree_root}", &ctx()).unwrap(),
-            "/repos/acme/.worktrees/feature-x"
+            "/repos/acme-wt/feature-x"
         );
     }
 

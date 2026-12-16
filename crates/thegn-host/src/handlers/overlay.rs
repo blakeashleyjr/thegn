@@ -366,6 +366,9 @@ pub(crate) fn focus_mouse_pane(
     if drawer != Some(id)
         && let Some(tab) = session.active_tab_mut()
     {
+        // Like the content-click path (`SessionOp::FocusPane`), a clicked
+        // member of a real stack is expanded (HUNT-host-70).
+        tab.center.activate_stack_member(id);
         tab.focus_pane(id);
     }
 }

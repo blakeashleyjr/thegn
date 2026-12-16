@@ -250,7 +250,6 @@ fn every_data_family_is_inert_across_modes_and_transport_projections() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn production_remote_projection_keeps_hostile_values_literal_under_fish() {
     let Some(fish) = crate::util::which_path("fish") else {

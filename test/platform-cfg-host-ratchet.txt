@@ -281,3 +281,15 @@ handlers/worktree_delete.rs
 hydrate_tests.rs
 merge_ops.rs
 pane_pty.rs
+
+# lead/launch.rs (THE-3639): TEST-ONLY `#[cfg(unix)]` test that clears the
+# execute bit to prove an explicit program path must be executable; production
+# uses thegn_core::util::is_executable_file.
+lead/launch.rs
+# pane.rs (THE-1988-S1): TEST-ONLY `#[cfg(unix)]` secret-ownership test and
+# its helper (0600/0700 env-file modes, /bin/sh children); production is
+# platform-free.
+pane.rs
+# secret.rs (HUNT-host-171): TEST-ONLY `#[cfg(unix)]` test building a
+# non-UTF-8 directory name with OsStrExt; production is platform-free.
+secret.rs

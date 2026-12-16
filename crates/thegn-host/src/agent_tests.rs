@@ -496,6 +496,26 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
 /// Put a fake `ssh` first on PATH. It appends its full argument list (one line per call) to the returned log file and answers
 /// with the runtime-present sentinel. The tests inspect the log to prove only probes reached it.
 #[cfg(unix)]
+/// The recorded ssh calls, one per call, with each base64-wrapped remote
+/// script (see `thegn_core::remote::ssh_remote_command`) decoded.
+fn recorded_ssh_scripts(log: &Path) -> Vec<String> {
+    use base64::Engine as _;
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let Some((_, rest)) = line.split_once("decoded=$(printf %s ") else {
+                return line.to_owned();
+            };
+            let payload = rest.split_once(' ').map_or(rest, |(payload, _)| payload);
+            let script = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH command");
+            String::from_utf8(script).expect("SSH command is UTF-8")
+        })
+        .collect()
+}
+
 fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = scratch.join("bin");
@@ -568,13 +588,14 @@ fn remote_compose_refusal_runs_only_runtime_probes_on_the_remote() {
         format!("{error:#}").contains("Compose cannot enforce"),
         "the refusal must come from the Compose policy gate: {error:#}"
     );
-    let calls = std::fs::read_to_string(&log).unwrap();
+    let scripts = recorded_ssh_scripts(&log);
+    let calls = scripts.join("\n");
     assert!(
-        calls.lines().count() > 0,
+        !scripts.is_empty(),
         "the runtime probe must have used the fake ssh"
     );
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.iter().all(|script| script.contains("command -v")),
         "only runtime probes may reach the remote, got: {calls}"
     );
     assert!(!calls.contains("thegn-worktrees"));
@@ -609,13 +630,14 @@ fn remote_compose_refusal_never_creates_or_execs_a_container() {
         "{}",
         halt.reason
     );
-    let calls = std::fs::read_to_string(&log).unwrap();
+    let scripts = recorded_ssh_scripts(&log);
+    let calls = scripts.join("\n");
     assert!(
-        calls.lines().count() > 0,
+        !scripts.is_empty(),
         "the runtime probe must have used the fake ssh"
     );
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.iter().all(|script| script.contains("command -v")),
         "only runtime probes may reach the remote, got: {calls}"
     );
     for effect in [

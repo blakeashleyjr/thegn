@@ -180,24 +180,9 @@ pub(super) fn which_program_at(word: &str, cwd: &Path) -> Option<PathBuf> {
             cwd.join(path)
         };
         let path = path.canonicalize().ok()?;
-        return executable_file(&path).then_some(path);
+        return thegn_core::util::is_executable_file(&path).then_some(path);
     }
     thegn_core::util::which_path(word).map(PathBuf::from)
-}
-
-fn executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn current_exe() -> Option<PathBuf> {
@@ -747,17 +732,12 @@ pub(super) fn lead_program_arg(command: &str) -> anyhow::Result<String> {
     }
     let argv = split_lead_argv(&command[..end])
         .context("the Lead command's program is not a supported argv word")?;
-    let program = argv
-        .first()
-        .context("the Lead command has no program")?;
+    let program = argv.first().context("the Lead command has no program")?;
     if let Some((name, _)) = program.split_once('=')
         && !name.is_empty()
-        && name
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| {
-                byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
-            })
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+        })
     {
         bail!("the Lead command must not start with an environment assignment");
     }
@@ -1923,9 +1903,8 @@ mod tests {
     #[test]
     fn launch_spec_refuses_environment_prefixed_programs() {
         let mut fx = fixture();
-        fx.cfg.agents = vec![
-            toml::from_str("name = \"lead-agent\"\ncommand = \"FOO=1 claude\"").unwrap(),
-        ];
+        fx.cfg.agents =
+            vec![toml::from_str("name = \"lead-agent\"\ncommand = \"FOO=1 claude\"").unwrap()];
 
         let error = run(&fx, true, vec![], vec![]).unwrap_err();
 

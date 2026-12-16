@@ -2924,11 +2924,8 @@ mod tests {
     fn local_pty_releases_private_secret_after_exit_and_pre_exec_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let state = tempfile::tempdir().unwrap();
-        let state_home = state.path().to_string_lossy().into_owned();
-        let _env =
-            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
-        let secret_dir = state.path().join("thegn/sandbox-env");
+        let state = crate::testenv::IsolatedState::new();
+        let secret_dir = state.state_home().join("thegn/sandbox-env");
         std::fs::create_dir_all(&secret_dir).unwrap();
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dropped_path = secret_dir.join("pane-dropped-plan.env");

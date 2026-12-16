@@ -3437,7 +3437,7 @@ mod tests {
                 Mode::Normal,
                 Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
             ),
-            MatchResult::Matched(Action::FocusDown)
+            MatchResult::Matched(Action::FocusRight)
         );
         assert!(
             map.repo_keybind_warning_summary()
@@ -3457,34 +3457,29 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.keybinds.insert("git-push".into(), "Alt u".into());
         let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+        // Rejected repo entries leave each chord with its trusted (default)
+        // meaning, whatever that is.
+        let mut trusted = default_keymap_for(&cfg, None, None);
 
+        let key = Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::ALT);
         assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
         );
+        let key = Key::modified(KeyCode::Char('g'), Modifiers::CTRL | Modifiers::ALT);
         assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('g'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
         );
+        let key = Key::modified(KeyCode::Char('h'), Modifiers::CTRL | Modifiers::ALT);
         assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('h'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
         );
+        let key = Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT);
         assert_eq!(
-            map.dispatch(
-                Mode::Normal,
-                Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT)
-            ),
-            MatchResult::None
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
         );
         assert_eq!(
             map.dispatch(

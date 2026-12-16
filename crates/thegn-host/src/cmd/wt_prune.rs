@@ -3208,10 +3208,12 @@ mod tests {
         lane_facts.live_cwd_pids.clear();
         lane_facts.is_target_branch =
             target_branch_inventory(main.path(), target_ref.as_deref()).contains("tg/same-tip");
+        // Branch deletion is the caller's `--delete-branch` opt-in; the policy
+        // verdict never sets it (HUNT-core-113).
         assert_eq!(
             wt_prune::decide(&lane_facts),
             PruneDecision::Remove {
-                delete_branch: true
+                delete_branch: false
             }
         );
     }

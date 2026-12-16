@@ -426,8 +426,8 @@ fn spawn_cycle(cfg: Config, cycle: Cycle) {
         return;
     };
     let spawned = thegn_core::thread_name::try_spawn_named("thegn-hibernate", move || {
-        let _claim = claim;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background); // Background: idle hibernation housekeeping.
+        let _claim = claim;
         match cycle {
             Cycle::Hibernate { worktree, env_name } => {
                 if let Err(e) = hibernate_one(&cfg, &worktree, &env_name) {
@@ -1730,7 +1730,8 @@ mod tests {
 
     impl SnapshotStore for ReadbackStore {
         fn put(&self, _key: &SnapshotKey, id: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
-            let mut objects = self.objects
+            let mut objects = self
+                .objects
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = Self::object_key(id, name);
@@ -1984,10 +1985,18 @@ mod tests {
         assert!(is_occupied_generation_error(&error));
         let bundle_key = format!("{}/bundle", manifest.id);
         assert_eq!(
-            store.objects.lock().unwrap().get(&bundle_key).map(Vec::as_slice),
+            store
+                .objects
+                .lock()
+                .unwrap()
+                .get(&bundle_key)
+                .map(Vec::as_slice),
             Some(b"original-data".as_slice())
         );
-        assert_eq!(store.manifests.lock().unwrap().get(&manifest.id), Some(&manifest));
+        assert_eq!(
+            store.manifests.lock().unwrap().get(&manifest.id),
+            Some(&manifest)
+        );
     }
 
     #[test]
@@ -2017,7 +2026,10 @@ mod tests {
     fn a_panicking_cycle_releases_the_in_flight_claim() {
         let claim = InFlight::claim().expect("no cycle in flight in tests");
         assert!(InFlight::claim().is_none(), "the claim is exclusive");
-        assert!(InFlight::claim().is_none(), "a competing claim must not clear the claim");
+        assert!(
+            InFlight::claim().is_none(),
+            "a competing claim must not clear the claim"
+        );
         let worker = std::thread::spawn(move || {
             let _claim = claim;
             panic!("provider blew up mid-cycle");

@@ -1026,7 +1026,9 @@ pub fn executable_file_names(
     names
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// Whether `path` is a regular file this process may execute (Unix: the
+/// effective-credential `X_OK` check `PATH` lookups use).
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

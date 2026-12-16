@@ -807,7 +807,14 @@ mod tests {
         let args = ["update-ref", "--stdin"];
         assert_eq!(
             fenced(&local, &args),
-            ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"]
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "submodule.recurse=false",
+                "update-ref",
+                "--stdin"
+            ]
         );
 
         let provider = GitLoc::provider(vec!["sh".into()], "/remote/repo");

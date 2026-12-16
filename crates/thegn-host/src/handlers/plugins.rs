@@ -4234,7 +4234,9 @@ mod tests {
             .insert("/wt/same".into(), crate::sidebar::GitGlyphs::default());
         new.sidebar_status.git.insert("/wt/branch".into(), dirty);
         new.sidebar_status.git.insert("/wt/detached".into(), dirty);
-        new.sidebar_status.git.insert("/wt/unavailable".into(), dirty);
+        new.sidebar_status
+            .git
+            .insert("/wt/unavailable".into(), dirty);
         new.sidebar_status
             .observed_branches
             .insert("/wt/branch".into(), "feat/x".into());
@@ -7038,6 +7040,9 @@ pub(crate) mod app_tests {
             &cfg,
         );
         assert_eq!(app_host.active_id(), Some("plugin:p:app"));
+        // Switching to the app is navigation: it starts a new epoch, so later
+        // tickets are minted for the current one.
+        let navigation_epoch = state.navigation_epoch;
         app.lock()
             .unwrap_or_else(|error| error.into_inner())
             .focus_requested = false;
@@ -7108,7 +7113,9 @@ pub(crate) mod app_tests {
         state.plugins.get_mut("p").unwrap().session = Some(7);
         let navigation_epoch = state.navigation_epoch;
         let app = state.plugins["p"].apps["app"].clone();
-        app.lock().unwrap_or_else(|error| error.into_inner()).session = Some(7);
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session = Some(7);
         state.plugins["p"]
             .focus_tickets
             .lock()
@@ -7139,7 +7146,11 @@ pub(crate) mod app_tests {
                 }),
             ),
         );
-        assert!(app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        assert!(
+            app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
 
         // The run loop applies refresh results before sync; this models a
         // result that opens a modal after the update drain and before focus.
@@ -7155,7 +7166,11 @@ pub(crate) mod app_tests {
             &cfg,
         );
         assert_eq!(app_host.active_id(), Some("work"));
-        assert!(!app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        assert!(
+            !app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
         crate::handlers::plugin_apps::sync(
             &mut app_host,
             &mut state,
@@ -7175,7 +7190,9 @@ pub(crate) mod app_tests {
         state.plugins.get_mut("p").unwrap().session = Some(7);
         let navigation_epoch = state.navigation_epoch;
         let app = state.plugins["p"].apps["app"].clone();
-        app.lock().unwrap_or_else(|error| error.into_inner()).session = Some(7);
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session = Some(7);
         state.plugins["p"]
             .focus_tickets
             .lock()
@@ -7206,7 +7223,11 @@ pub(crate) mod app_tests {
                 }),
             ),
         );
-        assert!(app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        assert!(
+            app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
         drain_one(
             &mut state,
             &mut model,
@@ -7225,7 +7246,11 @@ pub(crate) mod app_tests {
             &cfg,
         );
         assert_eq!(app_host.active_id(), Some("work"));
-        assert!(!app.lock().unwrap_or_else(|error| error.into_inner()).focus_requested);
+        assert!(
+            !app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
         drop(_guard);
     }
 

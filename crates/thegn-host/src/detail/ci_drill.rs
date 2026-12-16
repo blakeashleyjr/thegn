@@ -367,9 +367,12 @@ impl DetailOverlay {
 }
 
 fn glyph_decorated_log_line(line: String) -> String {
-    if line.contains("──") {
+    // The drill's section markers (`collect_drill_logs`) are written with
+    // U+2500 pairs; draw them with the active glyph set.
+    const MARKER: &str = "\u{2500}\u{2500}";
+    if line.contains(MARKER) {
         let hline = crate::caps::active_glyphs().box_h;
-        line.replace("──", &format!("{hline}{hline}"))
+        line.replace(MARKER, &format!("{hline}{hline}"))
     } else {
         line
     }
@@ -441,9 +444,9 @@ mod metadata_tests {
     fn cutoff_decoration_uses_ascii_glyphs_and_keeps_job_log_text() {
         crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
             let lines = [
-                "── build ──",
+                "\u{2500}\u{2500} build \u{2500}\u{2500}",
                 "error: boom",
-                "── log fetch stopped after 1 of 3 failed jobs (time limit) ──",
+                "\u{2500}\u{2500} served logs for 1 of 3 failed jobs (time limit) \u{2500}\u{2500}",
             ];
             let rendered: Vec<String> = lines
                 .iter()
@@ -452,7 +455,7 @@ mod metadata_tests {
             assert_eq!(rendered[0], "-- build --");
             assert_eq!(rendered[1], "error: boom");
             assert!(
-                rendered[2].starts_with("-- log fetch stopped"),
+                rendered[2].starts_with("-- served logs for 1 of 3"),
                 "{}",
                 rendered[2]
             );
@@ -1257,9 +1260,9 @@ mod tests {
     #[test]
     fn a_time_limited_log_fetch_keeps_its_cut_line() {
         // `collect_drill_logs` serves one job's log and then hits the wall: the
-        // entries carry the served job, and `log_tail` repeats it followed by
-        // the cut line. Rendering from the entries alone used to drop the cut
-        // line, hiding that the other failed jobs' logs were never fetched.
+        // entries carry the served job and `log_summary` carries the cut line.
+        // Rendering from the entries alone used to drop the cut line, hiding
+        // that the other failed jobs' logs were never fetched.
         let run = thegn_core::ci::CiRun {
             id: "42".into(),
             state: thegn_core::ci::CiState::Fail,
@@ -1268,7 +1271,8 @@ mod tests {
         let mut overlay = overlay_for_run(&run);
         assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
         let mut slot = Some(overlay);
-        let cut = "\u{2500}\u{2500} log fetch stopped after 1 of 3 failed jobs (time limit) \u{2500}\u{2500}";
+        let cut =
+            "\u{2500}\u{2500} served logs for 1 of 3 failed jobs (time limit) \u{2500}\u{2500}";
         assert!(apply_ci_detail(
             &mut slot,
             CiDetailPayload {
@@ -1280,9 +1284,8 @@ mod tests {
                 log_tail: vec![
                     "\u{2500}\u{2500} build \u{2500}\u{2500}".into(),
                     "error: boom".into(),
-                    cut.into(),
                 ],
-                log_summary: Some("served logs for 1 of 3 failed jobs (time limit)".into()),
+                log_summary: Some(cut.into()),
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),

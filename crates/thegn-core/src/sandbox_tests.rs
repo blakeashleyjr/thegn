@@ -932,10 +932,7 @@ fn compose_target_selects_runtime_connection_and_placement() {
     let routed_up = target.control_argv(&local_up);
     assert!(routed_up.first().is_some_and(|arg| arg == "ssh"));
     let decoded = decode_ssh_remote_command(routed_up.last().unwrap());
-    assert!(
-        decoded.contains("docker compose"),
-        "{decoded}"
-    );
+    assert!(decoded.contains("docker compose"), "{decoded}");
 }
 
 #[test]
@@ -2067,7 +2064,9 @@ fn mosh_wraps_backend_over_ssh() {
     assert!(argv.iter().any(|a| a.contains("-p 2222")));
     assert!(argv.contains(&"user@box".to_string()));
     // The remote sh body re-runs the podman exec.
-    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("podman exec"));
+    // mosh passes the wrapper body as its own server argument.
+    let body = decode_ssh_remote_command(&format!("/bin/sh -c '{}'", argv.last().unwrap()));
+    assert!(body.contains("podman exec"));
 }
 
 #[test]
@@ -2124,7 +2123,10 @@ fn bwrap_local_keeps_host_matching_env_off_argv() {
         !remote.contains(&path_value),
         "remote argv leaked PATH: {remote}"
     );
-    assert!(!decoded.contains(&path_value), "decoded command leaked PATH: {decoded}");
+    assert!(
+        !decoded.contains(&path_value),
+        "decoded command leaked PATH: {decoded}"
+    );
     assert!(decoded.contains("--setenv THEGN_SANDBOX 1"), "{decoded}");
     let warning = entered
         .omitted_secrets_warning()
@@ -5205,8 +5207,14 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let j = argv.join(" ");
     let decoded = decode_ssh_remote_command(argv.last().unwrap());
     assert!(!j.contains("ghp_secret"), "remote argv leaked secret: {j}");
-    assert!(!decoded.contains("ghp_secret"), "decoded command leaked secret: {decoded}");
-    assert!(decoded.contains("--env-file /dev/stdin"), "stdin env-file: {decoded}");
+    assert!(
+        !decoded.contains("ghp_secret"),
+        "decoded command leaked secret: {decoded}"
+    );
+    assert!(
+        decoded.contains("--env-file /dev/stdin"),
+        "stdin env-file: {decoded}"
+    );
     assert_eq!(
         decoded.matches("--env-file").count(),
         1,
@@ -5581,13 +5589,22 @@ fn remote_oci_create_keeps_canary_out_of_live_process_argv() {
         .expect("process listing completes");
 
     assert!(success, "process listing failed: {stderr}");
+    // The SSH wrapper base64-encodes the remote script, so decode the
+    // payload ps printed and check the script itself too.
+    let payload = stderr
+        .split_once("decoded=$(printf %s ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .map(|(payload, _)| payload)
+        .unwrap_or_else(|| panic!("ps must print the live create argv: {stderr}"));
+    let script = decode_ssh_remote_command(&format!(
+        "/bin/sh -c 'if decoded=$(printf %s {payload} | base64 -d 2>/dev/null)"
+    ));
     assert!(
-        stderr.contains("/dev/stdin"),
-        "ps must print the live create argv: {stderr}"
+        script.contains("/dev/stdin") && !script.contains("live-process-canary"),
+        "the live create script reads secrets from stdin only: {script}"
     );
     use base64::Engine as _;
-    let encoded_canary = base64::engine::general_purpose::STANDARD
-        .encode("live-process-canary");
+    let encoded_canary = base64::engine::general_purpose::STANDARD.encode("live-process-canary");
     assert!(
         stderr.contains("ssh")
             && !stderr.contains("live-process-canary")

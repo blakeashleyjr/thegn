@@ -2926,6 +2926,10 @@ mod tests {
         // it and binds its own socket at the same path.
         drop(old);
         std::fs::remove_file(&socket).unwrap();
+        // A real successor binds well after the old daemon did. The file system
+        // may reuse the inode at once and its ctime is coarse (one clock tick),
+        // so binding within the same tick would make the two files identical.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let successor = UnixListener::bind(&socket).unwrap();
 
         assert!(!bound.remove_if_unchanged());

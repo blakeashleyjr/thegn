@@ -315,7 +315,7 @@ mod tests {
     fn lead_login_help_explains_conditional_claude_json_seeding() {
         let lead = SOURCES
             .iter()
-            .find(|page| page.starts_with("# Lead\n"))
+            .find(|page| page.starts_with("---\nid: lead\n"))
             .expect("embedded Lead help page");
         let section = lead
             .split_once("## Log in\n")

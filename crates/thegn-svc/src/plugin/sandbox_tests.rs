@@ -192,12 +192,14 @@ fn relative_discovery_root_produces_absolute_directory_plugin_launch_cwd() {
     let plugin_dir = root.join("plugins/relative-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let manifest = spec("relative-plugin", &["true"], &[]);
-    std::fs::write(plugin_dir.join("plugin.toml"), toml::to_string(&manifest).unwrap()).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
     let relative_root = root.strip_prefix(&current).unwrap();
-    let (plugins, problems) = crate::plugin::loader::discover(
-        &thegn_core::config::Config::default(),
-        relative_root,
-    );
+    let (plugins, problems) =
+        crate::plugin::loader::discover(&thegn_core::config::Config::default(), relative_root);
     assert!(problems.is_empty(), "{problems:?}");
     let launch = resolve_launch_in(
         &plugins[0],
@@ -686,14 +688,18 @@ fn sandboxed_plugin_env_is_applied_after_bwrap_containment() {
         "manifest environment must not be applied by bwrap before containment"
     );
     assert_eq!(launch.argv[delimiter + 1], "/bin/sh");
-    assert!(launch.argv[delimiter + 1..]
-        .iter()
-        .any(|arg| arg == "LD_PRELOAD=/tmp/hook.so"));
+    assert!(
+        launch.argv[delimiter + 1..]
+            .iter()
+            .any(|arg| arg == "LD_PRELOAD=/tmp/hook.so")
+    );
     assert!(!launch.argv.iter().any(|arg| arg.starts_with("GIT_DIR=")));
-    assert!(!launch
-        .argv
-        .iter()
-        .any(|arg| arg.starts_with("SSH_AUTH_SOCK=")));
+    assert!(
+        !launch
+            .argv
+            .iter()
+            .any(|arg| arg.starts_with("SSH_AUTH_SOCK="))
+    );
 }
 
 #[test]
@@ -801,12 +807,16 @@ fn plan_refuses_own_paths_inside_private_dirs() {
 #[test]
 fn launch_refuses_own_paths_overlapping_a_masked_file() {
     let mut fx = fixture();
-    let protected = fx.home.join(".claude.json");
+    // The working directory must be a directory (checked first), so the own
+    // path is a project directory holding the masked file.
+    let project = fx.home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let protected = project.join(".claude.json");
     std::fs::write(&protected, "credential placeholder").unwrap();
     fx.host.masked_files.push(protected.clone());
 
     let mut plugin = loaded(spec("p", &["/bin/sh"], &[]));
-    plugin.spec.cwd = protected.display().to_string();
+    plugin.spec.cwd = project.display().to_string();
     let backend = Backend::SandboxExec(PathBuf::from("/usr/bin/sandbox-exec"));
     let why = resolve_launch_in(&plugin, &fx.state, &backend, &fx.host).unwrap_err();
 
@@ -1040,14 +1050,19 @@ fn sandbox_exec_refuses_a_missing_explicit_cwd_and_defaults_an_unspecified_cwd_t
     configured.cwd = missing_cwd;
     let configured = loaded(configured);
     let error = resolve_launch_in(&configured, &fx.state, &backend, &fx.host).unwrap_err();
-    assert!(error.problem.contains("working directory"), "{}", error.problem);
-    assert!(error.problem.contains("does not exist"), "{}", error.problem);
+    assert!(
+        error.problem.contains("working directory"),
+        "{}",
+        error.problem
+    );
+    assert!(
+        error.problem.contains("does not exist"),
+        "{}",
+        error.problem
+    );
 
     let unspecified = loaded(spec("p", &[executable.as_ref()], &[]));
     let launch = resolve_launch_in(&unspecified, &fx.state, &backend, &fx.host).unwrap();
     let expected_state_dir = fx.state.join("plugins/p");
-    assert_eq!(
-        launch.cwd.as_deref(),
-        Some(expected_state_dir.as_path())
-    );
+    assert_eq!(launch.cwd.as_deref(), Some(expected_state_dir.as_path()));
 }

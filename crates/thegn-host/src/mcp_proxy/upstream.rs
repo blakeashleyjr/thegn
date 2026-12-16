@@ -749,7 +749,11 @@ mod breaker_timeout_tests {
     #[test]
     fn tool_call_timeout_opens_cooldown_at_completion() {
         let executable = std::env::current_exe().expect("test executable path");
-        let child_test = format!("{}::fake_mcp_server", module_path!());
+        // libtest names omit the crate (`thegn::`) that `module_path!` starts with.
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let child_test = format!("{module}::fake_mcp_server");
         let argv = vec![
             executable.to_string_lossy().into_owned(),
             "--exact".into(),
@@ -771,15 +775,14 @@ mod breaker_timeout_tests {
         .expect("fixture handshake succeeds");
 
         let started_at = crate::mcp_proxy::now_ms();
-        assert!(upstream
-            .call_tool("hang", &serde_json::Value::Null, started_at)
-            .is_err());
-        let retry_started = Instant::now();
-        let retry = upstream.call_tool(
-            "hang",
-            &serde_json::Value::Null,
-            crate::mcp_proxy::now_ms(),
+        assert!(
+            upstream
+                .call_tool("hang", &serde_json::Value::Null, started_at)
+                .is_err()
         );
+        let retry_started = Instant::now();
+        let retry =
+            upstream.call_tool("hang", &serde_json::Value::Null, crate::mcp_proxy::now_ms());
         assert!(retry.is_err());
         assert!(
             retry_started.elapsed() < Duration::from_millis(100),

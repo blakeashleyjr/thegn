@@ -1714,28 +1714,37 @@ mod tests {
         assert!(writer.try_submit_host_clipboard(vec![b'A']).is_ok());
         let older = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
         let mut sink = Vec::new();
-        assert!(write_message(&writer.inner, older, |bytes| {
-            sink.push(bytes.to_vec());
-            Err(std::io::ErrorKind::Interrupted.into())
-        })
-        .0);
+        assert!(
+            write_message(&writer.inner, older, |bytes| {
+                sink.push(bytes.to_vec());
+                Err(std::io::ErrorKind::Interrupted.into())
+            })
+            .0
+        );
 
         assert!(writer.try_submit_host_clipboard(vec![b'B']).is_ok());
         let newer = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
-        assert!(!write_message(&writer.inner, newer, |bytes| {
-            sink.push(bytes.to_vec());
-            Ok(())
-        })
-        .0);
+        assert!(
+            !write_message(&writer.inner, newer, |bytes| {
+                sink.push(bytes.to_vec());
+                Ok(())
+            })
+            .0
+        );
         assert!(writer.submit_frame(vec![b'F'], None));
         let frame = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
-        assert!(!write_message(&writer.inner, frame, |bytes| {
-            sink.push(bytes.to_vec());
-            Ok(())
-        })
-        .0);
+        assert!(
+            !write_message(&writer.inner, frame, |bytes| {
+                sink.push(bytes.to_vec());
+                Ok(())
+            })
+            .0
+        );
 
-        assert_eq!(sink.iter().filter(|bytes| bytes.as_slice() == b"A").count(), 1);
+        assert_eq!(
+            sink.iter().filter(|bytes| bytes.as_slice() == b"A").count(),
+            1
+        );
         let q = writer.inner.q.lock().unwrap();
         assert!(q.deferred.is_empty());
         assert_eq!(q.clipboard_queued, 0);
@@ -2308,9 +2317,11 @@ mod tests {
         assert!(matches!(writer.take_status(), WriterStatus::Fatal(_)));
         release_tx.send(()).unwrap();
         {
+            // The worker keeps running until the writer drops; wait for the
+            // in-flight clipboard message to settle instead.
             let mut q = writer.inner.q.lock().unwrap();
             let deadline = Instant::now() + TEST_LIVENESS_WATCHDOG;
-            while !q.worker_done {
+            while q.clipboard_outcome.is_none() {
                 let now = Instant::now();
                 assert!(now < deadline, "writer did not finish parser reset cleanup");
                 let (next, _) = writer

@@ -406,9 +406,10 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
         },
     ];
     let sections = render::sections_of(&st);
-    let Some(Section::Table(table)) = sections.iter().find(|section| {
-        matches!(section, Section::Table(table) if table.rows.len() == 3)
-    }) else {
+    let Some(Section::Table(table)) = sections
+        .iter()
+        .find(|section| matches!(section, Section::Table(table) if table.rows.len() == 3))
+    else {
         panic!("world-clock table missing")
     };
     let day_markers: Vec<&str> = table
@@ -426,9 +427,10 @@ fn world_clock_rows_render_full_signed_day_deltas_unless_showing_date() {
     st.clocks[0].zone = Tz::Pacific__Pago_Pago;
     st.clocks[2].zone = Tz::Pacific__Pago_Pago;
     let sections = render::sections_of(&st);
-    let Some(Section::Table(table)) = sections.iter().find(|section| {
-        matches!(section, Section::Table(table) if table.rows.len() == 3)
-    }) else {
+    let Some(Section::Table(table)) = sections
+        .iter()
+        .find(|section| matches!(section, Section::Table(table) if table.rows.len() == 3))
+    else {
         panic!("world-clock table missing")
     };
     assert!(matches!(&table.rows[0][5], Cell::Text(value, _) if value == "-2d"));
@@ -1088,7 +1090,9 @@ fn an_undrawn_today_chip_is_not_clickable() {
     assert_eq!(hit(wide, 0, &st, 59, 0), Some(layout::CalHit::Today));
 
     // A month status replaces the chip visually; its text must not inherit a
-    // Today or next-month hit target when the narrow header makes them overlap.
+    // Today hit target. `header_chip_width` paints a status only when the whole
+    // left nav group fits, so at this width the status is not drawn and the
+    // next-month keycap stays a real control.
     let failed = crate::calendar_docs::CalendarViewError::Expansion(
         thegn_core::calendar::ExpansionError::Budget(
             thegn_core::calendar::ExpansionLimit::BucketEntries,
@@ -1098,7 +1102,10 @@ fn an_undrawn_today_chip_is_not_clickable() {
     unavailable.ui.show_agenda = false;
     let narrow = Rect { cols: 28, ..inner };
     assert_eq!(hit(narrow, 0, &unavailable, 27, 0), None);
-    assert_eq!(hit(narrow, 0, &unavailable, 21, 0), None);
+    assert_ne!(
+        hit(narrow, 0, &unavailable, 21, 0),
+        Some(layout::CalHit::Today)
+    );
 }
 
 #[test]

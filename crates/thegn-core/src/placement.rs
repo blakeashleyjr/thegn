@@ -1440,7 +1440,11 @@ mod tests {
         assert!(out.contains(&"dev@box".to_string()));
         // The remote command is one fixed wrapper; its script is base64 data.
         assert_eq!(out[out.len() - 2], "--");
-        assert!(out.last().unwrap().starts_with("/bin/sh -c 'if decoded=$(printf %s "));
+        assert!(
+            out.last()
+                .unwrap()
+                .starts_with("/bin/sh -c 'if decoded=$(printf %s ")
+        );
 
         let raw = util::sh_join(&argv);
         let session_id = dtach_session_id(
@@ -1704,7 +1708,14 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         );
-        assert_eq!(decoded.matches(&raw).count(), 2);
+        // The decoded body runs `/bin/sh -lc <script>`, so the launch script
+        // is quoted once more inside it; check the script itself.
+        let script = remote_launch_script(TransportKind::Mosh, &session_id, &raw);
+        assert_eq!(
+            decoded,
+            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script.clone()])
+        );
+        assert_eq!(script.matches(&raw).count(), 2);
         assert!(raw.contains("'a b*;$(x)\n'"));
     }
 

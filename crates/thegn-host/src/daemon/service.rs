@@ -8395,7 +8395,8 @@ mod tests {
     #[test]
     fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
         let source = include_str!("service.rs");
-        let production = source.split_once("\n#[cfg(test)]").unwrap().0;
+        // Split at the test module: test-only impls sit above it.
+        let production = source.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
         let start = production.find("    fn open_with(").unwrap();
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];
@@ -10258,11 +10259,8 @@ mod tests {
     async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let state = tempfile::tempdir().expect("state tempdir");
-        let state_home = state.path().to_string_lossy().into_owned();
-        let _env =
-            thegn_core::testenv::EnvGuard::mutate_pairs(&[("XDG_STATE_HOME", Some(&state_home))]);
-        let secret_dir = state.path().join("thegn/sandbox-env");
+        let state = crate::testenv::IsolatedState::new();
+        let secret_dir = state.state_home().join("thegn/sandbox-env");
         std::fs::create_dir_all(&secret_dir).expect("create secret directory");
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
             .expect("restrict secret directory");
@@ -10274,7 +10272,7 @@ mod tests {
             path
         };
         let path = secret_file("daemon-success.env", "daemon-child-sentinel");
-        let observed = state.path().join("observed-secret.txt");
+        let observed = state.root().join("observed-secret.txt");
         let argv = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),

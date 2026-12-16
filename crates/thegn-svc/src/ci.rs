@@ -4613,7 +4613,20 @@ esac
             if matches!(loc, GitLoc::Local(_)) {
                 assert_eq!(probe, expected);
             } else {
-                let command = probe.join(" ");
+                // The SSH wrapper base64-encodes the remote script.
+                use base64::Engine as _;
+                let wrapped = probe.join(" ");
+                let payload = wrapped
+                    .split_once("decoded=$(printf %s ")
+                    .and_then(|(_, rest)| rest.split_once(' '))
+                    .map(|(payload, _)| payload)
+                    .unwrap_or_else(|| panic!("fixed SSH wrapper: {wrapped}"));
+                let command = String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(payload)
+                        .expect("decode SSH command"),
+                )
+                .expect("SSH command is UTF-8");
                 assert!(command.contains("ghe.example.test:8443"), "{command}");
                 assert!(command.contains("--hostname ghe.example.test"), "{command}");
             }
@@ -5485,11 +5498,13 @@ esac
             })
             .collect::<Vec<_>>();
         if decoded.is_empty() {
-            vec![command
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")]
+            vec![
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ]
         } else {
             decoded
         }
@@ -5519,7 +5534,10 @@ esac
             .collect::<Vec<_>>()
             .join(" ");
         let decoded = decoded_ssh_payloads(&command).join("\n");
-        assert!(decoded.contains("--hostname=gitlab.example.test"), "{decoded}");
+        assert!(
+            decoded.contains("--hostname=gitlab.example.test"),
+            "{decoded}"
+        );
         assert!(!args.contains("GITLAB_TOKEN"), "{args}");
         assert!(!args.contains("fixture-secret-token"), "{args}");
         assert!(!decoded.contains("fixture-secret-token"), "{decoded}");
