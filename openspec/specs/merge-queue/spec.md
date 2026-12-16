@@ -1416,12 +1416,12 @@ without probing remote paths on the local host.
 - **THEN** the candidate advances to that commit before the next fold, while a
   stale claim or changed candidate cannot adopt it
 
-#### Scenario: A held candidate moves outside the fixer
+#### Scenario: Retry preserves the candidate pin and the next drain holds moved tips
 
-- **WHEN** a held branch fast-forwards or is rewritten after enqueue and the
-  operator retries the row
-- **THEN** the row remains held without changing its attempt count or candidate
-  pin, until `merge add` captures the intended branch tip
+- **WHEN** an operator retries a held row after its branch fast-forwards or is
+  rewritten outside the fixer
+- **THEN** retry re-arms the row with its saved candidate pin, and the next drain
+  holds it without spending an attempt until `merge add` captures the intended tip
 
 #### Scenario: Lifecycle action uses an aliased or changed checkout path
 

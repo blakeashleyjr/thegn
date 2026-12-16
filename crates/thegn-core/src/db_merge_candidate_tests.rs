@@ -574,7 +574,7 @@ fn claimed_candidate_write_compares_claim_generation_and_old_candidate() {
         .unwrap();
 
     assert!(!db
-        .record_merge_candidate_claimed(&stale, &candidate(OID_A), OID_B)
+        .record_merge_candidate_claimed(&stale, &candidate(OID_B), OID_B)
         .unwrap());
     assert!(!db
         .record_merge_candidate_claimed(&current, &candidate(OID_A), OID_A)
@@ -583,6 +583,34 @@ fn claimed_candidate_write_compares_claim_generation_and_old_candidate() {
         .record_merge_candidate_claimed(&current, &candidate(OID_B), OID_A)
         .unwrap());
     assert_eq!(db.merge_candidate(WORKTREE).unwrap(), Some(candidate(OID_A)));
+
+    // A late drain from the old generation cannot overwrite a re-enqueued pin.
+    let current = db
+        .replace_merge_status_claimed(
+            &current,
+            "agent_blocked",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+    let settled = db.settle_merge_claim_no_child(&current).unwrap();
+    db.release_merge_claim(&settled).unwrap();
+    db.retry_held_merge_entry(WORKTREE).unwrap();
+    db.remove_merge_entry(WORKTREE).unwrap();
+    bound(&db, OID_B);
+    let replacement = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let replacement = db
+        .replace_merge_status_claimed(
+            &replacement,
+            "agent_running",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+    assert!(!db
+        .record_merge_candidate_claimed(&current, &candidate(OID_A), OID_B)
+        .unwrap());
+    assert_eq!(db.merge_candidate(WORKTREE).unwrap(), Some(candidate(OID_B)));
+    let settled = db.settle_merge_claim_no_child(&replacement).unwrap();
+    db.release_merge_claim(&settled).unwrap();
 }
 
 #[test]

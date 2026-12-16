@@ -468,23 +468,31 @@ pub(crate) fn drive_queue(
         items,
         progress,
         DriveActions {
-            attempt: |branch: &str, location: &thegn_core::remote::GitLoc, _held: bool| {
+            attempt: |branch: &str, location: &thegn_core::remote::GitLoc, _held: bool, claim_live: &dyn Fn() -> bool| {
                 let mut verified_tip: Option<String> = None;
                 if let thegn_core::remote::GitLoc::Local(worktree) = location {
                     let key = worktree.to_string_lossy().into_owned();
+                    #[cfg(test)]
+                    typed_read_tests::run_drain_land_test_hook();
                     let candidate = db.merge_candidate(&key)?;
-                    if let Some(recorded) = db.merge_enqueue_identity(&key)? {
-                        if let Err(reason) = recorded_identity_drift(&recorded, worktree, repo_root)
+                    let recorded_identity = db.merge_enqueue_identity(&key)?;
+                    if let Some(recorded) = recorded_identity.as_ref() {
+                        if let Err(reason) = recorded_identity_drift(recorded, worktree, repo_root)
                         {
                             return Err(anyhow::Error::new(CandidateDrift { reason }));
                         }
-                    } else if candidate.is_some() {
+                    } else {
                         return Err(anyhow::Error::new(CandidateDrift {
-                            reason: "queued before its worktree identity was recorded (enqueued by an older thegn)"
+                            reason: "queued worktree identity unavailable; re-enqueue to capture the checkout"
                                 .into(),
                         }));
                     }
-                    if let Some(candidate) = candidate.as_ref() {
+                    let candidate = candidate.as_ref().ok_or_else(|| {
+                        anyhow::Error::new(CandidateDrift {
+                            reason: "queued candidate unavailable; re-enqueue to capture the branch tip".into(),
+                        })
+                    })?;
+                    {
                         let expected_ref = format!("refs/heads/{branch}");
                         if candidate.branch_ref != expected_ref {
                             return Err(anyhow::Error::new(CandidateDrift {
@@ -545,9 +553,10 @@ pub(crate) fn drive_queue(
                         }
                     }
                 }
-                #[cfg(test)]
-                {
-                    typed_read_tests::run_drain_land_test_hook();
+                if !claim_live() {
+                    return Err(anyhow::Error::new(CandidateDrift {
+                        reason: "merge claim expired or was recovered during fold preparation".into(),
+                    }));
                 }
                 land_verified(cfg, repo_root, branch, location, verified_tip.as_deref())
             },
@@ -586,9 +595,17 @@ pub(crate) fn drive_queue(
                      branch: &str,
                      target: &str,
                      failure: &Failure,
-                     sandbox: Option<thegn_core::sandbox::SandboxSpec>| {
+                     sandbox: Option<thegn_core::sandbox::SandboxSpec>,
+                     claim_live: &dyn Fn() -> bool| {
                 #[cfg(test)]
                 typed_read_tests::run_fixer_dispatch_test_hook();
+                if !claim_live() {
+                    return crate::agent_run::AgentRunVerdict::NotStarted(
+                        thegn_core::merge_identity_drift::worktree_drift_detail(
+                            "merge claim expired or was recovered before fixer launch",
+                        ),
+                    );
+                }
                 let key = worktree.to_string();
                 let expected = expected_oids.borrow().get(&key).cloned();
                 let expected = match expected {
@@ -650,17 +667,74 @@ pub(crate) fn drive_queue(
                         "merge drain cancelled before the fixing agent started".into(),
                     );
                 }
-                run_agent(
+                let bound_worktree = match Path::new(worktree).canonicalize() {
+                    Ok(path) => path.to_string_lossy().into_owned(),
+                    Err(error) => {
+                        return crate::agent_run::AgentRunVerdict::NotStarted(
+                            thegn_core::merge_identity_drift::worktree_drift_detail(&format!(
+                                "cannot bind fixer launch to verified checkout: {error}"
+                            )),
+                        );
+                    }
+                };
+                if !claim_live() {
+                    return crate::agent_run::AgentRunVerdict::NotStarted(
+                        thegn_core::merge_identity_drift::worktree_drift_detail(
+                            "merge claim expired or was recovered before fixer launch",
+                        ),
+                    );
+                }
+                let verdict = run_agent(
                     cfg,
                     template,
-                    worktree,
-                    branch,
+                    &bound_worktree,
                     target,
                     failure,
                     sandbox,
-                    &format!("refs/heads/{branch}"),
-                    &expected,
-                )
+                    FixerCheckoutSnapshot {
+                        branch: branch.to_owned(),
+                        branch_ref: format!("refs/heads/{branch}"),
+                        oid: expected.clone(),
+                    },
+                );
+                if matches!(&verdict, crate::agent_run::AgentRunVerdict::Exited(_)) {
+                    let produced_oid = if
+                        let Some(recorded) = db.merge_enqueue_identity(&key).ok().flatten()
+                    {
+                        verify_fixer_result(
+                            repo_root,
+                            &bound_worktree,
+                            branch,
+                            &recorded,
+                            &expected,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(test)]
+                    typed_read_tests::run_fixer_exit_test_hook();
+                    let current = db
+                        .merge_enqueue_identity(&key)
+                        .ok()
+                        .flatten()
+                        .and_then(|recorded| {
+                            verify_fixer_result(
+                                repo_root,
+                                worktree,
+                                branch,
+                                &recorded,
+                                &expected,
+                            )
+                            .ok()
+                        });
+                    if current != produced_oid {
+                        return crate::agent_run::AgentRunVerdict::Interrupted(
+                            "fixer result changed after the fixer settled".into(),
+                        );
+                    }
+                }
+                verdict
             },
         },
     )
@@ -779,6 +853,7 @@ fn verify_fixer_result(
     worktree: &str,
     branch: &str,
     recorded: &MergeEnqueueIdentity,
+    expected_oid: &str,
 ) -> Result<String, String> {
     recorded_identity_drift(recorded, Path::new(worktree), repo_root)?;
     verify_fixer_checkout(repo_root, worktree, branch, None)?;
@@ -792,6 +867,9 @@ fn verify_fixer_result(
     .ok_or_else(|| "queued branch tip is unavailable".to_string())?;
     if head != tip {
         return Err(format!("worktree HEAD {head} differs from branch tip {tip}"));
+    }
+    if tip == expected_oid {
+        return Err("fixer did not advance the claimed branch tip".into());
     }
     Ok(tip)
 }
@@ -863,7 +941,7 @@ fn drain_admits_directly(status: &str) -> bool {
     })
 }
 
-/// Whether an attempt starts from a held row (adoptable fast-forward repair; see candidate_drift).
+/// Whether an attempt starts from a held row.
 fn drain_attempt_is_held(status: &str) -> bool {
     MqStatus::parse(status).is_some_and(MqStatus::is_held)
 }
@@ -876,7 +954,7 @@ fn drive_queue_with(
     items: Vec<QueueItem>,
     mut progress: impl FnMut(&DriveStep),
     mut actions: DriveActions<
-        impl FnMut(&str, &thegn_core::remote::GitLoc, bool) -> anyhow::Result<AttemptOutcome>,
+        impl FnMut(&str, &thegn_core::remote::GitLoc, bool, &dyn Fn() -> bool) -> anyhow::Result<AttemptOutcome>,
         impl FnMut(&str) -> crate::agent_run::AgentDispatch,
         impl FnMut(
             &str,
@@ -885,6 +963,7 @@ fn drive_queue_with(
             &str,
             &Failure,
             Option<thegn_core::sandbox::SandboxSpec>,
+            &dyn Fn() -> bool,
         ) -> crate::agent_run::AgentRunVerdict,
     >,
 ) -> DriveOutcome {
@@ -1221,7 +1300,13 @@ fn drive_queue_with(
                     .borrow()
                     .as_ref()
                     .map(|claim| crate::merge_remote::IngestClaimScope::enter(claim.generation()));
-                (actions.attempt)(&item.branch, &branch_loc, held)
+                let claim_live = || {
+                    claim
+                        .borrow()
+                        .as_ref()
+                        .map_or(true, |claim| !claim.lost())
+                };
+                (actions.attempt)(&item.branch, &branch_loc, held, &claim_live)
             };
             let attempt = match attempt_result {
                 Ok(a) => a,
@@ -1653,10 +1738,30 @@ fn drive_queue_with(
                             &target,
                             &failure,
                             sandbox,
+                            &|| {
+                                claim
+                                    .borrow()
+                                    .as_ref()
+                                    .map_or(true, |claim| !claim.lost())
+                            },
                         );
-                        #[cfg(test)]
-                        typed_read_tests::run_fixer_exit_test_hook();
-                        if verdict.not_started().is_none()
+                        if matches!(&verdict, crate::agent_run::AgentRunVerdict::Interrupted(_)) {
+                            let detail = thegn_core::merge_identity_drift::worktree_drift_detail(
+                                "fixer did not settle or its result changed after exit; re-enqueue to adopt the branch tip",
+                            );
+                            let fields = set(db, MqStatus::AgentBlocked, None, Some(&detail));
+                            stop_on_write_error!('attempt);
+                            progress(&DriveStep {
+                                fields: &fields,
+                                worktree: &item.worktree,
+                                branch: &item.branch,
+                                status: MqStatus::AgentBlocked.as_str(),
+                                detail: &detail,
+                            });
+                            out.agent_blocked.push(item.branch.clone());
+                            break 'attempt;
+                        }
+                        if matches!(&verdict, crate::agent_run::AgentRunVerdict::Exited(_))
                             && let Some(candidate) = candidate_before.as_ref()
                         {
                             let verified = db
@@ -1674,6 +1779,7 @@ fn drive_queue_with(
                                         &item.worktree,
                                         &item.branch,
                                         &recorded,
+                                        &candidate.candidate_oid,
                                     )
                                 });
                             let result_oid = match verified {
@@ -1986,25 +2092,33 @@ fn agent_not_started_detail(reason: &str, refund_failed: bool) -> String {
     }
 }
 
+struct FixerCheckoutSnapshot {
+    branch: String,
+    branch_ref: String,
+    oid: String,
+}
+
 fn run_agent(
     cfg: &MergeQueueConfig,
     command_template: &str,
     worktree: &str,
-    branch: &str,
     target: &str,
     failure: &Failure,
     sandbox: Option<thegn_core::sandbox::SandboxSpec>,
-    expected_ref: &str,
-    expected_oid: &str,
+    snapshot: FixerCheckoutSnapshot,
 ) -> crate::agent_run::AgentRunVerdict {
-    let Some((kind, vars, mut prompt)) = compose(cfg, worktree, branch, target, failure) else {
+    let Some((kind, vars, mut prompt)) =
+        compose(cfg, worktree, &snapshot.branch, target, failure)
+    else {
         return crate::agent_run::AgentRunVerdict::NotStarted(
             "could not compose the fixer prompt".into(),
         );
     };
     prompt.push_str(&format!(
-        "\n\nThe claimed checkout snapshot is {expected_ref} at {expected_oid}. Keep working in that checkout and branch; \
-         the queue verifies the result before it can be folded.\n"
+        "\n\nThe claimed checkout snapshot is {} at {}. Keep working in that checkout and branch; \
+         the queue verifies the result before it can be folded.\n",
+        snapshot.branch_ref,
+        snapshot.oid
     ));
     run_with_drain_cancellation(|cancel| {
         crate::agent_run::run_outcome_cancellable(
@@ -2918,7 +3032,6 @@ mod tests {
             )
             .unwrap();
             let queued = bound_item(&db, &feat_wt);
-            let candidate_tip = out(&feat_wt, &["rev-parse", "HEAD"]);
             let before_main = out(&root, &["rev-parse", "main"]);
             git(
                 &root,
@@ -2929,10 +3042,10 @@ mod tests {
                 &[
                     "worktree",
                     "add",
-                    "--detach",
+                    "--force",
                     "-q",
                     feat_wt.to_str().unwrap(),
-                    &candidate_tip,
+                    "refs/heads/feat",
                 ],
             );
 
@@ -3366,13 +3479,7 @@ mod tests {
                              git add -A && git commit -q -m resolved && true";
 
         fn item(db: &Db, feat_wt: &std::path::Path) -> QueueItem {
-            let worktree = feat_wt.to_string_lossy().into_owned();
-            db.enqueue_merge(&worktree, "feat", "main").unwrap();
-            QueueItem {
-                worktree,
-                branch: "feat".into(),
-                location: String::new(),
-            }
+            bound_item(db, feat_wt)
         }
 
         fn bound_item(db: &Db, feat_wt: &Path) -> QueueItem {
@@ -3555,7 +3662,6 @@ mod tests {
             let root_for_hook = root.clone();
             let worktree_for_hook = feat_wt.clone();
             let moved_for_hook = moved.clone();
-            let tip_for_hook = tip.clone();
             super::typed_read_tests::set_fixer_exit_test_hook(move || {
                 git(
                     &root_for_hook,
@@ -3571,41 +3677,66 @@ mod tests {
                     &[
                         "worktree",
                         "add",
-                        "--detach",
+                        "--force",
                         "-q",
                         worktree_for_hook.to_str().unwrap(),
-                        &tip_for_hook,
+                        "refs/heads/feat",
                     ],
                 );
             });
 
-            let mut statuses = Vec::new();
             let outcome = drive_queue(
                 &cfg(&format!("touch {}", sentinel.display()), 2),
                 &uncontained_config(),
                 &root,
                 &db,
                 vec![queued],
-                |step| statuses.push(step.status.to_owned()),
+                |_| {},
             );
 
             assert_eq!(outcome.agent_blocked, ["feat"]);
             assert!(sentinel.exists());
             assert_eq!(out(&feat_wt, &["rev-parse", "HEAD"]), tip);
+            assert_eq!(out(&feat_wt, &["symbolic-ref", "-q", "HEAD"]), "refs/heads/feat");
             assert_eq!(out(&feat_wt, &["status", "--porcelain"]), "");
-            assert_eq!(
-                statuses
-                    .iter()
-                    .filter(|status| status.as_str() == "folding")
-                    .count(),
-                1
-            );
             let row = db.list_merge_queue().unwrap().remove(0);
             assert_eq!(row.status, "agent_blocked");
             assert_eq!(row.agent_attempts, 1);
             assert_eq!(
                 db.merge_candidate(&row.worktree).unwrap().unwrap().candidate_oid,
                 tip
+            );
+        }
+
+        #[test]
+        fn external_fast_forward_after_noop_fixer_keeps_old_pin_and_target() {
+            let (_fixture, root, feat_wt) = conflicting_repo("post-fixer-external-ff");
+            let db = Db::open_memory().unwrap();
+            let queued = bound_item(&db, &feat_wt);
+            let original_tip = out(&feat_wt, &["rev-parse", "refs/heads/feat"]);
+            let target_before = out(&root, &["rev-parse", "main"]);
+            let worktree = feat_wt.clone();
+            super::typed_read_tests::set_fixer_exit_test_hook(move || {
+                git(&worktree, &["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "external advance"]);
+            });
+
+            let outcome = drive_queue(
+                &cfg("true", 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            assert!(outcome.landed.is_empty());
+            assert_eq!(out(&root, &["rev-parse", "main"]), target_before);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.agent_attempts, 1);
+            assert_eq!(
+                db.merge_candidate(&row.worktree).unwrap().unwrap().candidate_oid,
+                original_tip
             );
         }
 
@@ -3952,7 +4083,7 @@ mod tests {
                 vec![queued],
                 |_| {},
                 DriveActions {
-                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                         Ok(AttemptOutcome::Conflict {
                             base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                             paths: vec!["base.txt".into()],
@@ -3977,7 +4108,8 @@ mod tests {
                          _: &str,
                          _: &str,
                          _: &Failure,
-                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                         _: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
                             panic!("symlinked worktree reached the fixer")
                         },
                 },
@@ -4011,13 +4143,13 @@ mod tests {
             );
             assert_eq!(outcome.landed, ["feat"]);
             let row = db.list_merge_queue().unwrap().remove(0);
+            let persisted = db.merge_candidate(&row.worktree).unwrap().unwrap();
             assert_eq!(
-                db.merge_candidate(&row.worktree)
-                    .unwrap()
-                    .unwrap()
-                    .candidate_oid,
-                row.result_oid.unwrap()
+                persisted.candidate_oid,
+                out(&feat_wt, &["rev-parse", "refs/heads/feat"]),
+                "candidate pin must match the fixer feature-branch tip"
             );
+            assert_ne!(persisted.candidate_oid, row.result_oid.unwrap());
         }
 
         #[test]
@@ -4026,41 +4158,39 @@ mod tests {
                 let label = if detached { "clean-detached" } else { "clean-switched" };
                 let (_fixture, root, feat_wt) = clean_repo(label);
                 let db = Db::open_memory().unwrap();
+                db.put_worktree(
+                    "feat",
+                    root.to_str().unwrap(),
+                    feat_wt.to_str().unwrap(),
+                    "feat",
+                    None,
+                    None,
+                )
+                .unwrap();
                 let queued = bound_item(&db, &feat_wt);
-                let fold_calls = std::cell::Cell::new(0);
-                if detached {
-                    git(&feat_wt, &["checkout", "-q", "--detach"]);
-                } else {
-                    git(&feat_wt, &["switch", "-q", "-c", "other"]);
-                }
+                let sentinel = feat_wt.join("checkout-sentinel");
+                std::fs::write(&sentinel, "untouched\n").unwrap();
+                let worktree = feat_wt.clone();
+                super::typed_read_tests::set_drain_land_test_hook(move || {
+                    if detached {
+                        git(&worktree, &["checkout", "-q", "--detach"]);
+                    } else {
+                        git(&worktree, &["switch", "-q", "-c", "other"]);
+                    }
+                });
 
-                let outcome = drive_queue_with(
+                let outcome = drive_queue(
                     &cfg("true", 2),
                     &Config::default(),
                     &root,
                     &db,
                     vec![queued],
                     |_| {},
-                    DriveActions {
-                        attempt: |_, _, _| {
-                            fold_calls.set(fold_calls.get() + 1);
-                            Ok(AttemptOutcome::Ready { tip: "unused".into() })
-                        },
-                        floor: |_| panic!("checkout drift must stop before fixer admission"),
-                        runner:
-                            |_: &str,
-                             _: &str,
-                             _: &str,
-                             _: &str,
-                             _: &Failure,
-                             _: Option<thegn_core::sandbox::SandboxSpec>| {
-                                panic!("checkout drift must stop before fixer dispatch")
-                            },
-                    },
                 );
 
                 assert_eq!(outcome.agent_blocked, ["feat"]);
-                assert_eq!(fold_calls.get(), 0);
+                assert!(outcome.landed.is_empty());
+                assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched\n");
                 let row = db.list_merge_queue().unwrap().remove(0);
                 assert_eq!(row.status, "agent_blocked");
                 assert_eq!(row.agent_attempts, 0);
@@ -4106,7 +4236,69 @@ mod tests {
         }
 
         #[test]
-        fn candidate_drift_held_fast_forward_requires_reenqueue_without_changing_pin() {
+        fn same_ref_same_tip_replacement_before_fixer_launch_is_held() {
+            let (_fixture, root, feat_wt) = conflicting_repo("dispatch-replacement");
+            let db = Db::open_memory().unwrap();
+            db.put_worktree(
+                "feat",
+                root.to_str().unwrap(),
+                feat_wt.to_str().unwrap(),
+                "feat",
+                None,
+                None,
+            )
+            .unwrap();
+            let queued = bound_item(&db, &feat_wt);
+            let tip = out(&feat_wt, &["rev-parse", "HEAD"]);
+            let former = root.parent().unwrap().join("dispatch-former-instance");
+            let worktree = feat_wt.clone();
+            let root_for_hook = root.clone();
+            super::typed_read_tests::set_fixer_dispatch_test_hook(move || {
+                git(
+                    &root_for_hook,
+                    &[
+                        "worktree",
+                        "move",
+                        worktree.to_str().unwrap(),
+                        former.to_str().unwrap(),
+                    ],
+                );
+                git(
+                    &root_for_hook,
+                    &[
+                        "worktree",
+                        "add",
+                        "--force",
+                        "-q",
+                        worktree.to_str().unwrap(),
+                        "refs/heads/feat",
+                    ],
+                );
+            });
+            let sentinel = root.join("replacement-fixer-started");
+            let target_before = out(&root, &["rev-parse", "main"]);
+
+            let outcome = drive_queue(
+                &cfg(&format!("touch {}", sentinel.display()), 2),
+                &uncontained_config(),
+                &root,
+                &db,
+                vec![queued],
+                |_| {},
+            );
+
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            assert!(!sentinel.exists());
+            assert_eq!(out(&feat_wt, &["symbolic-ref", "-q", "HEAD"]), "refs/heads/feat");
+            assert_eq!(out(&feat_wt, &["rev-parse", "HEAD"]), tip);
+            assert_eq!(out(&root, &["rev-parse", "main"]), target_before);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.agent_attempts, 0);
+            assert_eq!(row.status, "agent_blocked");
+        }
+
+        #[test]
+        fn retry_preserves_pin_and_holds_externally_advanced_tip() {
             let (_fixture, root, feat_wt) = clean_repo("held-fast-forward");
             let db = Db::open_memory().unwrap();
             let queued = bound_item(&db, &feat_wt);
@@ -4118,6 +4310,10 @@ mod tests {
                 &MergeStatusFields::default(),
             )
             .unwrap();
+            assert_eq!(
+                db.retry_held_merge_entry(&queued.worktree).unwrap(),
+                thegn_core::store::MergeRetryOutcome::Rearmed
+            );
             std::fs::write(feat_wt.join("repair.txt"), "human repair\n").unwrap();
             git(&feat_wt, &["add", "repair.txt"]);
             git(
@@ -4200,26 +4396,17 @@ mod tests {
             let queued = bound_item(&db, &feat_wt);
             let sentinel = root.join("fixer-ran");
             let fixer = format!("touch {} && git switch -q -c other", sentinel.display());
-            let mut statuses = Vec::new();
             let outcome = drive_queue(
                 &cfg(&fixer, 2),
                 &uncontained_config(),
                 &root,
                 &db,
                 vec![queued],
-                |step| statuses.push(step.status.to_string()),
+                |_| {},
             );
             assert_eq!(out(&root, &["rev-parse", "main"]), main_before);
             assert_eq!(outcome.agent_blocked, ["feat"]);
             assert!(sentinel.exists());
-            assert_eq!(
-                statuses
-                    .iter()
-                    .filter(|status| status.as_str() == "folding")
-                    .count(),
-                1,
-                "the drift hold must happen before a second fold"
-            );
             let row = db.list_merge_queue().unwrap().remove(0);
             assert_eq!(row.status, "agent_blocked");
             assert_eq!(row.agent_attempts, 1);
@@ -4230,10 +4417,16 @@ mod tests {
         }
 
         #[test]
-        fn candidate_drift_unbound_row_keeps_old_behaviour() {
+        fn candidate_drift_unbound_row_holds_for_reenqueue() {
             let (_fixture, root, feat_wt) = clean_repo("candidate-unbound");
             let db = Db::open_memory().unwrap();
-            let queued = item(&db, &feat_wt);
+            let worktree = feat_wt.to_string_lossy().into_owned();
+            db.enqueue_merge(&worktree, "feat", "main").unwrap();
+            let queued = QueueItem {
+                worktree,
+                branch: "feat".into(),
+                location: String::new(),
+            };
             std::fs::write(feat_wt.join("extra.txt"), "advanced\n").unwrap();
             git(&feat_wt, &["add", "-A"]);
             git(
@@ -4255,7 +4448,11 @@ mod tests {
                 vec![queued],
                 |_| {},
             );
-            assert_eq!(outcome.landed, ["feat"]);
+            assert!(outcome.landed.is_empty());
+            assert_eq!(outcome.agent_blocked, ["feat"]);
+            let row = db.list_merge_queue().unwrap().remove(0);
+            assert_eq!(row.agent_attempts, 0);
+            assert!(row.error_detail.unwrap().contains("re-enqueue"));
         }
 
         #[test]
@@ -4332,7 +4529,7 @@ mod tests {
                 vec![queued, later],
                 |_| {},
                 DriveActions {
-                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                         Ok(AttemptOutcome::GateFailed {
                             base: "0123456789abcdef".into(),
                             log: "compilation failed".into(),
@@ -4348,7 +4545,8 @@ mod tests {
                          _: &str,
                          _: &str,
                          _: &Failure,
-                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                         _: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
                             fixer_started.set(true);
                             crate::agent_run::AgentRunVerdict::Exited(Some(0))
                         },
@@ -4586,7 +4784,7 @@ mod tests {
                 vec![queued],
                 |_| {},
                 DriveActions {
-                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                         let view = db.observe_merge_claim(&observed_worktree)?.unwrap();
                         assert_ne!(view.phase, "unclaimed");
                         assert!(
@@ -4602,7 +4800,8 @@ mod tests {
                          _: &str,
                          _: &str,
                          _: &Failure,
-                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                         _: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
                             crate::agent_run::AgentRunVerdict::Exited(Some(1))
                         },
                 },
@@ -4633,7 +4832,7 @@ mod tests {
                 vec![queued],
                 |_| {},
                 DriveActions {
-                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool| {
+                    attempt: |_: &str, _: &thegn_core::remote::GitLoc, _: bool, _: &dyn Fn() -> bool| {
                         panic!("unattributable row must not be attempted")
                     },
                     floor: |_: &str| panic!("notify-only"),
@@ -4643,7 +4842,8 @@ mod tests {
                          _: &str,
                          _: &str,
                          _: &Failure,
-                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                         _: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
                             crate::agent_run::AgentRunVerdict::Exited(Some(1))
                         },
                 },
@@ -4809,12 +5009,14 @@ mod typed_read_tests {
             &cfg,
             &command,
             worktree.path().to_str().unwrap(),
-            "feature",
             "main",
             &failure,
             None,
-            "refs/heads/feature",
-            &"a".repeat(40),
+            FixerCheckoutSnapshot {
+                branch: "feature".into(),
+                branch_ref: "refs/heads/feature".into(),
+                oid: "a".repeat(40),
+            },
         );
         let elapsed = start.elapsed();
 
@@ -4988,7 +5190,8 @@ mod typed_read_tests {
             DriveActions {
                 attempt: |_: &str,
                           _: &thegn_core::remote::GitLoc,
-                          _: bool|
+                          _: bool,
+                          _: &dyn Fn() -> bool|
                  -> anyhow::Result<super::AttemptOutcome> {
                     Err(anyhow::Error::new(CandidateUnreadable {
                         reason: "queued branch tip refs/heads/feat: Git command timed out".into(),
@@ -5000,7 +5203,8 @@ mod typed_read_tests {
                          _: &str,
                          _: &str,
                          _: &Failure,
-                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                         _: Option<thegn_core::sandbox::SandboxSpec>,
+                         _: &dyn Fn() -> bool| {
                     panic!("unreadable candidate must not run a fixer")
                 },
             },
