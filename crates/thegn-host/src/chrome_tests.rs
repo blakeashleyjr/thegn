@@ -6019,6 +6019,175 @@ fn statusbar_overflow_sheds_widgets_first_and_spans_match_paint() {
     }
 }
 
+#[test]
+fn statusbar_never_overlaps() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            bottom_right: vec!["loc".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+        status: "status: 你好 — a long message that must be clipped at a cell boundary".into(),
+        key_locked: true,
+        keyhints: vec![("Alt-n".into(), "next pane".into())],
+        ..Default::default()
+    };
+
+    for cols in 10..=200 {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let items = crate::chrome::statusbar_items_fitted(&model, cols);
+        let (right, _) = crate::chrome::statusbar_right_layout(&items, None);
+        let right_width = crate::seg::seg_width(&right);
+        let left_budget = crate::chrome::statusbar_left_budget(&model, rect);
+        assert!(
+            right_width <= cols && left_budget + right_width <= cols,
+            "clusters overlap at width {cols}: left budget={left_budget}, right={right_width}"
+        );
+
+        let left_spans = crate::statusbar_left::left_item_spans(&model, rect);
+        let right_spans = crate::chrome::statusbar_item_spans(&model, rect);
+        for (id, span) in left_spans.iter().chain(right_spans.iter()) {
+            assert!(
+                span.x + span.cols <= cols,
+                "{id:?} span {span:?} escapes width {cols}"
+            );
+        }
+        for (_, left) in &left_spans {
+            for (_, right) in &right_spans {
+                assert!(
+                    left.x + left.cols <= right.x || right.x + right.cols <= left.x,
+                    "spans overlap at width {cols}: {left:?} and {right:?}"
+                );
+            }
+        }
+
+        let mut surface = Surface::new(cols, 1);
+        draw_statusbar(&mut surface, rect, &model);
+        let row = surface.screen_chars_to_string();
+        assert!(
+            thegn_core::ui_text::text_cells(row.lines().next().unwrap_or_default()) <= cols,
+            "rendered row exceeds width {cols}: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn statusbar_keeps_locked_and_daemon_chips_visible_with_aligned_spans() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_left: vec!["help".into(), "keyhints".into()],
+            ..Default::default()
+        },
+        daemon_state: crate::chrome::DaemonChipState::Persist,
+        key_locked: true,
+        keyhints: vec![("Alt-n".into(), "next pane".into())],
+        ..Default::default()
+    };
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 10,
+        rows: 1,
+    };
+    let items = crate::chrome::statusbar_items_fitted(&model, rect.cols);
+    assert_eq!(
+        items.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        [BarItemId::Badge(BarBadge::Lock), BarItemId::Badge(BarBadge::Persist)]
+    );
+    let mut surface = Surface::new(rect.cols, rect.rows);
+    draw_statusbar(&mut surface, rect, &model);
+    let row = lines(&surface)[0].clone();
+    assert!(row.contains('⌁'), "compact lock marker missing: {row:?}");
+    assert!(row.contains('◆'), "daemon marker missing: {row:?}");
+    for (id, span) in crate::chrome::statusbar_item_spans(&model, rect) {
+        let painted: String = row.chars().skip(span.x).take(span.cols).collect();
+        let expected = items
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, segs)| segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+            .expect("every painted keeper has an item");
+        assert_eq!(painted.trim(), expected.trim(), "{id:?}: {span:?}");
+        assert!(span.x + span.cols <= rect.cols, "out of row: {span:?}");
+    }
+}
+
+#[test]
+fn statusbar_left_and_right_match_fixed_golden_frames() {
+    crate::caps::test_override::with_unicode(
+        thegn_core::termcaps::UnicodeLevel::Full,
+        || {
+            let mut sidebar_status = crate::sidebar::SidebarStatus::default();
+            sidebar_status.attention.insert(
+                "/wt/b".into(),
+                thegn_core::attention::AttentionScore {
+                    tier: thegn_core::attention::AttentionTier::Blocked,
+                    sub: 0,
+                    reason: thegn_core::attention::AttentionReason::AgentNeedsInput,
+                    since: None,
+                    episode: 0,
+                },
+            );
+            let model = FrameModel {
+                bars: thegn_core::config::BarsConfig {
+                    bottom_left: vec!["help".into(), "keyhints".into()],
+                    bottom_right: vec!["loc".into()],
+                    ..Default::default()
+                },
+                loc: Some(thegn_core::loc::LocReport::total_only(12_345)),
+                daemon_state: crate::chrome::DaemonChipState::Persist,
+                key_locked: true,
+                sync_panes: true,
+                keyhints: vec![("Alt-n".into(), "next pane".into())],
+                sidebar_status,
+                ..Default::default()
+            };
+            let golden_left = "  ?  Alt-n next pane";
+            let golden_right = "12.3k LOC  ✋ 1   ⌁ LOCKED   ⧉ SYNC   ◆  ";
+            for cols in [30usize, 50, 80, 120, 200] {
+                let rect = Rect {
+                    x: 0,
+                    y: 0,
+                    cols,
+                    rows: 1,
+                };
+                let (left, _) = crate::statusbar_left::left_layout(
+                    &model,
+                    crate::chrome::statusbar_left_budget(&model, rect),
+                );
+                let left_text: String = left.iter().map(|seg| seg.text.as_str()).collect();
+                let expected_left = if cols >= 80 { golden_left } else { "  ?  " };
+                assert_eq!(left_text, expected_left, "left cluster at {cols}");
+                assert_eq!(
+                    crate::seg::seg_width(&left),
+                    thegn_core::ui_text::text_cells(expected_left),
+                    "left cluster width at {cols}"
+                );
+
+                let expected_right = if cols == 30 {
+                    "  ✋ 1   ⌁ LOCKED   ◆  "
+                } else {
+                    golden_right
+                };
+                let left_width = thegn_core::ui_text::text_cells(expected_left);
+                let right_width = thegn_core::ui_text::text_cells(expected_right);
+                let expected = format!(
+                    "{expected_left}{}{expected_right}",
+                    " ".repeat(cols - left_width - right_width)
+                );
+                let mut surface = Surface::new(cols, 1);
+                draw_statusbar(&mut surface, rect, &model);
+                assert_eq!(lines(&surface)[0], expected, "golden at {cols}");
+            }
+        },
+    );
+}
+
 /// Regression: with the *shipped* `top_right` (nine stats, five of which the
 /// old fit could never shed) the masthead at laptop widths ate the brand and
 /// the active app chip — ` þ theg…` with no `work`/`observe` pill at all.

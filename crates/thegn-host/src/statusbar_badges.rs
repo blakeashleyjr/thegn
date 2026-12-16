@@ -182,7 +182,7 @@ pub(crate) fn push_mq_widget(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
 }
 
 /// Compatibility helper for the old unit-test call site. The default bar
-/// never emits the legacy badge; configured `mq` uses [`push_mq_widget`].
+/// never emits the legacy badge; configured `mq` uses `push_mq_widget`.
 #[cfg(test)]
 fn push_mq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
     push_mq_widget(model, items);
@@ -558,6 +558,34 @@ mod tests {
         assert_eq!(tone_for(DaemonChipState::Client), Tok::Hue(Hue::Purple));
         // A crashed/wedged daemon renders red — visible without THEGN_LOG.
         assert_eq!(tone_for(DaemonChipState::Error), Tok::Hue(Hue::Red));
+    }
+
+    #[test]
+    fn statusbar_badge_golden_set() {
+        use crate::chrome::DaemonChipState;
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let golden = [
+                    (DaemonChipState::NonPersist, " ○ "),
+                    (DaemonChipState::Persist, " ◆ "),
+                    (DaemonChipState::Server, " ▲ "),
+                    (DaemonChipState::Client, " ▽ "),
+                    (DaemonChipState::Error, " ⚠ "),
+                ];
+                for (state, expected) in golden {
+                    let model = FrameModel {
+                        daemon_state: state,
+                        ..Default::default()
+                    };
+                    let mut items = Vec::new();
+                    push_daemon_chip(&model, &mut items);
+                    assert_eq!(items.len(), 1, "{state:?} emits one badge");
+                    assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
+                    assert_eq!(chip_text(&items), expected, "{state:?}");
+                }
+            },
+        );
     }
 
     #[test]
