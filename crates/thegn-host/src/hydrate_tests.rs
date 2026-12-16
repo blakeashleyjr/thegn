@@ -3275,7 +3275,6 @@ fn empty_pipeline_registry_rows_do_not_warn_or_write_quarantine() {
         .iter()
         .enumerate()
     {
-        db.put_worktree("", "", path, "", None, None).unwrap();
         db.set_worktree_env(path, "pipeline").unwrap();
         assert_eq!(index + 1, db.worktrees().unwrap().len());
     }
