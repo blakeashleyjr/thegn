@@ -66,6 +66,9 @@ does not infer removals.
   `[[agents]]`, a tool from `[[tools]]`, or a plain shell — optionally
   inside a sandbox. Configured `pre_create` hooks run before git creates it;
   `post_create` hooks run after registration and existing provisioning.
+  A template's branch prefix also applies to edited names. A custom name needs
+  at least one ASCII letter or digit; invalid names stay editable, and paste
+  removes control characters including ESC.
 - Saved `[[worktree_templates]]` presets (and existing tmuxinator/sesh
   project files) appear in the "what to run" picker and the
   [[command-palette]]. An imported window that sets its own `root` starts

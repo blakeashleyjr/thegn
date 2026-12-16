@@ -239,6 +239,7 @@ pub struct NewWorktreeWizard {
     tail: String,
     name_edited: bool,
     name_checked: bool,
+    name_error: Option<String>,
     /// (env key, label, is_local) — `is_local` gates whether the sandbox row is
     /// an editable choice or a host-managed static line.
     host_rows: Vec<(String, String, bool)>,
@@ -376,6 +377,7 @@ impl NewWorktreeWizard {
             tail,
             name_edited: false,
             name_checked: false,
+            name_error: None,
             host_rows,
             host_sel,
             host_badges: std::collections::HashMap::new(),
@@ -531,7 +533,7 @@ impl NewWorktreeWizard {
     }
 
     /// Build a `Submit` from the current selections, or `Pending` if the branch
-    /// name is empty (the name field must not be blank).
+    /// name has no ASCII letters or digits.
     /// The provider kind of the selected "+ set up `<kind>`…" discovery row, if
     /// the Host selection sits on one.
     fn setup_kind(&self) -> Option<String> {
@@ -547,7 +549,10 @@ impl NewWorktreeWizard {
         if let Some(kind) = self.setup_kind() {
             return WizardOutcome::SetupEnv(kind);
         }
-        if self.tail.trim().is_empty() {
+        // The worker slugifies a typed name; one with no letters or digits
+        // (e.g. "!!!") slugifies to nothing and could only name the bare
+        // prefix, so it is as blank as an empty field.
+        if util::slugify(&self.tail).is_empty() {
             return WizardOutcome::Pending;
         }
         let name = if self.name_edited {
@@ -571,6 +576,40 @@ impl NewWorktreeWizard {
     /// The full branch-name candidate (prefix + tail) the worker speculates on.
     pub fn candidate(&self) -> String {
         format!("{}{}", self.prefix, self.tail)
+    }
+
+    /// The branch prefix the form shows (a template's override, else config).
+    pub fn branch_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The config the creation worker must run with. A template can override
+    /// the branch prefix shown in the form; the worker builds a typed name as
+    /// `branch_prefix + slug`, so it must see the same prefix or a custom name
+    /// silently loses the template's prefix.
+    pub fn worker_config(&self, cfg: &Config) -> Config {
+        let mut cfg = cfg.clone();
+        cfg.branch_prefix = self.prefix.clone();
+        cfg
+    }
+
+    /// Build the worker inputs from the same form state used by the launch
+    /// handler, including a template's branch-prefix override.
+    pub(crate) fn worker_context(
+        &self,
+        cfg: &Config,
+        generation: u64,
+        base_override: Option<String>,
+    ) -> WorkerCtx {
+        WorkerCtx {
+            cfg: self.worker_config(cfg),
+            repo_root: self.root.clone(),
+            candidate: self.candidate(),
+            exact_branch: false,
+            generation,
+            db_path: None,
+            base_override,
+        }
     }
 
     /// Seed the wizard from a worktree template (item 54): override the branch
@@ -612,9 +651,13 @@ impl NewWorktreeWizard {
         if self.failure.is_some() || self.focus != Field::Name {
             return;
         }
-        for c in text.chars().filter(|c| !matches!(c, '\n' | '\r')) {
+        // Drop every control character (newlines so a paste can't submit,
+        // including ESC from copied terminal output), like the other
+        // wizards' text fields.
+        for c in text.chars().filter(|c| !c.is_control()) {
             self.tail.push(c);
             self.name_edited = true;
+            self.name_error = None;
         }
     }
 
@@ -649,10 +692,12 @@ impl NewWorktreeWizard {
                         // Popping marks the field edited; `|=` keeps an earlier
                         // edit flag set and avoids a nested `if`.
                         self.name_edited |= self.tail.pop().is_some();
+                        self.name_error = None;
                     }
                     KeyCode::Char(c) => {
                         self.tail.push(*c);
                         self.name_edited = true;
+                        self.name_error = None;
                     }
                     _ => {}
                 }
@@ -739,7 +784,15 @@ impl NewWorktreeWizard {
             // up to the choice rows; Enter creates (this is the only field that
             // submits).
             Field::Program => match key {
-                KeyCode::Enter => self.submit(),
+                KeyCode::Enter => {
+                    let outcome = self.submit();
+                    if outcome == WizardOutcome::Pending && util::slugify(&self.tail).is_empty() {
+                        self.name_error = Some(
+                            "branch name needs at least one ASCII letter or digit".into(),
+                        );
+                    }
+                    outcome
+                }
                 KeyCode::DownArrow | KeyCode::Char('j') => {
                     let max = self.agent_rows.len().saturating_sub(1);
                     self.agent_sel = self.agent_sel.saturating_add(1).min(max);
@@ -761,6 +814,7 @@ impl NewWorktreeWizard {
                     self.focus = Field::Name;
                     self.tail.push(*c);
                     self.name_edited = true;
+                    self.name_error = None;
                     WizardOutcome::Pending
                 }
                 _ => WizardOutcome::Pending,
@@ -808,13 +862,18 @@ impl NewWorktreeWizard {
             .agent_hint
             .map(|h| seg::wrap(&[seg(Tok::Slot(S::Dim), h)], 50, 0))
             .unwrap_or_default();
-        let fixed_rows = 5 + usize::from(show_collision) + self.agent_rows.len() + hint_lines.len();
+        let fixed_rows = 5
+            + usize::from(show_collision)
+            + usize::from(self.name_error.is_some())
+            + self.agent_rows.len()
+            + hint_lines.len();
         let explanation_budget = screen.rows.saturating_sub(fixed_rows + 4);
         explanation_lines.truncate(explanation_budget);
         let explain_rows = explanation_lines.len();
         let body_rows = 5
             + explain_rows
             + usize::from(show_collision)
+            + usize::from(self.name_error.is_some())
             + self.agent_rows.len()
             + hint_lines.len();
         let spec = LayerSpec {
@@ -869,6 +928,17 @@ impl NewWorktreeWizard {
                     sp(10),
                     seg(Tok::Slot(S::Faint), "checking collisions…".to_string()),
                 ]),
+                panel,
+            );
+            y += 1;
+        }
+        if let Some(error) = &self.name_error {
+            seg::draw_line(
+                surface,
+                inner.x,
+                y,
+                inner.cols,
+                &Line::segs(vec![sp(10), seg(Tok::Slot(S::Accent), error.clone())]),
                 panel,
             );
             y += 1;
@@ -1653,6 +1723,20 @@ pub fn run_worker(
         }
         NameChoice::Human(tail) => {
             let want = match worktree::BranchSet::load_checked(root) {
+                // A name with no letters or digits slugifies to nothing: the
+                // only rename target would be the bare prefix (invalid, or
+                // empty with `branch_prefix = ""`), so keep the generated name
+                // and say why instead of leaving the step unreported.
+                Ok(_) if util::slugify(tail).is_empty() => {
+                    step(
+                        CreateStep::FinalizeName,
+                        StepState::Done,
+                        Some(format!(
+                            "typed name has no letters or digits — kept {branch}"
+                        )),
+                    );
+                    String::new()
+                }
                 Ok(taken) => worktree::dedupe(&worktree::human_base(tail, cfg), &taken),
                 Err(why) => {
                     // Cannot prove the typed name free: do not rename; keep the
@@ -2244,6 +2328,22 @@ mod tests {
         out
     }
 
+    fn drive_worker_context(ctx: WorkerCtx, cmds: Vec<WizardCmd>) -> Vec<CreateEvent> {
+        let _state = crate::testenv::IsolatedState::new();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        for cmd in cmds {
+            cmd_tx.send(cmd).unwrap();
+        }
+        drop(cmd_tx);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        run_worker(ctx, cmd_rx, event_tx, || {});
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
     fn done_payload(events: &[CreateEvent]) -> Option<&CreatedWorktree> {
         events.iter().find_map(|e| match e {
             CreateEvent::Done { payload, .. } => Some(payload.as_ref()),
@@ -2485,6 +2585,153 @@ mod tests {
         assert_eq!(w.focus, Field::Program);
         assert_eq!(key(&mut w, KeyCode::Enter), WizardOutcome::Pending);
         assert_eq!(key(&mut w, KeyCode::Escape), WizardOutcome::Cancel);
+    }
+
+    #[test]
+    fn name_without_letters_or_digits_refuses_to_submit() {
+        let cfg = test_cfg();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = NewWorktreeWizard::new_isolated_for_test(root.path().to_path_buf(), &cfg);
+        for _ in 0..4 {
+            key(&mut w, KeyCode::UpArrow);
+        }
+        assert_eq!(w.focus, Field::Name);
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        for c in "!! -".chars() {
+            key(&mut w, KeyCode::Char(c));
+        }
+        for _ in 0..4 {
+            key(&mut w, KeyCode::DownArrow);
+        }
+        assert_eq!(w.focus, Field::Program);
+        // "!! -" slugifies to nothing: submitting would target the bare prefix.
+        assert_eq!(key(&mut w, KeyCode::Enter), WizardOutcome::Pending);
+        assert_eq!(
+            w.name_error.as_deref(),
+            Some("branch name needs at least one ASCII letter or digit")
+        );
+        let mut surface = Surface::new(80, 24);
+        w.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        let frame = surface
+            .screen_cells()
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame.contains("at least one ASCII letter or digit"));
+
+        for _ in 0..4 {
+            key(&mut w, KeyCode::UpArrow);
+        }
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        for c in "login".chars() {
+            key(&mut w, KeyCode::Char(c));
+        }
+        for _ in 0..4 {
+            key(&mut w, KeyCode::DownArrow);
+        }
+        assert!(matches!(
+            key(&mut w, KeyCode::Enter),
+            WizardOutcome::Submit(WizardChoices {
+                name: NameChoice::Human(ref name),
+                ..
+            }) if name == "login"
+        ));
+        assert!(w.name_error.is_none());
+    }
+
+    #[test]
+    fn paste_drops_control_characters() {
+        let cfg = test_cfg();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = NewWorktreeWizard::new_isolated_for_test(root.path().to_path_buf(), &cfg);
+        for _ in 0..4 {
+            key(&mut w, KeyCode::UpArrow);
+        }
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        w.handle_paste("fix\t\u{1b}[31mbug\u{7}\r\n");
+        assert_eq!(w.tail, "fix[31mbug");
+    }
+
+    #[test]
+    fn template_prefix_reaches_the_worker_for_a_typed_name() {
+        let mut cfg = test_cfg();
+        cfg.branch_prefix = "tg/".into();
+        assert_ne!(cfg.branch_prefix, "feat/");
+        let repo = temp_repo("template-prefix");
+        let mut w = NewWorktreeWizard::new_isolated_for_test(repo.clone(), &cfg);
+        w.apply_template(&thegn_core::config::WorktreeTemplate {
+            branch_prefix: Some("feat/".into()),
+            ..Default::default()
+        });
+        w.focus = Field::Name;
+        for _ in 0..64 {
+            key(&mut w, KeyCode::Backspace);
+        }
+        w.handle_paste("login");
+        assert_eq!(w.candidate(), "feat/login", "what the form shows");
+        w.focus = Field::Program;
+        let WizardOutcome::Submit(mut choices) = key(&mut w, KeyCode::Enter) else {
+            panic!("expected Submit");
+        };
+        assert_eq!(choices.name, NameChoice::Human("login".into()));
+        choices.env = "default".into();
+        choices.sandbox = "host".into();
+        choices.agent = "shell".into();
+
+        let db = repo.join("state/thegn.db");
+        let mut ctx = w.worker_context(&cfg, 7, None);
+        assert!(ctx.candidate.starts_with("feat/"));
+        ctx.db_path = Some(db);
+
+        let mut session = crate::session::Session::default();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sidebar = crate::run::SidebarState::default();
+        let mut loading = crate::loading::track::LoadingTracker::default();
+        let mut creating_tabs = std::collections::HashSet::new();
+        let mut inflight = crate::handlers::creating::InFlight::default();
+        inflight.wizard_gen = Some(7);
+        inflight
+            .progress
+            .insert(7, CreationProgress::new(ctx.candidate.clone()));
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let mut wizard_ui = Some(w);
+        let mut command_sender = Some(command_tx);
+        assert!(crate::handlers::creating::on_submit(
+            &mut session,
+            &mut model,
+            &mut sidebar,
+            &mut loading,
+            &mut creating_tabs,
+            &mut inflight,
+            &mut wizard_ui,
+            &mut command_sender,
+            choices,
+            &cfg,
+        ));
+        assert_eq!(session.worktrees.len(), 1);
+        assert!(session.worktrees[0].name.ends_with("/feat/login"));
+        let WizardCmd::Submit(choices) = command_rx.recv().unwrap() else {
+            panic!("on_submit must send the Submit choice to the worker");
+        };
+        let events = drive_worker_context(ctx, vec![WizardCmd::Submit(choices)]);
+        let p = expect_done(&events);
+        assert_eq!(p.branch, "feat/login");
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
     #[test]
@@ -3423,6 +3670,44 @@ mod tests {
         let set = worktree::BranchSet::load(&repo);
         assert!(set.taken("tg/my-fix"));
         assert!(!set.taken("tg/generated-x"));
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn worker_reports_and_keeps_generated_name_for_a_symbol_only_human_name() {
+        let repo = temp_repo("symbol-name");
+        let db = repo.join("state/thegn.db");
+        let mut cfg = test_cfg();
+        // With an empty prefix the slug-less name used to dedupe to "" and the
+        // finalize-name step was never reported.
+        cfg.branch_prefix = String::new();
+        let events = drive_worker_cfg(
+            cfg,
+            &repo,
+            "generated-y",
+            vec![WizardCmd::Submit(WizardChoices {
+                name: NameChoice::Human("!!!".into()),
+                env: "default".into(),
+                sandbox: "host".into(),
+                agent: "shell".into(),
+                profile: None,
+            })],
+            &db,
+        );
+        let p = expect_done(&events);
+        assert_eq!(p.branch, "generated-y");
+        let reported = events.iter().any(|e| {
+            matches!(
+                e,
+                CreateEvent::Step {
+                    step: CreateStep::FinalizeName,
+                    state: StepState::Done,
+                    detail: Some(d),
+                    ..
+                } if d.contains("kept generated-y")
+            )
+        });
+        assert!(reported, "finalize-name must explain the kept name");
         let _ = std::fs::remove_dir_all(&repo); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
