@@ -84,7 +84,6 @@ permitted.
 - **WHEN** the binary reports the recognized unavailable revision marker
 - **THEN** smoke permits its checks without comparing a commit to `HEAD`
 
-
 ### Requirement: Mobile remote steps use the shared remote runner
 
 The mobile workflow SHALL ship the current worktree through
