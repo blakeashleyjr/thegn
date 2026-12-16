@@ -812,8 +812,7 @@ fn run_effect(
             );
             publish(board);
             let mut note = |s: String| {
-                board.start(HostStep::Install, Some(s));
-                publish(board);
+                report_install_progress(db, binding, board, publish, s);
             };
             // No retry: a package install is not idempotent enough to blindly
             // re-run on a flap — the background healer re-drives a failed
@@ -1006,6 +1005,22 @@ fn run_effect(
     Some(DriveFlow::Event(ev))
 }
 
+fn report_install_progress(
+    db: &Db,
+    binding: &HostBinding,
+    board: &mut StepBoard,
+    publish: &mut dyn FnMut(&StepBoard),
+    detail: String,
+) {
+    board.start(HostStep::Install, Some(detail));
+    publish(board);
+    let _ = db.host_heartbeat(&binding.id, "install", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
+fn refresh_consent_heartbeat(db: &Db, binding: &HostBinding) {
+    let _ = db.host_heartbeat(&binding.id, "consent", unix_now()); // best-effort: host board bookkeeping: the row feeds the UI board; the drive's own events carry the outcome
+}
+
 fn record_image(
     db: &Db,
     binding: &HostBinding,
@@ -1104,21 +1119,39 @@ fn consent_answer(
                 return Some(false);
             }
             let (map, cv) = &*FLIGHTS;
-            let mut m = map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = std::time::Instant::now() + CONSENT_WAIT;
-            loop {
-                match m.get(&key).and_then(|f| f.consent) {
-                    Some(Some(granted)) => return Some(granted),
-                    _ if std::time::Instant::now() >= deadline => return Some(false),
-                    _ => {
-                        let (guard, _) = cv
-                            .wait_timeout(m, Duration::from_secs(5))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        m = guard;
-                    }
-                }
+            wait_for_consent(db, binding, &key, map, cv)
+        }
+    }
+}
+
+fn wait_for_consent(
+    db: &Db,
+    binding: &HostBinding,
+    key: &str,
+    map: &Mutex<HashMap<String, Flight>>,
+    cv: &Condvar,
+) -> Option<bool> {
+    let deadline = std::time::Instant::now() + CONSENT_WAIT;
+    // The probe before consent can consume nearly its full budget. Stamp the
+    // interactive wait before taking the flight lock, then refresh on wakes.
+    refresh_consent_heartbeat(db, binding);
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        match m.get(key).and_then(|f| f.consent) {
+            Some(Some(granted)) => return Some(granted),
+            _ if std::time::Instant::now() >= deadline => return Some(false),
+            _ => {
+                let (guard, _) = cv
+                    .wait_timeout(m, Duration::from_secs(5))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m = guard;
+                drop(m);
+                refresh_consent_heartbeat(db, binding);
+                m = map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }
@@ -1326,6 +1359,7 @@ fn drive(
             _ => {}
         }
     }
+    let _ = db.host_heartbeat_clear(&binding.id); // best-effort: cache write: stale-heartbeat cleanup
     Err(HostFailure {
         step: HostStep::Connect,
         error: "host machine settled without reaching Ready (driver bug)".into(),
@@ -1419,6 +1453,8 @@ mod tests {
         probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         delivers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         present_after_deliver: std::cell::Cell<bool>,
+        report_install_note: bool,
+        stale_install_heartbeat: Option<(std::path::PathBuf, HostId, i64)>,
     }
 
     impl MockRunner {
@@ -1430,6 +1466,8 @@ mod tests {
                 probes,
                 delivers,
                 present_after_deliver: std::cell::Cell::new(false),
+                report_install_note: false,
+                stale_install_heartbeat: None,
             }
         }
     }
@@ -1447,8 +1485,21 @@ mod tests {
         fn install_runtime(
             &mut self,
             _kind: RuntimeKind,
-            _note: &mut dyn FnMut(String),
+            note: &mut dyn FnMut(String),
         ) -> Result<RuntimeInfo, ClassifiedErr> {
+            if self.report_install_note {
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
+                note("installing runtime".into());
+                if let Some((path, host, heartbeat)) = &self.stale_install_heartbeat {
+                    let db = Db::open_at(path).unwrap();
+                    db.host_heartbeat(host, "install", *heartbeat).unwrap();
+                }
+                note("package manager still running".into());
+                return Err(ClassifiedErr::permanent("install intentionally stopped"));
+            }
             unreachable!("runtime present in mock probe")
         }
         fn resolve_image(&mut self, reference: &ImageRef) -> Result<ResolvedImage, ClassifiedErr> {
@@ -1759,6 +1810,174 @@ mod tests {
             row.map(|r| !matches!(r.state, HostState::Failed(_)))
                 .unwrap_or(true)
         );
+    }
+
+    #[test]
+    fn consent_wait_refreshes_host_heartbeat_while_answer_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consent-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let b = binding("consent-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "consent-heartbeat",
+            "local",
+            &HostState::Unknown,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "resume", old_heartbeat).unwrap();
+
+        let key = b.id.to_string();
+        let (map, cv) = &*FLIGHTS;
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key.clone(),
+                Flight {
+                    consent: Some(None),
+                    ..Flight::default()
+                },
+            );
+        let answer_key = key.clone();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5) + Duration::from_millis(100));
+            resolve_consent(&answer_key, true);
+        });
+        let waiter_path = path.clone();
+        let waiter_binding = b.clone();
+        let waiter = std::thread::spawn(move || {
+            let waiter_db = Db::open_at(&waiter_path).unwrap();
+            wait_for_consent(&waiter_db, &waiter_binding, &answer_key, map, cv)
+        });
+
+        let pending_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut heartbeat_while_pending = None;
+        while std::time::Instant::now() < pending_deadline {
+            let row = db.host_get(&b.id).unwrap().unwrap();
+            let consent_pending = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|flight| flight.consent == Some(None));
+            if consent_pending
+                && row
+                    .heartbeat
+                    .is_some_and(|heartbeat| heartbeat > old_heartbeat)
+            {
+                heartbeat_while_pending = row.heartbeat;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let heartbeat_while_pending =
+            heartbeat_while_pending.expect("consent heartbeat refreshed before the answer");
+        assert_eq!(waiter.join().unwrap(), Some(true));
+        answer.join().unwrap();
+
+        let row = db.host_get(&b.id).unwrap().unwrap();
+        assert_eq!(row.active_step.as_deref(), Some("consent"));
+        assert!(row.heartbeat.unwrap() > old_heartbeat);
+        assert!(row.heartbeat.unwrap() > heartbeat_while_pending);
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    #[test]
+    fn install_progress_ticks_refresh_host_heartbeat_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("install-heartbeat.sqlite");
+        let db = Db::open_at(&path).unwrap();
+        let b = binding("install-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "install-heartbeat",
+            "local",
+            &HostState::Unknown,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "install", old_heartbeat).unwrap();
+        let mut runner = MockRunner::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        runner.report_install_note = true;
+        runner.stale_install_heartbeat = Some((path, b.id.clone(), old_heartbeat));
+        let mut board = StepBoard::new("install-heartbeat");
+        let mut publish = |_board: &StepBoard| {};
+
+        let result = run_effect(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut runner,
+            &MachineCtx::new(
+                b.consent,
+                local_caps(),
+                b.image.clone(),
+                b.volumes.clone(),
+                b.delivery_prefs.clone(),
+            ),
+            &mut board,
+            &mut publish,
+            None,
+            HostEffect::Install {
+                runtime: RuntimeKind::Podman,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Some(DriveFlow::Event(MachineEvent::InstallFailed { .. }))
+        ));
+        let row = db.host_get(&b.id).unwrap().unwrap();
+        assert_eq!(row.active_step.as_deref(), Some("install"));
+        assert!(row.heartbeat.unwrap() > old_heartbeat);
+    }
+
+    #[test]
+    fn settled_driver_error_clears_its_resume_heartbeat() {
+        let db = Db::open_memory().unwrap();
+        let b = binding("settled-heartbeat");
+        let old_heartbeat = unix_now() - 2 * HEARTBEAT_FRESH_SECS;
+        db.host_checkpoint(
+            &b.id,
+            "settled-heartbeat",
+            "local",
+            &HostState::Draining,
+            None,
+            old_heartbeat,
+        )
+        .unwrap();
+        db.host_heartbeat(&b.id, "old-step", old_heartbeat).unwrap();
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut progress = |_views: &[ProvisionStepView]| {};
+        let mut make_runner = |_reach: &Reach| -> Result<Box<dyn HostRunner>, String> {
+            Ok(Box::new(MockRunner::new(
+                std::sync::Arc::clone(&probes),
+                std::sync::Arc::clone(&delivers),
+            )))
+        };
+
+        let error = drive(
+            &db,
+            &b,
+            ConsentPolicy::Interactive,
+            &mut progress,
+            None,
+            &mut make_runner,
+        )
+        .unwrap_err();
+
+        assert!(error.error.contains("settled without reaching Ready"));
+        assert_eq!(db.host_get(&b.id).unwrap().unwrap().heartbeat, None);
     }
 
     #[test]

@@ -1401,7 +1401,11 @@ with a fresh probe MUST perform zero transfers and zero installs.
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)
 request a host that is mid-provision, later callers MUST await the same
 in-flight run — each still receiving live step progress — rather than starting
-a duplicate install or transfer.
+a duplicate install or transfer. The active host heartbeat MUST be refreshed
+while interactive consent is pending and whenever runtime-install progress is
+reported, and while a runtime-install command remains in flight, so other
+processes continue to recognize the active driver. A non-terminal driver exit
+MUST clear its heartbeat.
 
 #### Scenario: Two tabs await one provision
 
@@ -1409,6 +1413,13 @@ a duplicate install or transfer.
   concurrently
 - **THEN** exactly one provisioning run executes and both tabs' splashes show
   its progress until both sandboxes spawn
+
+#### Scenario: Consent and installation keep the host drive alive
+
+- **WHEN** interactive consent is pending or a runtime install reports
+  progress while its package-manager command is still running
+- **THEN** the host heartbeat remains fresh until the drive reaches a terminal
+  state or exits
 
 ### Requirement: Installing a container runtime on a host requires explicit consent
 
