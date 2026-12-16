@@ -177,9 +177,6 @@ and `disk` widgets, `status`, other widgets, then the quieter badges (media,
 ingress, disk warning, network, usage, notifications, PR queue, merge queue,
 CI, zoom, maximized, sync, attention). The attention `✋` chip is the last
 badge to go; the `LOCKED`, help and daemon chips are never the ones to go.
-At the narrowest widths, the lock label yields to the daemon glyph so the right
-cluster stays within the row. Clipped status text ends at a whole glyph, with
-the ellipsis taking the place of a trailing pad cell.
 
 The `loc` and `disk` widgets are **measured in the background**, not computed
 per frame: a `du` and a `tokei` walk are both far too slow to sit on the render

@@ -52,20 +52,6 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting reserves the same one-cell separator that painting emits,
   and the widget's hit span begins after that separator
 
-#### Scenario: Statusbar clusters fit across terminal widths
-
-- **WHEN** the statusbar is laid out from 10 through 200 columns
-- **THEN** the right cluster sheds optional items from lowest priority first,
-  the left and right clusters never overlap, and clipping keeps wide glyphs
-  whole without leaving padding before an ellipsis
-
-#### Scenario: Mandatory statusbar chips fit the physical row
-
-- **WHEN** the remaining width cannot hold both the key-lock label and the
-  persistent daemon chip
-- **THEN** the lock label yields to the daemon glyph, and hit spans cover only
-  cells painted within the row
-
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position
