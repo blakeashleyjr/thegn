@@ -390,7 +390,8 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
         // A block bound to the lossy path by `repo_path` may sit under any
         // key, not only the path's legacy key; it would have been selected
         // had the path not been refused, so its credentials count too. Match
-        // the selector's canonical comparison so symlink bindings count too.
+        // the selector's comparison (lexical, or the canonical identity cached
+        // at config admission) so symlink bindings count too, without I/O.
         OverlayRefusal::LossyRepositoryPath { key, repo_path } => {
             candidates_carry_credentials(table, key)
                 || table.values().any(|overlay| {
@@ -399,7 +400,10 @@ pub fn refusal_carries_credentials(table: &OverlayTable, refusal: &OverlayRefusa
                         .as_deref()
                         .and_then(normalize_repo_path)
                         .is_some_and(|bound| {
-                            same_checkout_paths(&bound, Path::new(repo_path), &lexical_same_path)
+                            lexical_same_path(&bound, Path::new(repo_path))
+                                || overlay.repo_identity.as_deref().is_some_and(|identity| {
+                                    lexical_same_path(identity, Path::new(repo_path))
+                                })
                         })
                         && (!overlay.accounts.is_empty() || overlay.env_bundle.is_some())
                 })
