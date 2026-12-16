@@ -926,7 +926,21 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 if json {
                     crate::cmd::emit_json(&serde_json::json!({
                         "error": "environment_unavailable",
-                        "message": "The environment could not start; check its configuration and retry.",
+                        "message": error
+                            .chain()
+                            .find_map(|cause| {
+                                cause
+                                    .downcast_ref::<crate::provider_git::SeedFailure>()
+                            })
+                            .map(|failure| {
+                                format!(
+                                    "The environment could not start; check its configuration and retry. Cause: {failure}"
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                "The environment could not start; check its configuration and retry."
+                                    .to_string()
+                            }),
                         "fallback": null,
                     }))?;
                 }

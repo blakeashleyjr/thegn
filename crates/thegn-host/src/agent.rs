@@ -5320,7 +5320,17 @@ fn provision_provider_env_inner_run(
                         return Ok(None);
                     }
                 }
-                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)?;
+                crate::provider_git::seed_from_bundle_with_history(
+                    &crate::provider_git::ProviderSeed {
+                        provider: &provider,
+                        id: &id,
+                        exec_env: &exec_env,
+                    },
+                    wt,
+                    wd,
+                    b,
+                    pc.seed_full_history,
+                )?;
                 if let Some(attempt) = initial_attempt
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

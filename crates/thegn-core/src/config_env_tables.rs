@@ -302,6 +302,9 @@ pub struct EnvProviderConfig {
     /// Working directory inside the sandbox that a `data = "sync"` projection
     /// pushes the local worktree into (and pulls back from). Empty ⇒ `/workspace`.
     pub workdir: String,
+    /// Transfer the full reachable branch history while seeding a provider
+    /// sandbox. The default sends a shallow branch tip to reduce upload size.
+    pub seed_full_history: bool,
     /// Auto-create the sandbox on first open if it doesn't exist yet (API
     /// providers): the "feels-local" warm-on-open. Off by default — creating a
     /// paid cloud sandbox should be opt-in; otherwise run `thegn env provision`.

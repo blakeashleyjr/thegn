@@ -88,6 +88,10 @@ to `none`. On Sprites, leaving it unset asks once per project whether to
 forward; set `none` to withhold without asking or `upload` to forward without
 asking. See [[environments]] and [[vercel-sandbox]].
 
+Provider repository seeding sends a shallow branch tip by default. Set
+`[env.<n>.provider] seed_full_history = true` when the sandbox needs the full
+reachable branch history.
+
 The canonical root for repositories is `projects_dir`; the former
 `workspaces_dir` spelling remains accepted for three stable releases. The
 same compatibility window applies to `[workspace.<slug>]`,
