@@ -148,6 +148,50 @@ writer and accurate size accounting while reporting an actionable diagnostic.
 - **WHEN** the active log path is a symlink or FIFO
 - **THEN** the file sink SHALL reject it without following the link or blocking while opening the FIFO
 
+### Requirement: Persisted log files are owner-only
+
+On Unix, the default log directory SHALL be created with mode `0700`, and
+stderr, tracing, and audit log files SHALL be created with mode `0600`. Before
+reusing an existing owned regular log file, each sink SHALL restrict the opened
+file to mode `0600`. Replacement tracing logs and files reopened after startup
+rotation SHALL use mode `0600`. Startup rotation SHALL restrict an existing
+owned regular stderr or audit log through its opened handle before moving it to
+the `.1` generation. A configured log destination SHALL retain its path and
+the mode of its parent directory.
+
+#### Scenario: Existing loose log is reopened
+
+- **WHEN** tracing or audit appends to an existing owned regular file with
+  group or other permissions
+- **THEN** the sink SHALL retain existing records and restrict the opened file
+  to mode `0600`
+
+#### Scenario: Loose stderr or audit log rotates at startup
+
+- **WHEN** an oversized owned stderr or audit log has loose permissions at
+  startup
+- **THEN** the rotated `.1` generation SHALL be mode `0600`, and the next
+  active file SHALL be created with mode `0600`
+
+#### Scenario: A configured log directory is shared
+
+- **WHEN** stderr is written under a configured directory with shared mode bits
+- **THEN** the log file SHALL be mode `0600` while the directory retains its
+  configured mode and the destination path remains unchanged
+
+#### Scenario: Audit log is write-only in a shared state directory
+
+- **WHEN** `audit.log` is an owned, write-only regular file beneath a writable
+  state directory
+- **THEN** audit SHALL append without changing the directory mode, retain prior
+  records, and restrict the opened file to mode `0600`
+
+#### Scenario: Startup rotation opens logs without read access
+
+- **WHEN** an oversized owned stderr or audit log is write-only or read-only
+- **THEN** startup SHALL rotate the opened regular file without blocking on a
+  special file and retain its bytes in the `.1` generation
+
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
 Before writing tracing events or audit records to logs, the diagnostic pipeline
