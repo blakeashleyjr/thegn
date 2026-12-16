@@ -298,7 +298,11 @@ fn clip(s: &str, max: usize, show_cr: bool) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     let has_cr = s.ends_with('\r');
-    let body = if has_cr { s.strip_suffix('\r').unwrap_or(s) } else { s };
+    let body = if has_cr {
+        s.strip_suffix('\r').unwrap_or(s)
+    } else {
+        s
+    };
     let content_max = max.saturating_sub(if show_cr && has_cr { 1 } else { 0 });
     for ch in body.chars() {
         let (piece, w) = if ch == '\t' { ("⇥", 1) } else { ("", 1) };
@@ -795,6 +799,7 @@ mod tests {
                 cursor: 1,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },

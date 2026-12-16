@@ -725,9 +725,7 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                 let failed = current
                     .iter()
                     .filter(|r| {
-                        !r.running
-                            && r.end != crate::task::RunEnd::Stopped
-                            && r.exit_code != 0
+                        !r.running && r.end != crate::task::RunEnd::Stopped && r.exit_code != 0
                     })
                     .count();
                 if running > 0 {
@@ -1368,6 +1366,7 @@ mod spec {
         m.panel.changes = vec![ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            staged_new: false,
             dir: "src/".into(),
             name: "lib.rs".into(),
             path: "src/lib.rs".into(),
@@ -1409,7 +1408,15 @@ mod spec {
             failed: 1,
             skipped: 2,
             error: None,
-            failures: vec![("flaky::case".into(), "src/lib.rs:42".into())],
+            failures: vec![(
+                "flaky::case".into(),
+                Some(crate::testkit::model::TestLocation {
+                    path: "src/lib.rs".into(),
+                    line: 42,
+                    column: None,
+                }),
+                "src/lib.rs:42".into(),
+            )],
             history: vec![
                 crate::testkit::model::TestRunRec {
                     at: 200,

@@ -567,17 +567,12 @@ fn resolved_host_home_with(
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && path != Path::new("/"))
     };
+    #[cfg(not(unix))]
+    let platform_home = from_env("USERPROFILE");
+    #[cfg(unix)]
+    let platform_home = None;
     from_env("HOME")
-        .or_else(|| {
-            #[cfg(not(unix))]
-            {
-                from_env("USERPROFILE")
-            }
-            #[cfg(unix)]
-            {
-                None
-            }
-        })
+        .or(platform_home)
         .or(account_home)
         .filter(|path| path.is_absolute() && path != Path::new("/"))
 }
@@ -1525,6 +1520,7 @@ pub fn known() -> Vec<ManagedTool> {
 /// setup can preserve its exact ordering). `Npm` and `Cargo` run their
 /// installers under bubblewrap; `GithubRelease` downloads the platform asset
 /// and marks it executable.
+#[cfg(test)]
 pub fn acquire(tool: &ManagedTool, host_install: HostInstall) -> Result<()> {
     acquire_with_bwrap(tool, host_install, usable_bwrap())
 }
@@ -2596,14 +2592,11 @@ mod tests {
         let argv =
             installer_bwrap_argv(&staging, &home, None, &installer_hidden_dirs(), &[], &inner);
         let mut command = Command::new(bwrap.unwrap());
-        command
-            .args(argv)
-            .env_clear()
-            .envs(installer_env(
-                std::env::vars_os(),
-                &home,
-                resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
-            ));
+        command.args(argv).env_clear().envs(installer_env(
+            std::env::vars_os(),
+            &home,
+            resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
+        ));
         run_bounded(&mut command, fast(), false).unwrap();
         assert!(matches!(
             listener.accept(),
@@ -2750,11 +2743,7 @@ mod tests {
         let resolved_host_home =
             resolved_host_home_with(&host, Some(host_home.to_path_buf())).unwrap();
         assert_eq!(resolved_host_home.as_path(), host_home);
-        let env = installer_env(
-            host,
-            home,
-            Some(&resolved_host_home),
-        );
+        let env = installer_env(host, home, Some(&resolved_host_home));
         assert_eq!(
             Path::new(
                 env.iter()
@@ -2797,7 +2786,10 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("`bs` executable"), "{message}");
         assert!(message.contains("PATH"), "{message}");
-        assert!(message.contains("[managed_tools.bugstalker].path"), "{message}");
+        assert!(
+            message.contains("[managed_tools.bugstalker].path"),
+            "{message}"
+        );
         assert!(message.contains("thegn debug run"), "{message}");
         assert!(message.contains("thegn debug attach"), "{message}");
         assert!(!message.contains("thegn mcp install"), "{message}");
@@ -2879,13 +2871,11 @@ mod tests {
             &inner,
         );
         let mut cmd = Command::new(bwrap);
-        cmd.args(argv)
-            .env_clear()
-            .envs(installer_env(
-                std::env::vars_os(),
-                home.path(),
-                resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
-            ));
+        cmd.args(argv).env_clear().envs(installer_env(
+            std::env::vars_os(),
+            home.path(),
+            resolved_host_home(&std::env::vars_os().collect::<Vec<_>>()).as_deref(),
+        ));
         run_bounded(&mut cmd, fast(), false).unwrap();
         assert!(staging.path().join("made").exists());
         let leak = std::fs::read_to_string(staging.path().join("leak"));

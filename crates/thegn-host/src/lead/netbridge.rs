@@ -909,7 +909,7 @@ mod tests {
 
     fn tcp_proxy_client() -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let (unix, _peer) = UnixStream::pair().unwrap();
         let proxy = thread::spawn(move || serve_tcp_proxy(server, unix));

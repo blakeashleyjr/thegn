@@ -510,7 +510,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let after_path = rest.iter().position(|&b| b == 0)? + 1;
     let rest = &rest[after_path..];
     let start = rest.iter().position(|&b| b != 0)?;
-    let mut rest = &rest[start..];
+    let rest = &rest[start..];
 
     let mut parts: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
     // When the blob ends before argc arguments, the piece after its final NUL

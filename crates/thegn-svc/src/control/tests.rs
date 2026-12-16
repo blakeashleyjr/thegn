@@ -4466,13 +4466,6 @@ mod audit_capture {
         });
     }
 
-    pub fn install(captured: &Captured) -> tracing::subscriber::DefaultGuard {
-        prepare_registry();
-        let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
-        tracing::callsite::rebuild_interest_cache();
-        guard
-    }
-
     /// Install a thread-local capture for this test's `thegn::control::audit`
     /// records, robustly against the parallel test harness.
     ///
@@ -4488,14 +4481,13 @@ mod audit_capture {
         install_with_setup(captured, || {})
     }
 
-    fn install_with_setup(
+    pub fn install_with_setup(
         captured: &Captured,
         during_setup: impl FnOnce(),
     ) -> tracing::subscriber::DefaultGuard {
-        let _setup = super::http::AUDIT_CAPTURE_SETUP.lock().unwrap();
+        let _setup = crate::control::http::AUDIT_CAPTURE_SETUP.lock().unwrap();
         during_setup();
-        static KEEP_ALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        KEEP_ALIVE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+        prepare_registry();
         let guard = tracing::subscriber::set_default(AuditSubscriber(captured.clone()));
         tracing::callsite::rebuild_interest_cache();
         guard

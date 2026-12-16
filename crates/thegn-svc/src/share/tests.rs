@@ -556,7 +556,14 @@ fn share_state_identity_is_bounded_canonical_and_manifest_owned() {
     let long_state = share_state_dir_at(&base, &long_worktree, "bore", 3004, 1)
         .expect("long worktree state directory");
     assert!(long_state.is_dir());
-    assert!(long_state.file_name().expect("component").to_string_lossy().len() < 100);
+    assert!(
+        long_state
+            .file_name()
+            .expect("component")
+            .to_string_lossy()
+            .len()
+            < 100
+    );
 
     let moved = repo.join("renamed");
     let before_rename = share_state_dir_at(&base, &moved, "bore", 3001, 1).expect("before rename");
@@ -648,17 +655,22 @@ fn linked_worktree_repository_identity_preserves_non_utf8_common_dir() {
     let temp = tempfile::tempdir().expect("temporary root");
     let worktree = temp.path().join("linked-worktree");
     let git_dir = temp.path().join("git-dir");
-    let common_dir = temp.path().join(std::ffi::OsStr::from_bytes(b"common-\xff"));
+    let common_dir = temp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"common-\xff"));
     std::fs::create_dir_all(&worktree).expect("worktree fixture");
     std::fs::create_dir_all(&git_dir).expect("git dir fixture");
     std::fs::create_dir_all(&common_dir).expect("common dir fixture");
     let mut git_file = b"gitdir: ".to_vec();
     git_file.extend_from_slice(git_dir.as_os_str().as_encoded_bytes());
     std::fs::write(worktree.join(".git"), git_file).expect("linked worktree .git file");
-    let relative_common = std::path::Path::new("..")
-        .join(common_dir.strip_prefix(temp.path()).unwrap());
-    std::fs::write(git_dir.join("commondir"), relative_common.as_os_str().as_encoded_bytes())
-        .expect("commondir file");
+    let relative_common =
+        std::path::Path::new("..").join(common_dir.strip_prefix(temp.path()).unwrap());
+    std::fs::write(
+        git_dir.join("commondir"),
+        relative_common.as_os_str().as_encoded_bytes(),
+    )
+    .expect("commondir file");
 
     let resolved = repository_identity(&worktree);
     assert_eq!(
@@ -798,17 +810,10 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
 
     std::thread::scope(|scope| {
         let creator = scope.spawn(|| {
-            share_state_dir_at_with_staged_hook(
-                &base,
-                &worktree,
-                "bore",
-                3000,
-                8,
-                move || {
-                    staged_tx.send(()).expect("signal staged manifest");
-                    resume_rx.recv().expect("resume staged publisher");
-                },
-            )
+            share_state_dir_at_with_staged_hook(&base, &worktree, "bore", 3000, 8, move || {
+                staged_tx.send(()).expect("signal staged manifest");
+                resume_rx.recv().expect("resume staged publisher");
+            })
         });
         staged_rx.recv().expect("creator staged complete manifest");
 
@@ -818,8 +823,8 @@ fn concurrent_share_state_creation_waits_out_a_staged_publisher() {
         let contender = share_state_dir_at(&base, &worktree, "bore", 3000, 8);
         resume_tx.send(()).expect("resume first publisher");
         let contender = contender.expect("contender publishes complete state");
-        let manifest = std::fs::read(contender.join("owner.manifest"))
-            .expect("published owner manifest");
+        let manifest =
+            std::fs::read(contender.join("owner.manifest")).expect("published owner manifest");
         assert!(String::from_utf8_lossy(&manifest).starts_with("share-state-v1\n"));
 
         assert_eq!(
@@ -885,9 +890,12 @@ fn frp_default_web_subdomain_fits_for_a_long_worktree_name() {
         .expect("fixed FRP endpoint");
     assert!(endpoint.starts_with("https://"));
     assert!(endpoint.ends_with(".share.example.com"));
-    assert!(plan.files[0].contents.expose().contains(&format!(
-        "subdomain = \"{label}-3000\""
-    )));
+    assert!(
+        plan.files[0]
+            .contents
+            .expose()
+            .contains(&format!("subdomain = \"{label}-3000\""))
+    );
     assert!(format!("{label}-3000").len() <= 63);
 }
 
@@ -906,7 +914,7 @@ fn frp_generated_worktree_names_and_endpoints_keep_repaired_identities() {
     let plans: Vec<_> = worktrees
         .iter()
         .map(|worktree| {
-            let label = label_for(*worktree);
+            let label = label_for(worktree);
             let plan = process_plan(&frp_spec(frp.clone(), &label, 3000));
             let endpoint = plan
                 .url_rule
@@ -1614,9 +1622,18 @@ fn serve_down_without_a_record_is_unverified() {
 fn serve_status_parser_cases() {
     for (json, expected) in [
         (r#"{"TCP":{},"Web":{},"AllowFunnel":{}}"#, false),
-        (r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#, true),
-        (r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#, true),
-        (r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#, true),
+        (
+            r#"{"TCP":{"443":{"HTTPS":true}},"Web":{},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{"host.ts.net:443":{}},"AllowFunnel":{}}"#,
+            true,
+        ),
+        (
+            r#"{"TCP":{},"Web":{},"AllowFunnel":{"host.ts.net:443":true}}"#,
+            true,
+        ),
         (
             r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"host.ts.net:8443":{}},"AllowFunnel":{}}"#,
             false,
@@ -1766,14 +1783,7 @@ fn serve_status_shows_url_cases() {
     let public_handler = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
     let wrong_target = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4000"}}}},"AllowFunnel":{}}"#;
     for (json, dns, port, local_port, funnel, expected) in [
-        (
-            private_handler,
-            "node.ts.net",
-            443,
-            3000,
-            false,
-            Some(true),
-        ),
+        (private_handler, "node.ts.net", 443, 3000, false, Some(true)),
         (
             r#"{"Web":{"other.ts.net:443":{}}}"#,
             "node.ts.net",
@@ -1798,22 +1808,8 @@ fn serve_status_shows_url_cases() {
             false,
             Some(false),
         ),
-        (
-            private_handler,
-            "node.ts.net",
-            443,
-            3000,
-            true,
-            Some(false),
-        ),
-        (
-            public_handler,
-            "node.ts.net",
-            443,
-            3000,
-            true,
-            Some(true),
-        ),
+        (private_handler, "node.ts.net", 443, 3000, true, Some(false)),
+        (public_handler, "node.ts.net", 443, 3000, true, Some(true)),
         (wrong_target, "node.ts.net", 443, 3000, false, Some(false)),
         (public_handler, "node.ts.net", 443, 3000, false, Some(false)),
         ("{broken", "node.ts.net", 443, 3000, false, None),
@@ -2364,19 +2360,25 @@ fn stop_barrier_closes_endpoint_and_output_updates() {
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("reader entered its in-flight read");
     let report = running.stop_verified();
-    let retained_bytes = tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let retained_bytes = tracker
+        .forwarded_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
     release_read_tx.send(()).expect("release in-flight read");
     late_reader.join().expect("late reader exits");
 
     assert!(!tracker.conflict.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(tracker.accepted.get().cloned(), accepted_before);
     assert_eq!(
-        tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
         retained_bytes
     );
     assert_eq!(report.leaked_readers, 0);
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         report.truncated_lines
     );
 }
@@ -2416,8 +2418,15 @@ fn teardown_cancels_an_observed_conflict_pending_delivery() {
     *tracker.conflict_hook.lock().expect("hook lock") = Some(Box::new(move || {
         hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }));
-    tracker.conflict.store(true, std::sync::atomic::Ordering::Release);
-    tracker.update_gate.0.lock().expect("update gate").conflict_pending = true;
+    tracker
+        .conflict
+        .store(true, std::sync::atomic::Ordering::Release);
+    tracker
+        .update_gate
+        .0
+        .lock()
+        .expect("update gate")
+        .conflict_pending = true;
     let delivery_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let paused_delivery = delivery_barrier.clone();
     let delayed_tracker = tracker.clone();
@@ -2485,7 +2494,9 @@ fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("writer remains open after oversized frame");
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
     assert!(
@@ -2495,7 +2506,9 @@ fn open_oversized_frame_reports_one_truncation_before_writer_closes() {
     release_tx.send(()).expect("close writer");
     reader.join().expect("reader exits after EOF");
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
 }
@@ -2544,10 +2557,17 @@ fn shared_stream_flood_coalesces_diagnostics_and_keeps_late_url() {
         "http://late.example:4123"
     );
     let pending = rx.try_iter().collect::<Vec<_>>();
-    assert!(pending.len() <= 1, "coalesced diagnostic queue exceeded one item");
+    assert!(
+        pending.len() <= 1,
+        "coalesced diagnostic queue exceeded one item"
+    );
     assert!(pending.iter().map(String::len).sum::<usize>() <= super::MAX_PROVIDER_LINE);
-    assert!(tracker.forwarded_bytes.load(std::sync::atomic::Ordering::Relaxed)
-        <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES);
+    assert!(
+        tracker
+            .forwarded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            <= super::MAX_FORWARDED_DIAGNOSTIC_BYTES
+    );
     let budget = tracker
         .diagnostic_budget
         .lock()
@@ -2963,11 +2983,16 @@ fn oversized_unterminated_line_is_bounded_and_does_not_hide_late_url() {
     );
 
     assert_eq!(
-        url_rx.recv().expect("late URL after unterminated line").canonical(),
+        url_rx
+            .recv()
+            .expect("late URL after unterminated line")
+            .canonical(),
         "http://after-line.example:4123"
     );
     assert_eq!(
-        tracker.truncated_lines.load(std::sync::atomic::Ordering::Relaxed),
+        tracker
+            .truncated_lines
+            .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
     let retained = rx.into_iter().map(|line| line.len()).sum::<usize>();
@@ -4064,7 +4089,10 @@ fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
             .expect_err("unresolved configured secret must fail planning");
         let text = error.to_string();
         assert!(text.contains("bore") && text.contains("secret"), "{text}");
-        assert!(!text.contains(&configured_ref), "credential reference leaked: {text}");
+        assert!(
+            !text.contains(&configured_ref),
+            "credential reference leaked: {text}"
+        );
         assert!(!text.contains("world-readable-secret"), "{text}");
     }
 }
@@ -4073,14 +4101,8 @@ fn bore_refuses_a_configured_secret_ref_that_resolves_to_nothing() {
 fn bore_default_and_empty_secret_mean_no_secret() {
     let default_secret = BoreConfig::default().secret;
     assert!(default_secret.is_empty());
-    let resolved = super::resolve_configured_secret(
-        "bore",
-        "secret",
-        &default_secret,
-        "",
-        || None,
-    )
-    .expect("omitted secret is not an error");
+    let resolved = super::resolve_configured_secret("bore", "secret", &default_secret, "", || None)
+        .expect("omitted secret is not an error");
     assert_eq!(resolved, None);
 }
 

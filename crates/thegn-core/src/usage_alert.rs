@@ -206,7 +206,8 @@ impl UsageAlertState {
             // can add or correct metadata before the previously known deadline.
             // Require the old deadline to have elapsed before resetting a latch.
             let period_rolled = l.seen
-                && l.reset_period.is_some_and(|old| reset_period.is_some_and(|new| new > old))
+                && l.reset_period
+                    .is_some_and(|old| reset_period.is_some_and(|new| new > old))
                 && l.reset_at.is_some_and(|old| (now_ms / 1000) as i64 >= old);
             let ended_period = if period_rolled {
                 l.reset_period.map(|period| period * 900)
@@ -568,10 +569,7 @@ mod tests {
             None,
             vec![UsageWindow::new("5h", 80.0, Some(1_700_001_000))],
         );
-        assert_eq!(
-            s.observe(&[next], &cfg(), 1_700_000_000_000).len(),
-            1
-        );
+        assert_eq!(s.observe(&[next], &cfg(), 1_700_000_000_000).len(), 1);
     }
 
     #[test]
@@ -594,7 +592,8 @@ mod tests {
         );
         s.observe(std::slice::from_ref(&before), &c, 1_700_000_000_000);
         assert_eq!(
-            s.observe(std::slice::from_ref(&before), &c, 1_700_000_030_000).len(),
+            s.observe(std::slice::from_ref(&before), &c, 1_700_000_030_000)
+                .len(),
             1
         );
         let after = AccountUsage::ok(
@@ -633,7 +632,10 @@ mod tests {
 
         assert!(s.observe(&[account("a", 70.0)], &c, 61_000).is_empty());
         assert!(s.observe(&[account("a", 70.0)], &c, 90_999).is_empty());
-        assert_eq!(s.observe(&[account("a", 70.0)], &c, 91_000)[0].level, AlertLevel::Ok);
+        assert_eq!(
+            s.observe(&[account("a", 70.0)], &c, 91_000)[0].level,
+            AlertLevel::Ok
+        );
     }
 
     #[test]
@@ -656,8 +658,14 @@ mod tests {
             None,
             vec![UsageWindow::new("5h", 70.0, Some(1_700_002_000))],
         );
-        assert!(s.observe(&[corrected.clone()], &c, 1_700_000_001_000).is_empty());
-        assert!(s.observe(&[corrected.clone()], &c, 1_700_000_030_999).is_empty());
+        assert!(
+            s.observe(std::slice::from_ref(&corrected), &c, 1_700_000_001_000)
+                .is_empty()
+        );
+        assert!(
+            s.observe(std::slice::from_ref(&corrected), &c, 1_700_000_030_999)
+                .is_empty()
+        );
         assert_eq!(
             s.observe(&[corrected], &c, 1_700_000_031_000)[0].level,
             AlertLevel::Ok

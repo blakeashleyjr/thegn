@@ -1059,10 +1059,7 @@ mod tests {
         let gone = snaps.iter().find(|env| env.name == "gone").unwrap();
         cfg.env.remove("gone");
         let mut status = "testing env 'gone'…".to_string();
-        let consumed = match env_test_provider(gone, &cfg, &mut status) {
-            Some(_) => false,
-            None => true,
-        };
+        let consumed = env_test_provider(gone, &cfg, &mut status).is_none();
         assert!(consumed, "the `t` action is consumed for a vanished row");
         assert_eq!(status, "env 'gone' is no longer configured");
     }

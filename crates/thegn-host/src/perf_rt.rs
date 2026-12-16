@@ -210,10 +210,10 @@ fn census_sender(enabled: bool) -> Option<&'static mpsc::SyncSender<f64>> {
     census_sender_in(enabled, &CENSUS_TX)
 }
 
-fn census_sender_in<'a>(
+fn census_sender_in(
     enabled: bool,
-    cell: &'a OnceLock<mpsc::SyncSender<f64>>,
-) -> Option<&'a mpsc::SyncSender<f64>> {
+    cell: &OnceLock<mpsc::SyncSender<f64>>,
+) -> Option<&mpsc::SyncSender<f64>> {
     if !enabled {
         return None;
     }

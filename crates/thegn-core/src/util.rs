@@ -252,7 +252,7 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileIdInfo, GetFileInformationByHandleEx,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
     };
     // Metadata-only access (no read/write rights) with backup semantics so
     // directories open too; std's default share mode never blocks others.
@@ -1142,7 +1142,9 @@ where
         .filter(|(key, _)| {
             key.to_str().is_some_and(|key| {
                 HOST_ENV_ALLOW_EXACT.contains(&key)
-                    || HOST_ENV_ALLOW_PREFIX.iter().any(|prefix| key.starts_with(prefix))
+                    || HOST_ENV_ALLOW_PREFIX
+                        .iter()
+                        .any(|prefix| key.starts_with(prefix))
                     || extra.iter().any(|allowed| allowed == key)
             })
         })
@@ -1622,7 +1624,10 @@ impl CheckoutResync {
 #[derive(Clone, Copy)]
 enum RecoveryShell {
     Posix,
+    // Selected only on Windows; unit tests cover them on every platform.
+    #[cfg_attr(not(windows), allow(dead_code))]
     PowerShell,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Cmd,
 }
 

@@ -99,14 +99,14 @@ fn create_temporary_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File
 }
 
 fn remove_temporary_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "could not remove temporary private file"
-            );
-        }
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %error,
+            "could not remove temporary private file"
+        );
     }
 }
 

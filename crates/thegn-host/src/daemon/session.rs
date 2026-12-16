@@ -2913,7 +2913,7 @@ mod tests {
         cfg.activity.spawn_grace_secs = 0.0;
         cfg.activity.output_hint_ttl_secs = 0.1;
         cfg.activity.quiet_grace_secs = 0.1;
-        let mut h = spawn_actor_cfg("sleep 5", None, "claude", cfg);
+        let h = spawn_actor_cfg("sleep 5", None, "claude", cfg);
         h.pane_tx
             .send(PaneEvent::Output(0, b"working".to_vec()))
             .await

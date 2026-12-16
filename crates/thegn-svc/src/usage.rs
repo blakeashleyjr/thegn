@@ -248,7 +248,7 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
     }
     // Newest first, so the cap keeps the most relevant files.
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let skipped = files.len().saturating_sub(MAX_TRANSCRIPTS);
+    let mut skipped = files.len().saturating_sub(MAX_TRANSCRIPTS);
     files.truncate(MAX_TRANSCRIPTS);
 
     let mut rollup = thegn_core::usage_tokens::TokenRollup::default();
@@ -2278,7 +2278,7 @@ mod tests {
         transcript.extend_from_slice(br#"{"requestId":"r2","message":{"id":"m2","model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":1}}}"#);
         transcript.push(b'\n');
         transcript.extend_from_slice(br#"{"requestId":"r3","message":{"id":"m3","model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":10}}}"#);
-        transcript.extend(std::iter::repeat(b' ').take(TRANSCRIPT_LINE_CAP));
+        transcript.extend(std::iter::repeat_n(b' ', TRANSCRIPT_LINE_CAP));
         transcript.push(b'\n');
         std::fs::write(project.join("session.jsonl"), transcript).unwrap();
         let _env = thegn_core::testenv::IsolatedState::with_env(&[(

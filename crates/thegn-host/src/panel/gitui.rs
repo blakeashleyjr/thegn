@@ -2862,6 +2862,7 @@ mod tests {
         let change = |name: &str| ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            staged_new: false,
             dir: String::new(),
             name: name.into(),
             path: name.into(),
@@ -3792,7 +3793,10 @@ mod tests {
         };
         assert!(git.accept_patch_doc("A", "a.rs", Ok(success.clone())));
         assert!(git.accept_patch_doc("A", "a.rs", Err("late duplicate failure".into())));
-        assert_eq!(git.patch_doc.as_ref().map(|doc| doc.diff.as_str()), Some("diff for A"));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|doc| doc.diff.as_str()),
+            Some("diff for A")
+        );
         assert_eq!(git.patch_load, DocLoad::Ready);
         assert!(!git.patch_failed.contains_key(&("A".into(), "a.rs".into())));
     }
@@ -3821,7 +3825,10 @@ mod tests {
         assert_eq!(git.patch_conflicts_with("B"), Some(1));
         assert_eq!(git.patch_docs["src/lib.rs"].diff, "diff from commit A");
         git.open_commit_file("A", "src/lib.rs").unwrap();
-        assert_eq!(git.patch_doc.as_ref().map(|doc| doc.diff.as_str()), Some("diff from commit A"));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|doc| doc.diff.as_str()),
+            Some("diff from commit A")
+        );
         assert_eq!(git.patch_conflicts_with("B"), Some(1));
     }
 
@@ -4397,6 +4404,7 @@ mod tests {
             changes: vec![crate::panel::ChangeRow {
                 status: "M".into(),
                 stage: crate::panel::Stage::Unstaged,
+                staged_new: false,
                 dir: "src/".into(),
                 name: "a.rs".into(),
                 path: "src/a.rs".into(),

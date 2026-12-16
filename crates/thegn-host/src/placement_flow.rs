@@ -447,7 +447,8 @@ fn adopt_concurrent(
                     StickyBinding::Unavailable => {
                         return Err(HostFailure {
                             step: HostStep::Connect,
-                            error: "placement: could not resolve concurrent reservation host".into(),
+                            error: "placement: could not resolve concurrent reservation host"
+                                .into(),
                             retryable: true,
                         });
                     }
@@ -457,13 +458,19 @@ fn adopt_concurrent(
             Err(error) => {
                 return Err(HostFailure {
                     step: HostStep::Connect,
-                    error: format!("placement: could not resolve concurrent reservation: {error:#}"),
+                    error: format!(
+                        "placement: could not resolve concurrent reservation: {error:#}"
+                    ),
                     retryable: true,
                 });
             }
         }
     }
-    fresh_host_unreserved(on_exhaustion, "concurrent placement", "its reservation disappeared")
+    fresh_host_unreserved(
+        on_exhaustion,
+        "concurrent placement",
+        "its reservation disappeared",
+    )
 }
 
 fn with_fresh_host(mut hosts: Vec<HostSnapshot>, fresh: HostSnapshot) -> Vec<HostSnapshot> {
@@ -673,6 +680,9 @@ pub(crate) fn place(
                         }
                         record_event(&db, worktree, "queued", "budget", &trace);
                         return match verdict {
+                            ComputeVerdict::Allow => {
+                                unreachable!("Allow is handled by the outer match")
+                            }
                             ComputeVerdict::Refuse(why)
                                 if resolved.on_exhaustion == OnExhaustion::Error =>
                             {
@@ -1606,7 +1616,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(binding.id, host_a);
-        assert_eq!(db.tenancy_for("/wt/raced").unwrap().unwrap().host, binding.id);
+        assert_eq!(
+            db.tenancy_for("/wt/raced").unwrap().unwrap().host,
+            binding.id
+        );
     }
 
     #[test]

@@ -664,7 +664,7 @@ impl OnboardingWizard {
                 // Going back never writes; re-entering re-probes only if Idle.
                 let probe = self.enter(*prev);
                 Outcome::Do(Effects {
-                    probe,
+                    probes: probe.into_iter().collect(),
                     ..Effects::default()
                 })
             }

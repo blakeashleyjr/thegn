@@ -329,7 +329,7 @@ fn flatten_ssh_config(content: &str, read: &dyn Fn(&str) -> Vec<String>, depth: 
             writeln!(out, "# thegn: inlined `Include {args}`")
                 .expect("writing to String cannot fail");
             for token in tokens {
-                for body in read(token) {
+                for body in read(&token) {
                     out.push_str(&flatten_ssh_config(&body, read, depth + 1));
                     if !out.ends_with('\n') {
                         out.push('\n');

@@ -88,7 +88,7 @@ struct CacheLockGuard<'a> {
 #[cfg(windows)]
 fn lock_cache_file(file: &File) -> std::io::Result<CacheLockGuard<'_>> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
     let mut overlapped = OVERLAPPED::default();
@@ -137,6 +137,7 @@ fn read_cache_unlocked(name: &str) -> Option<(String, String)> {
     (!ep.ip.is_empty()).then_some((ep.ip, ep.user))
 }
 
+#[cfg(test)]
 fn write_cache(name: &str, ip: &str, user: &str) {
     let _ = with_cache_lock(|| write_cache_unlocked(name, ip, user));
 }
@@ -262,26 +263,25 @@ pub fn clear(name: &str) {
 /// waking, using the cache fast-path first. The transport is the owning env's
 /// `[env.<name>.provider] transport` (default mosh).
 fn resolve(cfg: &Config, name: &str, wake: bool) -> Result<(String, String, RemoteTransport)> {
-    let mut transport = RemoteTransport::Mosh;
+    let transport = RemoteTransport::Mosh;
     // Control reads: trust the cache (cheap; a stale entry just fails the ssh and
     // the chrome falls back to cached glyphs). Interactive attaches always
     // re-resolve so a suspended VM is woken and the cache refreshed. (The cache
     // never drives the pane, so its lack of a transport is fine.)
-    if !wake {
-        if let Some((cached, down)) =
+    if !wake
+        && let Some((cached, down)) =
             with_cache_lock(|| (read_cache_unlocked(name), read_down(name)))
-        {
-            if let Some((ip, user)) = cached {
-                return Ok((ip, user, transport));
-            }
-            if let Some(reason) = down {
-                return Err(anyhow!(
-                    "machine0-ssh: {name} recently unreachable ({reason}); backing off"
-                ));
-            }
+    {
+        if let Some((ip, user)) = cached {
+            return Ok((ip, user, transport));
+        }
+        if let Some(reason) = down {
+            return Err(anyhow!(
+                "machine0-ssh: {name} recently unreachable ({reason}); backing off"
+            ));
         }
     }
-    resolve_providers(cfg.env.values().map(|env| &env.provider), name, wake, |pc| {
+    resolve_providers(cfg.env.values().map(|env| &env.provider), name, |pc| {
         if pc.provider.trim() != "machine0" {
             return Ok(None);
         }
@@ -302,12 +302,10 @@ fn resolve(cfg: &Config, name: &str, wake: bool) -> Result<(String, String, Remo
 fn resolve_providers<'a>(
     providers: impl IntoIterator<Item = &'a thegn_core::config::EnvProviderConfig>,
     name: &str,
-    wake: bool,
     mut lookup: impl FnMut(
         &thegn_core::config::EnvProviderConfig,
     ) -> Result<Option<Result<(String, String)>>>,
 ) -> Result<(String, String, RemoteTransport)> {
-    let mut transport = RemoteTransport::Mosh;
     // Keep the last real provider error so the failure the user sees names the
     // actual cause instead of a generic "could not resolve".
     let mut last_err: Option<String> = None;
@@ -319,7 +317,7 @@ fn resolve_providers<'a>(
         if pc.provider.trim() != "machine0" {
             continue;
         }
-        transport = pc.transport;
+        let transport = pc.transport;
         // Sandbox names are globally unique per account, so any matching
         // machine0 account can own the VM.
         let Some(res) = lookup(pc)? else {
@@ -718,7 +716,7 @@ mod tests {
             provider: "machine0".into(),
             ..Default::default()
         };
-        let result = resolve_providers([&provider], "m0-dev", false, |_| {
+        let result = resolve_providers([&provider], "m0-dev", |_| {
             Ok(Some(Err(anyhow!("VM not RUNNING"))))
         });
         assert!(result.is_err());
@@ -743,7 +741,7 @@ mod tests {
             },
         ];
         let mut calls = 0;
-        let resolved = resolve_providers(providers.iter(), "m0-dev", false, |_| {
+        let resolved = resolve_providers(providers.iter(), "m0-dev", |_| {
             calls += 1;
             if calls == 1 {
                 Ok(Some(Err(anyhow!("VM not found in this account"))))

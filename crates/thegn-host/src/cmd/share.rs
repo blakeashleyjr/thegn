@@ -143,7 +143,6 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                     port,
                     generation,
                     kind: &kind,
-                    url: None,
                 };
                 cleanup_interrupted_share(&db, &interrupted, || running.stop_verified())?;
                 return Ok(());
@@ -186,7 +185,6 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                         port,
                         generation,
                         kind: &kind,
-                        url: Some(&url),
                     };
                     cleanup_interrupted_share(&db, &interrupted, || running.stop_verified())?;
                     return Ok(());
@@ -198,7 +196,6 @@ fn start(cfg: &Config, port: u16, worktree: Option<String>, reach: Option<String
                 port,
                 generation,
                 kind: &kind,
-                url: Some(&url),
             };
             return finish_exited_share(&db, &exited, interrupt.fired(), || {
                 running.wait_verified()
@@ -383,14 +380,13 @@ fn begin_share_after_preflight(
     begin_share(store, wt, port, generation, kind)
 }
 
-/// The generation a foreground `share start` owns, and the URL it already
-/// committed (if any), so an unverified teardown can keep a recoverable row.
+/// The generation a foreground `share start` owns, so an unverified teardown
+/// can keep a recoverable row.
 struct HeldShare<'a> {
     wt: &'a str,
     port: u16,
     generation: u64,
     kind: &'a str,
-    url: Option<&'a str>,
 }
 
 /// Stop the provider after Ctrl-C and remove this generation's record only
@@ -408,7 +404,6 @@ fn cleanup_interrupted_share(
         port,
         generation,
         kind,
-        url: _,
     } = *share;
     if process_teardown_failure(&teardown).is_some() {
         return Err(unverified_teardown_refusal(
@@ -433,7 +428,6 @@ fn finish_exited_share(
         port,
         generation,
         kind,
-        url: _,
     } = *share;
     let teardown = wait();
     if process_teardown_failure(&teardown).is_some() {
@@ -604,7 +598,9 @@ fn pending_reader(rows: &[ShareRow]) -> impl Fn(&str) -> Result<Vec<u16>> {
 }
 
 fn stop(cfg: &Config, port: u16, worktree: Option<String>, forget: bool) -> Result<()> {
-    let wt = resolve_worktree(worktree.clone()).to_string_lossy().into_owned();
+    let wt = resolve_worktree(worktree.clone())
+        .to_string_lossy()
+        .into_owned();
     let db = Db::open().context("share: open the state DB")?;
     stop_with_store_target(cfg, &db, &wt, port, forget, worktree.as_deref())
 }
@@ -1360,7 +1356,6 @@ mod tests {
             port: 3000,
             generation: 7,
             kind: "frp",
-            url: Some("https://share.example"),
         };
 
         cleanup_interrupted_share(&db, &interrupted, || {
@@ -1416,7 +1411,6 @@ mod tests {
                 port: 3000,
                 generation: 7,
                 kind: "frp",
-                url: Some("https://share.example"),
             };
 
             let error = cleanup_interrupted_share(&db, &interrupted, || teardown)
@@ -1450,7 +1444,6 @@ mod tests {
             port: 3000,
             generation: 7,
             kind: "bore",
-            url: Some("https://old.example"),
         };
         let owner = ShareOwner {
             pid: 42,
@@ -1495,7 +1488,6 @@ mod tests {
             port: 3000,
             generation: 7,
             kind: "bore",
-            url: Some("https://share.example"),
         };
         let seed = |db: &Db| {
             begin_share(db, "/worktree/demo", 3000, 7, "bore").expect("persist pending share");
@@ -1581,7 +1573,10 @@ mod tests {
             .expect("first generation claims the canonical key");
         let lost = begin_share(&db, "/worktree/demo", 3000, 8, "tailscale");
 
-        assert!(lost.is_err(), "second generation must lose its atomic insert");
+        assert!(
+            lost.is_err(),
+            "second generation must lose its atomic insert"
+        );
         let rows = db.list_shares().expect("read the claimed row");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].generation, 7);

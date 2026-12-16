@@ -1155,6 +1155,7 @@ mod tests {
             2,
             "repo/x",
             "/wt/b-authoritative",
+            None,
         ));
         assert_eq!(
             session
@@ -1353,6 +1354,7 @@ mod tests {
             &mut creating_tabs,
             &mut gen_tab,
             2,
+            None,
         );
         assert!(session.worktrees.iter().any(|g| g.name == "repo/x"));
         assert!(!session.worktrees.iter().any(|g| g.name == "repo/x-1"));

@@ -91,7 +91,7 @@ fn undated_provisioning_still_counts(
     let LeaseProbe::Free(_lease) = probe() else {
         return true;
     };
-    match db.quarantine_pool_spare(name, "provisioning") {
+    match db.quarantine_pool_spare(name, "provisioning", "invalid or future provisioning time") {
         Ok(()) => {
             thegn_core::msg::warn(&format!(
                 "warm pool: quarantined {name}: invalid/future provisioning time; reconcile inventory; no deletion attempted"

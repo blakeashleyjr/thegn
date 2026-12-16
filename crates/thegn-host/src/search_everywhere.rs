@@ -1626,6 +1626,7 @@ pub(crate) fn spawn_content_search(
                     .into_iter()
                     .map(|hit| ContentMatch {
                         path: hit.path,
+                        rel_path: hit.rel_path,
                         line_no: hit.line_no,
                         line_text: hit.line_text,
                     })
@@ -2619,6 +2620,7 @@ mod tests {
                 sg,
                 matches: vec![ContentMatch {
                     path: "src/old.rs".into(),
+                    rel_path: "src/old.rs".into(),
                     line_no: 1,
                     line_text: "x".into(),
                 }],
@@ -2646,6 +2648,7 @@ mod tests {
         session.searching = true;
         let content_match = |path: &str| ContentMatch {
             path: path.into(),
+            rel_path: path.into(),
             line_no: 1,
             line_text: "needle".into(),
         };

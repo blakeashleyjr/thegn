@@ -89,7 +89,10 @@ impl CacheTrust {
         if let Some(name) = &state.install_key_name {
             return Some(name.clone());
         }
-        if state.retry_after.is_some_and(|until| tokio::time::Instant::now() < until) {
+        if state
+            .retry_after
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+        {
             return None;
         }
         match initialize().await {
@@ -99,9 +102,8 @@ impl CacheTrust {
                 Some(name)
             }
             Err(()) => {
-                state.retry_after = Some(
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(250),
-                );
+                state.retry_after =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
                 None
             }
         }
@@ -196,7 +198,9 @@ fn hash_candidates_in(store_dir: &std::path::Path, hash: &str) -> Option<Vec<Pat
 async fn admitted_path(hash: &str, key_name: &str) -> anyhow::Result<Option<(PathBuf, String)>> {
     let (_, candidates) = scan_candidates(PathBuf::from(STORE_DIR), hash.to_string()).await?;
     admitted_candidate(candidates, |path| async move {
-        narinfo_text(hash, &path, key_name).await.map(|text| text.map(|text| (path, text)))
+        narinfo_text(hash, &path, key_name)
+            .await
+            .map(|text| text.map(|text| (path, text)))
     })
     .await
 }
@@ -281,7 +285,7 @@ async fn narinfo_text_with_command(
     path: PathBuf,
     key_name: &str,
     command: std::process::Command,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Option<String>> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(6),
         tokio::task::spawn_blocking(move || {
@@ -546,10 +550,6 @@ mod tests {
         })
         .to_string();
         std::fs::write(&fixture, format!("#!/bin/sh\nprintf '%s' '{}'\n", json)).unwrap();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "fixture command for bounded path-info capture"
-        )]
         fn make_executable(path: &std::path::Path) {
             use std::os::unix::fs::PermissionsExt;
             let mut permissions = std::fs::metadata(path).unwrap().permissions();
@@ -557,10 +557,6 @@ mod tests {
             std::fs::set_permissions(path, permissions).unwrap();
         }
         make_executable(&fixture);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "fixture command for bounded path-info capture"
-        )]
         let command = std::process::Command::new(&fixture);
         let text = narinfo_text_with_command(
             "0123456789abcdef0123456789abcdef",
@@ -569,19 +565,26 @@ mod tests {
             command,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("signed narinfo");
         assert!(text.contains("Sig: thegn-0123456789abcdef-1:BBBB\n"));
     }
 
     #[test]
     fn narinfo_accepts_signed_records_with_large_reference_lists() {
         let mut record = signed_record();
-        record["references"] = serde_json::json!((0..600).map(|i| {
-            format!("/nix/store/{i:032x}-reference-name-that-adds-bytes")
-        }).collect::<Vec<_>>());
+        record["references"] = serde_json::json!(
+            (0..600)
+                .map(|i| { format!("/nix/store/{i:032x}-reference-name-that-adds-bytes") })
+                .collect::<Vec<_>>()
+        );
         let input = serde_json::to_vec(&record).unwrap();
         assert!(input.len() > 16 * 1024);
-        assert!(narinfo(serde_json::json!([record])).unwrap().contains("References:"));
+        assert!(
+            narinfo(serde_json::json!([record]))
+                .unwrap()
+                .contains("References:")
+        );
     }
 
     #[test]
@@ -683,7 +686,9 @@ mod tests {
         }
         assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            trust.install_key_name_with(|| async { Ok("unused".to_string()) }).await,
+            trust
+                .install_key_name_with(|| async { Ok("unused".to_string()) })
+                .await,
             None,
             "cooldown rejects a retry promptly"
         );

@@ -146,7 +146,9 @@ impl Plan {
         }
         let bytes = agent
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let pair = std::str::from_utf8(pair).ok()?;
                 u8::from_str_radix(pair, 16).ok()
@@ -1057,6 +1059,7 @@ mod tests {
         let plan = Plan {
             agent: name.into(),
             restarted: false,
+            ..Plan::default()
         };
         let restart_ask = apply(&mut host, &first_arg(&menu));
         assert_eq!(restart_ask.job, Some(Job::Sessions(plan.clone())));

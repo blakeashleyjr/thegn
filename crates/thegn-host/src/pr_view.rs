@@ -1563,7 +1563,7 @@ fn composer_window(text: &str, visible: usize, width: usize) -> Vec<(String, boo
 fn trunc_head(s: &str, max: usize) -> String {
     let width = |text: &str| {
         Graphemes::new(text)
-            .map(|grapheme| UnicodeWidthStr::width(grapheme))
+            .map(UnicodeWidthStr::width)
             .sum::<usize>()
     };
     if width(s) <= max {
@@ -2716,7 +2716,6 @@ mod tests {
                     path: "src/a.rs".into(),
                     ..DiffFile::default()
                 }],
-                ..PrDiff::default()
             }),
             review: None,
             review_status: None,

@@ -819,9 +819,10 @@ mod tests {
         let footer_files = semantic_footer_file_count(&data, false, true);
         let rows = impact_footer(&data, &ui, 44, footer_files);
         assert_eq!(rows[0].hit, Some(PanelHit::Row(Section::Changes, 2)));
-        assert!(rows.iter().any(|row| {
-            row.hit == Some(PanelHit::Row(Section::Changes, 3))
-        }));
+        assert!(
+            rows.iter()
+                .any(|row| { row.hit == Some(PanelHit::Row(Section::Changes, 3)) })
+        );
 
         ui.impact_open = false;
         assert_eq!(semantic_footer_file_count(&data, false, false), 1);
@@ -887,6 +888,7 @@ mod tests {
         let c = ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            staged_new: false,
             dir: "crates/thegn-host/src/".into(),
             name: "changes.rs".into(),
             path: "crates/thegn-host/src/changes.rs".into(),
@@ -927,6 +929,7 @@ mod tests {
             changes: vec![ChangeRow {
                 status: "M".into(),
                 stage: Stage::Unstaged,
+                staged_new: false,
                 dir: "src/".into(),
                 name: "a.rs".into(),
                 path: "src/a.rs".into(),
@@ -1011,6 +1014,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Staged,
+            staged_new: false,
             dir,
             name,
             path: path.into(),
@@ -1536,6 +1540,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage: Stage::Unstaged,
+            staged_new: false,
             dir: path[..path.len() - name.len()].into(),
             name,
             path: path.into(),

@@ -873,7 +873,7 @@ pub(crate) fn build_palette(
         if rel_path.is_empty() || !recent_paths.insert(rel_path.to_string()) {
             continue;
         }
-        if !items.iter().any(|item| item.key == key) {
+        if !items.iter().any(|item| item.key == *key) {
             items.push(PaletteItem::new(key.clone(), format!("📄 {rel_path}")));
         }
         if recent_paths.len() >= MAX_RECENT_FILES {
@@ -2463,6 +2463,7 @@ mod tests {
             tabs: Vec::new(),
             active_tab: 0,
             epoch: 0,
+            git_identity: None,
         }
     }
 

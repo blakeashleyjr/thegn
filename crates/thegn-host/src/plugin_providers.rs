@@ -163,6 +163,7 @@ pub(crate) fn set_issue_providers(rows: Vec<Row>) {
 /// call constructs new adapters (they are thin: an `Arc` clone + an owned
 /// immutable id), so a router built on any thread gets the current set and
 /// dropping an old router releases its generation's identity.
+#[cfg(test)]
 pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
     issue_backends_with_ids()
         .into_iter()
@@ -170,6 +171,7 @@ pub(crate) fn issue_backends() -> Vec<(String, Box<dyn IssueBackend>)> {
         .collect()
 }
 
+#[cfg(test)]
 fn issue_backends_with_ids() -> Vec<(String, String, Box<dyn IssueBackend>)> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.iter()

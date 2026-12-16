@@ -68,9 +68,7 @@ impl MouseResidueFilter {
             }
             State::SawCsi => match key {
                 KeyCode::Char('<') if mods.is_empty() => {
-                    self.state = State::InMouse {
-                        separators: 0,
-                    };
+                    self.state = State::InMouse { separators: 0 };
                     Verdict::Swallow
                 }
                 KeyCode::Char(c) if mods.is_empty() && c.is_ascii_digit() => {
@@ -108,6 +106,7 @@ impl MouseResidueFilter {
 
     /// Whether the filter is waiting to distinguish a standalone introducer
     /// from the start of a split sequence.
+    #[cfg(test)]
     pub fn has_pending_introducer(&self) -> bool {
         matches!(&self.state, State::SawCsi)
     }
@@ -119,6 +118,7 @@ impl MouseResidueFilter {
 
     /// Flush a standalone Alt+[ after the event loop's bounded wait expires.
     /// The replay bypasses this filter exactly once before normal dispatch.
+    #[cfg(test)]
     pub fn flush_pending_introducer(&mut self) -> Option<Verdict> {
         if !self.has_pending_introducer() {
             return None;
@@ -399,12 +399,18 @@ mod tests {
         );
         assert!(filter.has_pending_deadline());
         assert!(filter.flush_before_ready_event(
-            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))),
+            Some(InputEvent::Key(key_event(
+                &KeyCode::Char('x'),
+                Modifiers::NONE
+            ))),
             &mut pending,
         ));
         assert_eq!(
             pending.pop_front(),
-            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE)))
+            Some(InputEvent::Key(key_event(
+                &KeyCode::Char('x'),
+                Modifiers::NONE
+            )))
         );
         assert_eq!(
             filter.feed(&KeyCode::Char('x'), Modifiers::NONE),

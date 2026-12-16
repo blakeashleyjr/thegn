@@ -2834,9 +2834,7 @@ pub(crate) fn switch_workspace(
     SwitchStart::Switched
 }
 
-use crate::panel_util::{
-    file_entry_at, open_editor, persist_panel_state, toggle_files_collapse,
-};
+use crate::panel_util::{file_entry_at, open_editor, persist_panel_state, toggle_files_collapse};
 
 /// The docs-fetch wiring a panel transition needs: generation + channel +
 /// the model the diff fetch targets. Bundled so `open_panel_section` /
@@ -23504,6 +23502,8 @@ async fn event_loop<T: Terminal>(
                             model.status = "rollback cancelled".into();
                         }
                         crate::panel::rollback::RollbackOutcome::Confirm => {
+                            let too_small = cols < crate::layout::MIN_TERMINAL_COLS
+                                || rows < crate::layout::MIN_TERMINAL_ROWS;
                             let active_worktree = active_tab_path(&session);
                             if !rollback_confirm_allowed(
                                 rollback_worktree.as_deref(),
@@ -23515,7 +23515,8 @@ async fn event_loop<T: Terminal>(
                                         "rollback: terminal too small to confirm discard".into();
                                 } else {
                                     model.status =
-                                        "rollback: active worktree changed; reopen to discard".into();
+                                        "rollback: active worktree changed; reopen to discard"
+                                            .into();
                                     rollback = None;
                                     rollback_worktree = None;
                                 }
@@ -26793,10 +26794,7 @@ async fn event_loop<T: Terminal>(
                                                     })
                                                     .map(|(path, line)| {
                                                         let worktree = active_tab_path(&session);
-                                                        (
-                                                            resolve_loc_path(&worktree, &path),
-                                                            line,
-                                                        )
+                                                        (resolve_loc_path(&worktree, &path), line)
                                                     })
                                             };
                                             if let Some((path, line)) = target {

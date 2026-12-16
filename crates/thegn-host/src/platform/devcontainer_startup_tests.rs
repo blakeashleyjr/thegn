@@ -523,9 +523,7 @@ fn diagnostic_skips_banner_and_blank_lines_and_strips_control_bytes() {
         "Error: badconfig"
     );
     assert_eq!(
-        summary(
-            "\u{009b}31mprovider\u{0085} broke\u{009d}0;hidden title\u{0007}".as_bytes()
-        ),
+        summary("\u{009b}31mprovider\u{0085} broke\u{009d}0;hidden title\u{0007}".as_bytes()),
         "provider broke"
     );
     assert_eq!(
@@ -1034,12 +1032,7 @@ mod unix {
         }
         fn prepare_start(
             &self,
-            _: &Path,
-            _: &Path,
-            _: &thegn_core::devcontainer_select::SelectedIdentity,
-            _: &[u8; 32],
-            _: &[u8],
-            _: &[(String, String)],
+            _: crate::devcontainer_provider::ProviderStartInput<'_>,
         ) -> anyhow::Result<PreparedStartup> {
             anyhow::bail!("unready fixture never prepares")
         }
@@ -1084,9 +1077,11 @@ mod unix {
         let digest = h.fixture.digest;
         let content = h.fixture.content.clone();
         let env = h.fixture.env.clone();
+        let endpoint = h.fixture.endpoint.clone();
         let retry = std::thread::spawn(move || {
             controller.start(
                 StartInputs {
+                    endpoint: &endpoint,
                     workspace: &workspace,
                     config_path: &config_path,
                     config_identity: &config_identity,

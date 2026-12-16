@@ -29,17 +29,14 @@ impl Fixture {
         std::fs::write(self.executable(), b"fixture executable identity").unwrap();
     }
     fn inputs(&self, revision: usize) -> Inputs {
+        #[allow(unused_mut)] // PATHEXT is pushed on Windows only.
         let mut env = vec![
             ("PATH".into(), self.dir.path().as_os_str().into()),
             ("FIXTURE_REVISION".into(), revision.to_string().into()),
         ];
         #[cfg(windows)]
         env.push(("PATHEXT".into(), ".CMD".into()));
-        Inputs::from_snapshot(
-            env,
-            self.dir.path().into(),
-        )
-        .unwrap()
+        Inputs::from_snapshot(env, self.dir.path().into()).unwrap()
     }
     fn report(&self, inputs: Inputs) -> ProbeReport {
         self.calls.fetch_add(1, Ordering::SeqCst);

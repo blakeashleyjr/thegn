@@ -606,7 +606,8 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             let account_tag =
                 account_tag(shared.contains(issue.id.as_str()), issue.account.as_deref());
             let account_width = UnicodeWidthStr::width(account_tag.as_str());
-            let status_width = UnicodeWidthStr::width(issue.status.glyph());
+            let status_width =
+                unicode_width::UnicodeWidthChar::width(issue.status.glyph()).unwrap_or(1);
             let fixed_width = UnicodeWidthStr::width(sel_mark)
                 + status_width
                 + 1 // space after status

@@ -787,7 +787,7 @@ mod tests {
                 Box::pin(async move {
                     if dcfg.socket == "old-stalled.sock" {
                         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                        0
+                        0_usize
                     } else {
                         assert_eq!(sids, vec![String::from("new-sid")]);
                         1

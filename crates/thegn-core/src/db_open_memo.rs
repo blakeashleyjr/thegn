@@ -139,7 +139,7 @@ mod tests {
         ready_db(&path);
         ready_db(&path); // Establish the schema verification memo.
 
-        let conn = Db::open_connection(&path).unwrap();
+        let conn = Db::open_connection(&path, BUSY).unwrap();
         conn.execute_batch(
             "CREATE TABLE corruption_probe (payload BLOB); \
              INSERT INTO corruption_probe VALUES (zeroblob(20000)); \
@@ -165,8 +165,8 @@ mod tests {
         file.write_all(&[0; 100]).unwrap();
         drop(file);
 
-        let error = match Db::open_connection(&path)
-            .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path)))
+        let error = match Db::open_connection(&path, BUSY)
+            .and_then(|conn| Db::init_with(conn, true, Some(&path), Some(&path), BUSY))
         {
             Ok(_) => panic!("corrupt data page was accepted"),
             Err(error) => format!("{error:#}"),
@@ -182,12 +182,14 @@ mod tests {
         // This is the same canonical shared-path branch used by `open_at` for
         // the state DB; ordinary unrelated `open_at` paths intentionally do
         // not memoize verification.
-        let conn = Db::open_connection(path).unwrap();
-        let db = Db::init_with(conn, true, Some(path), Some(path)).unwrap();
+        let conn = Db::open_connection(path, BUSY).unwrap();
+        let db = Db::init_with(conn, true, Some(path), Some(path), BUSY).unwrap();
         drop(db);
     }
 
     use std::path::Path;
+
+    const BUSY: std::time::Duration = std::time::Duration::from_millis(5000);
 
     #[test]
     fn fast_open_memo_is_path_and_inode_specific() {

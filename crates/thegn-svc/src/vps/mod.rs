@@ -1818,7 +1818,8 @@ impl RemoteProvider for VpsProvider {
                         .status()
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
-                    self.confirm_absent(id, &iid, expected_record.clone()).await?;
+                    self.confirm_absent(id, &iid, expected_record.clone())
+                        .await?;
                     return self
                         .retire_ledger_and_custody(id, &custody_account, expected_record)
                         .await;
@@ -2853,8 +2854,8 @@ mod tests {
         tokio::task::JoinHandle<()>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -3052,8 +3053,8 @@ mod tests {
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
         let (base, _server, requests) = fake_hetzner_server(404, false, 42, 200).await;
-        let account_a = destroy_test_provider(name, base.clone())
-            .with_credential_ref("hetzner-account-a");
+        let account_a =
+            destroy_test_provider(name, base.clone()).with_credential_ref("hetzner-account-a");
         let account_a_value = account_a.account().unwrap();
         let mut record = registry::read(name).unwrap();
         record.account.clone_from(&account_a_value);
@@ -3093,13 +3094,15 @@ mod tests {
             Some(("42".into(), account_a_value))
         );
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(thegn_core::managed_ssh::read(
-            "hetzner",
-            &thegn_core::managed_ssh::account_label(key_path),
-            name
-        )
-        .unwrap()
-        .is_some());
+        assert!(
+            thegn_core::managed_ssh::read(
+                "hetzner",
+                &thegn_core::managed_ssh::account_label(key_path),
+                name
+            )
+            .unwrap()
+            .is_some()
+        );
     }
 
     async fn destroy_preserves_a_foreign_row_while_inventory_is_pending(instance_listed: bool) {
@@ -3112,6 +3115,8 @@ mod tests {
         let (request_tx, request_rx) = tokio::sync::oneshot::channel();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
+            let mut request_tx = Some(request_tx);
+            let mut reply_rx = Some(reply_rx);
             let request_count = if instance_listed { 3 } else { 1 };
             for request_index in 0..request_count {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -3123,8 +3128,8 @@ mod tests {
                 let method = fields.next().unwrap_or_default();
                 if request_index == 0 {
                     assert_eq!(method, "GET");
-                    assert!(request_tx.send(()).is_ok());
-                    reply_rx.await.unwrap();
+                    assert!(request_tx.take().unwrap().send(()).is_ok());
+                    reply_rx.take().unwrap().await.unwrap();
                 }
                 let (code, body) = if method == "DELETE" {
                     (404, "{}".to_owned())
@@ -3147,8 +3152,8 @@ mod tests {
                 sock.flush().await.unwrap();
             }
         });
-        let provider = destroy_test_provider(name, base.clone())
-            .with_credential_ref("hetzner-account-b");
+        let provider =
+            destroy_test_provider(name, base.clone()).with_credential_ref("hetzner-account-b");
         let destroy_name = name.to_owned();
         let destroy = tokio::spawn(async move { provider.destroy(&destroy_name).await });
         request_rx.await.unwrap();
@@ -3189,9 +3194,11 @@ mod tests {
         }
         server.await.unwrap();
         assert_eq!(registry::read(name), Some(foreign));
-        assert!(thegn_core::managed_ssh::read("hetzner", &custody_account, name)
-            .unwrap()
-            .is_some());
+        assert!(
+            thegn_core::managed_ssh::read("hetzner", &custody_account, name)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -3217,7 +3224,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = vec![0_u8; 8192];
-            sock.read(&mut buf).await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "request bytes");
             assert!(request_tx.send(()).is_ok());
             release_rx.await.unwrap();
         });
@@ -3240,16 +3248,16 @@ mod tests {
         });
         create.abort();
         assert!(create.await.unwrap_err().is_cancelled());
-        let runtime_progress = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            tokio::task::yield_now(),
-        )
-        .await;
+        let runtime_progress =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tokio::task::yield_now()).await;
         assert!(release_lock_tx.send(()).is_ok());
         watchdog.join().unwrap();
         assert!(release_tx.send(()).is_ok());
         server.await.unwrap();
-        assert!(runtime_progress.is_ok(), "intent cleanup blocked the runtime");
+        assert!(
+            runtime_progress.is_ok(),
+            "intent cleanup blocked the runtime"
+        );
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -3283,8 +3291,8 @@ mod tests {
             account: String::new(),
             worktree: String::new(),
         };
-        let registry_lock = registry::open_lock_at(&registry::dir(), registry::RESERVE_LOCK)
-            .unwrap();
+        let registry_lock =
+            registry::open_lock_at(&registry::dir(), registry::RESERVE_LOCK).unwrap();
         registry_lock.lock().unwrap();
 
         {
@@ -3309,9 +3317,9 @@ mod tests {
                 let custody = tokio::task::spawn_blocking(move || {
                     thegn_core::managed_ssh::read(
                         "hetzner",
-                        &thegn_core::managed_ssh::account_label(
-                            std::path::Path::new("/tmp/nonexistent-managed-key"),
-                        ),
+                        &thegn_core::managed_ssh::account_label(std::path::Path::new(
+                            "/tmp/nonexistent-managed-key",
+                        )),
                         &custody_name,
                     )
                 })

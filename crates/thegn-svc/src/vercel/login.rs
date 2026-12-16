@@ -339,6 +339,8 @@ async fn discard(ops: &dyn LoginOps, name: &str, dir: &str) {
     }
 }
 
+// The test seam behind `ensure_login`: each lane added one launch input.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_login_with(
     ops: &dyn LoginOps,
     model_credentials: thegn_core::config::ModelCredentials,
@@ -755,7 +757,10 @@ mod tests {
         .await
         .expect_err("the wildcard allow cannot express the blocked subdomain");
 
-        assert!(format!("{error:#}").contains("narrowing egress"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("narrowing egress"),
+            "{error:#}"
+        );
         assert_eq!(ops.ops(), ["running", "policy"], "{:?}", ops.calls());
         assert!(ops.written.lock().unwrap().is_empty());
     }

@@ -793,7 +793,7 @@ fn recovery_restores_primary_private_half_stranded_by_interrupted_promotion() {
     match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(result) => result.unwrap(),
         Run::Crashed => unreachable!("no fault is armed"),
-    }
+    };
     let (_, leftovers) = assert_consistent(&fixture, "interrupted private-half promotion");
     assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
 }
@@ -814,7 +814,7 @@ fn recovery_probes_primary_when_auxiliary_transport_cannot_be_built() {
     match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(result) => result.unwrap(),
         Run::Crashed => unreachable!("no crash is armed"),
-    }
+    };
     assert!(
         resume.runs.get() > 0,
         "the primary probe and recovery commands should run after auxiliary connect fails"

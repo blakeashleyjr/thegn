@@ -1940,16 +1940,19 @@ fn run_agent(
         );
     };
     run_with_drain_cancellation(|cancel| {
-        crate::agent_run::run_outcome_cancellable(&crate::agent_run::AgentTaskRun {
-            kind,
-            worktree,
-            prompt: &prompt,
-            command_template,
-            vars: &vars,
-            timeout_secs: cfg.agent_timeout_secs,
-            sandbox,
-            credential_free: true,
-        }, cancel)
+        crate::agent_run::run_outcome_cancellable(
+            &crate::agent_run::AgentTaskRun {
+                kind,
+                worktree,
+                prompt: &prompt,
+                command_template,
+                vars: &vars,
+                timeout_secs: cfg.agent_timeout_secs,
+                sandbox,
+                credential_free: true,
+            },
+            cancel,
+        )
     })
 }
 
@@ -2477,15 +2480,18 @@ mod tests {
         )
         .unwrap();
 
-        assert!(vars.get("log").unwrap().len()
-            <= thegn_core::agent_task::input_max_bytes(
-                thegn_core::agent_task::TaskKind::GateFailure,
-                "log",
-            ));
+        assert!(
+            vars.get("log").unwrap().len()
+                <= thegn_core::agent_task::input_max_bytes(
+                    thegn_core::agent_task::TaskKind::GateFailure,
+                    "log",
+                )
+        );
         assert!(prompt.contains(&suffix));
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn gate_prompt_escapes_nul_and_can_be_passed_to_a_subprocess() {
         let mut cfg = MergeQueueConfig::default();
         cfg.prompts.gate_failure = "{log}".into();
@@ -4135,9 +4141,8 @@ mod tests {
             };
             let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let probe = std::sync::Arc::clone(&cancelled);
-            let _scope = crate::fold_cancel::scope(move || {
-                probe.load(std::sync::atomic::Ordering::Acquire)
-            });
+            let _scope =
+                crate::fold_cancel::scope(move || probe.load(std::sync::atomic::Ordering::Acquire));
             let mut mq = cfg("true", 1);
             mq.conflict_handoff = ConflictHandoff::Agent;
             let fixer_started = std::cell::Cell::new(false);
@@ -4159,15 +4164,16 @@ mod tests {
                         cancelled.store(true, std::sync::atomic::Ordering::Release);
                         crate::agent_run::AgentDispatch::Run(None)
                     },
-                    runner: |_: &str,
-                             _: &str,
-                             _: &str,
-                             _: &str,
-                             _: &Failure,
-                             _: Option<thegn_core::sandbox::SandboxSpec>| {
-                        fixer_started.set(true);
-                        crate::agent_run::AgentRunVerdict::Exited(Some(0))
-                    },
+                    runner:
+                        |_: &str,
+                         _: &str,
+                         _: &str,
+                         _: &str,
+                         _: &Failure,
+                         _: Option<thegn_core::sandbox::SandboxSpec>| {
+                            fixer_started.set(true);
+                            crate::agent_run::AgentRunVerdict::Exited(Some(0))
+                        },
                 },
             );
 
@@ -4623,8 +4629,14 @@ mod typed_read_tests {
             verdict,
             crate::agent_run::AgentRunVerdict::Interrupted("cancelled".into())
         );
-        assert!(elapsed < Duration::from_secs(2), "cancellation took {elapsed:?}");
-        assert!(!completed.exists(), "the cancelled fixer continued after reap");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation took {elapsed:?}"
+        );
+        assert!(
+            !completed.exists(),
+            "the cancelled fixer continued after reap"
+        );
     }
 
     #[test]
@@ -4703,7 +4715,10 @@ mod typed_read_tests {
         git(repo.path(), &["config", "user.name", "t"]);
         std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
         git(repo.path(), &["add", "-A"]);
-        git(repo.path(), &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]);
+        git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
+        );
         let checkout_path = repo.path().join("refs/heads/feat");
         std::fs::create_dir_all(checkout_path.parent().unwrap()).unwrap();
         std::fs::write(&checkout_path, "ordinary checkout file\n").unwrap();

@@ -465,6 +465,7 @@ mod tests {
         super::super::super::ChangeRow {
             status: "M".into(),
             stage: super::super::super::Stage::Unstaged,
+            staged_new: false,
             dir: String::new(),
             name: path.into(),
             path: path.into(),

@@ -153,11 +153,7 @@ mod lifecycle_tests {
         let owned = OwnedContainer::claim("thegn-test").unwrap();
         for (running, op, expected) in [
             (false, ControlOp::Remove, vec!["rm", "thegn-test"]),
-            (
-                true,
-                ControlOp::RemoveForce,
-                vec!["rm", "-f", "thegn-test"],
-            ),
+            (true, ControlOp::RemoveForce, vec!["rm", "-f", "thegn-test"]),
         ] {
             let req = ContainerRequest {
                 kind: ContainerReqKind::Remove,
@@ -364,12 +360,13 @@ mod tests {
                 "{kind:?}: {}",
                 dispatched.notice
             );
-            let actual = spawned
+            let captured = spawned
                 .lock()
                 .unwrap()
                 .last()
-                .map(|argv| argv.iter().map(String::as_str).collect::<Vec<_>>())
+                .cloned()
                 .expect("pane spawn hook captured argv");
+            let actual = captured.iter().map(String::as_str).collect::<Vec<_>>();
             assert_eq!(actual, expected, "{kind:?} argv at pane spawn boundary");
             assert!(panes.table.is_empty(), "split failure removes test pane");
         }

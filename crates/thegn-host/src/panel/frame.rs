@@ -758,10 +758,11 @@ pub fn build_panel(
             // on rows the user couldn't see. A scrolled window gives one of
             // its granted rows to the "↑N above" indicator so the section
             // never exceeds its budget.
-            let changes_filter = ui.open == crate::panel::Section::Changes
-                && ui.git.filter.as_ref().is_some_and(|f| {
-                    f.view == super::gitui::GitView::Files && !f.query.is_empty()
-                });
+            let changes_filter =
+                ui.open == crate::panel::Section::Changes
+                    && ui.git.filter.as_ref().is_some_and(|f| {
+                        f.view == super::gitui::GitView::Files && !f.query.is_empty()
+                    });
             let cursor_source = if changes_filter {
                 super::gitui::display_map(&ui.git, super::gitui::GitView::Files, &model.panel)
                     .get(ui.cursor)
@@ -769,11 +770,9 @@ pub fn build_panel(
             } else {
                 Some(ui.cursor)
             };
-            let cursor_pos = content_raw
-                .iter()
-                .position(|r| cursor_source.is_some_and(|cursor| {
-                    r.hit == Some(PanelHit::Row(ui.open, cursor))
-                }));
+            let cursor_pos = content_raw.iter().position(|r| {
+                cursor_source.is_some_and(|cursor| r.hit == Some(PanelHit::Row(ui.open, cursor)))
+            });
             let (start, shown, window_above) = cursor_window(cursor_pos, shown);
             let above = window_above || start > 0;
             let below = content_raw.len().saturating_sub(start + shown);
@@ -804,9 +803,8 @@ pub fn build_panel(
                 // preview) keeps its stronger accent.
                 if focused
                     && r.bg.is_none()
-                    && cursor_source.is_some_and(|cursor| {
-                        r.hit == Some(PanelHit::Row(ui.open, cursor))
-                    })
+                    && cursor_source
+                        .is_some_and(|cursor| r.hit == Some(PanelHit::Row(ui.open, cursor)))
                 {
                     r = r.with_bg(Tok::SelAccent);
                 }
@@ -1114,6 +1112,7 @@ mod tests {
         ChangeRow {
             status: "M".into(),
             stage,
+            staged_new: false,
             dir,
             name,
             path: path.into(),
@@ -1850,7 +1849,10 @@ mod tests {
             order: vec![Section::Environments],
             ..Default::default()
         };
-        assert_eq!(section_rows(Section::Environments, &model, &ui, 100, 16), 10);
+        assert_eq!(
+            section_rows(Section::Environments, &model, &ui, 100, 16),
+            10
+        );
     }
 
     #[test]
@@ -2379,10 +2381,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            frame
-                .rows
-                .iter()
-                .any(|r| r.hit == Some(PanelHit::Expand)),
+            frame.rows.iter().any(|r| r.hit == Some(PanelHit::Expand)),
             "{rendered}"
         );
         assert!(rendered.contains("↑2 above"), "{rendered}");

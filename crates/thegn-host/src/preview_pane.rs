@@ -595,8 +595,8 @@ fn cap_total_bytes(lines: impl IntoIterator<Item = String>) -> Vec<String> {
 /// Split text lazily under the shared line-count, rendered-line, and total
 /// rendered-byte limits.
 pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut retained_bytes = 0;
+    let mut lines: Vec<String> = Vec::new();
+    let mut retained_bytes = 0_usize;
     let mut split = text.split('\n').peekable();
     while let Some(line) = split.next() {
         if lines.len() == PREVIEW_MAX_LINES {
@@ -622,7 +622,6 @@ pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
                     retained_bytes -= last.len() - boundary;
                     last.truncate(boundary);
                 }
-                retained_bytes += marker.len();
                 lines.push(marker.to_string());
             }
             break;

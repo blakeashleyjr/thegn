@@ -34,10 +34,8 @@ impl InstallKeyStatus {
     }
 }
 
-pub(crate) const HOST_CACHE_SCOPE: &str =
-    "installation-signed paths (no per-worktree manifest)";
-pub(crate) const HOST_CACHE_SHARING_SCOPE: &str =
-    "provider store and checkpoints";
+pub(crate) const HOST_CACHE_SCOPE: &str = "installation-signed paths (no per-worktree manifest)";
+pub(crate) const HOST_CACHE_SHARING_SCOPE: &str = "provider store and checkpoints";
 
 /// Facts from the provider's pure environment plan that affect the host cache
 /// signing boundary. `require_sigs` follows the same `host_cache_url` gate as
@@ -282,7 +280,7 @@ fn load_or_create_locked(
         }
         let key = load_secret(&secret)?;
         let public_line = converter(&key)?;
-        validate_pair(&key, public_line)?;
+        validate_pair(&key, &public_line)?;
         thegn_core::fsperm::write_owner_only_new(&public, public_line.as_bytes())
             .with_context(|| format!("restore Nix signing public key {}", public.display()))?;
         return load_pair(&secret, &public);
@@ -413,10 +411,7 @@ fn load_pair(secret: &Path, public: &Path) -> anyhow::Result<InstallKey> {
 }
 
 fn generate_key() -> anyhow::Result<(String, String)> {
-    generate_key_with_deadline(
-        Command::new("nix"),
-        std::time::Duration::from_secs(5),
-    )
+    generate_key_with_deadline(Command::new("nix"), std::time::Duration::from_secs(5))
 }
 
 pub(crate) fn generate_key_with_deadline(
@@ -447,11 +442,7 @@ pub(crate) fn generate_key_with_deadline(
         ));
     }
     let secret = String::from_utf8(output.stdout).context("Nix secret key output is not UTF-8")?;
-    let public = convert_secret_to_public_with_deadline(
-        Command::new("nix"),
-        &secret,
-        deadline,
-    )?;
+    let public = convert_secret_to_public_with_deadline(Command::new("nix"), &secret, deadline)?;
     Ok((secret.trim().to_string(), public.trim().to_string()))
 }
 

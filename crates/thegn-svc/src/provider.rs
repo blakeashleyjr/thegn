@@ -3382,9 +3382,11 @@ impl SpritesProvider {
             .map_err(|error| redacted_transport_error("sprites", "GET /fs/read", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                ProviderHttpStatusError::new(format!("sprites read {path} failed"), status).into(),
-            );
+            return Err(ProviderHttpStatusError::new(
+                format!("sprites read {path} failed"),
+                status,
+            )
+            .into());
         }
         response_bytes(resp, "sprites", "GET /fs/read", limit).await
     }
@@ -9897,7 +9899,8 @@ mod tests {
         );
         assert_eq!(hostname.len(), 252);
 
-        let allow = thegn_core::vercel::creds::narrowed_egress(&[], &[hostname.clone()], false);
+        let allow =
+            thegn_core::vercel::creds::narrowed_egress(&[], std::slice::from_ref(&hostname), false);
         assert_eq!(allow, vec![hostname.clone()]);
         assert!(rules_from(&allow, &[]).is_ok());
     }

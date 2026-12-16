@@ -16,7 +16,7 @@ use termwiz::terminal::TerminalWaker;
 use thegn_core::db::Db;
 use thegn_core::scan_sched;
 use thegn_core::scan_sched::RoundTrigger;
-use thegn_core::store::{CacheStore, WorkspaceStore};
+use thegn_core::store::CacheStore;
 
 use super::LOG;
 
@@ -101,12 +101,8 @@ pub(crate) fn spawn_scan_with_generation(
     // open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
     let active = super::active_key(active.as_deref());
-    let (trigger, watch_path) = select_trigger(
-        watch,
-        active.as_deref(),
-        &super::LOC_GATE,
-        &WATCH_PENDING,
-    );
+    let (trigger, watch_path) =
+        select_trigger(watch, active.as_deref(), &super::LOC_GATE, &WATCH_PENDING);
     if !super::LOC_GATE.admit(now, fp, trigger) {
         return;
     }
@@ -468,7 +464,10 @@ fn expire_watched(
     if window_secs == 0 || watch_path.is_none() {
         return;
     }
-    for t in targets.iter_mut().filter(|t| Some(t.path.as_str()) == watch_path) {
+    for t in targets
+        .iter_mut()
+        .filter(|t| Some(t.path.as_str()) == watch_path)
+    {
         if t.measured_at
             .is_some_and(|at| !thegn_core::time_policy::is_fresh(now, Some(at), window_secs))
         {
@@ -561,15 +560,18 @@ mod tests {
         let shape = scan_sched::lane_shape(targets.len(), &params);
         let plan = scan_sched::plan_round(&targets, NOW, &shape, trigger);
         assert_eq!(plan.due, ["/wt/a"]);
-        assert!(needs_walk(Some(NOW), path.as_deref() == Some("/wt/a"), || true));
+        assert!(needs_walk(
+            Some(NOW),
+            path.as_deref() == Some("/wt/a"),
+            || true
+        ));
     }
 
     #[test]
     fn early_watch_retry_keeps_original_worktree_through_debounce_and_switch() {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
-        let mut memo: HashMap<String, i64> =
-            [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
+        let mut memo: HashMap<String, i64> = [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
         let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
         restore_refused_trigger(
             trigger,
@@ -610,7 +612,10 @@ mod tests {
             path.as_deref(),
         );
 
-        assert_eq!(select_trigger(false, None, &gate, &pending).0, RoundTrigger::Kick);
+        assert_eq!(
+            select_trigger(false, None, &gate, &pending).0,
+            RoundTrigger::Kick
+        );
     }
 
     fn targets() -> Vec<ScanTarget> {
@@ -780,11 +785,12 @@ mod tests {
             });
         assert!(!active_current, "active result is superseded too");
         let memo = ACTIVE_COUNTED
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         assert!(
-            !watch_recently_counted(memo.as_ref(), active, NOW, 60),
+            !watch_recently_counted(&memo, active, NOW, 60),
             "the watch pre-gate must not skip a discarded active count"
         );
 
@@ -794,6 +800,8 @@ mod tests {
 
     #[test]
     fn loc_orphan_sweep_preserves_rows_when_registry_iteration_fails() {
+        use thegn_core::store::WorkspaceStore;
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("loc-row-error.db");
         let db = Db::open_at(&db_path).unwrap();

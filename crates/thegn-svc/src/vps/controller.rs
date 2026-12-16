@@ -120,8 +120,8 @@ fn remove_stray_publish_link_after_lookup(
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         ));
     }
-    remove_publish_temporary(&temporary)
-        .map_err(|error| ControllerIdError::StrayTemporary(temporary.clone(), error))?;
+    remove_publish_temporary(temporary)
+        .map_err(|error| ControllerIdError::StrayTemporary(temporary.to_path_buf(), error))?;
     thegn_core::fsperm::sync_parent_dir(temporary_root)?;
     single_link_after_cleanup(file)
 }

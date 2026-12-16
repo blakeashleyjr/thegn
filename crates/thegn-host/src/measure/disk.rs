@@ -255,8 +255,7 @@ pub(crate) fn spawn_scan(
         let arm = |next: Option<i64>, ttl: u64| {
             if trigger != RoundTrigger::Kick {
                 let fallback = now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
-                super::DISK_GATE
-                    .arm(next.or(Some(fallback)), fp, gate_revision);
+                super::DISK_GATE.arm(next.or(Some(fallback)), fp, gate_revision);
             }
         };
 
@@ -1586,7 +1585,10 @@ mod sweep_tests {
 
         let _ = super::super::DISK_GATE.take_kick();
         let kick_latch = AtomicBool::new(false);
-        submit_with_trigger(RoundTrigger::Kick, &kick_latch, || Admission::Unavailable);
+        assert_eq!(
+            submit_with_trigger(RoundTrigger::Kick, &kick_latch, || Admission::Unavailable),
+            Admission::Unavailable
+        );
         let next_kick = super::super::DISK_GATE.take_kick();
         assert!(next_kick, "a refused kick is re-armed");
         let next_trigger = take_trigger(next_kick, &kick_latch);
@@ -1619,7 +1621,7 @@ mod sweep_tests {
 mod generation_tests {
     use super::*;
     use std::fs;
-    use thegn_core::store::{WorktreeAuxStore, WorkspaceStore};
+    use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 
     #[test]
     fn disk_memos_drop_removed_worktree_paths() {
@@ -2012,16 +2014,13 @@ mod generation_tests {
             root.path(),
             cached_at
         ));
-        assert!(!thegn_core::disk::likely_unchanged_since(root.path(), last_walk));
+        assert!(!thegn_core::disk::likely_unchanged_since(
+            root.path(),
+            last_walk
+        ));
 
         let pump = last_walk + ACTIVE_WALK_FLOOR_SECS;
-        assert!(active_should_walk(
-            cached_at,
-            last_walk,
-            pump,
-            false,
-            false,
-        ));
+        assert!(active_should_walk(cached_at, last_walk, pump, false, false,));
     }
 
     #[test]

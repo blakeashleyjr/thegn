@@ -516,6 +516,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn mcp_login_reports_nonzero_exit_and_accepts_ctrl_c_only_with_credentials() {
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("mcp-auth");
@@ -546,9 +547,11 @@ mod tests {
             .status()
             .unwrap();
         finish_mcp_login(interrupted, true, &from, &state).unwrap();
-        assert!(state
-            .join("thegn/lead-harness/mcp/mcp-auth/mcp-remote-0.1/server_tokens.json")
-            .exists());
+        assert!(
+            state
+                .join("thegn/lead-harness/mcp/mcp-auth/mcp-remote-0.1/server_tokens.json")
+                .exists()
+        );
     }
 
     #[test]

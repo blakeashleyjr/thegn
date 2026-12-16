@@ -29,8 +29,8 @@ use thegn_core::toolchain::MiseInject;
 use thegn_core::toolchain_activation::{
     ActivationLayer, ActivationPlan, ActivationPolicy, ConfigSetIdentity, DetectedToolchainFiles,
     ProviderAnswer, ProviderContext, ProviderProbe, ProviderState, ToolchainProvider,
-    compose_activation, config_set_identity_with_mise_env,
-    config_set_identity_from_bytes_with_mise_env, mise_env_request,
+    compose_activation, config_set_identity_from_bytes_with_mise_env,
+    config_set_identity_with_mise_env, mise_env_request,
 };
 use thegn_proc::{End, GroupState, Leader, Limits, Stream, Which};
 
@@ -207,11 +207,8 @@ fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdent
     let raw_mise_env = std::env::var("MISE_ENV").ok();
     let mise_env =
         thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref()).ok();
-    let detected = thegn_core::envplan::detect_with_mise_env(
-        worktree,
-        raw_mise_env.as_deref(),
-    )
-    .toolchain_files;
+    let detected = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref())
+        .toolchain_files;
     let identity = mise_env.as_ref().and_then(|mise_env| {
         config_set_identity_with_mise_env(
             &worktree.to_string_lossy(),
@@ -573,8 +570,7 @@ fn read_remote_cache(worktree: &str, loc: &GitLoc) -> Option<CachedRemote> {
     let raw = std::fs::read_to_string(path).ok()?;
     let cached = serde_json::from_str::<CachedRemote>(&raw).ok()?;
     let mise_env = selected_mise_env().ok()?;
-    (cached.key == remote_cache_key(worktree, loc) && cached.mise_env == mise_env)
-        .then_some(cached)
+    (cached.key == remote_cache_key(worktree, loc) && cached.mise_env == mise_env).then_some(cached)
 }
 
 fn write_remote_cache(worktree: &str, loc: &GitLoc, cached: &CachedRemote) -> Result<(), String> {
@@ -1118,6 +1114,7 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
     let worktree = worktree.to_path_buf();
     let identity = identity.clone();
     let key = identity.hash.clone();
+    let thread_key = key.clone();
     if thegn_core::thread_name::try_spawn_named("thegn-mise-diag", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let refreshed = read_cache_record(&identity).filter(|cached| {
@@ -1143,7 +1140,7 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
             }
         }
         if let Ok(mut keys) = in_flight().lock() {
-            keys.remove(&key);
+            keys.remove(&thread_key);
         }
     })
     .is_err()
@@ -1367,10 +1364,8 @@ pub(crate) fn activation_for_launch(
         thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
     let approved = mise_env.is_ok()
         && pending_request(cfg, Path::new(worktree), repo_root, &approved).is_none();
-    let requirements = thegn_core::envplan::detect_with_mise_env(
-        Path::new(worktree),
-        raw_mise_env.as_deref(),
-    );
+    let requirements =
+        thegn_core::envplan::detect_with_mise_env(Path::new(worktree), raw_mise_env.as_deref());
     let detected = requirements.toolchain_files.clone();
     let identity = mise_env.as_ref().ok().and_then(|mise_env| {
         config_set_identity_with_mise_env(worktree, Path::new(worktree), &detected, mise_env)
@@ -1669,6 +1664,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn remote_shim_discovery_rejects_relative_paths() {
         let target = tempfile::tempdir().unwrap();
         let relative_shims = target.path().join("mise/shims");
@@ -1772,13 +1768,9 @@ mod tests {
         let loc = GitLoc::Local(dir.path().to_path_buf());
         let requirements = remote_requirements(&loc).unwrap();
         assert_eq!(requirements.toolchain_files.all_files(), vec!["mise.toml"]);
-        let identity = remote_identity(
-            &loc,
-            "host-placeholder",
-            &requirements.toolchain_files,
-            &[],
-        )
-        .expect("target files should produce an identity");
+        let identity =
+            remote_identity(&loc, "host-placeholder", &requirements.toolchain_files, &[])
+                .expect("target files should produce an identity");
         assert_eq!(identity.files, vec!["mise.toml"]);
         assert!(!identity.hash.is_empty());
     }

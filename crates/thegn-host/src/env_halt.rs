@@ -471,7 +471,7 @@ mod tests {
         use std::cell::Cell;
 
         let opens = Cell::new(0);
-        let cfg = Config::default();
+        let cfg = thegn_core::config::Config::default();
         assert!(
             super::env_halt_reason_with(
                 &cfg,

@@ -658,7 +658,9 @@ pub(crate) fn request_occupant_spawn(
         drawer_scope_key(scope, dir),
         occupant_id,
         dir,
-        git_identity.filter(|_| scope == DrawerScope::Worktree).cloned(),
+        git_identity
+            .filter(|_| scope == DrawerScope::Worktree)
+            .cloned(),
     );
     request_occupant_spawn_with(
         cfg,
@@ -698,10 +700,10 @@ fn request_occupant_spawn_with(
         // Always send a result: the loop clears the dedupe entry only in
         // `apply_result`, so a panic here must still produce an Err.
         let result = resolve_catching_panics(&request, |request| resolve(&cfg, request));
-        if tx.send((request, result)).is_ok() {
-            if let Some(waker) = waker {
-                let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
-            }
+        if tx.send((request, result)).is_ok()
+            && let Some(waker) = waker
+        {
+            let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
         }
     });
 }
@@ -1286,6 +1288,7 @@ impl DrawerRuntime {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_result_with_done(
         &mut self,
         cfg: &thegn_core::config::Config,
@@ -1493,8 +1496,8 @@ mod tests {
             .expect("capture registered checkout");
         let alias = temp.path().join("checkout-alias");
         std::os::unix::fs::symlink(&worktree, &alias).expect("symlink alias");
-        let alias_identity = thegn_core::worktree::inspect_registered(&root, &alias)
-            .expect("inspect symlink alias");
+        let alias_identity =
+            thegn_core::worktree::inspect_registered(&root, &alias).expect("inspect symlink alias");
         assert_eq!(captured, alias_identity);
 
         let request = DrawerRequest::new(
@@ -1536,9 +1539,8 @@ mod tests {
             .status()
             .expect("recreate linked checkout");
         assert!(status.success());
-        let replacement =
-            capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree)
-                .expect("capture replacement checkout");
+        let replacement = capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree)
+            .expect("capture replacement checkout");
         assert_ne!(captured.generation(), replacement.generation());
         assert_ne!(captured, replacement);
         db.put_worktree(
@@ -1550,9 +1552,7 @@ mod tests {
             None,
         )
         .expect("mark fixture row remote");
-        assert!(
-            capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree).is_none()
-        );
+        assert!(capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree).is_none());
     }
 
     #[test]
@@ -1925,9 +1925,11 @@ mod tests {
             pane_id: 73,
         });
 
-        assert!(runtime
-            .decode_control(73, &cfg, b"\x1b]5379;clo")
-            .is_empty());
+        assert!(
+            runtime
+                .decode_control(73, &cfg, b"\x1b]5379;clo")
+                .is_empty()
+        );
         runtime.stash_visible(&cfg, &mut panes);
         runtime.show_target(
             &cfg,
@@ -1937,7 +1939,10 @@ mod tests {
             dir,
             None,
         );
-        assert_eq!(runtime.visible.as_ref().map(|visible| visible.pane_id), Some(73));
+        assert_eq!(
+            runtime.visible.as_ref().map(|visible| visible.pane_id),
+            Some(73)
+        );
         assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
     }
 
@@ -2062,7 +2067,13 @@ mod tests {
     fn generation_stamps_new_requests_and_alias_spellings_share_it() {
         let a = Path::new("/tmp/drawer-gen-stamp");
         let key = drawer_scope_key(DrawerScope::Worktree, a);
-        let first = DrawerRequest::new(DrawerScope::Worktree, key.clone(), FILES_OCCUPANT_ID, a, None);
+        let first = DrawerRequest::new(
+            DrawerScope::Worktree,
+            key.clone(),
+            FILES_OCCUPANT_ID,
+            a,
+            None,
+        );
         assert_eq!(first.generation, scope_generation(&key));
         let (mut panes, mut runtime) = forget_fixture();
         runtime.forget_worktree_panes(Path::new("/tmp/drawer-gen-stamp/"), &mut panes);
@@ -2367,6 +2378,7 @@ mod tests {
             drawer_scope_key(DrawerScope::Worktree, dir),
             FILES_OCCUPANT_ID,
             dir,
+            None,
         );
         let result = resolve_catching_panics(&request, |_| panic!("prepare() exploded"));
         let Err(error) = result else {
@@ -2385,6 +2397,7 @@ mod tests {
             drawer_scope_key(DrawerScope::Worktree, dir),
             FILES_OCCUPANT_ID,
             dir,
+            None,
         );
         let cfg = thegn_core::config::Config::default();
         set_desired_occupant(DrawerScope::Worktree, dir, Some(FILES_OCCUPANT_ID));
@@ -2429,7 +2442,7 @@ mod tests {
 
         request_occupant_spawn_with(
             &cfg,
-            request,
+            request.clone(),
             &spawner.pending,
             tx,
             spawner.waker.clone(),
@@ -2455,6 +2468,7 @@ mod tests {
             drawer_scope_key(DrawerScope::Worktree, dir),
             FILES_OCCUPANT_ID,
             dir,
+            None,
         );
         let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
         let (mut panes, mut runtime) = forget_fixture();
@@ -2508,6 +2522,7 @@ mod tests {
             DrawerScope::Worktree,
             FILES_OCCUPANT_ID,
             a,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2537,6 +2552,7 @@ mod tests {
             DrawerScope::Worktree,
             "tool:db",
             b,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2553,6 +2569,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2566,6 +2583,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2582,6 +2600,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             b,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2611,6 +2630,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             a,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2624,6 +2644,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             a,
+            None,
             &mut panes,
             Rect {
                 x: 0,
@@ -2665,6 +2686,7 @@ mod tests {
             &cfg,
             DrawerScope::Worktree,
             dir,
+            None,
             &mut panes,
             Rect {
                 x: 0,

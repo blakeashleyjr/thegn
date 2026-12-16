@@ -938,46 +938,49 @@ fn schedule_pending_kick_flush(
 ) {
     // One short-lived worker per pending burst, not per filesystem event. The
     // weak coverage reference cancels its delayed flush when this watcher drops.
-    let result = thegn_core::thread_name::try_spawn_named("thegn-kick", move || loop {
-        let delay = {
-            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(delay) = throttle.next_pending_delay(Instant::now()) else {
+    let flush_throttle = Arc::clone(&throttle);
+    let result = thegn_core::thread_name::try_spawn_named("thegn-kick", move || {
+        loop {
+            let delay = {
+                let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(delay) = throttle.next_pending_delay(Instant::now()) else {
+                    throttle.flush_scheduled = false;
+                    return;
+                };
+                delay
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let Some(coverage) = coverage.upgrade() else {
+                let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
                 throttle.flush_scheduled = false;
                 return;
             };
-            delay
-        };
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        let Some(coverage) = coverage.upgrade() else {
-            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
-            throttle.flush_scheduled = false;
-            return;
-        };
-        let _coverage = coverage;
-        let (kinds, pending) = {
-            let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
-            let kinds = throttle.plan(Instant::now(), EventKicks::default());
-            let pending = throttle.pending_head || throttle.pending_remote;
-            if !pending {
-                throttle.flush_scheduled = false;
+            let _coverage = coverage;
+            let (kinds, pending) = {
+                let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+                let kinds = throttle.plan(Instant::now(), EventKicks::default());
+                let pending = throttle.pending_head || throttle.pending_remote;
+                if !pending {
+                    throttle.flush_scheduled = false;
+                }
+                (kinds, pending)
+            };
+            let mut sent = false;
+            for kind in kinds {
+                sent |= tx.send(kind).is_ok(); // best-effort: send: the consumer may be gone
             }
-            (kinds, pending)
-        };
-        let mut sent = false;
-        for kind in kinds {
-            sent |= tx.send(kind).is_ok(); // best-effort: send: the consumer may be gone
-        }
-        if sent {
-            wake();
-        }
-        if !pending {
-            return;
+            if sent {
+                wake();
+            }
+            if !pending {
+                return;
+            }
         }
     });
     if let Err(error) = result {
-        let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut throttle = flush_throttle.lock().unwrap_or_else(|e| e.into_inner());
         throttle.flush_scheduled = false;
         tracing::debug!(target: "thegn::watch", %error, "could not schedule pending Git refresh kicks");
     }
@@ -1075,6 +1078,7 @@ fn publish_or_keep<W>(
 /// Build + register the diff fs-watcher for `cwd` (blocking: registration walks
 /// the tree and runs git commands — call it off the loop). `None` when no usable
 /// watcher could be attached or the directory-watch cap selects ticker fallback.
+#[cfg(test)]
 pub(crate) fn build_diff_watcher(cwd: &Path, sink: RefreshSink) -> Option<RecommendedWatcher> {
     build_diff_watcher_ordered(cwd, sink).map(|(_, watcher)| watcher)
 }
@@ -2503,12 +2507,7 @@ mod tests {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             wake_count.fetch_add(1, Ordering::SeqCst);
         });
-        schedule_pending_kick_flush(
-            throttle,
-            Arc::downgrade(&coverage),
-            tx,
-            wake,
-        );
+        schedule_pending_kick_flush(throttle, Arc::downgrade(&coverage), tx, wake);
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut got = Vec::new();
         while got.len() < 4 {
@@ -2518,10 +2517,7 @@ mod tests {
             assert!(Instant::now() < deadline, "pending kicks did not flush");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            got,
-            ["Pr", "Pr", "Ci { force: false }", "PrQueue"]
-        );
+        assert_eq!(got, ["Pr", "Pr", "Ci { force: false }", "PrQueue"]);
         while wakes.load(Ordering::SeqCst) < 2 {
             assert!(Instant::now() < deadline, "flush did not wake the loop");
             std::thread::sleep(Duration::from_millis(10));

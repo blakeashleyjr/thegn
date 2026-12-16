@@ -1994,6 +1994,7 @@ fn env_halt_reason_never_spawns_git_for_a_worktree_without_a_repo_root_row() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture command")]
 fn cold_linked_worktree_halt_uses_the_canonical_repo_overlay_root() {
     with_temp_state("halt-cold-linked-root", || {
         let scratch = std::env::temp_dir().join(format!(
@@ -3757,7 +3758,10 @@ fn credential_gate_refuses_lossy_registry_path_with_symlink_bound_credentials() 
         format!("{error:#}").contains("agent launch refused"),
         "{error:#}"
     );
-    assert!(format!("{error:#}").contains("replacement character"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("replacement character"),
+        "{error:#}"
+    );
 }
 
 /// THE-440: a permissioned launch through the real daemon seam (`command_for`

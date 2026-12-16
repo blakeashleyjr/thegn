@@ -608,8 +608,8 @@ fn path_identity(path: &Path) -> String {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
         use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
         let mut encoded = String::from("@raw:");
         for byte in path.as_os_str().as_bytes() {
             write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
@@ -635,7 +635,9 @@ fn path_from_identity(identity: &str) -> Option<PathBuf> {
                 return None;
             }
             let bytes = encoded
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     let pair = std::str::from_utf8(pair).ok()?;
                     u8::from_str_radix(pair, 16).ok()
@@ -697,6 +699,7 @@ mod tests {
     /// cache (lossy `caf\u{FFFD}.txt` only for display and matching), so the
     /// file search hit's `rel_path` names a file that exists.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn non_utf8_file_names_keep_their_exact_path_in_the_path_cache() {
         let Some(name) = crate::platform::test_non_utf8_file_name() else {
             return; // the OS cannot represent a non-UTF-8 file name
@@ -725,14 +728,25 @@ mod tests {
 
         let walked = walk_paths(root);
         assert!(walked.iter().any(|path| path.rel == colliding));
-        assert!(walked.iter().any(|path| path.rel == PathBuf::from(&name)));
+        assert!(
+            walked
+                .iter()
+                .any(|path| path.rel == std::path::Path::new(&name))
+        );
 
         rebuild(root);
         let hits = file_search(root, "caf", 10);
-        assert_eq!(hits.len(), 2, "ignored and colliding paths both searchable: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            2,
+            "ignored and colliding paths both searchable: {hits:?}"
+        );
         assert!(hits.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
         assert!(hits.iter().all(|hit| root.join(&hit.rel_path).is_file()));
-        assert!(hits.iter().any(|hit| hit.rel_path == PathBuf::from(&name)));
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rel_path == std::path::Path::new(&name))
+        );
         assert!(hits.iter().any(|hit| hit.rel_path == colliding));
         assert_eq!(
             hits.last().map(|hit| &hit.rel_path),
@@ -742,10 +756,13 @@ mod tests {
         // Files search above proves the ignored pass retained the exact name.
         // Remove the ignore rule so the content walker can return both labels.
         std::fs::write(root.join(".gitignore"), b"").unwrap();
-        let grep = content_search(root, "needle", 10);
+        let grep = content_search(root, "needle", 10, false, &|| false);
         assert_eq!(grep.len(), 2);
         assert!(grep.iter().all(|hit| hit.path == "caf\u{FFFD}.txt"));
-        assert!(grep.iter().any(|hit| hit.rel_path == PathBuf::from(&name)));
+        assert!(
+            grep.iter()
+                .any(|hit| hit.rel_path == std::path::Path::new(&name))
+        );
 
         let exact_identity = path_identity(&PathBuf::from(&name));
         assert_ne!(exact_identity, path_identity(&colliding));
@@ -785,7 +802,10 @@ mod tests {
         for i in 0..=MAX_ROOTS {
             let candidate = root(i);
             if candidate != victim {
-                assert!(cache.get(&candidate).is_some(), "{candidate:?} must survive");
+                assert!(
+                    cache.get(&candidate).is_some(),
+                    "{candidate:?} must survive"
+                );
             }
         }
     }

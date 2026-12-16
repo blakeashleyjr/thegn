@@ -318,7 +318,19 @@ mod tests {
             active: 0,
         };
 
-        reset_lead_group(&mut session, &mut panes, &lead_choice());
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        reset_lead_group(
+            &mut session,
+            &mut panes,
+            &lead_choice(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
 
         assert!(
             !panes.table.contains_key(&old_id),

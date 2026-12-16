@@ -290,7 +290,8 @@ fn char_literal_end_with(
                     if byte.is_ascii_hexdigit() {
                         digits += 1;
                         index += 1;
-                    } else if *byte == b'_' && digits > 0
+                    } else if *byte == b'_'
+                        && digits > 0
                         && bytes
                             .get(index + 1)
                             .is_some_and(|next| next.is_ascii_hexdigit())
@@ -444,43 +445,6 @@ pub fn code_only(body: &str) -> String {
             continue;
         }
         let character = body[index..].chars().next().expect("index is in body");
-        output.push(character);
-        index += character.len_utf8();
-    }
-    output
-}
-
-/// Replace every string, byte-string, raw-string and char literal in `code`
-/// with spaces of the same byte length, so byte offsets still line up with
-/// `code` but literal text can neither look like code nor hide statement
-/// boundaries (`;`, `{`, `}` inside a `format!` string).
-pub(crate) fn blank_literals(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let mut output = String::with_capacity(code.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let end = if let Some(end) = raw_string_end(bytes, index) {
-            Some(end)
-        } else if let Some(end) = char_literal_end(bytes, index) {
-            Some(end)
-        } else if bytes[index] == b'b'
-            && let Some(end) = char_literal_end(bytes, index + 1)
-        {
-            Some(end)
-        } else if bytes[index] == b'"' {
-            Some(quoted_string_end(bytes, index))
-        } else if bytes[index] == b'b' && bytes.get(index + 1) == Some(&b'"') {
-            Some(quoted_string_end(bytes, index + 1))
-        } else {
-            None
-        };
-        if let Some(end) = end {
-            let end = end.min(bytes.len());
-            output.extend(std::iter::repeat_n(' ', end - index));
-            index = end;
-            continue;
-        }
-        let character = code[index..].chars().next().expect("index is in code");
         output.push(character);
         index += character.len_utf8();
     }

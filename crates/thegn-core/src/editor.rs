@@ -451,7 +451,7 @@ fn shell_path(path: &Path, suffix: &str) -> String {
             .iter()
             .map(|byte| format!("\\{byte:03o}"))
             .collect::<String>();
-        return format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")");
+        format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")")
     }
     #[cfg(not(unix))]
     {
@@ -755,7 +755,10 @@ mod tests {
         assert!(launch.command.contains("\\351"), "{}", launch.command);
         assert!(launch.command.contains(":7"), "{}", launch.command);
         assert!(!launch.command.contains('�'), "{}", launch.command);
-        assert_eq!(target.path().as_os_str().as_bytes(), b"/work/tree/caf\xe9.txt");
+        assert_eq!(
+            target.path().as_os_str().as_bytes(),
+            b"/work/tree/caf\xe9.txt"
+        );
     }
 
     #[test]

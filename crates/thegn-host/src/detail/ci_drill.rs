@@ -652,7 +652,7 @@ mod tests {
         // The loop records the screen every frame before the fill lands.
         ov.note_screen(screen);
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
-        ov.set_ci_detail(&run, 0, tail, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
         let drawn = ov.inner_rect(screen).expect("box fits").rows;
         assert_eq!(ov.rows, drawn, "rows must match what the layer draws");
         for _ in 0..500 {
@@ -682,7 +682,7 @@ mod tests {
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
         // A panel fill can be applied before the event loop records its first
         // screen for painting.
-        ov.set_ci_detail(&run, 0, tail, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
         ov.note_screen(screen);
 
         let drawn = ov.inner_rect(screen).expect("box fits").rows;
@@ -717,15 +717,22 @@ mod tests {
         let mut ov = overlay_for_run(&run);
         ov.note_screen(tall_screen);
         let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
-        ov.set_ci_detail(&run, 0, tail, vec![], None, None);
+        ov.set_ci_detail(&run, 0, tail, None, vec![], None, None);
         for _ in 0..500 {
             ov.handle_wheel(1);
         }
-        assert_eq!(ov.scroll, ov.scroll_max(), "the tall-screen drill is at its end");
+        assert_eq!(
+            ov.scroll,
+            ov.scroll_max(),
+            "the tall-screen drill is at its end"
+        );
 
         ov.note_screen(short_screen);
         let drawn = ov.inner_rect(short_screen).expect("box fits").rows;
-        assert_eq!(ov.rows, drawn, "resize must fit the drill to the new screen");
+        assert_eq!(
+            ov.rows, drawn,
+            "resize must fit the drill to the new screen"
+        );
         assert_eq!(
             ov.scroll,
             ov.content_rows() - drawn,

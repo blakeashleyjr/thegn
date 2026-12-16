@@ -1928,9 +1928,11 @@ pub fn open_read_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::Fi
 
 #[cfg(test)]
 mod private_open_tests {
+    use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
     fn open_read_nofollow_returns_promptly_for_a_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("report.fifo");
@@ -1991,7 +1993,10 @@ mod private_open_tests {
         std::io::Write::write_all(&mut new_recording, b"new terminal output").unwrap();
         let mut old_observed = Vec::new();
         std::io::Read::read_to_end(&mut old_reader, &mut old_observed).unwrap();
-        assert!(old_observed.is_empty(), "the old descriptor cannot read the new inode");
+        assert!(
+            old_observed.is_empty(),
+            "the old descriptor cannot read the new inode"
+        );
         drop(new_recording);
 
         let metadata = std::fs::metadata(&path).unwrap();
