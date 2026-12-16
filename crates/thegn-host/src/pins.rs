@@ -557,7 +557,7 @@ fn pin_spawn_failure_cause(error: &anyhow::Error) -> &'static str {
         .chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())
         .map(std::io::Error::kind);
-    let cause = match kind {
+    match kind {
         Some(ErrorKind::NotFound) => "program or working directory not found",
         Some(ErrorKind::PermissionDenied) => "permission denied",
         Some(ErrorKind::InvalidInput) => "invalid process configuration",
@@ -583,8 +583,7 @@ fn pin_spawn_failure_cause(error: &anyhow::Error) -> &'static str {
                 "operating system could not start the process"
             }
         }
-    };
-    cause
+    }
 }
 
 #[cfg(test)]
