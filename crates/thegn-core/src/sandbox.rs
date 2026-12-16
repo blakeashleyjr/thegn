@@ -6733,31 +6733,18 @@ impl Eq for SecretEnvFile {}
 
 impl Drop for SecretEnvFileOwner {
     fn drop(&mut self) {
-        if self.armed.load(std::sync::atomic::Ordering::Relaxed) {
-            let dir = self.dir.clone();
-            let path = self.path.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name("thegn-secret-env-cleanup".into())
-                .spawn(move || {
-                    if let Err(error) = remove_oci_env_file_in(&dir, &path)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::debug!(
-                            target: "thegn::sandbox",
-                            %error,
-                            path = %path.display(),
-                            "unable to remove unspawned systemd secret env-file"
-                        );
-                    }
-                })
-            {
-                tracing::debug!(
-                    target: "thegn::sandbox",
-                    %error,
-                    path = %self.path.display(),
-                    "unable to schedule unspawned systemd secret env-file cleanup"
-                );
-            }
+        // Remove the secret before the drop returns: one unlink is cheap, and a
+        // deferred removal could be lost when the process exits first.
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
+            && let Err(error) = remove_oci_env_file_in(&self.dir, &self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                target: "thegn::sandbox",
+                %error,
+                path = %self.path.display(),
+                "unable to remove unspawned systemd secret env-file"
+            );
         }
     }
 }
