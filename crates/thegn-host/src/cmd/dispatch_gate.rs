@@ -72,17 +72,19 @@ pub(crate) fn pipeline_merge_admission(
     let spellings = pipeline_spellings(db, worktree, &canonical)?;
     let spellings = spellings.iter().map(String::as_str).collect::<Vec<_>>();
     let rows = db.pipeline_rows_for_worktree_paths(&spellings)?;
-    let (row, gate_state, reason) = match gating_row(&rows) {
+    let (row, gate_state, reason, gate_hint) = match gating_row(&rows) {
         GatingRow::None => return Ok(()),
         GatingRow::Unfinished(row) => (
             row,
             "unfinished".to_string(),
             format!("is still {}", row.status.as_str()),
+            false,
         ),
         GatingRow::Unrecognized(row) => (
             row,
             "unrecognized".to_string(),
             "has an unrecognized status".to_string(),
+            false,
         ),
         GatingRow::Finished(row) => {
             let latest = db.latest_gate_attestation(row.id)?;
@@ -99,7 +101,7 @@ pub(crate) fn pipeline_merge_admission(
             } else {
                 return Ok(());
             };
-            (row, trusted.token().to_string(), reason)
+            (row, trusted.token().to_string(), reason, true)
         }
     };
     if let Some(why) = admin_why {
@@ -117,6 +119,7 @@ pub(crate) fn pipeline_merge_admission(
         worktree: worktree.to_string(),
         row: row.id,
         reason,
+        gate_hint,
     }))
 }
 
@@ -1500,10 +1503,13 @@ mod tests {
         let result =
             pipeline_merge_admission(&db, &repo_path.display().to_string(), &candidate, None);
         assert!(matches!(
-            result,
+            &result,
             Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
-                .is_some_and(|refusal| refusal.reason.contains("still queued"))
+                .is_some_and(|refusal| refusal.reason.contains("still queued") && !refusal.gate_hint)
         ));
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains("finish or reconcile the row"), "{text}");
+        assert!(!text.contains("dispatch gate"), "{text}");
     }
 
     #[test]
