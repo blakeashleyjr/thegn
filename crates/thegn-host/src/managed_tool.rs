@@ -2458,12 +2458,9 @@ mod tests {
             assert!(stream.read(&mut request).unwrap() > 0);
             write_http_body(&mut stream, b"wrong agent-browser bytes");
         });
-        let error = acquire_github_release(
-            &tool,
-            asset,
-            &format!("http://{address}/agent-browser"),
-        )
-        .unwrap_err();
+        let error =
+            acquire_github_release(&tool, asset, &format!("http://{address}/agent-browser"))
+                .unwrap_err();
         server.join().unwrap();
         assert!(error.to_string().contains("SHA-256 mismatch"));
         assert!(!tool.bin_path().exists());

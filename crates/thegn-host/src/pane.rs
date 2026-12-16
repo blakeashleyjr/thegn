@@ -2470,11 +2470,22 @@ mod tests {
             "yazi"
         );
         assert_eq!(
-            program_name(&["sh".into(), "./script.sh".into(), "-ec".into(), "yazi".into()]),
+            program_name(&[
+                "sh".into(),
+                "./script.sh".into(),
+                "-ec".into(),
+                "yazi".into()
+            ]),
             "sh"
         );
         assert_eq!(
-            program_name(&["sh".into(), "-s".into(), "--".into(), "-ec".into(), "yazi".into()]),
+            program_name(&[
+                "sh".into(),
+                "-s".into(),
+                "--".into(),
+                "-ec".into(),
+                "yazi".into()
+            ]),
             "sh"
         );
         // A login shell with no inline command is just the shell.
@@ -3996,11 +4007,7 @@ mod tests {
             Box::pin(async move {
                 self.open_calls
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let result = self.opens
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .flatten();
+                let result = self.opens.lock().unwrap().pop_front().flatten();
                 match result {
                     Some(session) => Ok(session),
                     None => {
@@ -4103,7 +4110,11 @@ mod tests {
             _spec: &'a thegn_svc::provider::ExecSpec,
         ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
             Box::pin(async move {
-                if self.open_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                if self
+                    .open_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                {
                     self.first
                         .lock()
                         .unwrap()
@@ -4183,7 +4194,10 @@ mod tests {
         frames_tx
             .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
             .unwrap();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Output(9, _))
+        ));
         assert_eq!(pid_cell.load(std::sync::atomic::Ordering::Relaxed), 4242);
 
         drop(frames_tx);
@@ -4201,12 +4215,18 @@ mod tests {
             "authoritative absence must clear the old pid before awaiting replacement"
         );
         source.allow_replacement.notify_one();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::SessionFallback(9))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::SessionFallback(9))
+        ));
         // Output from the reopened session confirms the paused open completed.
         frames_tx2
             .blocking_send(ExecFrame::Stdout(b"fresh".to_vec()))
             .unwrap();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Output(9, _))
+        ));
         assert_eq!(
             pid_cell.load(std::sync::atomic::Ordering::Relaxed),
             0,
@@ -4253,7 +4273,10 @@ mod tests {
         frames_tx
             .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
             .unwrap();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Output(9, _))
+        ));
 
         drop(frames_tx);
         match recv_event(&rt, &mut rx) {
@@ -4263,7 +4286,10 @@ mod tests {
         frames_tx2
             .blocking_send(ExecFrame::Stdout(b"fresh".to_vec()))
             .unwrap();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Output(9, _))
+        ));
         assert_eq!(*health.lock().unwrap(), vec![true, false, true]);
     }
 
@@ -4306,9 +4332,15 @@ mod tests {
         frames_tx
             .blocking_send(ExecFrame::Stdout(b"pre".to_vec()))
             .unwrap();
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Output(9, _))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Output(9, _))
+        ));
         drop(frames_tx);
-        assert!(matches!(recv_event(&rt, &mut rx), Some(PaneEvent::Exit(9, None))));
+        assert!(matches!(
+            recv_event(&rt, &mut rx),
+            Some(PaneEvent::Exit(9, None))
+        ));
         assert_eq!(open_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(launched.load(std::sync::atomic::Ordering::Relaxed), 1);
     }

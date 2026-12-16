@@ -278,10 +278,7 @@ fn remove_rerere_entry(path: &Path) -> std::io::Result<()> {
     Directory::open(path, None)?.remove_tree()
 }
 
-fn prune_rerere_entries_with(
-    rr_cache: &Path,
-    remove_entry: impl Fn(&Path) -> std::io::Result<()>,
-) {
+fn prune_rerere_entries_with(rr_cache: &Path, remove_entry: impl Fn(&Path) -> std::io::Result<()>) {
     let Ok(items) = std::fs::read_dir(rr_cache) else {
         return;
     };

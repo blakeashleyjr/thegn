@@ -1070,7 +1070,10 @@ mod tests {
 
         assert!(rendered.contains("sampling system stats"), "{rendered}");
         assert!(rendered.contains("LOOP"), "{rendered}");
-        assert!(rendered.contains("REMOTE") && rendered.contains("warn"), "{rendered}");
+        assert!(
+            rendered.contains("REMOTE") && rendered.contains("warn"),
+            "{rendered}"
+        );
         assert!(rendered.contains("sandbox restarted"), "{rendered}");
     }
 }

@@ -225,7 +225,6 @@ SHALL be resolved to the provider's issue id before the create mutation.
   Linear account
 - **THEN** creation returns an error before sending the create mutation
 
-
 ### Requirement: Router reads validate tracker identity per row and per request
 
 The issue router SHALL validate each returned row's provider/id identity
@@ -292,7 +291,6 @@ closed and is never sent as a literal bearer token.
 - **WHEN** the stored Kaneo token is a `keyring:` reference and no host
   resolver is installed
 - **THEN** the backend sends no bearer derived from the reference text
-
 
 #### Scenario: An update result keeps the issue's blockers
 

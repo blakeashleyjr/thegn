@@ -129,9 +129,7 @@ mod tests {
         let m = model_with_chords();
         for (c, l) in rows(&m, 24, 20) {
             assert!(
-                1 + UnicodeWidthStr::width(c.as_str())
-                    + 1
-                    + UnicodeWidthStr::width(l.as_str())
+                1 + UnicodeWidthStr::width(c.as_str()) + 1 + UnicodeWidthStr::width(l.as_str())
                     <= 24,
                 "{c} {l}"
             );

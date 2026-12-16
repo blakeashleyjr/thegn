@@ -804,9 +804,10 @@ mod tests {
         assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
 
         let resources = [(String::new(), "prior".to_owned())];
-        assert!(db
-            .delete_calendar_events_by_href("acct", &resources)
-            .is_err());
+        assert!(
+            db.delete_calendar_events_by_href("acct", &resources)
+                .is_err()
+        );
         assert!(db.conn().is_autocommit());
         assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
 

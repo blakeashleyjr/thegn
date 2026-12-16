@@ -305,7 +305,11 @@ pub fn discard_created_home(
     home.remove_file(OWNER_MANIFEST)?;
     let still_created_home = parent
         .open_child_nofollow(&component)?
-        .is_some_and(|current| current.identity_handle().is_ok_and(|id| &id == created_identity));
+        .is_some_and(|current| {
+            current
+                .identity_handle()
+                .is_ok_and(|id| &id == created_identity)
+        });
     if !still_created_home {
         restore_owner_manifest(&home, provider_id, name, created_identity)?;
         return Ok(false);
@@ -2967,11 +2971,9 @@ mod tests {
         let (home_path, identity) =
             create_managed_home_with_identity("codex", "restore-marker").unwrap();
         let anchor = state.state_home().join("thegn");
-        let parent = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
         let home = parent
             .open_child_nofollow(&home_component("restore-marker"))
             .unwrap()

@@ -534,7 +534,9 @@ pub(crate) fn wire_cli(cfg: &Config, remove: bool) -> Result<()> {
             .join(mcp_file_name(PAIRING_LABEL))
             .display()
     );
-    thegn_core::outln!("(only the bare `lead` pairing was rotated; running tab Leads keep working)");
+    thegn_core::outln!(
+        "(only the bare `lead` pairing was rotated; running tab Leads keep working)"
+    );
     Ok(())
 }
 

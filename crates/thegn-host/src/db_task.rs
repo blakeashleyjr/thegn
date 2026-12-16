@@ -1029,9 +1029,11 @@ mod tests {
         assert_eq!(shutdown.pending, 0);
         assert_eq!(shutdown.dropped, 0);
         assert_eq!(shutdown.critical_lost, 1);
-        assert!(shutdown_notice(&shutdown)
-            .unwrap()
-            .contains("1 required write(s) lost"));
+        assert!(
+            shutdown_notice(&shutdown)
+                .unwrap()
+                .contains("1 required write(s) lost")
+        );
         // A later write still reaches a live writer.
         assert!(enqueue(&writer, |db| {
             db.set_ui_state("t", "later", "yes").unwrap();

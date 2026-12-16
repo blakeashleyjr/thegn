@@ -62,7 +62,15 @@ pub fn emit_with_facts(
     facts: EventFacts,
 ) -> anyhow::Result<i64> {
     let state = crate::notify::global();
-    emit_with_route(db, kind, source_ref, message, worktree, facts, state.as_deref())
+    emit_with_route(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state.as_deref(),
+    )
 }
 
 pub(crate) fn emit_with_route(
@@ -96,7 +104,15 @@ pub fn emit_once(
 ) -> anyhow::Result<bool> {
     let facts = EventFacts::default();
     let state = crate::notify::global();
-    emit_once_with_route(db, kind, source_ref, message, worktree, facts, state.as_deref())
+    emit_once_with_route(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state.as_deref(),
+    )
 }
 
 pub(crate) fn emit_once_with_route(

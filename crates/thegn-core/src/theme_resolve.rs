@@ -600,7 +600,6 @@ mod tests {
         assert_eq!(p.activity_waiting, crate::theme::HUE_RED);
     }
 
-
     #[test]
     fn hex_helpers_reject_sign_prefixed_digits() {
         assert!(parse_hex_rgb("#+12345").is_none());

@@ -1010,13 +1010,11 @@ mod tests {
             .prefix("thegn-ics-probe-")
             .tempdir_in(&home)
             .expect("temporary directory inside the configured home");
-        std::fs::write(temp.path().join("cal.ics"), "BEGIN:VCALENDAR\n")
-            .expect("calendar fixture");
+        std::fs::write(temp.path().join("cal.ics"), "BEGIN:VCALENDAR\n").expect("calendar fixture");
         let target = temp.path().join("target.ics");
         std::fs::write(&target, "BEGIN:VCALENDAR\n").expect("symlink target fixture");
         let link = temp.path().join("linked.ics");
-        thegn_core::fsperm::create_symlink(&target, &link, false)
-            .expect("symlink fixture");
+        thegn_core::fsperm::create_symlink(&target, &link, false).expect("symlink fixture");
         let relative_home_path = temp
             .path()
             .strip_prefix(&home)

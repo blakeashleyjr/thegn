@@ -308,18 +308,18 @@ mod tests {
 
     #[test]
     fn drawer_and_status_separator_uses_the_ascii_glyph_set() {
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Ascii,
-            || {
-                let mut model = model_with(&["drawer", "status"]);
-                model.drawer_bar.occupant_count = 1;
-                model.status = "ready".into();
-                let (segs, _) = left_layout(&model, 80);
-                let text: String = segs.iter().map(|segment| segment.text.as_str()).collect();
-                assert!(text.contains("ready"), "status widget is visible: {text:?}");
-                assert!(text.contains(" - "), "separator uses active ASCII middot: {text:?}");
-                assert!(text.is_ascii(), "ASCII glyph mode paints ASCII: {text:?}");
-            },
-        );
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+            let mut model = model_with(&["drawer", "status"]);
+            model.drawer_bar.occupant_count = 1;
+            model.status = "ready".into();
+            let (segs, _) = left_layout(&model, 80);
+            let text: String = segs.iter().map(|segment| segment.text.as_str()).collect();
+            assert!(text.contains("ready"), "status widget is visible: {text:?}");
+            assert!(
+                text.contains(" - "),
+                "separator uses active ASCII middot: {text:?}"
+            );
+            assert!(text.is_ascii(), "ASCII glyph mode paints ASCII: {text:?}");
+        });
     }
 }

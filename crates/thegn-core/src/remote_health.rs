@@ -182,15 +182,9 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
             "loadavg" => {
                 let values: Option<Vec<f64>> = rest
                     .split_whitespace()
-                    .map(|x| {
-                        x.parse::<f64>()
-                            .ok()
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                    })
+                    .map(|x| x.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0))
                     .collect();
-                s.load = values.and_then(|v| {
-                    (v.len() == 3).then(|| [v[0], v[1], v[2]])
-                });
+                s.load = values.and_then(|v| (v.len() == 3).then(|| [v[0], v[1], v[2]]));
             }
             "cpus" => s.cpus = rest.parse().ok(),
             "MemTotal:" => s.mem_total_kib = kib_field(rest),

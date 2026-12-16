@@ -285,8 +285,9 @@ mod tests {
         let state = thegn_core::testenv::IsolatedState::new();
         let home = state.root().to_path_buf();
         write(&home.join(".codex/auth.json"), b"LIVE-SECRET");
-        let homes: BTreeMap<String, String> =
-            [("codex".to_string(), " ".to_string())].into_iter().collect();
+        let homes: BTreeMap<String, String> = [("codex".to_string(), " ".to_string())]
+            .into_iter()
+            .collect();
         let (payloads, skipped) =
             read_host_logins_in(&agents(&["codex"]), &homes, &|_| None, &home);
         assert!(payloads.is_empty());

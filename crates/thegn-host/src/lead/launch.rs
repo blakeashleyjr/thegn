@@ -1606,7 +1606,10 @@ mod tests {
                 current_exe: &current_exe,
             },
         );
-        assert!(result.is_err(), "the injected non-loopback listener must fail");
+        assert!(
+            result.is_err(),
+            "the injected non-loopback listener must fail"
+        );
 
         let mut live: Vec<String> = db
             .pairings()

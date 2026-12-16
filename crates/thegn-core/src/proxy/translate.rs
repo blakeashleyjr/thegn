@@ -1262,9 +1262,15 @@ mod tests {
         );
         let sse = String::from_utf8(openai_completion_to_stream(raw.as_bytes(), 1, "f").unwrap())
             .unwrap();
-        assert!(sse.contains(&format!("\"prompt_tokens\":{}", u64::MAX)), "{sse}");
+        assert!(
+            sse.contains(&format!("\"prompt_tokens\":{}", u64::MAX)),
+            "{sse}"
+        );
         assert!(sse.contains("\"completion_tokens\":1"), "{sse}");
-        assert!(sse.contains(&format!("\"total_tokens\":{}", u64::MAX)), "{sse}");
+        assert!(
+            sse.contains(&format!("\"total_tokens\":{}", u64::MAX)),
+            "{sse}"
+        );
     }
 
     #[test]

@@ -1056,10 +1056,7 @@ mod tests {
         let rows = surface.screen_cells();
         let prompt: String = rows[0].iter().map(|cell| cell.str()).collect();
         assert!(prompt.contains("/ z█"), "search prompt missing: {prompt:?}");
-        let below: String = rows[1]
-            .iter()
-            .map(|cell| cell.str().to_string())
-            .collect();
+        let below: String = rows[1].iter().map(|cell| cell.str().to_string()).collect();
         assert_eq!(
             below.trim(),
             "neighbor",

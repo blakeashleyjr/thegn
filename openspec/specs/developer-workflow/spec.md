@@ -50,7 +50,6 @@ and package predicate SHALL be scoped to that shell's Android SDK composition.
   provide the NDK host build
 - **THEN** the shell remains evaluable without exporting Android SDK or NDK paths
 
-
 ### Requirement: Smoke and just recipes use the active Cargo binary
 
 The smoke script and just recipes that build and run `thegn` SHALL resolve the

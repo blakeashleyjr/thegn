@@ -1530,9 +1530,8 @@ fn vercel_policy_domains(
         .any(|d| {
             domains.iter().any(|a| {
                 a == "*"
-                    || a.strip_prefix("*.").is_some_and(|s| {
-                        d.domain == s || d.domain.ends_with(&format!(".{s}"))
-                    })
+                    || a.strip_prefix("*.")
+                        .is_some_and(|s| d.domain == s || d.domain.ends_with(&format!(".{s}")))
             })
         });
     if covered {

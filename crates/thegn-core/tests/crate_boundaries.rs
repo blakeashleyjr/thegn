@@ -223,11 +223,9 @@ fn portable_forbidden_rule_flags_substrates() {
     assert_eq!(problems.len(), 3, "{problems:?}");
     for dependency in ["tokio", "tree-sitter-rust", "thegn-core"] {
         assert!(
-            problems
-                .iter()
-                .any(|problem| {
-                    problem.contains(format!("depends directly on `{dependency}`").as_str())
-                }),
+            problems.iter().any(|problem| {
+                problem.contains(format!("depends directly on `{dependency}`").as_str())
+            }),
             "{dependency} was not flagged: {problems:?}"
         );
     }

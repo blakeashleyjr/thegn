@@ -941,9 +941,9 @@ pub(super) fn paint_interface_spark(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{InterfaceHistory, NetworkModel};
     use super::band_ghz;
     use super::interface_peak;
-    use super::super::{InterfaceHistory, NetworkModel};
 
     #[test]
     fn wifi_band_boundaries_follow_the_regulatory_bands() {

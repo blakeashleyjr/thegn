@@ -1823,8 +1823,8 @@ impl RemoteProvider for VpsProvider {
                 })
                 .await?
             };
-            let custody_present = custody_check
-                .context("vps: validate managed SSH custody before destroy")?;
+            let custody_present =
+                custody_check.context("vps: validate managed SSH custody before destroy")?;
             // Resolve name → vendor instance id (registry first, then the API).
             let record = record?;
             // The ledger is shared with Fly and the other VPS vendor: a record
@@ -3277,10 +3277,15 @@ mod tests {
 
         let error = provider.destroy(name).await.unwrap_err();
         assert!(error.to_string().contains("another provider account"));
-        assert_eq!(registry::read(name).map(|record| record.instance_id), Some("42".into()));
-        assert!(thegn_core::managed_ssh::read("hetzner", &custody_account, name)
-            .unwrap()
-            .is_some());
+        assert_eq!(
+            registry::read(name).map(|record| record.instance_id),
+            Some("42".into())
+        );
+        assert!(
+            thegn_core::managed_ssh::read("hetzner", &custody_account, name)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -3298,7 +3303,9 @@ mod tests {
             let started_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
             let release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
                 let request_count = request_count.clone();
                 let started_tx = started_tx.clone();
                 let release_rx = release_rx.clone();
@@ -3310,7 +3317,8 @@ mod tests {
                     let response = if first.starts_with("DELETE /servers/42 ") {
                         (200, "{}".to_string())
                     } else if first.starts_with("GET /servers?") {
-                        let ordinal = request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let ordinal =
+                            request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if ordinal == 0 {
                             if let Some(sender) = started_tx.lock().await.take() {
                                 let _ = sender.send(());
@@ -3326,7 +3334,10 @@ mod tests {
                         (500, "{}".to_string())
                     };
                     let (code, body) = response;
-                    let output = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let output = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = socket.write_all(output.as_bytes()).await;
                 });
             }

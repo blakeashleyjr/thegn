@@ -143,7 +143,10 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
     let Some(prefix_len) = first_wildcard else {
         return pattern == value;
     };
-    if !value.as_bytes().starts_with(&pattern.as_bytes()[..prefix_len]) {
+    if !value
+        .as_bytes()
+        .starts_with(&pattern.as_bytes()[..prefix_len])
+    {
         return false;
     }
 

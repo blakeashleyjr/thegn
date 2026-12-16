@@ -149,11 +149,9 @@ pub(crate) fn run_warning(
 ) -> Option<String> {
     match observe_outcome_with_reason(loc, admitted, remote_head, lease_current) {
         Ok(outcome) => outcome.and_then(|outcome| outcome_warning(number, outcome, cfg)),
-        Err(error) => {
-            Some(format!(
-                "PR #{number}: thegn could not prove who moved the PR head ({error}); the completed attempt is recorded and the next refresh re-evaluates the row"
-            ))
-        }
+        Err(error) => Some(format!(
+            "PR #{number}: thegn could not prove who moved the PR head ({error}); the completed attempt is recorded and the next refresh re-evaluates the row"
+        )),
     }
 }
 

@@ -23,7 +23,7 @@ else
   echo "check-wasm failed outside nix develop" >&2
   exit 1
 fi
-if [[ "$output" != *"check-wasm: SKIP outside 'nix develop'"* ]]; then
+if [[ $output != *"check-wasm: SKIP outside 'nix develop'"* ]]; then
   printf '%s\n' "$output" >&2
   echo "check-wasm did not print the outside-shell SKIP" >&2
   exit 1

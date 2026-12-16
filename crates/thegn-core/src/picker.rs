@@ -222,7 +222,10 @@ mod tests {
 
     #[test]
     fn external_picker_removes_only_its_line_terminator() {
-        assert_eq!(choice_from_stdout(b"selected\n").as_deref(), Some("selected"));
+        assert_eq!(
+            choice_from_stdout(b"selected\n").as_deref(),
+            Some("selected")
+        );
         assert_eq!(choice_from_stdout(b"\n"), None);
     }
 }

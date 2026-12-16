@@ -383,9 +383,7 @@ mod tests {
             .unwrap();
         db.set_model_proxy_kill_switch("global", true).unwrap();
 
-        let returned = db
-            .add_model_proxy_spend("global", 1, 0.0, 1001, 0)
-            .unwrap();
+        let returned = db.add_model_proxy_spend("global", 1, 0.0, 1001, 0).unwrap();
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
 
         assert_eq!(stored.spent_tokens, i64::MAX);

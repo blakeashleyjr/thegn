@@ -958,9 +958,8 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
 mod tests {
     use super::{
         DaemonSessions, build_sections, child_rows, fmt_policy, live_only, loop_cells,
-        plugin_rows_table,
-        plugin_sections, policy_cells, session_rows, sessions_note, tail_cell, tail_only,
-        tilde_with,
+        plugin_rows_table, plugin_sections, policy_cells, session_rows, sessions_note, tail_cell,
+        tail_only, tilde_with,
     };
     use crate::chrome::{DaemonStatus, FrameModel, S};
     use crate::compositor::Rect;

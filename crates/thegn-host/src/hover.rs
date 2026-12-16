@@ -178,8 +178,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let mut piece = String::new();
         for grapheme in Graphemes::new(word) {
             if !piece.is_empty()
-                && UnicodeWidthStr::width(piece.as_str()) + UnicodeWidthStr::width(grapheme)
-                    > width
+                && UnicodeWidthStr::width(piece.as_str()) + UnicodeWidthStr::width(grapheme) > width
             {
                 pieces.push(std::mem::take(&mut piece));
             }
@@ -193,11 +192,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let word = word.as_str();
         if cur.is_empty() {
             cur.push_str(word);
-        } else if UnicodeWidthStr::width(cur.as_str())
-            + 1
-            + UnicodeWidthStr::width(word)
-            <= width
-        {
+        } else if UnicodeWidthStr::width(cur.as_str()) + 1 + UnicodeWidthStr::width(word) <= width {
             cur.push(' ');
             cur.push_str(word);
         } else {
@@ -283,7 +278,10 @@ mod tests {
         let lines = markdown_to_lines(&format!("see {url} here"), 20);
         let t = texts(&lines);
         for l in &t {
-            assert!(UnicodeWidthStr::width(l.as_str()) <= 20, "line too wide: {l:?}");
+            assert!(
+                UnicodeWidthStr::width(l.as_str()) <= 20,
+                "line too wide: {l:?}"
+            );
         }
         // Nothing is lost: the pieces reassemble into the original word.
         assert!(t.concat().replace(' ', "").contains(&url), "{t:?}");

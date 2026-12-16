@@ -493,10 +493,16 @@ mod tests {
                 (old_period as u64 + 2) * 1000,
             );
             assert_eq!(repeated.len(), 1);
-            assert_eq!(persist_event(db, notify, &repeated[0]), UsageAlertWrite::Updated);
+            assert_eq!(
+                persist_event(db, notify, &repeated[0]),
+                UsageAlertWrite::Updated
+            );
             let rows = db.get_all_notifications(10).unwrap();
             assert_eq!(rows.iter().filter(|row| !row.read).count(), 1);
-            assert!(rows.iter().any(|row| !row.read && row.message.contains("80%")));
+            assert!(
+                rows.iter()
+                    .any(|row| !row.read && row.message.contains("80%"))
+            );
         });
     }
 

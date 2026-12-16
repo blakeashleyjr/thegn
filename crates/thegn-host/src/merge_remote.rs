@@ -2267,7 +2267,10 @@ mod tests {
             text.starts_with("bundle producer timed out while bundling feat"),
             "{text}"
         );
-        assert!(text.contains("bundle ingestion timed out after 0 seconds"), "{text}");
+        assert!(
+            text.contains("bundle ingestion timed out after 0 seconds"),
+            "{text}"
+        );
         assert!(!text.contains("unreachable"), "{text}");
     }
 

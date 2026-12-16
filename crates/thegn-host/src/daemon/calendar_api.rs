@@ -336,7 +336,6 @@ mod tests {
         assert!(rows[1]["day_delta"].is_number());
     }
 
-
     #[test]
     fn custom_world_clock_format_renders_its_zone_offset() {
         let cfg = CalendarConfig {

@@ -1606,8 +1606,8 @@ mod tests {
         let account_home = linked.join("work/.claude");
         std::fs::create_dir_all(&account_home).unwrap();
         let resolved_home = target.join("work/.claude");
-        let account = AccountUsage::unavailable("claude", "work", "offline")
-            .with_home(account_home);
+        let account =
+            AccountUsage::unavailable("claude", "work", "offline").with_home(account_home);
 
         assert!(account_hidden_in(
             &[resolved_home.to_string_lossy().into_owned()],
@@ -1615,7 +1615,10 @@ mod tests {
             root.path(),
         ));
         assert!(account_hidden_in(
-            &[linked.join("work/./.claude/").to_string_lossy().into_owned()],
+            &[linked
+                .join("work/./.claude/")
+                .to_string_lossy()
+                .into_owned()],
             &account,
             root.path(),
         ));

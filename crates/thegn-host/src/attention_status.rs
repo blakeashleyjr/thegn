@@ -1102,7 +1102,10 @@ mod tests {
         cold_db.put_session_attention(&hand("s1", 10)).unwrap();
         let (rows, edges) = read_attention_snapshot(&cold_db, &mut cold);
         assert_eq!(rows.len(), 1);
-        assert!(edges.is_empty(), "the first successful snapshot is a baseline");
+        assert!(
+            edges.is_empty(),
+            "the first successful snapshot is a baseline"
+        );
 
         // A failed read between identical snapshots must preserve the memo
         // and avoid routing a duplicate edge after recovery.

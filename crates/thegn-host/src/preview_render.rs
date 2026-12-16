@@ -19,17 +19,16 @@ pub fn csv_lines(table: &CsvTable) -> Vec<String> {
         return vec!["(empty table)".to_string()];
     }
     let widths = &table.col_widths;
-    let mut out = Vec::with_capacity(
-        table
-            .rows
-            .len()
-            .min(crate::preview_pane::PREVIEW_MAX_LINES),
-    );
+    let mut out = Vec::with_capacity(table.rows.len().min(crate::preview_pane::PREVIEW_MAX_LINES));
     let mut total_bytes = 0;
 
     let mut iter = table.rows.iter();
     if let Some(header) = iter.next() {
-        if !push_csv_line(&mut out, render_row(header, table.cols, widths), &mut total_bytes) {
+        if !push_csv_line(
+            &mut out,
+            render_row(header, table.cols, widths),
+            &mut total_bytes,
+        ) {
             return out;
         }
         // Underline the header, matching the grid layout (─ under cells, ┼ under separators).
@@ -144,8 +143,7 @@ fn append_bounded(line: &mut String, fragment: &str) -> bool {
 /// not allocate their padded grid strings.
 fn push_csv_line(out: &mut Vec<String>, line: String, total_bytes: &mut usize) -> bool {
     if out.len() < crate::preview_pane::PREVIEW_MAX_LINES
-        && (*total_bytes).saturating_add(line.len())
-            <= crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES
+        && (*total_bytes).saturating_add(line.len()) <= crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES
     {
         *total_bytes += line.len();
         out.push(line);

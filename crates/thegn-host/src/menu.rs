@@ -353,9 +353,7 @@ impl MenuOverlay {
             .saturating_add(cells(" menu "))
             .saturating_add(3);
         let row = |it: &MenuItem| {
-            2 + it
-                .key
-                .map_or(0, |key| cells(&format!(" {key} ")) + 1)
+            2 + it.key.map_or(0, |key| cells(&format!(" {key} ")) + 1)
                 + cells(&it.label)
                 + it.note.as_ref().map_or(0, |n| 2 + cells(n))
         };
@@ -1858,9 +1856,10 @@ impl InputOverlay {
             Some(t) => t.badge(),
             None => " input ".into(),
         };
-        let title_and_badge = thegn_core::ui_text::text_cells(
-            &crate::chrome_text::chrome_safe_text(&self.title),
-        ) + thegn_core::ui_text::text_cells(&badge) + 3;
+        let title_and_badge =
+            thegn_core::ui_text::text_cells(&crate::chrome_text::chrome_safe_text(&self.title))
+                + thegn_core::ui_text::text_cells(&badge)
+                + 3;
         let spec = LayerSpec {
             title: crate::chrome_text::chrome_safe_text(&self.title).into_owned(),
             badge: Some(badge),
@@ -2732,8 +2731,7 @@ mod tests {
             .map(|it| {
                 2 + it.key.map_or(0, |key| {
                     thegn_core::ui_text::text_cells(&format!(" {key} ")) + 1
-                })
-                    + thegn_core::ui_text::text_cells(&it.label)
+                }) + thegn_core::ui_text::text_cells(&it.label)
                     + it.note.as_ref().map_or(0, |n| 2 + n.chars().count())
             })
             .max()
@@ -2756,7 +2754,10 @@ mod tests {
             },
         );
         let rendered = surface.screen_chars_to_string();
-        assert!(rendered.contains(" 界 "), "wide hotkey chip missing: {rendered:?}");
+        assert!(
+            rendered.contains(" 界 "),
+            "wide hotkey chip missing: {rendered:?}"
+        );
         assert!(rendered.contains(label), "label was clipped: {rendered:?}");
     }
 

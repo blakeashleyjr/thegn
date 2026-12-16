@@ -325,7 +325,10 @@ mod tests {
             status_dirty_path("M src/lib.rs\n?? notes.txt", true).as_deref(),
             Some("src/lib.rs")
         );
-        assert_eq!(status_dirty_path("D gone.txt", true).as_deref(), Some("gone.txt"));
+        assert_eq!(
+            status_dirty_path("D gone.txt", true).as_deref(),
+            Some("gone.txt")
+        );
         // Untrimmed and staged shapes are unchanged.
         assert_eq!(
             status_dirty_path(" M src/lib.rs", true).as_deref(),
@@ -335,7 +338,10 @@ mod tests {
             status_dirty_path("M  staged.rs", true).as_deref(),
             Some("staged.rs")
         );
-        assert_eq!(status_dirty_path("MM both.rs", true).as_deref(), Some("both.rs"));
+        assert_eq!(
+            status_dirty_path("MM both.rs", true).as_deref(),
+            Some("both.rs")
+        );
     }
 
     #[test]

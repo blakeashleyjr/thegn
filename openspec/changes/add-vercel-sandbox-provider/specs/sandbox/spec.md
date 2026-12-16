@@ -79,9 +79,9 @@ unambiguous.
   differ by team or project
 - **THEN** the automatic reaper quarantines the provider kind before provider
   access or ledger changes, and does not apply the lifetime ceiling
-If `createdAt` is absent or nonpositive, age is unknown: terminal resume is
-allowed, and the reaper skips lifetime enforcement because it cannot establish
-that the ceiling has been reached.
+  If `createdAt` is absent or nonpositive, age is unknown: terminal resume is
+  allowed, and the reaper skips lifetime enforcement because it cannot establish
+  that the ceiling has been reached.
 
 #### Scenario: Expired sandbox keeps its work
 

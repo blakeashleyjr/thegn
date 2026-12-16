@@ -296,7 +296,15 @@ mod tests {
 
         let facts = SessionFacts::new();
         let cfg = thegn_core::config::CalendarConfig::default();
-        let inputs = gather(&db, &facts, &cfg, 1_700_000_000, 1_700_000_000_000, 50, 86_400);
+        let inputs = gather(
+            &db,
+            &facts,
+            &cfg,
+            1_700_000_000,
+            1_700_000_000_000,
+            50,
+            86_400,
+        );
         let reply = overview::assemble(inputs, &OverviewRequest::default(), 1_700_000_000);
 
         assert_eq!(reply.worktrees.len(), 1);
@@ -334,8 +342,12 @@ mod tests {
         .expect("grant");
         let facts = SessionFacts::new();
         let cfg = thegn_core::config::CalendarConfig::default();
-        let pending = gather(&db, &facts, &cfg, now, now * 1000 + 750, 50, 86_400)
-            .approvals_pending;
-        assert_eq!(pending.len(), 1, "expiry at .500 precedes evaluation at .750");
+        let pending =
+            gather(&db, &facts, &cfg, now, now * 1000 + 750, 50, 86_400).approvals_pending;
+        assert_eq!(
+            pending.len(),
+            1,
+            "expiry at .500 precedes evaluation at .750"
+        );
     }
 }

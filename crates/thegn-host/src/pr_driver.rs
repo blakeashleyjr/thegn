@@ -2452,8 +2452,8 @@ mod tests {
                 ..item()
             },
         );
-        let forge = FakeForge::new(None)
-            .with_status_delay(std::time::Duration::from_millis(15_100));
+        let forge =
+            FakeForge::new(None).with_status_delay(std::time::Duration::from_millis(15_100));
         let mut config = cfg();
         config.poll_interval_secs = 15;
 
@@ -2479,7 +2479,11 @@ mod tests {
             |_| {},
         );
         assert!(second.warnings.is_empty());
-        assert_eq!(forge.calls().len(), 1, "the immediate pass must skip the row");
+        assert_eq!(
+            forge.calls().len(),
+            1,
+            "the immediate pass must skip the row"
+        );
         record_success(key);
     }
 

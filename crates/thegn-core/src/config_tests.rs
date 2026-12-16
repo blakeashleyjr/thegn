@@ -104,8 +104,14 @@ fn backend_and_failover_enum_typos_are_rejected_by_config_validation() {
          [agents.failover]\ntriggers=['quota','expired']\n\
          [[agents.backends]]\nname='codex'\nharness='codex'\nheadroom='always'\n",
     );
-    assert!(errors.iter().any(|error| error.contains("expired")), "{errors:?}");
-    assert!(errors.iter().any(|error| error.contains("always")), "{errors:?}");
+    assert!(
+        errors.iter().any(|error| error.contains("expired")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("always")),
+        "{errors:?}"
+    );
 }
 
 #[test]

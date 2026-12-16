@@ -164,7 +164,10 @@ mod tests {
 
     fn wait_for(path: &std::path::Path, deadline: Instant) {
         while !path.exists() {
-            assert!(Instant::now() < deadline, "start fixture did not signal entry");
+            assert!(
+                Instant::now() < deadline,
+                "start fixture did not signal entry"
+            );
             thread::sleep(Duration::from_millis(5));
         }
     }

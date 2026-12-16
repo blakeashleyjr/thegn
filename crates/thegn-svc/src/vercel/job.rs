@@ -2273,7 +2273,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("the waiter observes the held lock before release");
         drop(held);
-        let second = waiter.join().unwrap().expect("the brief holder is waited out");
+        let second = waiter
+            .join()
+            .unwrap()
+            .expect("the brief holder is waited out");
         // A holder that never lets go is still a bounded, retryable refusal.
         let started = std::time::Instant::now();
         let error = lock_ledger(&root).expect_err("a stuck holder is refused");

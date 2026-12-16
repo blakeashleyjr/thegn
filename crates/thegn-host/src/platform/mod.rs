@@ -1427,8 +1427,7 @@ fn open_stderr_logfile(log_dir: &std::path::Path) -> Option<std::fs::File> {
             .open(path)
             .ok()?;
         let metadata = file.metadata().ok()?;
-        (metadata.is_file()
-            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        (metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
             .then_some(file)
     }
     #[cfg(not(any(unix, windows)))]
@@ -1534,7 +1533,10 @@ mod stderr_log_destination_tests {
             .expect("create log symlink");
 
         assert!(super::open_stderr_logfile(&log_dir).is_none());
-        assert_eq!(std::fs::read(target).expect("read symlink target"), b"sentinel");
+        assert_eq!(
+            std::fs::read(target).expect("read symlink target"),
+            b"sentinel"
+        );
     }
 
     #[test]

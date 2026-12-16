@@ -249,54 +249,53 @@ fn redact_delimited_fields(line: &str) -> String {
             continue;
         }
 
-        let value_range = if line[value_start..].starts_with('"')
-            || line[value_start..].starts_with('\'')
-        {
-            // Quoted field: keep the delimiters and redact only the string
-            // contents, stopping at an escaped or matching closing quote.
-            let quote = line.as_bytes()[value_start] as char;
-            let content_start = value_start + 1;
-            let content_end = line[content_start..]
-                .char_indices()
-                .scan(false, |escaped, (idx, ch)| {
-                    if *escaped {
-                        *escaped = false;
-                        return Some(None);
-                    }
-                    if ch == '\\' {
-                        *escaped = true;
-                        return Some(None);
-                    }
-                    if ch == quote {
-                        return Some(Some(idx));
-                    }
-                    Some(None)
-                })
-                .flatten()
-                .next()
-                .map_or(line.len(), |idx| content_start + idx);
-            (content_start, content_end)
-        } else if key.to_ascii_lowercase().contains("cookie") {
-            // A raw Cookie/Set-Cookie header is an opaque collection of
-            // credentials. Redact the whole payload, but preserve trailing
-            // whitespace/newlines belonging to the log line.
-            let value_end = line.trim_end().len();
-            (value_start, value_end)
-        } else {
-            let first = value_token(line, value_start);
-            if first.0 == first.1 {
-                search_from = value_start;
-                continue;
-            }
-            let first_text = &line[first.0..first.1];
-            if matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic") {
-                let second_start = skip_whitespace(line, first.1);
-                let second = value_token(line, second_start);
-                if second.0 != second.1 { second } else { first }
+        let value_range =
+            if line[value_start..].starts_with('"') || line[value_start..].starts_with('\'') {
+                // Quoted field: keep the delimiters and redact only the string
+                // contents, stopping at an escaped or matching closing quote.
+                let quote = line.as_bytes()[value_start] as char;
+                let content_start = value_start + 1;
+                let content_end = line[content_start..]
+                    .char_indices()
+                    .scan(false, |escaped, (idx, ch)| {
+                        if *escaped {
+                            *escaped = false;
+                            return Some(None);
+                        }
+                        if ch == '\\' {
+                            *escaped = true;
+                            return Some(None);
+                        }
+                        if ch == quote {
+                            return Some(Some(idx));
+                        }
+                        Some(None)
+                    })
+                    .flatten()
+                    .next()
+                    .map_or(line.len(), |idx| content_start + idx);
+                (content_start, content_end)
+            } else if key.to_ascii_lowercase().contains("cookie") {
+                // A raw Cookie/Set-Cookie header is an opaque collection of
+                // credentials. Redact the whole payload, but preserve trailing
+                // whitespace/newlines belonging to the log line.
+                let value_end = line.trim_end().len();
+                (value_start, value_end)
             } else {
-                first
-            }
-        };
+                let first = value_token(line, value_start);
+                if first.0 == first.1 {
+                    search_from = value_start;
+                    continue;
+                }
+                let first_text = &line[first.0..first.1];
+                if matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                    let second_start = skip_whitespace(line, first.1);
+                    let second = value_token(line, second_start);
+                    if second.0 != second.1 { second } else { first }
+                } else {
+                    first
+                }
+            };
 
         if value_range.0 != value_range.1 {
             replacements.push(value_range);
@@ -640,8 +639,7 @@ mod tests {
             redact_text_line(r#"password = "quoted-secret-9e1""#),
             r#"password = "***redacted***""#
         );
-        let single_quoted =
-            redact_text_line("password = 'first leaked-tail' path = /usr/bin");
+        let single_quoted = redact_text_line("password = 'first leaked-tail' path = /usr/bin");
         assert!(!single_quoted.contains("first"), "{single_quoted}");
         assert!(!single_quoted.contains("leaked-tail"), "{single_quoted}");
         assert!(single_quoted.contains("path = /usr/bin"), "{single_quoted}");

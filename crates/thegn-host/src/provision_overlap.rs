@@ -359,7 +359,10 @@ mod tests {
         })
         .expect_err("a panicking lane fails the window");
         assert!(err.to_string().contains("panicked"), "{err}");
-        assert!(failed_row_seen, "the panicked step must publish a Failed row");
+        assert!(
+            failed_row_seen,
+            "the panicked step must publish a Failed row"
+        );
         let ran = ran.into_inner().unwrap_or_else(|p| p.into_inner());
         assert!(!ran.iter().any(|s| s == "nix_verify"), "{ran:?}");
         assert!(!ran.iter().any(|s| s == "direnv"), "{ran:?}");

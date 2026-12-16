@@ -8,7 +8,7 @@
 - [x] Assert the agent change before review and on `main` before the merge shot.
 - [x] Isolate subprocess environments, validate custom steps, and stop private Muse.
 - [x] Add hermetic regressions for shell invocation, agent commit, unsafe steps,
-  environment isolation, and trace/close/daemon-stop order.
+      environment isolation, and trace/close/daemon-stop order.
 
 ## Media evidence
 

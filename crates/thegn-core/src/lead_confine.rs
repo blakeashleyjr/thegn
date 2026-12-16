@@ -103,8 +103,7 @@ const NO_REDEEM: &str = "only the owner's phone answers approvals";
 const NO_HALT: &str = "only the operator halts automations";
 const NO_REMOTE_PROBE: &str =
     "a health probe runs a command inside a remote sandbox; ask the operator (`thegn env status`)";
-const NO_DAEMON_NETWORK: &str =
-    "fetches a URL from the daemon host and can reach its loopback services (exec scope); never reachable by the Lead";
+const NO_DAEMON_NETWORK: &str = "fetches a URL from the daemon host and can reach its loopback services (exec scope); never reachable by the Lead";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
 /// [`Verb`] fails to compile until someone decides its row.

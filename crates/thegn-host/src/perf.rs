@@ -79,10 +79,7 @@ fn log_spec_selects_perf(spec: &str) -> bool {
             continue;
         }
         let enabled = !level.is_some_and(|level| level.eq_ignore_ascii_case("off") || level == "0");
-        if let Some((_, previous)) = directives
-            .iter_mut()
-            .find(|(seen, _)| seen == selector)
-        {
+        if let Some((_, previous)) = directives.iter_mut().find(|(seen, _)| seen == selector) {
             *previous = enabled;
         } else {
             directives.push((selector.to_string(), enabled));
@@ -1466,14 +1463,25 @@ mod tests {
         assert!(log_spec_selects_perf(
             "thegn::perf[span{field=one}]=off,thegn::perf[span{field=two}]=info"
         ));
-        assert!(log_spec_selects_perf("thegn::perf=off,thegn::perf::rt=info"));
+        assert!(log_spec_selects_perf(
+            "thegn::perf=off,thegn::perf::rt=info"
+        ));
         assert!(!log_spec_selects_perf("info,thegn::perf=OFF"));
         assert!(!log_spec_selects_perf("info"));
         assert!(!log_spec_selects_perf("thegn::perfetto=info"));
         assert!(!log_spec_selects_perf(""));
-        assert!(perf_requested_from_values(None, Some("info,thegn::perf=info")));
-        assert!(!perf_requested_from_values(None, Some("info,thegn::perf=off")));
-        assert!(perf_requested_from_values(Some("true"), Some("thegn::perf=off")));
+        assert!(perf_requested_from_values(
+            None,
+            Some("info,thegn::perf=info")
+        ));
+        assert!(!perf_requested_from_values(
+            None,
+            Some("info,thegn::perf=off")
+        ));
+        assert!(perf_requested_from_values(
+            Some("true"),
+            Some("thegn::perf=off")
+        ));
     }
 
     #[test]
@@ -1772,12 +1780,24 @@ mod tests {
         let warnings = collect_warnings(over);
         assert!(warnings.contains("slow frames"), "warnings: {warnings}");
         assert!(warnings.contains("slow input"), "warnings: {warnings}");
-        assert!(warnings.contains("render_p50_lower_bound_us=16384"), "{warnings}");
+        assert!(
+            warnings.contains("render_p50_lower_bound_us=16384"),
+            "{warnings}"
+        );
         assert!(warnings.contains("budget_us=20000"), "{warnings}");
-        assert!(warnings.contains("input_p50_lower_bound_us=32768"), "{warnings}");
+        assert!(
+            warnings.contains("input_p50_lower_bound_us=32768"),
+            "{warnings}"
+        );
         assert!(warnings.contains("budget_us=50000"), "{warnings}");
-        assert!(warnings.contains("render_p50_over_budget=true"), "{warnings}");
-        assert!(warnings.contains("input_p50_over_budget=true"), "{warnings}");
+        assert!(
+            warnings.contains("render_p50_over_budget=true"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("input_p50_over_budget=true"),
+            "{warnings}"
+        );
 
         let mut in_budget = LoopPerf::new();
         in_budget.frame_budget_us = 20_000;

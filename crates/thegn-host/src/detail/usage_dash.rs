@@ -804,10 +804,7 @@ mod tests {
             .with_home(linked.join("work/.claude"));
         std::fs::create_dir_all(account.home.as_ref().unwrap()).unwrap();
         let mut hidden = cfg();
-        hidden.hidden = vec![target
-            .join("work/.claude")
-            .to_string_lossy()
-            .into_owned()];
+        hidden.hidden = vec![target.join("work/.claude").to_string_lossy().into_owned()];
         let (sections, _) = usage_sections(
             &UsagePayload {
                 accounts: vec![account],

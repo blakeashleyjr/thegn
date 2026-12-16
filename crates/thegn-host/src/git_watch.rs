@@ -33,8 +33,7 @@ pub(crate) fn git_state_relative_path(
         .filter(|root| p.starts_with(root.as_path()))
         .max_by_key(|root| root.components().count())
     {
-        return std::path::Path::new(".git")
-            .join(p.strip_prefix(root.as_path()).unwrap_or(p));
+        return std::path::Path::new(".git").join(p.strip_prefix(root.as_path()).unwrap_or(p));
     }
     below_dot_git(p).to_path_buf()
 }
@@ -483,8 +482,7 @@ pub(crate) fn watcher_path_triggers_refresh(
     // Gitignored build churn is dropped; everything else (real source edits)
     // refreshes. Matched by the path's real kind: a dir-only `build/` pattern
     // must not drop edits to a FILE named `build` that Git still lists.
-    let is_dir = std::fs::symlink_metadata(p)
-        .is_ok_and(|metadata| metadata.file_type().is_dir());
+    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|metadata| metadata.file_type().is_dir());
     !ignore.is_ignored_as(p, is_dir)
 }
 
@@ -509,8 +507,7 @@ pub(crate) fn spawn_main_checkout_heal(
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
         .ok()
-        .and_then(|common_dir| common_dir.parent().map(std::path::Path::to_path_buf))
-        else {
+        .and_then(|common_dir| common_dir.parent().map(std::path::Path::to_path_buf)) else {
             return;
         };
         if thegn_core::util::heal_main_checkout_worktree(&common_parent)
@@ -691,10 +688,8 @@ mod tests {
             ),
         ));
         assert!(!is_ref_move_path(&linked_rel));
-        let linked_head = git_state_relative_path(
-            Path::new("/repo/.git/worktrees/refs/HEAD"),
-            &linked_roots,
-        );
+        let linked_head =
+            git_state_relative_path(Path::new("/repo/.git/worktrees/refs/HEAD"), &linked_roots);
         assert!(watcher_path_triggers_refresh(
             Path::new("/repo/.git/worktrees/refs/HEAD"),
             &linked_roots,
@@ -704,10 +699,8 @@ mod tests {
             ),
         ));
         assert!(is_head_move_path(&linked_head));
-        let linked_ref = git_state_relative_path(
-            Path::new("/repo/.git/refs/heads/main"),
-            &linked_roots,
-        );
+        let linked_ref =
+            git_state_relative_path(Path::new("/repo/.git/refs/heads/main"), &linked_roots);
         assert!(is_ref_move_path(&linked_ref));
 
         let relocated = vec![PathBuf::from("/srv/logs/repo.git")];
@@ -722,10 +715,8 @@ mod tests {
             )
         };
         assert!(!relocated_refresh("/srv/logs/repo.git/index"));
-        let branch = git_state_relative_path(
-            Path::new("/srv/logs/repo.git/refs/heads/main"),
-            &relocated,
-        );
+        let branch =
+            git_state_relative_path(Path::new("/srv/logs/repo.git/refs/heads/main"), &relocated);
         assert!(relocated_refresh("/srv/logs/repo.git/refs/heads/main"));
         assert!(is_ref_move_path(&branch));
         let remote = git_state_relative_path(

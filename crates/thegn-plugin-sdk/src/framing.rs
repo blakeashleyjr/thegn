@@ -101,7 +101,11 @@ impl<W: Write> FrameWriter<W> {
             )
         })?;
         frame.0.push(b'\n');
-        if let Err(error) = self.inner.write_all(&frame.0).and_then(|()| self.inner.flush()) {
+        if let Err(error) = self
+            .inner
+            .write_all(&frame.0)
+            .and_then(|()| self.inner.flush())
+        {
             self.poisoned = true;
             return Err(error);
         }
@@ -203,7 +207,10 @@ mod tests {
         let mut out = FrameWriter::new(Vec::new());
         let error = out.write(&invalid_map).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "plugin message cannot be encoded as JSON");
+        assert_eq!(
+            error.to_string(),
+            "plugin message cannot be encoded as JSON"
+        );
         assert!(out.into_inner().is_empty());
     }
 }

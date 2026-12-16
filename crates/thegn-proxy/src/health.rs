@@ -199,11 +199,13 @@ mod tests {
     #[test]
     fn poisoned_marker_lock_is_recovered_for_later_requests() {
         let h = Health::new();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _markers = h.markers.lock().unwrap();
-            panic!("poison the test mutex");
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _markers = h.markers.lock().unwrap();
+                panic!("poison the test mutex");
+            }))
+            .is_err()
+        );
 
         h.mark_exhausted("p", "m", "HTTP 429 (rate limit)", Some(5_000), 0);
         assert!(h.is_exhausted("p", "m", 4_999));
@@ -215,10 +217,8 @@ mod tests {
     #[test]
     fn outage_request_id_uses_server_error_backoff_in_health() {
         let h = Health::new();
-        let (_, reason) = thegn_core::proxy::classify::classify_response(
-            503,
-            b"request req_14012 failed",
-        );
+        let (_, reason) =
+            thegn_core::proxy::classify::classify_response(503, b"request req_14012 failed");
         h.mark_exhausted("p", "m", &reason, None, 0);
         let snap = h.status(0);
         let cooldown_ms = snap[0].2;

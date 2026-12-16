@@ -562,7 +562,6 @@ fn stderr_tail_is_bounded_and_starts_on_a_character_boundary() {
     assert!(text.len() < MAX_STDERR);
 }
 
-
 #[test]
 fn a_frame_of_exactly_max_line_bytes_is_accepted_with_its_newline() {
     // The documented limit is 1 MiB per line; the `\n` terminator is not part

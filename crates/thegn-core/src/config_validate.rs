@@ -1088,12 +1088,14 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     }
     batch!(cfg.jobs.validate("jobs", &cfg.env));
     for (slug, ws) in &cfg.workspace {
-        batch!(ws
-            .autopilot
-            .validate(&format!("{}.autopilot", join_key("project", slug))),);
-        batch!(ws
-            .jobs
-            .validate(&format!("{}.jobs", join_key("project", slug)), &cfg.env),);
+        batch!(
+            ws.autopilot
+                .validate(&format!("{}.autopilot", join_key("project", slug))),
+        );
+        batch!(
+            ws.jobs
+                .validate(&format!("{}.jobs", join_key("project", slug)), &cfg.env),
+        );
     }
     // `[[presets]]` semantic checks (empty preset, template `preset`
     // exclusivity) — strings to the schema, so only checkable post-parse.
@@ -1739,10 +1741,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         ] {
             if let Some(t) = template.as_deref() {
                 check(
-                    &format!(
-                        "{}.pr_queue.prompts.{name}",
-                        join_key("project", slug)
-                    ),
+                    &format!("{}.pr_queue.prompts.{name}", join_key("project", slug)),
                     t,
                     kind.prompt_vars(),
                     false,
@@ -1761,10 +1760,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.conflict.as_deref() {
             check(
-                &format!(
-                    "{}.merge_queue.prompts.conflict",
-                    join_key("project", slug)
-                ),
+                &format!("{}.merge_queue.prompts.conflict", join_key("project", slug)),
                 t,
                 TaskKind::MergeConflict.prompt_vars(),
                 false,
@@ -3201,9 +3197,7 @@ template = "image:registry.example/dev:1"
 
     #[test]
     fn load_rejection_detail_uses_the_delimiter_after_quoted_keys() {
-        let errors = validate_str(
-            "[env.\"x: expected y\"]\nhoss = \"box\"\nhost = 42\n",
-        );
+        let errors = validate_str("[env.\"x: expected y\"]\nhoss = \"box\"\nhost = 42\n");
         assert!(
             errors.iter().any(|error| {
                 error.contains("env.\"x: expected y\".host: expected string")
@@ -3590,12 +3584,15 @@ template = "image:registry.example/dev:1"
         let diagnostics = validate_diagnostics(
             "[profiles.work.notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
         );
-        assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.severity == ValidationSeverity::Warning
-                && diagnostic
-                    .message
-                    .contains("profiles.work.notifications.dnd.windows[0]")
-        }), "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == ValidationSeverity::Warning
+                    && diagnostic
+                        .message
+                        .contains("profiles.work.notifications.dnd.windows[0]")
+            }),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

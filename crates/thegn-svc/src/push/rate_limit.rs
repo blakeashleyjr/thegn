@@ -100,7 +100,10 @@ pub fn parse_retry_after_within_budget(value: Option<&str>) -> (Duration, bool) 
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(1);
     let advertised = Duration::from_secs(seconds);
-    (advertised.min(MAX_RETRY_AFTER), advertised > MAX_RETRY_AFTER)
+    (
+        advertised.min(MAX_RETRY_AFTER),
+        advertised > MAX_RETRY_AFTER,
+    )
 }
 
 #[cfg(test)]

@@ -115,9 +115,10 @@ mod tests {
         assert_eq!(t.expire(now + Duration::from_secs(1)).len(), 31);
         assert_eq!(t.next_deadline(), Some(now + Duration::from_secs(2)));
         let deadline = now + Duration::from_secs(2);
-        assert!(t
-            .complete(RpcResponse::ok(last, serde_json::Value::Null), deadline)
-            .is_none());
+        assert!(
+            t.complete(RpcResponse::ok(last, serde_json::Value::Null), deadline)
+                .is_none()
+        );
         assert_eq!(t.next_deadline(), Some(deadline));
         assert_eq!(t.expire(deadline), vec![last]);
         assert!(t.next_deadline().is_none());

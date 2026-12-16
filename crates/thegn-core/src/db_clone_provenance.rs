@@ -648,14 +648,23 @@ mod tests {
         let stale = root.join("stale").to_string_lossy().into_owned();
         let alive = |pid: u32| pid == 5;
         for (dest, pid) in [(&live, 5), (&stale, 6)] {
-            assert!(db.begin_clone_provenance(&new(dest.as_str(), pid), &alive).unwrap());
+            assert!(
+                db.begin_clone_provenance(&new(dest.as_str(), pid), &alive)
+                    .unwrap()
+            );
         }
         db.conn()
             .execute("UPDATE workspace_clone_provenance SET started_at = 1", [])
             .unwrap();
         for index in 0..MAX_CLONE_PROVENANCE_ROWS {
-            let dest = root.join(format!("f{index}")).to_string_lossy().into_owned();
-            assert!(db.begin_clone_provenance(&new(dest.as_str(), 7), &alive).unwrap());
+            let dest = root
+                .join(format!("f{index}"))
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                db.begin_clone_provenance(&new(dest.as_str(), 7), &alive)
+                    .unwrap()
+            );
             assert!(
                 db.finish_clone_provenance(&dest, 7, CloneProvenanceState::Complete)
                     .unwrap()
@@ -669,7 +678,10 @@ mod tests {
             )
             .unwrap();
         let new_dest = root.join("new").to_string_lossy().into_owned();
-        assert!(db.begin_clone_provenance(&new(new_dest.as_str(), 8), &alive).unwrap());
+        assert!(
+            db.begin_clone_provenance(&new(new_dest.as_str(), 8), &alive)
+                .unwrap()
+        );
         assert!(
             db.clone_provenance(new_dest.as_str()).unwrap().is_some(),
             "the freshly begun row survives its own prune"

@@ -2836,7 +2836,9 @@ mod folder_tests {
         use std::os::unix::ffi::OsStringExt;
 
         let base = tempfile::tempdir().unwrap();
-        let raw = base.path().join(std::ffi::OsString::from_vec(b"wt-\xff".to_vec()));
+        let raw = base
+            .path()
+            .join(std::ffi::OsString::from_vec(b"wt-\xff".to_vec()));
         let replacement = base.path().join("wt-\u{fffd}");
         let raw_key = raw.to_string_lossy().into_owned();
         let replacement_key = folder_key(&replacement).unwrap();
@@ -3074,12 +3076,8 @@ mod folder_tests {
             },
             ..Config::default()
         };
-        let path = thegn_core::worktree::allocate_worktree_path(
-            &repo,
-            "tg/profile-rollback",
-            &cfg,
-        )
-        .unwrap();
+        let path = thegn_core::worktree::allocate_worktree_path(&repo, "tg/profile-rollback", &cfg)
+            .unwrap();
         let retry_repo = repo.clone();
         let retry_path = path.clone();
         let retry_hook_started = hook_started.clone();
@@ -3111,14 +3109,7 @@ mod folder_tests {
                 let path_s = retry_path.to_string_lossy().into_owned();
                 let tab = thegn_core::repo::branch_tab("repo", "tg/profile-rollback");
                 retry_db.transaction(|db| {
-                    db.put_worktree(
-                        &tab,
-                        &root_s,
-                        &path_s,
-                        "tg/profile-rollback",
-                        None,
-                        None,
-                    )?;
+                    db.put_worktree(&tab, &root_s, &path_s, "tg/profile-rollback", None, None)?;
                     db.set_worktree_sandbox_profile(
                         &path_s,
                         Some(thegn_core::config::SandboxProfile::Sealed),

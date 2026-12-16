@@ -361,7 +361,10 @@ mod tests {
         assert_eq!(landed, 1, "the surplus daemon session is grafted");
         let tab = &session.worktrees[0].tabs[0];
         assert_eq!(tab.center.pane_ids().len(), 2);
-        assert_eq!(tab.focused_pane, typing, "surplus attachment keeps user focus");
+        assert_eq!(
+            tab.focused_pane, typing,
+            "surplus attachment keeps user focus"
+        );
     }
 
     #[test]

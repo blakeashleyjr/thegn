@@ -1813,7 +1813,10 @@ mod tests {
         // A quick worker terminal line arrives while native process-group
         // supervision is still delayed and has not confirmed shutdown.
         let messages = native_terminal_messages(
-            vec![Event::Captured("UklGRg==".into()), Event::Final("text".into())],
+            vec![
+                Event::Captured("UklGRg==".into()),
+                Event::Final("text".into()),
+            ],
             thegn_core::config::VoiceKind::Command,
             1,
             1,
@@ -1821,7 +1824,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(messages.is_empty(), "no adapter or transcript event is delivered");
+        assert!(
+            messages.is_empty(),
+            "no adapter or transcript event is delivered"
+        );
         assert!(controller.messages().try_recv().is_err());
         assert!(controller.shutdown_pending());
     }

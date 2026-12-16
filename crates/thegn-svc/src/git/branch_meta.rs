@@ -577,7 +577,10 @@ mod tests {
         super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
         assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
         super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "feature"]);
-        assert_eq!(cli(&cli_loc, Some("main"), false).unwrap().ahead_base, Some(1));
+        assert_eq!(
+            cli(&cli_loc, Some("main"), false).unwrap().ahead_base,
+            Some(1)
+        );
         super::super::testutil::git_in(&cli_repo.dir, &["checkout", "-q", "--detach"]);
         assert_eq!(cli(&cli_loc, Some("main"), true).unwrap().ahead_base, None);
     }

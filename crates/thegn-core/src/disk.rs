@@ -373,9 +373,11 @@ pub fn net_root_bytes(root: &Path, root_total: u64, children: &[(&Path, u64)]) -
 /// share of the physical total and its direct `target/` directory. This is what
 /// the statusbar's disk-warning rollup reads.
 pub fn grand_total(entries: &[(&Path, u64, u64)]) -> (u64, u64) {
-    entries.iter().fold((0u64, 0u64), |(t, g), (_, total, target)| {
-        (t.saturating_add(*total), g.saturating_add(*target))
-    })
+    entries
+        .iter()
+        .fold((0u64, 0u64), |(t, g), (_, total, target)| {
+            (t.saturating_add(*total), g.saturating_add(*target))
+        })
 }
 
 /// Human-readable byte count: `B`, `KB`, `MB`, `GB`, `TB` (binary units, one

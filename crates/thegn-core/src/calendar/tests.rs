@@ -1418,7 +1418,10 @@ fn recurring_case_variant_zone_endpoints_keep_local_duration_across_dst() {
         };
         assert_eq!(start.date(), expected_date);
         assert_eq!((start.hour(), start.minute()), (9, 0));
-        assert_eq!(end.signed_duration_since(*start), chrono::Duration::minutes(30));
+        assert_eq!(
+            end.signed_duration_since(*start),
+            chrono::Duration::minutes(30)
+        );
     }
 }
 

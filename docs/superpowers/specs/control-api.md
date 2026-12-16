@@ -35,14 +35,14 @@ flag and is reported as unsafe. Every TCP request remains token-gated.
 Every token holds a scope set (csv in `pairings.scope`). The verb→scope table
 is `thegn_core::control::required_scope` — the single tested policy source.
 
-| Scope       | Grants                                                                                              |
-| ----------- | --------------------------------------------------------------------------------------------------- |
-| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status                                    |
-| `write`     | open/attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)              |
-| `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue |
+| Scope       | Grants                                                                                                                |
+| ----------- | --------------------------------------------------------------------------------------------------------------------- |
+| `read`      | list sessions/leases, snapshots, `/v1/me`, event feed, git status                                                     |
+| `write`     | open/attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)                                |
+| `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue                   |
 | `exec`      | run a trusted configured tool, the CLI-local launch preset, or bounded preview fetch (implies read, not write or git) |
-| `merge_add` | enqueue a worktree for merge (no read surface; independent of write and git)                        |
-| `admin`     | pairing management, daemon shutdown (implies everything)                                            |
+| `merge_add` | enqueue a worktree for merge (no read surface; independent of write and git)                                          |
+| `admin`     | pairing management, daemon shutdown (implies everything)                                                              |
 
 `git`, `write`, and `exec` are independent: a companion that can commit must
 not be able to type into terminals or execute configured tools. Read-only

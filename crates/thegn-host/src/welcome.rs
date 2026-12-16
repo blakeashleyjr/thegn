@@ -199,7 +199,10 @@ fn wrap_remedy(remedy: &str) -> Vec<Line> {
         .into_iter()
         .enumerate()
         .map(|(i, line)| {
-            faint(&format!("{}{line}", if i == 0 { PREFIX } else { "            " }))
+            faint(&format!(
+                "{}{line}",
+                if i == 0 { PREFIX } else { "            " }
+            ))
         })
         .collect()
 }
@@ -1306,10 +1309,9 @@ impl WelcomeTour {
             .iter()
             .filter(|r| self.auto_chain.contains(&r.name))
             .collect();
-        let pinned = (self.init_backend != "auto"
-            && !self.auto_chain.contains(&self.init_backend))
-        .then(|| rows.iter().find(|r| r.name == self.init_backend))
-        .flatten();
+        let pinned = (self.init_backend != "auto" && !self.auto_chain.contains(&self.init_backend))
+            .then(|| rows.iter().find(|r| r.name == self.init_backend))
+            .flatten();
         let mut lines: Vec<Line> = chain_rows
             .iter()
             .take(SHOWN)
@@ -2327,10 +2329,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(rendered.iter().any(|line| line.contains("podman-rootful  not running")));
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("podman-rootful  not running"))
+        );
         let remedy = "needs passwordless `sudo podman` (`sudo -n podman version`)";
         assert!(rendered.join(" ").contains(remedy));
-        assert!(lines.len() <= 20, "sandbox chapter has {} body rows", lines.len());
+        assert!(
+            lines.len() <= 20,
+            "sandbox chapter has {} body rows",
+            lines.len()
+        );
         assert!(lines.iter().all(|line| match line {
             Line::Segs(segs) => segs_width(segs) <= 76,
             _ => true,
@@ -2341,10 +2351,9 @@ mod tests {
     /// is probed after it and shown separately.
     #[test]
     fn backend_status_separates_pinned_backend_from_auto_chain() {
-        let cfg: Config = toml::from_str(
-            "[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\"]\n",
-        )
-        .unwrap();
+        let cfg: Config =
+            toml::from_str("[sandbox]\nbackend = \"docker\"\nbackend_chain = [\"bwrap\"]\n")
+                .unwrap();
         let mut t = WelcomeTour::new(&cfg);
         let probes = match press(&mut t, KeyCode::Enter) {
             TourOutcome::Do(fx) => fx.probes,

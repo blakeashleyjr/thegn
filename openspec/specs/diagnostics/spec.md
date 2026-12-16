@@ -238,7 +238,6 @@ mount root and identify unavailable observations as unavailable.
 - **THEN** Doctor reports the leaf and parent slice with available CPU limits
   and throttling counters
 
-
 ### Requirement: Captured stderr follows the admitted log configuration
 
 At startup, the compositor SHALL rotate `thegn-stderr.log` in the admitted

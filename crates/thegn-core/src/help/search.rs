@@ -90,12 +90,22 @@ fn body_snippets(page: &HelpPage, query: &str, cap: usize) -> Vec<Snippet> {
             }
             Block::List(items) => {
                 for item in items {
-                    check(plain(&item.spans), section.as_ref(), section_ordinal, &mut out);
+                    check(
+                        plain(&item.spans),
+                        section.as_ref(),
+                        section_ordinal,
+                        &mut out,
+                    );
                 }
             }
             Block::Code { text, .. } => {
                 for line in text.lines() {
-                    check(line.to_string(), section.as_ref(), section_ordinal, &mut out);
+                    check(
+                        line.to_string(),
+                        section.as_ref(),
+                        section_ordinal,
+                        &mut out,
+                    );
                 }
             }
             // Each row is one snippet line — a table row reads as a unit

@@ -127,9 +127,7 @@ fn gather_enabled_at(
     rows.extend(fetch_concurrently(&net_homes, |home| {
         match home.provider.as_str() {
             "claude" => claude_usage(cfg, client, home),
-            "antigravity" => {
-                antigravity_usage_at(cfg, client, home, now, antigravity_endpoint)
-            }
+            "antigravity" => antigravity_usage_at(cfg, client, home, now, antigravity_endpoint),
             other => AccountUsage::unavailable(other, other, "unknown provider"),
         }
     }));

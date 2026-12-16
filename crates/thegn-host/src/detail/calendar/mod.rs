@@ -546,14 +546,8 @@ mod request_tests {
             forecast: Vec::new(),
         };
 
-        let (bars_changed, popup_changed) = crate::run::apply_weather_result(
-            &mut model,
-            &mut slot,
-            &cfg,
-            None,
-            &key,
-            snap,
-        );
+        let (bars_changed, popup_changed) =
+            crate::run::apply_weather_result(&mut model, &mut slot, &cfg, None, &key, snap);
 
         assert!(!bars_changed && !popup_changed);
         assert!(model.weather.is_none());

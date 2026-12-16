@@ -1219,7 +1219,11 @@ where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
     let mut env = thegn_core::util::filter_host_env_os(host_env, &[]);
-    env.extend(allowlisted.iter().map(|(key, value)| (key.into(), value.into())));
+    env.extend(
+        allowlisted
+            .iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
     env
 }
 
@@ -1745,9 +1749,10 @@ mod tests {
                 .and_then(|(_, value)| value.to_str()),
             Some("yes")
         );
-        assert!(!env
-            .iter()
-            .any(|(key, _)| key == std::ffi::OsStr::new("DC_NOT_ALLOWLISTED")));
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key == std::ffi::OsStr::new("DC_NOT_ALLOWLISTED"))
+        );
     }
 
     #[cfg(unix)]
@@ -1757,7 +1762,10 @@ mod tests {
 
         let path = std::ffi::OsString::from_vec(b"/tmp/bin-\xff".to_vec());
         let env = provider_env_from(
-            [("PATH".into(), path.clone()), ("DC_SECRET".into(), "blocked".into())],
+            [
+                ("PATH".into(), path.clone()),
+                ("DC_SECRET".into(), "blocked".into()),
+            ],
             &[("DC_ALLOWED".into(), "yes".into())],
         );
         assert!(env.iter().any(|(key, value)| {
@@ -1767,9 +1775,10 @@ mod tests {
         assert!(env.iter().any(|(key, value)| {
             key == std::ffi::OsStr::new("DC_ALLOWED") && value == std::ffi::OsStr::new("yes")
         }));
-        assert!(!env
-            .iter()
-            .any(|(key, _)| key == std::ffi::OsStr::new("DC_SECRET")));
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key == std::ffi::OsStr::new("DC_SECRET"))
+        );
     }
 
     #[cfg(unix)]

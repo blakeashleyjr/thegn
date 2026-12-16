@@ -25,7 +25,10 @@ pub fn data(resp: &serde_json::Value) -> Result<&serde_json::Value> {
     {
         // GraphQL messages can reflect credentials or control characters.
         // Keep only safe structural information in errors propagated to users.
-        return Err(anyhow!("fly graphql response contained {} error(s)", errs.len()));
+        return Err(anyhow!(
+            "fly graphql response contained {} error(s)",
+            errs.len()
+        ));
     }
     resp.get("data")
         .ok_or_else(|| anyhow!("fly graphql: no data in response"))

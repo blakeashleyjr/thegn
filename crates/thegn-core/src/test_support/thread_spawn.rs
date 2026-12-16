@@ -273,7 +273,10 @@ mod production {
 
         assert!(spawns_unnamed_thread(source));
         assert!(builds_thread_directly(source));
-        assert_eq!(bad_thread_name_literals(source), vec!["bad-worker".to_string()]);
+        assert_eq!(
+            bad_thread_name_literals(source),
+            vec!["bad-worker".to_string()]
+        );
     }
 
     #[test]

@@ -703,8 +703,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        thegn_core::config_write::set_key_checked(&path, "picker", "later", |_, _| Ok(()))
-            .unwrap();
+        thegn_core::config_write::set_key_checked(&path, "picker", "later", |_, _| Ok(())).unwrap();
         assert_eq!(confirmed.as_deref(), Some("\"first\""));
         assert_eq!(
             written_value_at(&std::fs::read_to_string(path).unwrap(), "picker").as_deref(),

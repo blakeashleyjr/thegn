@@ -377,7 +377,10 @@ mod tests {
         let db = db();
         let zone = db.create_zone("requested", 1).unwrap();
         add_ws(&db, "/r");
-        assert_eq!(db.delete_zone(zone, false).unwrap(), ZoneDeleteOutcome::Deleted);
+        assert_eq!(
+            db.delete_zone(zone, false).unwrap(),
+            ZoneDeleteOutcome::Deleted
+        );
         let replacement = db.create_zone("replacement", 2).unwrap();
         assert_eq!(replacement, zone, "SQLite reuses the highest deleted rowid");
 
@@ -395,10 +398,8 @@ mod tests {
     fn assignment_waits_for_a_writer_on_another_connection() {
         use std::sync::mpsc;
 
-        let dir = std::env::temp_dir().join(format!(
-            "tg-db-zone-contention-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tg-db-zone-contention-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.sqlite");

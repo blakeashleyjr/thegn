@@ -76,7 +76,11 @@ fn is_in_failure_backoff(worktree: &str) -> bool {
     failures()
         .lock()
         .ok()
-        .and_then(|failures| failures.get(worktree).map(|at| at.elapsed() < FAILURE_BACKOFF))
+        .and_then(|failures| {
+            failures
+                .get(worktree)
+                .map(|at| at.elapsed() < FAILURE_BACKOFF)
+        })
         .unwrap_or(false)
 }
 
@@ -1465,7 +1469,10 @@ mod tests {
 
         let selected = healable_destroying_row(vec![newer, older], i64::MAX);
 
-        assert_eq!(selected.map(|row| row.worktree_path), Some("/wt/older".into()));
+        assert_eq!(
+            selected.map(|row| row.worktree_path),
+            Some("/wt/older".into())
+        );
     }
 
     #[test]

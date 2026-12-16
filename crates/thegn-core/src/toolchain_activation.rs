@@ -750,25 +750,34 @@ mod tests {
             Ok(vec!["ci".to_string(), "staging".to_string()])
         );
         for invalid in ["ci, staging", "ci\t,staging", "ci,../staging", "ci staging"] {
-            assert!(parse_mise_env_selection(Some(invalid)).is_err(), "{invalid:?}");
+            assert!(
+                parse_mise_env_selection(Some(invalid)).is_err(),
+                "{invalid:?}"
+            );
         }
         assert_eq!(
             parse_mise_env_selection(Some("ci,,staging,")),
             Ok(vec!["ci".into(), "staging".into()])
         );
-        assert!(config_set_identity_from_bytes_with_mise_env(
-            "repo/worktree",
-            &[("mise.ci.toml".into(), b"[env]\n".to_vec())],
-            &["ci".into(), " staging".into()],
-        )
-        .is_none());
+        assert!(
+            config_set_identity_from_bytes_with_mise_env(
+                "repo/worktree",
+                &[("mise.ci.toml".into(), b"[env]\n".to_vec())],
+                &["ci".into(), " staging".into()],
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn reversed_mise_env_order_changes_identity() {
         let dir = temp("env-order");
         write(dir.path(), "mise.ci.toml", "[env]\nORDER = 'ci'\n");
-        write(dir.path(), "mise.staging.toml", "[env]\nORDER = 'staging'\n");
+        write(
+            dir.path(),
+            "mise.staging.toml",
+            "[env]\nORDER = 'staging'\n",
+        );
         let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci,staging"));
         let forward = config_set_identity_with_mise_env(
             "repo/worktree",

@@ -412,7 +412,8 @@ fn custom_program_launch(
     let prog_word = program.split_whitespace().next().unwrap_or(program);
     let prof = program_profile(prog_word);
     let target_path = target.path();
-    let target_path = if target_path.is_relative() && target_path.to_string_lossy().starts_with('-') {
+    let target_path = if target_path.is_relative() && target_path.to_string_lossy().starts_with('-')
+    {
         Path::new(".").join(&target_path)
     } else {
         target_path
@@ -923,13 +924,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.editor.command = "myed {path} +{line}:{col} {unknown} {".into();
         let worktree = std::env::temp_dir().join("thegn-editor-template-test");
-        let target = EditorTarget::file(
-            worktree.clone(),
-            "gen/{line}-{col}.rs",
-            Some(7),
-            Some(3),
-        )
-        .unwrap();
+        let target =
+            EditorTarget::file(worktree.clone(), "gen/{line}-{col}.rs", Some(7), Some(3)).unwrap();
         let launch = editor_with_env(&cfg, |_| None)
             .open_target(&target)
             .unwrap();

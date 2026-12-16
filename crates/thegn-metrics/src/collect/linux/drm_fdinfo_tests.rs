@@ -50,9 +50,8 @@ impl FdFs for FakeFdFs {
         out.clear();
         // Fixture: Documentation/gpu/drm-usage-stats.rst (pdev/client id) and drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c (gfx ns output).
         if self.distinct_clients {
-            let fixture = format!(
-                "drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{_fd}\ndrm-engine-gfx:\t20 ns\n"
-            );
+            let fixture =
+                format!("drm-pdev:\t0000:03:00.0\ndrm-client-id:\t{_fd}\ndrm-engine-gfx:\t20 ns\n");
             out.extend_from_slice(fixture.as_bytes());
         } else {
             out.extend_from_slice(

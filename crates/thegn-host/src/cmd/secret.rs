@@ -626,7 +626,10 @@ mod tests {
             ),
             "{message}"
         );
-        assert!(message.contains("including the 2 already rotated"), "{message}");
+        assert!(
+            message.contains("including the 2 already rotated"),
+            "{message}"
+        );
     }
 
     fn calendar_config_with_literal_and_env_tokens() -> Config {

@@ -681,13 +681,9 @@ pub fn overlay_predicted(
 
 fn predicted_char_cells(c: char) -> usize {
     let text = c.to_string();
-    termwiz::cell::Cell::new_grapheme(
-        &text,
-        termwiz::cell::CellAttributes::blank(),
-        None,
-    )
-    .width()
-    .max(1)
+    termwiz::cell::Cell::new_grapheme(&text, termwiz::cell::CellAttributes::blank(), None)
+        .width()
+        .max(1)
 }
 
 pub(crate) fn predicted_caret_col(cur_col: u16, cols: usize, predicted: &[char]) -> usize {
@@ -695,7 +691,9 @@ pub(crate) fn predicted_caret_col(cur_col: u16, cols: usize, predicted: &[char])
         .iter()
         .map(|&c| predicted_char_cells(c))
         .fold(0usize, usize::saturating_add);
-    (cur_col as usize).saturating_add(painted).min(cols.saturating_sub(1))
+    (cur_col as usize)
+        .saturating_add(painted)
+        .min(cols.saturating_sub(1))
 }
 
 #[cfg(test)]

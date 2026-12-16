@@ -636,8 +636,14 @@ mod tests {
             .iter()
             .position(|top| top.name_hash == interrupts::name_hash(b"TIMER"))
             .unwrap();
-        assert_eq!(frame.parts.cpu_irq.softirq_top[timer_slot].total_per_s, None);
-        assert_eq!(frame.parts.cpu_irq.cores[0].softirq_per_s[timer_slot], Some(0.0));
+        assert_eq!(
+            frame.parts.cpu_irq.softirq_top[timer_slot].total_per_s,
+            None
+        );
+        assert_eq!(
+            frame.parts.cpu_irq.cores[0].softirq_per_s[timer_slot],
+            Some(0.0)
+        );
         assert_eq!(frame.parts.cpu_irq.cores[0].res_per_s, Some(0.0));
         assert_eq!(frame.parts.cpu_irq.thr_per_s, None);
         assert!(frame.parts.cpu_irq.numeric_top.is_empty());

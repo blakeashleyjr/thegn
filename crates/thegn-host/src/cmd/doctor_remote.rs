@@ -845,13 +845,10 @@ mod tests {
         let mut second = first;
         second.provider.id = "second-sandbox".into();
         cfg.env.insert("second".into(), second);
-        let sandbox = crate::provider_factory::provider_sandbox_name_checked(
-            &cfg,
-            "/wt/first",
-            "first",
-        )
-        .unwrap()
-        .unwrap();
+        let sandbox =
+            crate::provider_factory::provider_sandbox_name_checked(&cfg, "/wt/first", "first")
+                .unwrap()
+                .unwrap();
         let records = [rec(&sandbox, "sprites", "ready", 0)];
 
         let out = json_with(&cfg, Some(&db), &records, 0, &[]);

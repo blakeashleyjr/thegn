@@ -1245,9 +1245,7 @@ fn reclaim_chart_keeps_rows_when_paging_histories_are_empty() {
     for row in 9..13 {
         let ink = (0..body.cols)
             .filter_map(|x| grid.get(x, row))
-            .filter(|cell| {
-                cell.ch != ' ' && cell.ch != table.blank && cell.ch != table.cell_blank
-            })
+            .filter(|cell| cell.ch != ' ' && cell.ch != table.blank && cell.ch != table.cell_blank)
             .count();
         assert!(
             ink > 0,

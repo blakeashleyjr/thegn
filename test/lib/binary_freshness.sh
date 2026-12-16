@@ -30,7 +30,7 @@ thegn_binary_revision() {
   unavailable)
     return 2
     ;;
-  "" | build* | *[!0-9a-fA-F]* )
+  "" | build* | *[!0-9a-fA-F]*)
     return 1
     ;;
   *)

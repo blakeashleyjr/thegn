@@ -505,7 +505,12 @@ mod tests {
                 .count(),
             1
         );
-        assert!(session.worktrees.iter().any(|group| group.name == "ops/shell-1"));
+        assert!(
+            session
+                .worktrees
+                .iter()
+                .any(|group| group.name == "ops/shell-1")
+        );
     }
 
     #[test]

@@ -1,11 +1,7 @@
 #![cfg(unix)]
 
 use std::{
-    collections::HashSet,
-    ffi::CString,
-    os::unix::ffi::OsStrExt,
-    sync::mpsc,
-    time::Duration,
+    collections::HashSet, ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration,
 };
 
 use thegn_core::{config::UsageConfig, usage::UsageAccount};

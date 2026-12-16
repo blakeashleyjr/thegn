@@ -89,7 +89,10 @@ mod tests {
     fn refuses_to_call_a_tree_clear_when_a_symlink_cannot_be_scanned() {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("elsewhere", dir.path().join("link")).unwrap();
-        assert!(matches!(scan_for_socket(dir.path()), SocketScan::Incomplete));
+        assert!(matches!(
+            scan_for_socket(dir.path()),
+            SocketScan::Incomplete
+        ));
     }
 
     #[test]

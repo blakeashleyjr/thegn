@@ -454,7 +454,10 @@ mod tests {
             pick_lead_session(&rows, std::path::Path::new(notes)).as_deref(),
             Some("tabwt")
         );
-        assert_eq!(pick_lead_session(&rows, std::path::Path::new("/nowhere")), None);
+        assert_eq!(
+            pick_lead_session(&rows, std::path::Path::new("/nowhere")),
+            None
+        );
         assert_eq!(pick_lead_session(&rows, std::path::Path::new("")), None);
         assert_eq!(pick_lead_session(&[], std::path::Path::new(notes)), None);
         let prefix = vec![row(
@@ -464,6 +467,9 @@ mod tests {
             true,
             1,
         )];
-        assert_eq!(pick_lead_session(&prefix, std::path::Path::new(notes)), None);
+        assert_eq!(
+            pick_lead_session(&prefix, std::path::Path::new(notes)),
+            None
+        );
     }
 }

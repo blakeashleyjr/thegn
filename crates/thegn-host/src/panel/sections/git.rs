@@ -787,7 +787,10 @@ mod tests {
         let rendered = render_velocity(successful);
 
         assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
-        assert!(rendered.contains("108 commits (36 wk)"), "rendered: {rendered}");
+        assert!(
+            rendered.contains("108 commits (36 wk)"),
+            "rendered: {rendered}"
+        );
     }
 
     #[test]
@@ -801,7 +804,10 @@ mod tests {
             error: None,
         });
 
-        assert!(rendered.contains("1 commits (36 wk)"), "rendered: {rendered}");
+        assert!(
+            rendered.contains("1 commits (36 wk)"),
+            "rendered: {rendered}"
+        );
         assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
     }
 

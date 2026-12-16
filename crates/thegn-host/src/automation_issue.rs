@@ -15,10 +15,7 @@ type RetryCursorKey = (String, String, String);
 
 static AUTOPILOT_RETRY_CURSORS: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<
-            RetryCursorKey,
-            std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        >,
+        std::collections::HashMap<RetryCursorKey, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     >,
 > = std::sync::OnceLock::new();
 

@@ -4,11 +4,11 @@ set -euo pipefail
 # Opt-in local smoke for the pinned CLI against a running thegn Moli CDP server.
 # This test never downloads Chrome or starts a browser of its own.
 AGENT_BROWSER_BIN="${AGENT_BROWSER_BIN:-${THEGN_DIR:-$HOME/.thegn}/tools/agent-browser/bin/agent-browser}"
-if [[ -z "${THEGN_BROWSER_CDP:-}" ]]; then
+if [[ -z ${THEGN_BROWSER_CDP:-} ]]; then
   echo "Set THEGN_BROWSER_CDP to a running Moli CDP endpoint." >&2
   exit 2
 fi
-if [[ ! -x "$AGENT_BROWSER_BIN" ]]; then
+if [[ ! -x $AGENT_BROWSER_BIN ]]; then
   echo "Set AGENT_BROWSER_BIN to the pinned agent-browser v0.45.0 binary." >&2
   exit 2
 fi
@@ -35,13 +35,13 @@ agent_browser() {
     "$AGENT_BROWSER_BIN" --cdp "$THEGN_BROWSER_CDP" --session "$session" "$@"
 }
 cleanup() {
-  if [[ "$negative_started" == 1 ]]; then
+  if [[ $negative_started == 1 ]]; then
     agent_browser "$negative_session" close >/dev/null 2>&1 || true
   fi
-  if [[ "$positive_started" == 1 ]]; then
+  if [[ $positive_started == 1 ]]; then
     agent_browser "$positive_session" close >/dev/null 2>&1 || true
   fi
-  if [[ -n "$server_pid" ]]; then
+  if [[ -n $server_pid ]]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
   fi
@@ -89,7 +89,7 @@ negative_marker="THEGN_AGENT_BROWSER_NEGATIVE_$run_id"
 positive_started=1
 agent_browser "$positive_session" open "${url}${positive_marker}"
 snapshot="$(agent_browser "$positive_session" snapshot)"
-if [[ "$snapshot" != *"$positive_marker"* ]]; then
+if [[ $snapshot != *"$positive_marker"* ]]; then
   echo "Attached browser snapshot did not include the loopback fixture marker." >&2
   exit 1
 fi

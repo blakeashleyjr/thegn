@@ -1484,7 +1484,10 @@ mod tests {
         let contention_seen = IMPORT_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire);
         writer.execute_batch("COMMIT")?;
         let result = importer.join().expect("import worker must not panic");
-        assert!(contention_seen, "import never attempted its write transaction");
+        assert!(
+            contention_seen,
+            "import never attempted its write transaction"
+        );
         result
     }
 
@@ -1528,7 +1531,10 @@ mod tests {
             CLEANUP_BUSY_SEEN.store(true, std::sync::atomic::Ordering::Release);
             true
         }
-        source.conn_mut().busy_handler(Some(note_cleanup_busy)).unwrap();
+        source
+            .conn_mut()
+            .busy_handler(Some(note_cleanup_busy))
+            .unwrap();
         let cleanup = std::thread::spawn(move || source.cleanup_migration(&bundle));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !CLEANUP_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire)
@@ -1538,8 +1544,14 @@ mod tests {
         }
         let contention_seen = CLEANUP_BUSY_SEEN.load(std::sync::atomic::Ordering::Acquire);
         writer.execute_batch("COMMIT").unwrap();
-        let cleaned = cleanup.join().expect("cleanup worker must not panic").unwrap();
-        assert!(contention_seen, "cleanup never attempted its write transaction");
+        let cleaned = cleanup
+            .join()
+            .expect("cleanup worker must not panic")
+            .unwrap();
+        assert!(
+            contention_seen,
+            "cleanup never attempted its write transaction"
+        );
         assert!(cleaned.source_deleted);
         assert_eq!(cleaned.counts.tab_groups, 1);
 

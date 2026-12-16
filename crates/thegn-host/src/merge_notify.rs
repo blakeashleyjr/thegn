@@ -448,7 +448,11 @@ mod tests {
 
         assert_eq!(kind, NotificationKind::QueueNeedsHuman);
         assert!(message.ends_with(crate::integrate::UNTRUSTED_GATE_LABEL));
-        assert!(message.chars().count() <= 270, "{}", message.chars().count());
+        assert!(
+            message.chars().count() <= 270,
+            "{}",
+            message.chars().count()
+        );
         assert!(!message.contains('\n'));
     }
 

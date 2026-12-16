@@ -101,18 +101,16 @@ fn classify_halt_failure(error: &anyhow::Error, before_request: bool) -> HaltFai
         return HaltFailureKind::ConnectionFailed;
     }
     let connect_error = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| {
-                matches!(
-                    io.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::PermissionDenied
-                        | std::io::ErrorKind::AddrNotAvailable
-                        | std::io::ErrorKind::ConnectionAborted
-                )
-            })
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
     });
     if connect_error {
         HaltFailureKind::ConnectionFailed
@@ -514,20 +512,32 @@ mod tests {
             "kept_sessions": false,
             "lanes_unreadable": true,
         }));
-        assert!(partial.iter().any(|line| line.contains("dispatch roster unreadable")));
-        assert!(partial.iter().any(|line| line.contains("may still be running")));
+        assert!(
+            partial
+                .iter()
+                .any(|line| line.contains("dispatch roster unreadable"))
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|line| line.contains("may still be running"))
+        );
     }
 
     #[test]
     fn halt_failure_classification_matches_request_outcome_and_message() {
-        let refused = anyhow::Error::new(
-            thegn_svc::control::client::ControlRequestError::new(403, "admin scope required"),
-        );
+        let refused = anyhow::Error::new(thegn_svc::control::client::ControlRequestError::new(
+            403,
+            "admin scope required",
+        ));
         let response_kind = classify_halt_failure(&refused, false);
         assert_eq!(response_kind, HaltFailureKind::DaemonResponse);
         let response = halt_fallback_message(response_kind, &refused);
         assert!(response.contains("automations.halt failed"), "{response}");
-        assert!(response.contains("sessions may still be running"), "{response}");
+        assert!(
+            response.contains("sessions may still be running"),
+            "{response}"
+        );
 
         let refused_socket = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
@@ -536,19 +546,30 @@ mod tests {
         let connection_kind = classify_halt_failure(&refused_socket, false);
         assert_eq!(connection_kind, HaltFailureKind::ConnectionFailed);
         let connection = halt_fallback_message(connection_kind, &refused_socket);
-        assert!(connection.contains("daemon connection failed"), "{connection}");
-        assert!(connection.contains("no sessions were stopped"), "{connection}");
-        assert!(connection.contains("/tmp/build-host-1/daemon.sock"), "{connection}");
+        assert!(
+            connection.contains("daemon connection failed"),
+            "{connection}"
+        );
+        assert!(
+            connection.contains("no sessions were stopped"),
+            "{connection}"
+        );
+        assert!(
+            connection.contains("/tmp/build-host-1/daemon.sock"),
+            "{connection}"
+        );
         assert!(!connection.contains('\u{1b}'), "{connection:?}");
 
-        let timeout = anyhow::Error::new(
-            thegn_svc::control::client::ControlBoundError::RequestTimeout,
-        );
+        let timeout =
+            anyhow::Error::new(thegn_svc::control::client::ControlBoundError::RequestTimeout);
         let unknown_kind = classify_halt_failure(&timeout, false);
         assert_eq!(unknown_kind, HaltFailureKind::OutcomeUnknown);
         let unknown = halt_fallback_message(unknown_kind, &timeout);
         assert!(unknown.contains("outcome unknown"), "{unknown}");
-        assert!(unknown.contains("sessions may still be running"), "{unknown}");
+        assert!(
+            unknown.contains("sessions may still be running"),
+            "{unknown}"
+        );
 
         let before_request = anyhow::anyhow!("no live daemon");
         assert_eq!(

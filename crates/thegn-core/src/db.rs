@@ -1871,7 +1871,7 @@ impl Db {
                 Some(path),
                 busy_timeout,
             )
-                .map_err(|error| add_open_context(error, path))?;
+            .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         }
@@ -2389,12 +2389,7 @@ impl Db {
         if ver > 0
             && let Some(file) = filesystem_path.filter(|path| !path.as_os_str().is_empty())
         {
-            match crate::db_backup::backup_before_migration(
-                &conn,
-                file,
-                ver,
-                chrono::Utc::now(),
-            ) {
+            match crate::db_backup::backup_before_migration(&conn, file, ver, chrono::Utc::now()) {
                 Ok(backup) => tracing::info!(
                     target: "thegn::db",
                     from = ver,

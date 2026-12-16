@@ -590,12 +590,7 @@ async fn notify_target(
         source: Some("session_migration".to_string()),
         automation_origin: None,
     };
-    notify_with_control(
-        client.as_ref(),
-        note,
-        &target_daemon_scopes(target_db_path),
-    )
-    .await
+    notify_with_control(client.as_ref(), note, &target_daemon_scopes(target_db_path)).await
 }
 
 /// Registry scopes a target-profile daemon may be registered under: the
@@ -637,7 +632,9 @@ async fn notify_with_control(
     if let Err(error) = control.verify_scope(scopes).await {
         return NotificationAudit {
             status: "unavailable".to_string(),
-            warning: Some(format!("target daemon scope could not be verified: {error}")),
+            warning: Some(format!(
+                "target daemon scope could not be verified: {error}"
+            )),
         };
     }
     match control.notify_push(&note).await {

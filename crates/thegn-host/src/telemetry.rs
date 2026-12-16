@@ -1132,8 +1132,7 @@ mod tests {
                             } else {
                                 1.0
                             };
-                            ((*value / floor).ln_1p() / (axis_max / floor).ln_1p())
-                                .clamp(0.0, 1.0)
+                            ((*value / floor).ln_1p() / (axis_max / floor).ln_1p()).clamp(0.0, 1.0)
                         }
                     }
                 }

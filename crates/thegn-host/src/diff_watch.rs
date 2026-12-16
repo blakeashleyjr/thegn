@@ -882,8 +882,7 @@ impl EventKicks {
     fn of(paths: &[PathBuf], roots: &[PathBuf]) -> Self {
         let git_state = |is: fn(&Path) -> bool| {
             paths.iter().any(|p| {
-                in_git_dir(p, roots)
-                    && is(&crate::git_watch::git_state_relative_path(p, roots))
+                in_git_dir(p, roots) && is(&crate::git_watch::git_state_relative_path(p, roots))
             })
         };
         Self {
@@ -1356,7 +1355,8 @@ pub(crate) fn build_diff_watcher_ordered(
                 // queue is off.
                 let (kinds, schedule_flush) = {
                     let mut throttle = throttle.lock().unwrap_or_else(|e| e.into_inner());
-                    let kinds = throttle.plan(Instant::now(), EventKicks::of(&ev.paths, &rules.roots));
+                    let kinds =
+                        throttle.plan(Instant::now(), EventKicks::of(&ev.paths, &rules.roots));
                     let schedule_flush = throttle.schedule_pending_flush();
                     (kinds, schedule_flush)
                 };

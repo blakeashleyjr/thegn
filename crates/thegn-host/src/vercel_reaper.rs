@@ -884,7 +884,10 @@ mod tests {
             ("revoke", vec!["revoke"]),
             ("mark_deleting", vec!["revoke", "mark_deleting"]),
             ("delete", vec!["revoke", "mark_deleting", "delete"]),
-            ("retire", vec!["revoke", "mark_deleting", "delete", "retire"]),
+            (
+                "retire",
+                vec!["revoke", "mark_deleting", "delete", "retire"],
+            ),
         ] {
             let mut fake = Fake::new(Ok(None));
             fake.fail = Some(failure);

@@ -136,7 +136,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join(&first_name), b"first").expect("first name writes");
         std::fs::write(temp.path().join(&second_name), b"second").expect("second name writes");
-        assert_eq!(std::fs::read(temp.path().join(first_name)).unwrap(), b"first");
-        assert_eq!(std::fs::read(temp.path().join(second_name)).unwrap(), b"second");
+        assert_eq!(
+            std::fs::read(temp.path().join(first_name)).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(second_name)).unwrap(),
+            b"second"
+        );
     }
 }

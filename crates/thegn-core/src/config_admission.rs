@@ -788,8 +788,8 @@ fn safe_validation_diagnostic(message: &str) -> String {
         .split_once("; ")
         .filter(|(prefix, _)| prefix.starts_with("config would be rejected on load"))
         .map_or(message, |(_, detail)| detail);
-    let key = config_validate::split_diagnostic_path(message)
-        .map_or("configuration", |(key, _)| key);
+    let key =
+        config_validate::split_diagnostic_path(message).map_or("configuration", |(key, _)| key);
     let key = key
         .chars()
         .flat_map(char::escape_default)

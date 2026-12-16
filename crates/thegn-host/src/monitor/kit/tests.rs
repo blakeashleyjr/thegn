@@ -985,7 +985,11 @@ fn x_ticks_with_zero_stride_leave_left_cell_blank_and_keep_now_marker() {
     let mut grid = CellGrid::new(2, 1);
     axis::x_ticks(&mut grid, Rect::full(2, 1), &["1m", "30s", "now"]);
 
-    assert_eq!(grid.get(0, 0).unwrap().ch, ' ', "no tick fits at column zero");
+    assert_eq!(
+        grid.get(0, 0).unwrap().ch,
+        ' ',
+        "no tick fits at column zero"
+    );
     assert_eq!(
         grid.get(1, 0).unwrap().ch,
         caps::glyph(Glyph::NowMarker).chars().next().unwrap()

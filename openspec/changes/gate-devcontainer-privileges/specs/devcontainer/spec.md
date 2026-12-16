@@ -108,7 +108,6 @@ legacy lifecycle approvals, requiring one-time reapproval after upgrade.
 - **THEN** it does not approve lifecycle commands under the versioned format,
   the commands remain pending, and no lifecycle step is emitted
 
-
 #### Scenario: Protected descendants and unrepresentable binds use native fallback
 
 - **WHEN** an approved devcontainer contains a bind inside thegn's control/state

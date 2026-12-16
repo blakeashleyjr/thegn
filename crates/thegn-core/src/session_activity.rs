@@ -561,10 +561,7 @@ mod tests {
         // The startup banner arrived at pane age 1s, then was observed at 5s.
         assert_eq!(unsolicited_age(Some(4.0), None, Some(5.0), &c), None);
         // New output arriving after the five-second grace is accepted.
-        assert_eq!(
-            unsolicited_age(Some(1.0), None, Some(7.0), &c),
-            Some(1.0)
-        );
+        assert_eq!(unsolicited_age(Some(1.0), None, Some(7.0), &c), Some(1.0));
 
         let zero_grace = ActivityConfig {
             spawn_grace_secs: 0.0,

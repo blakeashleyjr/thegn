@@ -263,11 +263,13 @@ mod tests {
     #[test]
     fn poisoned_capture_preserves_the_callback_error_through_finalization() {
         let audio = Arc::new(Mutex::new(Audio::default()));
-        assert!(catch_unwind(AssertUnwindSafe(|| {
-            let _guard = audio.lock().expect("mutex starts unpoisoned");
-            panic!("poison capture mutex");
-        }))
-        .is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _guard = audio.lock().expect("mutex starts unpoisoned");
+                panic!("poison capture mutex");
+            }))
+            .is_err()
+        );
 
         record_error(&audio, "device disappeared".into());
         finish_capture(

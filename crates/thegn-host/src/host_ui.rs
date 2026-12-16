@@ -315,7 +315,8 @@ fn format_ssh_target(host: &str, port: u16) -> String {
     let (user, address) = host
         .rsplit_once('@')
         .map_or((None, host), |(user, address)| (Some(user), address));
-    let address = if address.contains(':') && !(address.starts_with('[') && address.ends_with(']')) {
+    let address = if address.contains(':') && !(address.starts_with('[') && address.ends_with(']'))
+    {
         format!("[{address}]")
     } else {
         address.to_string()

@@ -86,9 +86,9 @@ impl<'a> DocsRouter<'a> {
         let valid_envelope = req_raw.as_object().is_some_and(|object| {
             object.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
                 && object.get("method").is_some_and(Value::is_string)
-                && object.get("id").is_none_or(|id| {
-                    id.is_null() || id.is_string() || id.is_number()
-                })
+                && object
+                    .get("id")
+                    .is_none_or(|id| id.is_null() || id.is_string() || id.is_number())
                 && object
                     .get("params")
                     .is_none_or(|params| params.is_object() || params.is_array())

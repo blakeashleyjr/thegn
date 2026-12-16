@@ -179,7 +179,12 @@ async fn page_cap_with_a_pending_cursor_is_truncated() {
 
 #[tokio::test]
 async fn usize_max_item_limit_is_capped_before_request_limit_arithmetic() {
-    let (base, seen) = fake(vec![http("200 OK", "", r#"{"results":[],"next_cursor":null}"#)]).await;
+    let (base, seen) = fake(vec![http(
+        "200 OK",
+        "",
+        r#"{"results":[],"next_cursor":null}"#,
+    )])
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let page = backend_with_file_token(&base, &dir.path().join("token"))
         .fetch("", usize::MAX)

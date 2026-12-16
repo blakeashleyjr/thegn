@@ -235,7 +235,10 @@ fn tab_lookup_paths(
     notes: std::path::PathBuf,
     state_home: std::path::PathBuf,
 ) -> (Option<std::path::PathBuf>, String) {
-    (std::fs::canonicalize(notes).ok(), marker_prefix(&state_home))
+    (
+        std::fs::canonicalize(notes).ok(),
+        marker_prefix(&state_home),
+    )
 }
 
 /// The Lead's notes dir and the wake envelope, or the fail-closed refusal

@@ -1311,14 +1311,7 @@ mod tests {
     fn hostile_usage_saturates_persisted_budget_and_audit_counters() {
         let state = proxy_state(crate::relay::RelayConfig::default());
         let identity = Identity::global();
-        crate::budget::record_spend(
-            &state.db,
-            &state.config.budget,
-            &identity,
-            7,
-            0.0,
-            1,
-        );
+        crate::budget::record_spend(&state.db, &state.config.budget, &identity, 7, 0.0, 1);
         let usage = bound_usage_for_accounting(Usage {
             prompt_tokens: u64::MAX,
             completion_tokens: 5,

@@ -123,11 +123,7 @@ impl Inputs {
         {
             return Err("version probe executable search exceeds candidate bound");
         }
-        let names = thegn_core::util::executable_file_names(
-            CLI_NAME,
-            windows,
-            pathext,
-        );
+        let names = thegn_core::util::executable_file_names(CLI_NAME, windows, pathext);
         if names.is_empty() || names.len() > MAX_CANDIDATES {
             return Err("version probe executable search exceeds candidate bound");
         }

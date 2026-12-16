@@ -721,13 +721,12 @@ fn add_account(db: &thegn_core::db::Db, provider: &str) -> anyhow::Result<(Strin
         if taken.contains(&name) {
             continue;
         }
-        let (dir, identity) = match thegn_core::account::create_managed_home_with_identity(
-            provider, &name,
-        ) {
-            Ok(created) => created,
-            Err(thegn_core::account::AccountHomeError::HomeExists { .. }) => continue,
-            Err(error) => return Err(error.into()),
-        };
+        let (dir, identity) =
+            match thegn_core::account::create_managed_home_with_identity(provider, &name) {
+                Ok(created) => created,
+                Err(thegn_core::account::AccountHomeError::HomeExists { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
         let dir_string = dir.to_string_lossy().into_owned();
         if let Err(error) =
             db.put_account(provider, &name, &dir_string, true, thegn_core::util::now())

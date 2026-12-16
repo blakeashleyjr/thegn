@@ -182,10 +182,7 @@ mod tests {
         let body = br#"{"resets_at":999999999999999999}"#;
         assert_eq!(
             parse_reset_from_body(body, now_ms),
-            Some(
-                now_ms
-                    + i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap()
-            )
+            Some(now_ms + i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap())
         );
     }
 

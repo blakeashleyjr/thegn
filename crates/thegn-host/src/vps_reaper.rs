@@ -504,7 +504,10 @@ fn cleanup_ledger(
             ),
             Err(error) => kept.keep(
                 &rec.name,
-                format!("vps reaper: could not retire ledger {}: {error:#}", rec.name),
+                format!(
+                    "vps reaper: could not retire ledger {}: {error:#}",
+                    rec.name
+                ),
             ),
         }
     }

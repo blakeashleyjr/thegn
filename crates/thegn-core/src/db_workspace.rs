@@ -957,7 +957,9 @@ impl WorkspaceStore for Db {
     }
 
     fn worktree_paths(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn().prepare("SELECT worktree FROM worktrees ORDER BY worktree")?;
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT worktree FROM worktrees ORDER BY worktree")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -1082,8 +1084,7 @@ impl WorkspaceStore for Db {
                 return Ok(false);
             };
             let conflict = db.folders_for_workspace(&repo_path)?.iter().any(|folder| {
-                folder.folder_id != folder_id
-                    && folder.name.trim().eq_ignore_ascii_case(want)
+                folder.folder_id != folder_id && folder.name.trim().eq_ignore_ascii_case(want)
             });
             if conflict {
                 return Ok(false);
@@ -2291,7 +2292,10 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let store: &dyn WorkspaceStore = &db;
         db.conn()
-            .execute("INSERT INTO worktrees(worktree) VALUES(?1)", ["/repo/known"])
+            .execute(
+                "INSERT INTO worktrees(worktree) VALUES(?1)",
+                ["/repo/known"],
+            )
             .unwrap();
         // SQLite permits NULL in a TEXT PRIMARY KEY on this legacy table. It
         // fails during row decoding, after query_map has successfully started.

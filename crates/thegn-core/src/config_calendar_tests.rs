@@ -545,7 +545,8 @@ fn validation_rejects_every_grant_the_command_backend_would_drop() {
     assert_eq!(errs.len(), malformed.len(), "{errs:?}");
     assert!(errs.iter().all(|e| e.contains("kind:target")), "{errs:?}");
     assert!(
-        errs.iter().all(|e| e.contains("calendar.accounts[0].capabilities")),
+        errs.iter()
+            .all(|e| e.contains("calendar.accounts[0].capabilities")),
         "{errs:?}"
     );
     assert!(

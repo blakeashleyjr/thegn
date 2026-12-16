@@ -26,10 +26,18 @@ pub(crate) struct TestCacheLoad {
 
 impl TestCacheLoad {
     pub(crate) fn begin_switch(&mut self, worktree: &str) -> u64 {
-        if self.live_update_for.as_deref().is_some_and(|live| live != worktree) {
+        if self
+            .live_update_for
+            .as_deref()
+            .is_some_and(|live| live != worktree)
+        {
             self.live_update_for = None;
         }
-        if self.dropped_for.as_deref().is_some_and(|dropped| dropped != worktree) {
+        if self
+            .dropped_for
+            .as_deref()
+            .is_some_and(|dropped| dropped != worktree)
+        {
             self.dropped_for = None;
         }
         self.seq = self.seq.wrapping_add(1);

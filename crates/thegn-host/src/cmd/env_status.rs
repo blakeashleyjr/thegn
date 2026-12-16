@@ -202,13 +202,8 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             },
             Err(error) => (None, Some(format!("inventory read failed: {error:#}"))),
         };
-    let lifetime_left = status_lifetime_left(
-        &provider,
-        &id,
-        info.as_ref(),
-        pc.max_lifetime_secs,
-        now_ms,
-    );
+    let lifetime_left =
+        status_lifetime_left(&provider, &id, info.as_ref(), pc.max_lifetime_secs, now_ms);
     let state = info.as_ref().and_then(|i| i.state.clone());
     let health = match state.as_deref() {
         Some(s) if is_asleep(s) => super::fleet_inspect::unprobed_report(

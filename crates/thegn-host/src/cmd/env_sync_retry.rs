@@ -124,10 +124,8 @@ fn escape_filename(value: &str) -> String {
 /// Retry every failed pull-back once (the `env sync-retry` core). Never destroys a sandbox.
 pub(crate) fn retry_failed() -> Result<RetryReport> {
     let dir = thegn_svc::sync_journal::dir();
-    retry_failed_at(
-        &dir,
-        &|path| Path::new(path).is_dir(),
-        &mut |path| match thegn_svc::sync_journal::load_at(&dir, path) {
+    retry_failed_at(&dir, &|path| Path::new(path).is_dir(), &mut |path| {
+        match thegn_svc::sync_journal::load_at(&dir, path) {
             Ok(Some(entry)) if matches!(entry.state, SyncState::Failed { .. }) => {
                 crate::agent::deprovision_sync(path)
             }
@@ -139,8 +137,8 @@ pub(crate) fn retry_failed() -> Result<RetryReport> {
                 Err("the journal entry was removed since it was listed; not pulled".to_owned())
             }
             Err(error) => Err(format!("journal entry unreadable: {error:#}")),
-        },
-    )
+        }
+    })
 }
 
 fn retry_failed_at(

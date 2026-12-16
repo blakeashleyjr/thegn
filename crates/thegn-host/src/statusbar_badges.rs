@@ -721,10 +721,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mut model = usage_model(&[("visible", 13.0), ("hidden", 99.0)]);
         model.usage[1] = model.usage[1].clone().with_home(home);
-        model.usage_cfg.hidden = vec![target
-            .join("work/.claude")
-            .to_string_lossy()
-            .into_owned()];
+        model.usage_cfg.hidden = vec![target.join("work/.claude").to_string_lossy().into_owned()];
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");

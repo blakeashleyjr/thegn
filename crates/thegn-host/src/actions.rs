@@ -2678,14 +2678,12 @@ impl CiActionCtx<'_> {
             // "Clear all" means one thing everywhere: the inbox's `a`, the
             // overlay's `a`/`R`, and `Alt Shift R` all land in `mark_all_read`,
             // which marks notifications read *and* acks the live needs-you set.
-            DetailAction::AckAllAttention => {
-                crate::handlers::attention::mark_all_read(
-                    self.model,
-                    self.session,
-                    self.refresh_tx,
-                    self.waker,
-                )
-            }
+            DetailAction::AckAllAttention => crate::handlers::attention::mark_all_read(
+                self.model,
+                self.session,
+                self.refresh_tx,
+                self.waker,
+            ),
             DetailAction::DismissNotification { id } => {
                 self.mutate_notifications(id);
                 if let Some(ov) = overlay.as_mut() {

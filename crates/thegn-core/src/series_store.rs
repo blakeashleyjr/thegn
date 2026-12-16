@@ -707,7 +707,10 @@ mod tests {
 
         assert!(store.read(id, Tier::T0, 0, 120_000, &mut out));
         assert_eq!(out.rows.first().map(|row| row.at_ms), Some(1_000));
-        assert_eq!(out.rows.last().map(|row| (row.at_ms, row.mean)), Some((120_000, 2.0)));
+        assert_eq!(
+            out.rows.last().map(|row| (row.at_ms, row.mean)),
+            Some((120_000, 2.0))
+        );
         assert!(out.rows.iter().all(|row| row.mean != 1.0));
     }
 

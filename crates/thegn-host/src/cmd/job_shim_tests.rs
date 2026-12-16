@@ -289,7 +289,10 @@ fn lookup_skips_a_legacy_thegn_wrapper_and_hands_off_to_the_real_tool() {
     let entries = vec![current, legacy, real];
     let found = find_real_tool("cargo", &entries).expect("legacy wrapper is skipped");
     assert_eq!(found, real_tool);
-    #[expect(clippy::disallowed_methods, reason = "executes a bounded fake tool fixture")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "executes a bounded fake tool fixture"
+    )]
     let out = std::process::Command::new(&found).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"real-tool");

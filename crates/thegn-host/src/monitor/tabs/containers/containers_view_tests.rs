@@ -674,8 +674,14 @@ fn a_reused_slot_does_not_inherit_the_previous_occupants_readings_on_a_gap() {
     assert_eq!(slot.write, None);
 
     let rendered = paint_text(&model, 240, 80);
-    let new_rows: Vec<&str> = rendered.lines().filter(|line| line.contains("new")).collect();
-    assert!(new_rows.len() >= 2, "table and minicore rows should render: {rendered}");
+    let new_rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.contains("new"))
+        .collect();
+    assert!(
+        new_rows.len() >= 2,
+        "table and minicore rows should render: {rendered}"
+    );
     assert!(
         new_rows.iter().all(|line| !line.contains("0%")),
         "a missing first CPU sample must not render as zero: {rendered}"

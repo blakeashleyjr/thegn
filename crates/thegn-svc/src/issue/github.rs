@@ -228,7 +228,9 @@ async fn worktree_remote_host(
     let remote_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.ok()?;
     let mut git = thegn_core::util::git_cmd(dir);
     git.args(["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
-    let resolved_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS).await.unwrap_or_default();
+    let resolved_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS)
+        .await
+        .unwrap_or_default();
     for url in pick_gh_remote_candidates(&remote_output, &resolved_output) {
         let (mut host, ssh) = match remote_url_host(&url) {
             Some(remote) => remote,
@@ -251,7 +253,8 @@ async fn worktree_remote_host(
             Some(program) => Command::new(program),
             None => Command::new("gh"),
         };
-        cmd.args(["auth", "status", "--hostname", &host]).current_dir(dir);
+        cmd.args(["auth", "status", "--hostname", &host])
+            .current_dir(dir);
         let host_is_default = matches!(
             host.to_ascii_lowercase().as_str(),
             "github.com" | "ssh.github.com"
@@ -297,7 +300,11 @@ fn pick_gh_remote_candidates(remotes: &str, resolved: &str) -> Vec<String> {
             "origin" => 3,
             _ => 4,
         };
-        if resolved_names.contains(&name) { 0 } else { by_name }
+        if resolved_names.contains(&name) {
+            0
+        } else {
+            by_name
+        }
     };
     // Stable sort: equal ranks keep config order.
     urls.sort_by_key(|(name, _)| rank(name));

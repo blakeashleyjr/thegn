@@ -452,10 +452,12 @@ mod tests {
         ui.order = vec![Section::Keys];
         ui.tab = Section::Help.tab();
         let empty = panel_group(&ui);
-        assert!(!empty
-            .rows
-            .iter()
-            .any(|row| row.label == "jump to section (this tab)"));
+        assert!(
+            !empty
+                .rows
+                .iter()
+                .any(|row| row.label == "jump to section (this tab)")
+        );
 
         ui.tab = Section::Keys.tab();
         let single = panel_group(&ui);

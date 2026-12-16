@@ -1867,17 +1867,9 @@ impl MemoryView<'_> {
             return;
         }
         // Stop at the first paging history section that will actually render.
-        let next_section = if paging_history_visible(
-            &self.0.scan_history,
-            body,
-            PAGING_SCAN_ROW,
-        ) {
+        let next_section = if paging_history_visible(&self.0.scan_history, body, PAGING_SCAN_ROW) {
             Some(PAGING_SCAN_ROW)
-        } else if paging_history_visible(
-            &self.0.refault_history,
-            body,
-            PAGING_REFAULT_ROW,
-        ) {
+        } else if paging_history_visible(&self.0.refault_history, body, PAGING_REFAULT_ROW) {
             Some(PAGING_REFAULT_ROW)
         } else {
             None

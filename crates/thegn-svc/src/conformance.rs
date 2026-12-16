@@ -301,10 +301,7 @@ mod tests {
             );
         }
         assert!(
-            !isolated_state
-                .state_home()
-                .join("thegn/thegn.db")
-                .exists(),
+            !isolated_state.state_home().join("thegn/thegn.db").exists(),
             "account factory loop opened the isolated state DB"
         );
         for k in CalendarProviderKind::ALL {

@@ -81,7 +81,10 @@ fn complete_line(buf: &[u8], offset: usize) -> Result<Option<(usize, String)>, (
     if end - offset > MAX_LINE_BYTES {
         return Err(());
     }
-    Ok(Some((end, String::from_utf8_lossy(&buf[offset..end]).into_owned())))
+    Ok(Some((
+        end,
+        String::from_utf8_lossy(&buf[offset..end]).into_owned(),
+    )))
 }
 
 /// Apply one stream line to the resume point and return a delivered message
@@ -273,7 +276,11 @@ mod tests {
         let split = line.find('\u{e9}').unwrap() + 1;
         let mut buf = Vec::new();
         buf.extend_from_slice(&bytes[..split]);
-        assert_eq!(complete_line(&buf, 0).unwrap(), None, "no complete line yet");
+        assert_eq!(
+            complete_line(&buf, 0).unwrap(),
+            None,
+            "no complete line yet"
+        );
         buf.extend_from_slice(&bytes[split..]);
         let (end, decoded) = complete_line(&buf, 0).unwrap().unwrap();
         assert_eq!(end, buf.len());

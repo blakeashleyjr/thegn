@@ -671,9 +671,10 @@ fn sandbox_exec_argv(
     ];
     argv.extend(inner_env_command(
         env,
-        program.map_or_else(|| inner.first().cloned(), |path| {
-            Some(path.display().to_string())
-        }),
+        program.map_or_else(
+            || inner.first().cloned(),
+            |path| Some(path.display().to_string()),
+        ),
         inner.get(1..).unwrap_or_default(),
     ));
     argv

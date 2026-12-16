@@ -539,9 +539,7 @@ pub(crate) fn remove_env_confirmed(
     let path = Config::path();
     let status = remove_env_confirmed_with(
         name,
-        |name| {
-            thegn_core::config_write::remove_env(&path, name).map_err(|error| error.to_string())
-        },
+        |name| thegn_core::config_write::remove_env(&path, name).map_err(|error| error.to_string()),
         crate::secret::forget_with_report,
     );
     let _ = refresh_tx.send(crate::hydrate::RefreshKind::Model); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
@@ -581,7 +579,10 @@ fn removed_env_status(name: &str, report: &crate::secret::ForgetReport) -> Strin
     if !has_problems {
         format!("removed env '{name}' (token forgotten)")
     } else {
-        format!("secret may remain; retry: thegn secret rm -- {}", shell_quote(name))
+        format!(
+            "secret may remain; retry: thegn secret rm -- {}",
+            shell_quote(name)
+        )
     }
 }
 
@@ -1107,8 +1108,14 @@ mod tests {
             file: ForgetFileOutcome::Absent,
         };
         let visible = remove_env_confirmed_with("team dev", |_| Ok(()), |_| report);
-        assert_eq!(visible, "secret may remain; retry: thegn secret rm -- 'team dev'");
-        assert!(visible.chars().count() <= 60, "toast is fully visible: {visible}");
+        assert_eq!(
+            visible,
+            "secret may remain; retry: thegn secret rm -- 'team dev'"
+        );
+        assert!(
+            visible.chars().count() <= 60,
+            "toast is fully visible: {visible}"
+        );
     }
 
     #[test]

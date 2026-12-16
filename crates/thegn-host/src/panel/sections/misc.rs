@@ -1684,10 +1684,8 @@ mod tests {
         assert!(!rendered.contains("thegn-stale"));
         assert!(rendered.contains("3f8a1c"), "timeline missing: {rendered}");
         assert!(
-            rows.iter().any(|row| matches!(
-                row.hit,
-                Some(PanelHit::Row(Section::Sandbox, 0))
-            )),
+            rows.iter()
+                .any(|row| matches!(row.hit, Some(PanelHit::Row(Section::Sandbox, 0)))),
             "selected container hit missing: {rendered}"
         );
     }
@@ -2076,7 +2074,10 @@ mod tests {
         };
 
         let rendered = text(&files(&ctx));
-        assert!(rendered.contains("leaf.rs"), "deep file label was clipped: {rendered}");
+        assert!(
+            rendered.contains("leaf.rs"),
+            "deep file label was clipped: {rendered}"
+        );
     }
 
     #[test]

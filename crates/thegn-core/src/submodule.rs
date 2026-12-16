@@ -590,9 +590,8 @@ mod tests {
         // This same metadata is passed to the production initialization policy
         // by git_worktree::initialize and recursive_submodules_allowed.
         for update in ["none", "!\"custom command\""] {
-            let metadata = format!(
-                "[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\nupdate = {update}\n"
-            );
+            let metadata =
+                format!("[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\nupdate = {update}\n");
             let err = parse_gitmodules(&metadata).unwrap_err();
             assert!(err.message.contains("update"), "{err}");
             let paths = parse_gitmodules_loc_boundaries(&metadata).unwrap();

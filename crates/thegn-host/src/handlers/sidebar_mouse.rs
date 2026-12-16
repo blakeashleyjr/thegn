@@ -1227,7 +1227,9 @@ mod tests {
     #[test]
     fn spot_for_hover_rejects_home_below_a_pinned_worktree() {
         let (mut model, _) = fixture();
-        model.sidebar_rows.insert(1, wt_row("app", "pinned-above-home", 4));
+        model
+            .sidebar_rows
+            .insert(1, wt_row("app", "pinned-above-home", 4));
         let src = DragSrc::Worktree {
             pin_key: "app/feat".into(),
             slug: "app".into(),

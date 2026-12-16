@@ -354,7 +354,9 @@ mod tests {
             .unwrap();
         let mut cfg = Config::default();
         cfg.mcp_servers.insert("todoist".into(), server);
-        cfg.mcp_proxy.profiles.insert(profile.into(), vec!["todoist".into()]);
+        cfg.mcp_proxy
+            .profiles
+            .insert(profile.into(), vec!["todoist".into()]);
         let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile).unwrap();
         assert_eq!(reply.env_for("todoist").unwrap()["K"], "literal");
     }

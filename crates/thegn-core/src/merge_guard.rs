@@ -937,7 +937,10 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         assert_eq!(audit.fault(), Some(Fault::ChainedConflict));
         let remedy = Fault::ChainedConflict.remedy();
         assert!(remedy.contains("combine both hooks"), "{remedy}");
-        assert!(remedy.contains("preserving both hooks' behavior"), "{remedy}");
+        assert!(
+            remedy.contains("preserving both hooks' behavior"),
+            "{remedy}"
+        );
         assert!(remedy.contains(".thegn-orig"), "{remedy}");
         assert!(remedy.contains("restart thegn"), "{remedy}");
     }

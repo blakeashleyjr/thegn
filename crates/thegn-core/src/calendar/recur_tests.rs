@@ -2103,7 +2103,6 @@ fn byweekno_boundaries_work_at_chrono_date_limits() {
     );
 }
 
-
 // --- HUNT-core-9 regressions -------------------------------------------------
 
 #[test]
@@ -2229,10 +2228,9 @@ fn yearly_ordinal_cost_tracks_the_branch_and_filters_before_discarding() {
         .collect::<Vec<_>>()
         .join(",");
     let scan_rule = Recurrence {
-        rules: vec![RRule::parse(&format!(
-            "FREQ=YEARLY;BYYEARDAY={year_days};BYMONTH=11,12"
-        ))
-        .unwrap()],
+        rules: vec![
+            RRule::parse(&format!("FREQ=YEARLY;BYYEARDAY={year_days};BYMONTH=11,12")).unwrap(),
+        ],
         ..Default::default()
     };
     let mut budget = ExpansionBudget::limited(366, 10, 500, 10, 10, 10_000);

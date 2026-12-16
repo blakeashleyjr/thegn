@@ -616,13 +616,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dest_path = tmp.path().join("repo-git-956f17a0713660c5");
         let dest = dest_path.to_string_lossy().into_owned();
-        record_clone_with_label(
-            &db,
-            &dest,
-            "https://example.com/acme/repo",
-            "repo.git",
-            12,
-        );
+        record_clone_with_label(&db, &dest, "https://example.com/acme/repo", "repo.git", 12);
         assert!(
             db.finish_clone_provenance(&dest, 12, CloneProvenanceState::Complete)
                 .unwrap()

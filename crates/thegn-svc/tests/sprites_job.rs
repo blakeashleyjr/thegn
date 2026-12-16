@@ -362,7 +362,10 @@ fn serve(mut stream: TcpStream, state: State) {
             return;
         }
         let dropped = state.drop_reads.lock().unwrap().clone();
-        if dropped.as_ref().is_some_and(|suffix| path.ends_with(suffix)) {
+        if dropped
+            .as_ref()
+            .is_some_and(|suffix| path.ends_with(suffix))
+        {
             return;
         }
         let failing = state.fail_reads.lock().unwrap().clone();
@@ -771,7 +774,10 @@ async fn an_output_transport_failure_is_redacted_in_the_receipt() {
         .expect("the transport failure is reported as unreadable");
     assert!(error.contains("provider endpoint"), "{error}");
     assert!(!error.contains(&mock.base), "transport URL leaked: {error}");
-    assert!(!error.contains("/fs/read?path="), "transport URL leaked: {error}");
+    assert!(
+        !error.contains("/fs/read?path="),
+        "transport URL leaked: {error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1858,8 +1858,7 @@ fn exec_in_with_timeout(
     let mut args = vec!["exec".to_string(), container.to_string()];
     args.extend(cmd.iter().cloned());
     let argv = rt.argv(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-    run_output_timed(&argv, timeout)
-        .with_context(|| format!("vpn: exec in {container}"))
+    run_output_timed(&argv, timeout).with_context(|| format!("vpn: exec in {container}"))
 }
 
 /// Run `argv` to completion or `timeout`, killing the child on expiry.

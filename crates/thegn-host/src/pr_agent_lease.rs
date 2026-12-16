@@ -148,7 +148,9 @@ impl PrAgentGuard {
                                     |db| {
                                         let now_ms = thegn_core::util::now_ms();
                                         if now_ms >= lease.lease_until_ms {
-                                            anyhow::bail!(thegn_core::pr_queue::PR_AGENT_LEASE_LOST);
+                                            anyhow::bail!(
+                                                thegn_core::pr_queue::PR_AGENT_LEASE_LOST
+                                            );
                                         }
                                         db.renew_pr_agent_with_timeout(
                                             lease,
@@ -709,12 +711,7 @@ mod tests {
             .execute("DROP TRIGGER deny_renew", [])
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while guard
-            .lease
-            .lock()
-            .unwrap()
-            .lease_until_ms
-            <= original_deadline
+        while guard.lease.lock().unwrap().lease_until_ms <= original_deadline
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
@@ -777,7 +774,10 @@ mod tests {
         while !guard.lease_lost() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(guard.lease_lost(), "expiry cancels while the writer still holds its lock");
+        assert!(
+            guard.lease_lost(),
+            "expiry cancels while the writer still holds its lock"
+        );
         let held_deadline: i64 = writer
             .query_row(
                 "SELECT agent_claim_lease_until_ms FROM pr_queue WHERE key=?1",

@@ -6046,7 +6046,10 @@ mod tests {
         let (_d, root) = git_repo("reap-snap-head");
         let row = row_in(&root, Some(ARTIFACT));
         let facts = verify_facts_observed(&row, None, &mut || commit_artifact(&root));
-        assert!(!facts.exists, "the initial metadata observation saw no file");
+        assert!(
+            !facts.exists,
+            "the initial metadata observation saw no file"
+        );
         assert!(facts.artifact_snapshot_moved);
 
         let reap = reap_facts(&facts, pipeline_reap::WorkerLiveness::Exited, false);
@@ -6059,7 +6062,11 @@ mod tests {
         let stable_missing = verify_facts(&stable_missing_row);
         assert!(!stable_missing.exists);
         assert!(!stable_missing.artifact_snapshot_moved);
-        let stable_reap = reap_facts(&stable_missing, pipeline_reap::WorkerLiveness::Exited, false);
+        let stable_reap = reap_facts(
+            &stable_missing,
+            pipeline_reap::WorkerLiveness::Exited,
+            false,
+        );
         assert!(matches!(
             pipeline_reap::classify(&stable_missing_row, &stable_reap),
             pipeline_reap::ReapVerdict::MarkFailed { why } if why.contains("never written")

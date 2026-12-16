@@ -99,16 +99,12 @@ pub fn apply_zone_ceilings(
         } else {
             let mut kept = Vec::new();
             for entry in std::mem::take(&mut sb.network_allow) {
-                if zc
-                    .network_allow
-                    .iter()
-                    .any(|z| {
-                        crate::egress::pattern::HostPattern::parse(z)
-                            .ok()
-                            .zip(crate::egress::pattern::HostPattern::parse(&entry).ok())
-                            .is_some_and(|(ceiling, member)| ceiling.covers(&member))
-                    })
-                {
+                if zc.network_allow.iter().any(|z| {
+                    crate::egress::pattern::HostPattern::parse(z)
+                        .ok()
+                        .zip(crate::egress::pattern::HostPattern::parse(&entry).ok())
+                        .is_some_and(|(ceiling, member)| ceiling.covers(&member))
+                }) {
                     kept.push(entry);
                 } else {
                     dropped.push(DroppedEgress {

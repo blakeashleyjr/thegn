@@ -41,9 +41,7 @@ fn resource_dir_status(
     if success {
         Ok(())
     } else {
-        Err(format!(
-            "{cc} --print-resource-dir exited with {status}"
-        ))
+        Err(format!("{cc} --print-resource-dir exited with {status}"))
     }
 }
 
@@ -135,8 +133,8 @@ mod tests {
     #[test]
     fn production_probe_nonzero_exit_becomes_the_cargo_warning() {
         let fixture = ProbeFixture::new(1);
-        let error = resource_dir_output(&fixture.command(""))
-            .expect_err("nonzero probe exit is an error");
+        let error =
+            resource_dir_output(&fixture.command("")).expect_err("nonzero probe exit is an error");
         let warning = resource_dir_warning(&error);
 
         assert!(warning.starts_with("cargo:warning=thegn-voice:"));

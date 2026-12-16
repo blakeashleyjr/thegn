@@ -2294,7 +2294,9 @@ cadence = { kind = "interval", millis = 250 }
 
         let mut trusted = spec("trusted-loader-env", vec!["true".into()]);
         trusted.trusted_native = true;
-        trusted.env.insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+        trusted
+            .env
+            .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
         let loaded = LoadedPlugin {
             spec: trusted,
             dir: None,

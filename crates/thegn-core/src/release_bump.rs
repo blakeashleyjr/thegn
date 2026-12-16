@@ -681,14 +681,12 @@ mod tests {
 
     #[test]
     fn readme_bumps_first_marker_only() {
-        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n"
-            .to_owned()
+        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n".to_owned()
             + "A previous release was 0.1.0-alpha.63.\n"
             + "later (`0.1.0-alpha.62`)\n";
         assert_eq!(
             bump_readme(&text, &plan()).unwrap(),
-            "> **Status: public alpha** (`0.1.0-alpha.63`). more\n\n"
-                .to_owned()
+            "> **Status: public alpha** (`0.1.0-alpha.63`). more\n\n".to_owned()
                 + "A previous release was 0.1.0-alpha.63.\n"
                 + "later (`0.1.0-alpha.62`)\n"
         );
@@ -719,8 +717,7 @@ mod tests {
 
     #[test]
     fn readme_second_run_refuses_instead_of_bumping_a_later_marker() {
-        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n"
-            .to_owned()
+        let text = "> **Status: public alpha** (`0.1.0-alpha.62`). more\n\n".to_owned()
             + "Previous release: 0.1.0-alpha.62.\n"
             + "later (`0.1.0-alpha.62`)\n";
         let once = bump_readme(&text, &plan()).unwrap();
@@ -739,8 +736,7 @@ mod tests {
             bump_readme("no status here\n", &plan()),
             Err(ReleaseError::MissingMarker { .. })
         ));
-        let once = bump_readme("> **Status: public alpha** (`0.1.0-alpha.62`)\n", &plan())
-            .unwrap();
+        let once = bump_readme("> **Status: public alpha** (`0.1.0-alpha.62`)\n", &plan()).unwrap();
         assert!(bump_readme(&once, &plan()).is_err());
     }
 

@@ -617,10 +617,7 @@ impl CenterTree {
                                     // columns (named layouts replace nonpositive
                                     // weights on import). Seed equal weights before
                                     // the first resize reaches that split.
-                                    if children
-                                        .iter()
-                                        .all(|branch| branch.weight.max(0.0) == 0.0)
-                                    {
+                                    if children.iter().all(|branch| branch.weight.max(0.0) == 0.0) {
                                         for branch in children.iter_mut() {
                                             branch.weight = 1.0;
                                         }
@@ -1888,7 +1885,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(t.resize(1, Move::Right, RESIZE_STEP), ResizeOutcome::Resized);
+        assert_eq!(
+            t.resize(1, Move::Right, RESIZE_STEP),
+            ResizeOutcome::Resized
+        );
         let l = t.layout(full());
         assert_eq!(l[0].1.cols, 56, "{l:?}");
         assert_eq!(l[1].1.cols, 44, "{l:?}");

@@ -174,12 +174,7 @@ fn strip_terminal_controls(text: &str) -> String {
             }
             continue;
         }
-        if ch == '\u{009d}'
-            || matches!(
-                ch,
-                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
-            )
-        {
+        if ch == '\u{009d}' || matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}') {
             while index < chars.len() {
                 let item = chars[index];
                 index += 1;
