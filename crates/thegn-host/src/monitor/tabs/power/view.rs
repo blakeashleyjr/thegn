@@ -183,9 +183,13 @@ impl PowerModel {
             battery.state =
                 power::effective_state(battery.status, ac_state, battery.capacity, None);
         }
+        let previous_state = self.state;
         self.state = self.batteries.first().and_then(|battery| {
             power::effective_state(battery.status, ac_state, battery.capacity, None)
         });
+        if state_direction(previous_state) != state_direction(self.state) {
+            self.ewma = Ewma::default();
+        }
         self.battery_w = self
             .batteries
             .first()
@@ -194,15 +198,20 @@ impl PowerModel {
             .map(|(watts, state)| power::signed_battery_watts(watts, state));
         if let Some(watts) = self.battery_w {
             let _smoothed = self.ewma.update(watts, frame.at_ms);
+        } else {
+            self.ewma = Ewma::default();
         }
-        self.eta_hours = self.batteries.first().and_then(|battery| {
-            power::eta(
-                battery.now_wh?,
-                battery.full_wh?,
-                self.ewma.watts()?,
-                self.state?,
-            )
-        });
+        self.eta_hours = self
+            .battery_w
+            .and_then(|_| self.batteries.first())
+            .and_then(|battery| {
+                power::eta(
+                    battery.now_wh?,
+                    battery.full_wh?,
+                    self.ewma.watts()?,
+                    self.state?,
+                )
+            });
         self.policy = frame.parts.cpu_freq.power;
         self.cpu_policy.clone_from(&frame.parts.cpu_freq.policies);
         for row in &mut self.zones {
@@ -552,6 +561,14 @@ fn fill_battery(row: &mut BatteryRow, supply: &SupplyReading) {
         && full > 0.0
     {
         push_history(&mut row.energy_history, (energy / full) as f32);
+    }
+}
+
+fn state_direction(state: Option<EffectiveState>) -> Option<bool> {
+    match state {
+        Some(EffectiveState::Charging) => Some(true),
+        Some(EffectiveState::Discharging) => Some(false),
+        Some(EffectiveState::Held | EffectiveState::Full | EffectiveState::IdleOnAc) | None => None,
     }
 }
 
