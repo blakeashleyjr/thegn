@@ -1647,6 +1647,23 @@ via an implicit anonymous host whose install consent is `never`.
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
 
+### Requirement: SSH remote scripts are opaque to the login shell
+
+Every command sent through SSH SHALL use a fixed, login-shell-safe wrapper that
+carries the actual script as encoded data and runs it with `/bin/sh`. The
+wrapper SHALL cover control-plane commands, remote worktree commands, SSH
+build jobs, remote home probes, seeding and interactive SSH or mosh launch
+scripts, so user data embedded in a POSIX shell script is never parsed by the
+remote login shell.
+It SHALL leave the SSH stdin stream available to commands that read input.
+
+#### Scenario: Hostile git metadata stays an argument on a fish host
+
+- **WHEN** an SSH worktree command contains a commit subject or file name with
+  shell metacharacters and backslashes
+- **THEN** the remote login shell passes only the fixed wrapper to the script
+  interpreter, and the value reaches the command as literal data
+
 ### Requirement: SSH worktree commits can be pulled back and cleaned up
 
 For an SSH env whose worktree is recorded at a remote path, `thegn env pull`

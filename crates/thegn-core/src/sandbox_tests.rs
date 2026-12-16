@@ -1,6 +1,23 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+fn decode_ssh_remote_command(command: &str) -> String {
+    use base64::Engine as _;
+
+    const PREFIX: &str = "/bin/sh -c 'printf %s ";
+    const SUFFIX: &str = " | { base64 -d 2>/dev/null || base64 -D; })\"'";
+    let payload = command
+        .strip_prefix(PREFIX)
+        .and_then(|command| command.strip_suffix(SUFFIX))
+        .expect("fixed SSH wrapper");
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("decode SSH command"),
+    )
+    .expect("SSH command is UTF-8")
+}
+
 #[test]
 fn transportless_build_refuses_before_any_provisioning_runner_call() {
     let placements = [
@@ -2047,7 +2064,7 @@ fn mosh_wraps_backend_over_ssh() {
     assert!(argv.iter().any(|a| a.contains("-p 2222")));
     assert!(argv.contains(&"user@box".to_string()));
     // The remote sh body re-runs the podman exec.
-    assert!(argv.last().unwrap().contains("podman exec"));
+    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("podman exec"));
 }
 
 #[test]
@@ -2063,7 +2080,7 @@ fn ssh_transport_uses_tty() {
     let argv = enter_argv(&s, "claude").expect("valid volume names");
     assert_eq!(argv[0], "ssh");
     assert!(argv.contains(&"-t".to_string()));
-    assert!(argv.last().unwrap().contains("bwrap"));
+    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("bwrap"));
 }
 
 #[test]
@@ -9856,8 +9873,8 @@ fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
         .last()
         .and_then(|arg| arg.to_str())
         .expect("SSH command has a UTF-8 remote command");
-
-    assert!(remote_command.contains(" && sh -c "), "{remote_command}");
+    let decoded = decode_ssh_remote_command(remote_command);
+    assert!(decoded.contains(" && sh -c "), "{decoded}");
 }
 
 #[cfg(unix)]

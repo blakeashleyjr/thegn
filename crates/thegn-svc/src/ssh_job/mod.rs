@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thegn_core::config::EnvBuilderConfig;
-use thegn_core::remote::SshTarget;
+use thegn_core::remote::{SshTarget, ssh_remote_command};
 use thegn_core::util::sh_join;
 use thegn_job_spec::MAX_SELECTED_LOG_BYTES;
 
@@ -375,7 +375,7 @@ impl SshSelectedRunner {
             "thegn-ssh-job".to_owned(),
         ];
         remote.extend(args.iter().cloned());
-        argv.push(sh_join(&remote));
+        argv.push(ssh_remote_command(&sh_join(&remote)));
         argv
     }
 

@@ -11,11 +11,10 @@
 //! `placement.interactive_argv( backend_enter_argv( wrap_script(inner) ) )` —
 //! the inner backend wrap is unchanged; only the outer wrap is polymorphic.
 //!
-//! Invariant: for `Local` and a plain `Ssh` (no extra knobs) the emitted argv is
-//! byte-identical to the pre-refactor `Transport` path, so the existing remote
-//! argv tests hold unchanged.
+//! Invariant: `Local` remains a passthrough, while SSH keeps its target and
+//! option ordering and sends remote scripts through the shared safe wrapper.
 
-use crate::remote::{control_mux, ssh_base_with};
+use crate::remote::{control_mux, ssh_base_with, ssh_remote_command};
 use crate::util;
 use sha2::{Digest, Sha256};
 
@@ -363,9 +362,11 @@ impl SshPlacement {
                     format!("--ssh={ssh}"),
                     self.host.clone(),
                     "--".into(),
-                    "/bin/sh".into(),
-                    "-lc".into(),
-                    remote_cmd,
+                    ssh_remote_command(&util::sh_join(&[
+                        "/bin/sh".into(),
+                        "-lc".into(),
+                        remote_cmd,
+                    ])),
                 ]
             }
             TransportKind::Ssh => self.ssh_tty_argv(&remote_cmd),
@@ -379,17 +380,14 @@ impl SshPlacement {
         v.push("-t".into());
         v.push(self.host.clone());
         v.push("--".into());
-        // ssh appends the remaining argv space-joined and hands the RESULT to
-        // the remote login shell — it does NOT re-quote. So a multi-word
-        // `if…then…fi` script must be ONE pre-quoted arg, else the remote shell
-        // re-parses it ("syntax error near `then`"). sh_join quotes
-        // `/bin/sh -lc <script>` as one word — matching how `control_wrap`
-        // passes control-plane commands.
-        v.push(util::sh_join(&[
+        // ssh appends the remaining argv space-joined and hands the result to
+        // the remote login shell. Keep the real command behind the shared
+        // wrapper so that shell only parses a fixed, ASCII-safe command.
+        v.push(ssh_remote_command(&util::sh_join(&[
             "/bin/sh".to_string(),
             "-lc".to_string(),
             remote_cmd.to_string(),
-        ]));
+        ])));
         v
     }
 
@@ -398,7 +396,7 @@ impl SshPlacement {
         let mut v = self.ssh_base(true);
         v.push(self.host.clone());
         v.push("--".into());
-        v.push(util::sh_join(argv));
+        v.push(ssh_remote_command(&util::sh_join(argv)));
         v
     }
 
@@ -1419,9 +1417,9 @@ mod tests {
         assert!(out.contains(&"-A".to_string()));
         assert!(out.contains(&"-t".to_string()));
         assert!(out.contains(&"dev@box".to_string()));
-        // The remote command is ONE pre-quoted arg (ssh re-parses otherwise).
+        // The remote command is one fixed wrapper; its script is base64 data.
         assert_eq!(out[out.len() - 2], "--");
-        assert!(out.last().unwrap().starts_with("/bin/sh -lc "));
+        assert!(out.last().unwrap().starts_with("/bin/sh -c 'printf %s "));
 
         let raw = util::sh_join(&argv);
         let session_id = dtach_session_id(
@@ -1429,7 +1427,11 @@ mod tests {
             &raw,
         );
         let remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
-        let expected = util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), remote_cmd]);
+        let expected = ssh_remote_command(&util::sh_join(&[
+            "/bin/sh".to_string(),
+            "-lc".to_string(),
+            remote_cmd,
+        ]));
         assert_eq!(out[out.len() - 1], expected);
         // Plain target adds no -F/-J/-i.
         assert!(!out.contains(&"-F".to_string()));
@@ -1448,15 +1450,10 @@ mod tests {
         let out = p.interactive_argv(&argv);
         let cmd = out.last().unwrap();
 
-        // Assert the dtach command is well-formed
-        assert!(cmd.contains("if command -v dtach"));
-        assert!(cmd.contains("-E -z -r winch"));
         // The command only runs inside dtach. The no-dtach branch warns and
         // exits, so detaching can never silently lose the remote shell.
-        assert!(cmd.contains("exec dtach -A"));
-        // The pane command is the script re-quoted as one `sh -lc` argument, so
-        // single quotes inside it appear escaped; assert the refusal branch on the
-        // unquoted script and that the pane command is exactly its quoting.
+        // Check the decoded script's refusal branch and that the SSH command
+        // carries it through the fixed wrapper.
         let raw = util::sh_join(&argv);
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
@@ -1465,7 +1462,11 @@ mod tests {
         assert!(!script.contains("else exec echo hello"));
         assert_eq!(
             *cmd,
-            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script])
+            ssh_remote_command(&util::sh_join(&[
+                "/bin/sh".to_string(),
+                "-lc".to_string(),
+                script,
+            ]))
         );
     }
 
@@ -1489,6 +1490,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&output.stdout).contains("remote command ran"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn mosh_ssh_fallback_warns_and_refuses_without_dtach() {
         let Some(shell) = crate::util::which_path("sh") else {
@@ -1503,6 +1505,14 @@ mod tests {
             .unwrap_or(0);
         let fake_bin = std::env::temp_dir().join(format!("thegn-mosh-fallback-{id}"));
         if std::fs::create_dir(&fake_bin).is_err() {
+            return;
+        }
+        let Some(base64) = crate::util::which_path("base64") else {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+            return;
+        };
+        if std::os::unix::fs::symlink(base64, fake_bin.join("base64")).is_err() {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
         }
         let mosh = fake_bin.join("mosh");
@@ -1527,18 +1537,17 @@ mod tests {
             "printf '%s\\n' 'mosh-server: command not found' >&2\n",
             "exit 1\n",
         );
-        let ssh_script = concat!(
-            "#!/bin/sh\n",
-            "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
-            "[ $# -gt 0 ] && shift\n",
-            "PATH=''\n",
-            "export PATH\n",
-            "# Decode ssh's single remote command argument, then run the remote\n",
-            "# script without a login shell that could source host startup files.\n",
-            "remote_command=$1\n",
-            "exec /bin/sh -c \"$remote_command\"\n",
+        let ssh_script = format!(
+            "#!/bin/sh\n\
+             while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n\
+             [ $# -gt 0 ] && shift\n\
+             PATH={}\n\
+             export PATH\n\
+             remote_command=$1\n\
+             exec /bin/sh -c \"$remote_command\"\n",
+            util::sh_quote(&fake_bin.to_string_lossy())
         );
-        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, ssh_script).is_err() {
+        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, &ssh_script).is_err() {
             std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
         }
