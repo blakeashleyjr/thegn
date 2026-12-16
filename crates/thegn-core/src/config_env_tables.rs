@@ -535,8 +535,9 @@ impl EnvProviderConfig {
 
     /// The control-exec argv template (`{id}` unexpanded): the configured
     /// `exec_command`, or — for providers with no vendor CLI — a thegn
-    /// self-bridge: `thegn vps-ssh <name> --` for VPS kinds AND fly (the bridge
-    /// resolves a fly machine's IP through the fly provider), `machine0-ssh`
+    /// self-bridge: `thegn vps-ssh --provider-env <env> <name> --` for VPS
+    /// kinds AND fly (the bridge resolves a fly machine's IP through the fly
+    /// provider), `machine0-ssh`
     /// for machine0, `sprite-exec` for sprites. Panes, chrome git/fs reads, and
     /// the persisted worktree location all route over that transport with zero
     /// per-env config. The single source of truth for both `envbuild`
@@ -596,6 +597,19 @@ impl EnvProviderConfig {
             return vec![exe, "sprite-exec".into(), "{id}".into(), "--".into()];
         }
         Vec::new()
+    }
+
+    /// The control command with the environment identity attached to the
+    /// built-in VPS/Fly bridge, so same-name resources resolve in this account.
+    pub fn control_command_template_for_env(&self, environment: &str) -> Vec<String> {
+        let mut command = self.control_command_template();
+        let kind = EnvProviderKind::of(&self.provider);
+        let builtin_bridge = (kind.is_vps() || kind == EnvProviderKind::Fly)
+            && self.exec_command.is_empty();
+        if builtin_bridge && command.get(1).is_some_and(|value| value == "vps-ssh") {
+            command.splice(2..2, ["--provider-env".into(), environment.into()]);
+        }
+        command
     }
 }
 
@@ -1355,6 +1369,16 @@ mod tests {
             provider: name.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn builtin_vps_bridge_template_carries_its_environment_identity() {
+        let command = provider_env("hetzner").control_command_template_for_env("production");
+        assert_eq!(command.get(1).map(String::as_str), Some("vps-ssh"));
+        assert_eq!(command.get(2).map(String::as_str), Some("--provider-env"));
+        assert_eq!(command.get(3).map(String::as_str), Some("production"));
+        assert_eq!(command.get(4).map(String::as_str), Some("{id}"));
+        assert_eq!(command.last().map(String::as_str), Some("--"));
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub struct SshShim {
     pub ip: String,
     pub user: String,
     pub key_path: PathBuf,
+    /// Full provider identity used to isolate the known-hosts pin when known.
+    pub scope: Option<registry::ScopedKey>,
 }
 
 /// A remote command result whose output retains only the tail of each stream.
@@ -240,7 +242,10 @@ impl SshShim {
     }
 
     fn base_argv_with(&self, control: Option<&std::path::Path>) -> Result<Vec<String>> {
-        let kh = registry::known_hosts_path(&self.name)?;
+        let kh = match &self.scope {
+            Some(scope) => registry::scoped_known_hosts_path(scope)?,
+            None => registry::known_hosts_path(&self.name)?,
+        };
         // The identity is part of the multiplexing namespace. This is
         // load-bearing for managed-key rotation: a connection made with the
         // old key must never satisfy the replacement-key connectivity proof by
@@ -718,6 +723,7 @@ mod tests {
             ip: "192.0.2.1".into(),
             user: "root".into(),
             key_path: "/tmp/fake-ssh-key".into(),
+            scope: None,
         }
     }
 
@@ -797,6 +803,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.prepare_known_hosts().is_err());
@@ -1028,6 +1035,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/sprite_ed25519".into(),
+            scope: None,
         };
         let control = control_template(std::path::Path::new("/r/tg-ssh"), &shim.key_path).unwrap();
         let argv = shim.base_argv_with(Some(&control)).unwrap();
@@ -1055,6 +1063,49 @@ mod tests {
             "per-instance known_hosts pinned: {expected:?}"
         );
         assert_eq!(argv.last().unwrap(), "root@203.0.113.7");
+    }
+
+    #[test]
+    fn scoped_provider_accounts_use_distinct_known_hosts_pins() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let first = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-a",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let second = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-b",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let first_pin = registry::scoped_known_hosts_path(&first).unwrap();
+        let second_pin = registry::scoped_known_hosts_path(&second).unwrap();
+        assert_ne!(first_pin, second_pin);
+
+        let shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(first),
+        };
+        let argv = shim.base_argv().unwrap();
+        let expected = thegn_core::hostkey::host_key_args(
+            thegn_core::hostkey::HostKeyClass::ManagedFresh,
+            &thegn_core::hostkey::HostKeyContext {
+                known_hosts: Some(first_pin.display().to_string()),
+                ..Default::default()
+            },
+        );
+        for token in expected {
+            assert!(argv.contains(&token), "missing scoped host pin {token}: {argv:?}");
+        }
     }
 
     #[test]
@@ -1095,6 +1146,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(
@@ -1116,6 +1168,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.base_argv_with(None).is_err());

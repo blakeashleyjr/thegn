@@ -147,6 +147,30 @@ pub(crate) fn managed_custody_record(
     Ok(matches.into_iter().next())
 }
 
+/// Read only the custody namespace selected for this configured environment.
+/// The bridge has an explicit provider identity and must not search aliases
+/// that could belong to a different configured account.
+pub(crate) fn managed_custody_record_for_bridge(
+    pc: &thegn_core::config::EnvProviderConfig,
+    name: &str,
+) -> anyhow::Result<Option<thegn_core::managed_ssh::AuthorizedKeyRecord>> {
+    let provider = thegn_core::config::EnvProviderKind::of(&pc.provider).as_str();
+    thegn_core::managed_ssh::read(provider, &managed_custody_account(pc), name)
+}
+
+/// Resolve bridge custody from the configured namespace, or create the
+/// managed keypair using that provider account's configured key scope.
+pub(crate) fn managed_keypair_for_bridge(
+    pc: &thegn_core::config::EnvProviderConfig,
+    name: &str,
+) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let provider = pc.provider.trim();
+    if let Some(record) = managed_custody_record_for_bridge(pc, name)? {
+        return crate::agent_ssh::existing_managed_ssh_keypair(&record.key_path);
+    }
+    crate::agent::managed_ssh_keypair(managed_key_scope(), provider, &managed_key_account(pc))
+}
+
 fn same_custody_identity(
     left: &thegn_core::managed_ssh::AuthorizedKeyRecord,
     right: &thegn_core::managed_ssh::AuthorizedKeyRecord,

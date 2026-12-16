@@ -907,6 +907,7 @@ impl Machine0Provider {
             ip: ip.to_string(),
             user: user.to_string(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let budget = crate::op_budget::OpBudget::start(AUTH_BUDGET);
         loop {
@@ -998,6 +999,7 @@ impl Machine0Provider {
             ip,
             user,
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 

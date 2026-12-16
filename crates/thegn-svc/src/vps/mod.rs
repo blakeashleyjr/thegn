@@ -1210,6 +1210,7 @@ impl VpsProvider {
             ip,
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -1279,6 +1280,7 @@ impl VpsProvider {
             ip: ip.to_string(),
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let script = "command -v cloud-init >/dev/null 2>&1 && \
                       cloud-init status --wait >/dev/null 2>&1; true"

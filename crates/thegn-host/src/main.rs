@@ -949,12 +949,15 @@ pub enum Command {
         #[arg(long, hide = true)]
         expected_instance: Option<String>,
     },
-    /// Hidden: the VPS exec bridge (`vps-ssh <name> -- cmd…`) — the CLI prefix a
-    /// VPS provider env's panes and control-plane reads run through. Resolves
+    /// Hidden: the VPS exec bridge (`vps-ssh [--provider-env <env>] <name> -- cmd…`) —
+    /// the CLI prefix a VPS provider env's panes and control-plane reads run through. Resolves
     /// the instance IP (registry, then API) and execs `ssh` with the managed
     /// key + per-instance known_hosts.
     #[command(hide = true)]
     VpsSsh {
+        /// Configured provider environment that owns this instance.
+        #[arg(long, hide = true)]
+        provider_env: Option<String>,
         /// The managed instance name (the resolved sandbox id).
         name: String,
         /// Command to run (empty ⇒ a login shell).
@@ -2801,7 +2804,11 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(sprite_proxy_relay(provider, id))
         }
-        Command::VpsSsh { name, cmd } => vps_bridge::run(&cfg, &name, &cmd),
+        Command::VpsSsh {
+            name,
+            provider_env,
+            cmd,
+        } => vps_bridge::run(&cfg, &name, &cmd, provider_env.as_deref()),
         Command::Machine0Ssh { name, cmd } => machine0_bridge::run(&cfg, &name, &cmd),
         Command::SpriteExec {
             id,

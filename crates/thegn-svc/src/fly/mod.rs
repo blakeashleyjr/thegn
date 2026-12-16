@@ -687,6 +687,7 @@ impl FlyProvider {
             ip,
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -769,6 +770,7 @@ impl FlyProvider {
             ip: ip.to_string(),
             user: FLY_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let probe = vec!["true".to_string()];
         let budget = crate::op_budget::OpBudget::start(BUDGET);

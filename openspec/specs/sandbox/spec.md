@@ -1000,10 +1000,14 @@ instance via the vendor's REST API (cloud-init user-data, the managed ssh key,
 and thegn identity labels), wait until it is reachable over ssh, and run the
 standard provisioning pipeline over an ssh exec/files transport that satisfies
 the provider `files` capability. Panes and control-plane git/fs reads MUST
-attach through a `thegn vps-ssh <name> --` self-bridge (the default
-control/interactive prefix when no `exec_command` is configured) — no vendor
-CLI is required. Secrets MUST NOT appear on any command line (host or remote);
-provisioning env rides the ssh transport's stdin.
+attach through a `thegn vps-ssh --provider-env <env> <name> --` self-bridge
+(the default control/interactive prefix when no `exec_command` is configured)
+— no vendor CLI is required. Name-only bridge invocations remain valid only
+when exactly one configured VPS/Fly environment can own that name. Endpoint,
+managed SSH custody, and the host-key pin MUST use the selected environment's
+provider authority, account, and controller identity. Secrets MUST NOT appear
+on any command line (host or remote); provisioning env rides the ssh
+transport's stdin.
 
 #### Scenario: Provisioning a VPS env yields an interactive pane
 
@@ -1017,8 +1021,20 @@ provisioning env rides the ssh transport's stdin.
 
 - **WHEN** a VPS provider env has no `exec_command` configured
 - **THEN** the placement's control and interactive prefixes are the
-  `thegn vps-ssh <resolved-id> --` self-bridge, and chrome git/fs reads and
-  the persisted worktree location route through it
+  `thegn vps-ssh --provider-env <env> <resolved-id> --` self-bridge, and chrome
+  git/fs reads and the persisted worktree location route through it
+
+#### Scenario: Name-only bridge invocation is unambiguous
+
+- **WHEN** `vps-ssh` is invoked without `--provider-env` and exactly one
+  configured VPS/Fly environment can own the instance name
+- **THEN** the bridge resolves that environment's scoped endpoint, account
+  custody, and host-key pin
+
+#### Scenario: Name-only bridge invocation is ambiguous
+
+- **WHEN** multiple configured VPS/Fly environments can own the instance name
+- **THEN** the bridge refuses before selecting an endpoint, SSH key, or pin
 
 #### Scenario: A stale instance IP self-heals
 
