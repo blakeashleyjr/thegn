@@ -64,6 +64,7 @@ impl<V> Default for LruMap<V> {
 }
 
 impl<V> LruMap<V> {
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();
@@ -83,8 +84,8 @@ impl<V> LruMap<V> {
         }
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&String, &mut V) -> bool) {
-        self.entries.retain(|path, row| keep(path, row));
+    fn retain(&mut self, keep: impl FnMut(&String, &mut V) -> bool) {
+        self.entries.retain(keep);
         let retained: HashSet<_> = self.entries.keys().cloned().collect();
         self.lru.retain(|path| retained.contains(path));
     }
@@ -269,6 +270,17 @@ pub(crate) fn merge_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn isolated_caches() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        list_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        guard
+    }
     use thegn_svc::git::MergeKind;
 
     fn merging(onto: &str) -> MergeInfo {
@@ -280,6 +292,7 @@ mod tests {
 
     #[test]
     fn successful_read_is_adopted_and_cached() {
+        let _guard = isolated_caches();
         let p = "/wt/adopt";
         let HeaderMerge {
             branch: b,
@@ -299,6 +312,7 @@ mod tests {
 
     #[test]
     fn transient_failure_reuses_last_known_good() {
+        let _guard = isolated_caches();
         let p = "/wt/retain";
         // Prime the cache with a good read.
         merge_header(p, Ok("main".into()), Ok(Some((0, 3))), Ok(None));
@@ -316,6 +330,7 @@ mod tests {
 
     #[test]
     fn invalidated_panel_header_uses_the_new_header() {
+        let _guard = isolated_caches();
         let path = "/wt/panel-header-invalidation";
         merge_header(path, Ok("old-branch".into()), Ok(None), Ok(None));
         remove_worktree(path);
@@ -334,6 +349,7 @@ mod tests {
 
     #[test]
     fn first_failure_with_no_prior_falls_back_to_dash() {
+        let _guard = isolated_caches();
         let HeaderMerge {
             branch: b,
             ahead_behind: ab,
@@ -347,6 +363,7 @@ mod tests {
 
     #[test]
     fn ok_none_is_a_real_absent_state_not_a_failure() {
+        let _guard = isolated_caches();
         let p = "/wt/clear";
         // Establish divergence + a live merge.
         merge_header(p, Ok("x".into()), Ok(Some((1, 1))), Ok(Some(merging("y"))));
@@ -363,6 +380,7 @@ mod tests {
 
     #[test]
     fn per_field_independence_mixes_fresh_and_prior() {
+        let _guard = isolated_caches();
         let p = "/wt/mixed";
         merge_header(p, Ok("main".into()), Ok(Some((5, 0))), Ok(None));
         // Branch reads fine, but divergence read fails: keep the prior arrows,
@@ -378,6 +396,7 @@ mod tests {
 
     #[test]
     fn upstream_state_fresh_stale_unavailable() {
+        let _guard = isolated_caches();
         use crate::panel::UpstreamRead;
         let p = "/wt/upstream-states";
         let cold = merge_header(p, Ok("m".into()), Err(()), Ok(None));
@@ -392,6 +411,7 @@ mod tests {
 
     #[test]
     fn err_after_ok_none_is_stale_not_unavailable() {
+        let _guard = isolated_caches();
         use crate::panel::UpstreamRead;
         let p = "/wt/upstream-known-none";
         merge_header(p, Ok("m".into()), Ok(None), Ok(None));
@@ -419,6 +439,7 @@ mod tests {
 
     #[test]
     fn lists_status_failure_keeps_last_known_rows() {
+        let _guard = isolated_caches();
         let p = "lists_status_failure_keeps_last_known_rows";
         let first = merge_lists(
             p,
@@ -446,6 +467,7 @@ mod tests {
 
     #[test]
     fn lists_first_failure_is_empty_and_flagged() {
+        let _guard = isolated_caches();
         let failed = merge_lists(
             "lists_first_failure_is_empty_and_flagged",
             Err(()),
@@ -460,6 +482,7 @@ mod tests {
 
     #[test]
     fn lists_log_not_requested_keeps_cache_untouched() {
+        let _guard = isolated_caches();
         let p = "lists_log_not_requested_keeps_cache_untouched";
         let first = merge_lists(
             p,
@@ -480,6 +503,7 @@ mod tests {
 
     #[test]
     fn lists_incoming_failure_reuses_prior() {
+        let _guard = isolated_caches();
         let p = "lists_incoming_failure_reuses_prior";
         let mut incoming = std::collections::HashSet::new();
         incoming.insert("src/incoming.rs".to_string());
@@ -493,8 +517,7 @@ mod tests {
 
     #[test]
     fn panel_caches_are_bounded_and_registry_cleanup_evicts_removed_worktrees() {
-        cache().lock().unwrap().clear();
-        list_cache().lock().unwrap().clear();
+        let _guard = isolated_caches();
         for index in 0..(CACHE_CAPACITY + 1) {
             let path = format!("/panel-cache-bound/{index}");
             merge_header(&path, Ok("main".into()), Ok(None), Ok(None));
@@ -506,35 +529,32 @@ mod tests {
 
     #[test]
     fn panel_caches_evict_the_least_recently_used_worktree() {
-        cache().lock().unwrap().clear();
-        list_cache().lock().unwrap().clear();
-        for index in 0..CACHE_CAPACITY {
-            let path = format!("/panel-cache-lru/{index}");
-            merge_header(&path, Ok(format!("branch-{index}")), Ok(None), Ok(None));
-            merge_lists(&path, Ok(Vec::new()), None, Ok(Default::default()));
+        fn evicts_lru(cache: &mut LruMap<usize>, prefix: &str) {
+            for index in 0..CACHE_CAPACITY {
+                let path = format!("{prefix}/{index}");
+                cache.entries.insert(path.clone(), index);
+                cache.touch(&path);
+            }
+            let hash_selected = cache.entries.keys().next().cloned().unwrap();
+            cache.touch(&hash_selected);
+            let oldest = cache.lru.front().cloned().unwrap();
+            cache.evict_for(&format!("{prefix}/new"));
+            cache.entries.insert(format!("{prefix}/new"), CACHE_CAPACITY);
+            cache.touch(&format!("{prefix}/new"));
+
+            assert!(cache.entries.contains_key(&hash_selected));
+            assert!(!cache.entries.contains_key(&oldest));
         }
 
-        let recent = "/panel-cache-lru/0";
-        merge_header(recent, Err(()), Err(()), Err(()));
-        merge_lists(recent, Err(()), None, Err(()));
-        let oldest = "/panel-cache-lru/1";
-        merge_header("/panel-cache-lru/new", Ok("new".into()), Ok(None), Ok(None));
-        merge_lists(
-            "/panel-cache-lru/new",
-            Ok(Vec::new()),
-            None,
-            Ok(Default::default()),
-        );
-
-        assert_eq!(merge_header(recent, Err(()), Err(()), Err(())).branch, "branch-0");
-        assert!(cache().lock().unwrap().entries.contains_key(recent));
-        assert!(!cache().lock().unwrap().entries.contains_key(oldest));
-        assert!(list_cache().lock().unwrap().entries.contains_key(recent));
-        assert!(!list_cache().lock().unwrap().entries.contains_key(oldest));
+        // Fresh instances keep this regression independent of other tests and
+        // production callers that share the process-global caches.
+        evicts_lru(&mut LruMap::default(), "/header-lru");
+        evicts_lru(&mut LruMap::default(), "/list-lru");
     }
 
     #[test]
     fn registry_cleanup_keeps_and_removes_entries_below_capacity() {
+        let _guard = isolated_caches();
         cache().lock().unwrap().clear();
         list_cache().lock().unwrap().clear();
         merge_header(
@@ -594,6 +614,7 @@ mod tests {
 
     #[test]
     fn failed_new_path_at_capacity_does_not_evict_last_known_header() {
+        let _guard = isolated_caches();
         cache().lock().unwrap().clear();
         for index in 0..CACHE_CAPACITY {
             let path = format!("/panel-overflow/{index}");

@@ -695,24 +695,30 @@ control boundary and backend-specific evidence.
 
 ### Requirement: Proxy spend is visible in the usage surfaces
 
-When the proxy is enabled, the System ▸ Usage panel section and the usage
-dashboard SHALL include a proxy-spend block — cost and token totals by route
-for the current day and trailing week — hydrated off the event loop from the
-audit rows on the existing usage refresh cadence with waker delivery. The
-panel SHALL show the totals at every width and the route breakdown at full
-width. The block MUST be absent when the proxy is disabled, and the
-`docs/help/ai-usage.md` page SHALL describe it under the existing `panel:usage`
-help context. Under the e2e determinism freeze the proxy and its UI are disabled.
+When `[model_proxy] enabled = true` and `[usage] enabled = true`, the System ▸
+Usage panel section and the usage dashboard SHALL include a proxy-spend block
+for the trailing seven days, hydrated off the event loop from the audit rows on
+the existing usage refresh cadence with waker delivery. The block SHALL show
+aggregate cost, request, input-token, and output-token totals. The overlay may
+show cost for up to three routes; the panel SHALL show aggregate totals at
+every width and route costs at full width. The block MUST be absent when either
+setting is disabled. The `docs/help/ai-usage.md` page SHALL describe the
+prerequisite and behavior under the existing `panel:usage` help context. Under
+the e2e
+determinism freeze the proxy and its UI are disabled.
 
 #### Scenario: Spend appears beside quota
 
-- **WHEN** the proxy has served requests and the user opens System ▸ Usage
-- **THEN** per-route spend/token totals render alongside the per-account quota
-  windows without blocking the UI loop
+- **WHEN** both settings are enabled, the proxy has served requests, and the
+  user opens System ▸ Usage
+- **THEN** the trailing-seven-day aggregate spend and token totals render
+  alongside the per-account quota windows without blocking the UI loop
+- **AND** the overlay may show, and the full-width panel shows, cost for up to
+  three routes
 
-#### Scenario: Disabled means invisible
+#### Scenario: Either feature disabled means invisible
 
-- **WHEN** `[model_proxy]` is absent
+- **WHEN** either `[model_proxy] enabled` or `[usage] enabled` is false
 - **THEN** the usage surfaces render exactly as they do today, with no proxy
   block
 

@@ -241,15 +241,17 @@ A non-executable `tgproxy` beside `thegn` is skipped in favour of `PATH`, and
 doctor names the skipped sibling. `thegn doctor --json` reports it as
 `model_proxy.tgproxy_skipped` (null when none is skipped).
 
-When the opt-in model proxy is enabled (`[model_proxy] enabled = true`), the
-**System ▸ Usage** section and the `Alt-u` overlay grow a **model-proxy spend**
-block beside the per-account quota windows: cost and token totals for the
-trailing week at every panel width, with a breakdown by route at full width. It
-is hydrated off the event loop from the proxy's audit tables on the same refresh
-cadence as the quota gauge, so it never blocks a frame, and it is **absent
-entirely when the proxy is disabled**. The numbers are the same rollup `thegn
-proxy stats` prints and the daemon's `/stats` endpoint serves — one calculation,
-three surfaces.
+When the opt-in model proxy is enabled (`[model_proxy] enabled = true`) and
+usage tracking is enabled (`[usage] enabled = true`), the **System ▸ Usage**
+section and the `Alt-u` overlay grow a **model-proxy spend** block beside the
+per-account quota windows. It shows aggregate cost, request, input-token, and
+output-token totals for the trailing seven days at every panel width. The
+overlay shows cost for up to three routes, and the panel shows route costs at
+full width. The block is absent when either setting is disabled. It is hydrated
+off the event loop from the proxy's audit tables on the same refresh cadence as
+the quota gauge, so it never blocks a frame. The numbers are the same rollup
+`thegn proxy stats` prints and the daemon's `/stats` endpoint serves — one
+calculation, three surfaces.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling

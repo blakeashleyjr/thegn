@@ -46,6 +46,14 @@ pub struct UsagePayload {
     pub proxy_spend: Option<thegn_core::proxy::stats::Rollup>,
 }
 
+/// Discard a spend result if the proxy was disabled while its poll was in flight.
+pub(crate) fn proxy_spend_if_enabled(
+    enabled: bool,
+    spend: Option<thegn_core::proxy::stats::Rollup>,
+) -> Option<thegn_core::proxy::stats::Rollup> {
+    if enabled { spend } else { None }
+}
+
 /// A rollup plus how many transcripts contain omitted data. The count travels
 /// with the numbers so the UI can say the total is a floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +163,7 @@ pub(crate) fn open_usage(
             false,
         );
     }
-    let overlay = if accounts.is_empty() {
+    let overlay = if accounts.is_empty() && proxy_spend.is_none() {
         usage_loading(cols, rows)
     } else {
         usage_overlay(accounts, history, tokens, proxy_spend, cfg, show_hidden, cols, rows)
@@ -191,7 +199,9 @@ pub fn usage_overlay(
         proxy_spend: proxy_spend.cloned(),
     };
     let mut sections = usage_sections(&payload, tokens, &visible_cfg).0;
-    proxy_spend_sections(payload.proxy_spend.as_ref(), &mut sections);
+    if cfg.enabled {
+        proxy_spend_sections(payload.proxy_spend.as_ref(), &mut sections);
+    }
     shell(
         DetailContent::Sections(SectionsDetail {
             cursor: None,
@@ -855,6 +865,91 @@ mod tests {
             &detail.sections[0],
             Section::Heading { label, .. } if label == "Usage is off ([usage] enabled)"
         ));
+    }
+
+    #[test]
+    fn opening_with_cached_proxy_spend_shows_it_without_accounts() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 2,
+                cost_usd: 0.75,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (overlay, schedule_poll) = open_usage(
+            &[],
+            &Default::default(),
+            None,
+            Some(&spend),
+            &cfg(),
+            false,
+            120,
+            40,
+        );
+        assert!(schedule_poll);
+        let DetailContent::Sections(detail) = overlay.content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(detail.sections.iter().any(|section| {
+            matches!(section, Section::Heading { label, note: Some(note) }
+                if label == "Model proxy spend, last 7d"
+                    && note.contains("$0.75")
+                    && note.contains("2 req"))
+        }));
+    }
+
+    #[test]
+    fn disabled_proxy_discards_a_spend_result_from_an_in_flight_poll() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 1,
+                cost_usd: 0.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(proxy_spend_if_enabled(false, Some(spend)).is_none());
+    }
+
+    #[test]
+    fn disabling_proxy_refresh_clears_spend_from_open_overlay() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 1,
+                cost_usd: 0.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut slot = Some(usage_overlay(
+            &[],
+            &Default::default(),
+            None,
+            Some(&spend),
+            &cfg(),
+            false,
+            120,
+            40,
+        ));
+        let spend = proxy_spend_if_enabled(false, Some(spend));
+        assert!(apply_usage(
+            &mut slot,
+            &[],
+            &Default::default(),
+            None,
+            spend.as_ref(),
+            &cfg(),
+            false,
+            120,
+            40,
+        ));
+        let DetailContent::Sections(detail) = slot.unwrap().content else {
+            panic!("usage overlay should contain sections");
+        };
+        assert!(!detail.sections.iter().any(|section| {
+            matches!(section, Section::Heading { label, .. } if label == "Model proxy spend, last 7d")
+        }));
     }
 
     #[test]

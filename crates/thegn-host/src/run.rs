@@ -16537,6 +16537,22 @@ async fn event_loop<T: Terminal>(
                         reload_outcome.reschedule,
                     );
                     current_config = new_cfg;
+                    if !current_config.model_proxy.enabled {
+                        if model.model_proxy_spend.take().is_some() {
+                            dirty = true;
+                        }
+                        dirty |= crate::detail::apply_usage(
+                            &mut bar_detail,
+                            &model.usage,
+                            &model.usage_history,
+                            model.usage_tokens.as_ref(),
+                            None,
+                            &model.usage_cfg,
+                            show_hidden_usage,
+                            cols,
+                            rows,
+                        );
+                    }
                     if reload_outcome.automations {
                         crate::automation_runtime::install(&current_config);
                     }
@@ -17108,8 +17124,12 @@ async fn event_loop<T: Terminal>(
                     }
                     // Proxy spend moves independently of account quota; apply it
                     // whenever it changed so the spend block repaints on its own.
-                    if model.model_proxy_spend != p.proxy_spend {
-                        model.model_proxy_spend = p.proxy_spend;
+                    let proxy_spend = crate::detail::usage_dash::proxy_spend_if_enabled(
+                        current_config.model_proxy.enabled,
+                        p.proxy_spend,
+                    );
+                    if model.model_proxy_spend != proxy_spend {
+                        model.model_proxy_spend = proxy_spend;
                         dirty = true;
                     }
                     tracing::debug!(
@@ -27635,7 +27655,9 @@ async fn event_loop<T: Terminal>(
                                             // overlay the statusbar chip and
                                             // `open-usage` open, rather than a
                                             // third rendering of the same data.
-                                            bar_detail = Some(if model.usage.is_empty() {
+                                            bar_detail = Some(if model.usage.is_empty()
+                                                && model.model_proxy_spend.is_none()
+                                            {
                                                 crate::detail::usage_loading(cols, rows)
                                             } else {
                                                 crate::detail::usage_overlay(

@@ -187,6 +187,11 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 /// for the trailing week, beside the per-account quota windows. Absent when the
 /// proxy is disabled (`model_proxy_spend` is `None`) or has served nothing.
 fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
+    use thegn_core::usage::fmt_tokens;
+
+    if !ctx.model.usage_cfg.enabled {
+        return;
+    }
     let Some(r) = &ctx.model.model_proxy_spend else {
         return;
     };
@@ -202,11 +207,15 @@ fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
         sp(2),
         seg(t(), format!("${:.2}", r.totals.cost_usd)),
         seg(g2(), format!("   {} req", r.totals.requests)),
+    ])));
+    rows.push(PanelRow::plain(Line::segs(vec![
+        sp(2),
         seg(
             d(),
             format!(
-                "   {} in / {} out",
-                r.totals.input_tokens, r.totals.output_tokens
+                "{} in / {} out",
+                fmt_tokens(r.totals.input_tokens),
+                fmt_tokens(r.totals.output_tokens)
             ),
         ),
     ])));
@@ -385,6 +394,8 @@ mod tests {
         let spend = thegn_core::proxy::stats::Rollup {
             totals: thegn_core::proxy::stats::Agg {
                 requests: 3,
+                input_tokens: 12_345_678,
+                output_tokens: 87_654_321,
                 cost_usd: 1.25,
                 ..Default::default()
             },
@@ -406,7 +417,7 @@ mod tests {
         let ctx = SectionCtx {
             model: &m,
             ui: &u,
-            cols: 75,
+            cols: 30,
             rows: 32,
         };
         let text: Vec<String> = content(&ctx)
@@ -416,9 +427,23 @@ mod tests {
                 _ => String::new(),
             })
             .collect();
+        let cost = text.iter().find(|r| r.contains("$1.25"));
+        assert!(cost.is_some(), "spend block missing: {text:?}");
         assert!(
-            text.iter().any(|r| r.contains("$1.25")),
-            "spend block missing: {text:?}"
+            cost.is_some_and(|row| row.len() <= 27),
+            "cost row clips: {cost:?}"
+        );
+        let input = text.iter().find(|r| r.contains("12M in"));
+        assert!(input.is_some(), "input total missing: {text:?}");
+        assert!(
+            input.is_some_and(|row| row.len() <= 27),
+            "input row clips: {input:?}"
+        );
+        let output = text.iter().find(|r| r.contains("88M out"));
+        assert!(output.is_some(), "output total missing: {text:?}");
+        assert!(
+            output.is_some_and(|row| row.len() <= 27),
+            "output row clips: {output:?}"
         );
     }
 
