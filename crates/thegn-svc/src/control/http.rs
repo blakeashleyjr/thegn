@@ -1028,10 +1028,11 @@ async fn revoke_pairing_local(
         store.revoke_pairing(&id, now_ms())
     };
     match res {
-        Ok(()) => {
+        Ok(true) => {
             publish_pairing_state(&state, &id, PairingState::Revoked);
             axum::Json(json!({ "revoked": id })).into_response()
         }
+        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
         Err(error) => ControlError::Internal(error).into_response(),
     }
 }

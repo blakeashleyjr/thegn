@@ -622,7 +622,7 @@ mod tests {
         ) -> anyhow::Result<Option<PairingRow>> {
             self.0.pairing_for_auth(pairing_id, now_ms)
         }
-        fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<()> {
+        fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<bool> {
             self.0.approve_pairing(pairing_id, now_ms)
         }
         fn redeem_pairing_code(
@@ -632,7 +632,7 @@ mod tests {
         ) -> anyhow::Result<Option<PairingRow>> {
             self.0.redeem_pairing_code(pairing_id, now_ms)
         }
-        fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<()> {
+        fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<bool> {
             self.0.revoke_pairing(pairing_id, now_ms)
         }
         fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> anyhow::Result<bool> {
