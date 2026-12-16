@@ -4196,14 +4196,14 @@ fn finish_provisioning_with_rollback(
         },
         Err(error) => match created_sandbox {
             Some(mut sandbox) => match sandbox.rollback() {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "{error:#}; newly created sandbox {} was destroyed after provisioning failed",
+                Ok(()) => Err(error.context(format!(
+                    "newly created sandbox {} was destroyed after provisioning failed",
                     sandbox.name
-                )),
-                Err(destroy_error) => Err(anyhow::anyhow!(
-                    "{error:#}; newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
+                ))),
+                Err(destroy_error) => Err(error.context(format!(
+                    "newly created sandbox {} could not be destroyed after provisioning failed: {destroy_error:#}",
                     sandbox.name
-                )),
+                ))),
             },
             None => Err(error),
         },
@@ -5320,7 +5320,17 @@ fn provision_provider_env_inner_run(
                         return Ok(None);
                     }
                 }
-                crate::provider_git::seed_from_bundle(&provider, &id, wt, wd, b, &exec_env)?;
+                crate::provider_git::seed_from_bundle_with_history(
+                    &crate::provider_git::ProviderSeed {
+                        provider: &provider,
+                        id: &id,
+                        exec_env: &exec_env,
+                    },
+                    wt,
+                    wd,
+                    b,
+                    pc.seed_full_history,
+                )?;
                 if let Some(attempt) = initial_attempt
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

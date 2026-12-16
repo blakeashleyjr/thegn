@@ -4176,6 +4176,7 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 #                            #   org-wide). A literal with no token = one SHARED sprite.
 #                            #   Clamped to a DNS-safe length, keeping the hash suffix.
 # api_key_env = "SPRITES_TOKEN"        # empty ⇒ defaults to SPRITES_TOKEN
+# seed_full_history = false # send full reachable history instead of a shallow tip
 # # api_base = "https://api.sprites.dev/v1"   # empty ⇒ this default
 # # Sprites have a fixed 8 vCPU: size, min_vcpu, gpu and nvme are ignored
 # # (`config validate` warns). min_ram_gb > 0 sets the sprite memory limit to
