@@ -44,7 +44,7 @@ impl PrometheusSource {
         Self {
             base_url: base_url.into(),
             token: token.into(),
-            client: reqwest::Client::builder()
+            client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(connect_timeout)
                 .read_timeout(read_timeout)
                 .timeout(total_timeout)

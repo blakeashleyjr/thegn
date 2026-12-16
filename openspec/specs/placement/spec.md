@@ -239,6 +239,45 @@ recording the pinned tenancy so capacity accounting stays truthful.
 - **THEN** the sandbox lands on `gpu-box` without consulting the broker and a
   `pinned` tenancy row records its resource floor there
 
+### Requirement: Explicit local environments bypass host placement
+
+When placement is enabled, the broker SHALL apply only when no named
+environment configuration is resolved. An environment configured with
+`placement = "local"` and no explicit `host` pin SHALL stay on the local host
+and SHALL NOT acquire a broker placement or tenancy. A host with a persisted
+failure at the `Connect` step, or a transport failure discovered during
+candidate selection, SHALL be ineligible for new broker placements, including
+when the persisted failure is marked retryable. Querying a failed host SHALL
+not mutate tenancy accounting. A failed-host reservation may be released
+before replacement only when the observed reservation is still current; an
+active tenancy SHALL remain accounted until teardown or migration is
+confirmed.
+
+#### Scenario: Explicit local environment stays local
+
+- **WHEN** an enabled placement engine opens a workspace resolved to an
+  environment configured with `placement = "local"` and no explicit `host`
+  pin
+- **THEN** the environment bypasses the broker and runs locally
+
+#### Scenario: Failed host connection is excluded
+
+- **WHEN** a host has a persisted retryable failure at the `Connect` step
+- **THEN** the broker does not choose that host, including for a worktree with
+  a live tenancy there, and may choose another eligible host
+
+#### Scenario: Selection transport failure excludes a host
+
+- **WHEN** candidate selection fails to establish its SSH transport and no
+  failure checkpoint exists yet
+- **THEN** the host is ineligible for packed and dedicated placements
+
+#### Scenario: Failed host query preserves active accounting
+
+- **WHEN** a read-only placement query finds an active tenancy on a host with
+  a failed connection
+- **THEN** the query leaves the tenancy active and does not choose a replacement
+
 ### Requirement: Every host's resources are visible in one place — declared, reserved, and measured
 
 thegn SHALL maintain a per-host resource view covering ALL hosts — managed

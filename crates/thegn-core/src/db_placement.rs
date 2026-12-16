@@ -363,6 +363,33 @@ impl PlacementStore for Db {
         Ok(changed > 0)
     }
 
+    fn tenancy_release_if_matches(&self, observed: &TenancyRow, now: i64) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE host_tenancy SET state='released', released_at=?14
+              WHERE sandbox=?1 AND host_id=?2 AND state=?3 AND reserved_at=?4
+                AND activated_at IS ?5 AND mode=?6 AND worktree=?7 AND zone=?8
+                AND cpu_floor_milli=?9 AND mem_floor_mb=?10
+                AND cpu_ceiling_milli IS ?11 AND mem_ceiling_mb IS ?12
+                AND state != 'released'",
+            params![
+                observed.sandbox,
+                observed.host.as_str(),
+                observed.state.as_str(),
+                observed.reserved_at,
+                observed.activated_at,
+                observed.mode.as_str(),
+                observed.worktree,
+                observed.zone,
+                observed.req.cpu_floor_milli as i64,
+                sql_u64(observed.req.mem_floor_mb),
+                observed.req.cpu_ceiling_milli.map(|v| v as i64),
+                observed.req.mem_ceiling_mb.map(sql_u64),
+                now,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     fn tenancy_rebind(&self, sandbox: &str, worktree: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE host_tenancy SET worktree=?2 WHERE sandbox=?1 AND state != 'released'",
@@ -956,6 +983,27 @@ mod tests {
             ReserveOutcome::Reserved
         );
         assert_eq!(db.tenancy_for("sb").unwrap().unwrap().host, b);
+    }
+
+    #[test]
+    fn release_if_matches_does_not_release_a_replacement_row() {
+        let db = db();
+        let original_host = HostId::named("old-host");
+        let replacement_host = HostId::named("new-host");
+        let original = ten("sb", &original_host, "", TenancyMode::Packed, 100, 100);
+        db.tenancy_reserve(&original, (1000, 1000), 10).unwrap();
+        let observed = db.tenancy_for("sb").unwrap().unwrap();
+
+        db.tenancy_force(
+            &ten("sb", &replacement_host, "", TenancyMode::Packed, 100, 100),
+            11,
+        )
+        .unwrap();
+
+        assert!(!db.tenancy_release_if_matches(&observed, 12).unwrap());
+        let current = db.tenancy_for("sb").unwrap().unwrap();
+        assert_eq!(current.host, replacement_host);
+        assert_eq!(current.state, TenancyState::Reserved);
     }
 
     #[test]
