@@ -1350,8 +1350,8 @@ pub trait ControlApi: Send + Sync + 'static {
         _ctx: &'a auth::AuthCtx,
         _client_id: &'a str,
         _session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(async { Ok(0) })
     }
 
     fn release_layout<'a>(
@@ -1359,6 +1359,7 @@ pub trait ControlApi: Send + Sync + 'static {
         _ctx: &'a auth::AuthCtx,
         _client_id: &'a str,
         _session: &'a str,
+        _admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async { Ok(()) })
     }

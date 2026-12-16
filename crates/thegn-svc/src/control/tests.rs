@@ -54,6 +54,8 @@ struct FakeApi {
     calls: Mutex<Vec<String>>,
     active_attachments: Mutex<usize>,
     active_layout_admissions: Mutex<usize>,
+    layout_admission_ids: Mutex<std::collections::HashMap<(String, String), u64>>,
+    next_layout_admission: std::sync::atomic::AtomicU64,
     issue_filters: Mutex<Vec<thegn_core::issue::IssueFilter>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
@@ -63,6 +65,9 @@ struct FakeApi {
     release_send_input: tokio::sync::Notify,
     reject_confined_input: std::sync::atomic::AtomicBool,
     keep_attach_open: std::sync::atomic::AtomicBool,
+    hold_attach: std::sync::atomic::AtomicBool,
+    attach_started: tokio::sync::Notify,
+    release_attach: tokio::sync::Notify,
     suppress_pairing_frames: std::sync::atomic::AtomicBool,
     attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
@@ -526,32 +531,36 @@ impl ControlApi for FakeApi {
         _cols: u16,
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        self.record("attach");
-        *self.active_attachments.lock().unwrap() += 1;
-        let attachment_id = self
-            .next_attachment
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let previous = self
-            .current_attachments
-            .lock()
-            .unwrap()
-            .insert((session.to_string(), client_id.to_string()), attachment_id);
-        if let Some(previous) = previous {
-            self.attachment_senders.lock().unwrap().remove(&previous);
-        }
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        if self
-            .keep_attach_open
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            *self.attach_sender.lock().unwrap() = Some(tx.clone());
-        }
-        self.attachment_senders
-            .lock()
-            .unwrap()
-            .insert(attachment_id, tx);
         Box::pin(async move {
+            if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
+                self.attach_started.notify_one();
+                self.release_attach.notified().await;
+            }
+            self.record("attach");
+            *self.active_attachments.lock().unwrap() += 1;
+            let attachment_id = self
+                .next_attachment
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            let previous = self
+                .current_attachments
+                .lock()
+                .unwrap()
+                .insert((session.to_string(), client_id.to_string()), attachment_id);
+            if let Some(previous) = previous {
+                self.attachment_senders.lock().unwrap().remove(&previous);
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if self
+                .keep_attach_open
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                *self.attach_sender.lock().unwrap() = Some(tx.clone());
+            }
+            self.attachment_senders
+                .lock()
+                .unwrap()
+                .insert(attachment_id, tx);
             Ok(AttachReply {
                 attachment_id,
                 snapshot: EventFrame::PaneSnapshot {
@@ -570,20 +579,35 @@ impl ControlApi for FakeApi {
         _ctx: &'a super::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
+    ) -> BoxFuture<'a, ControlResult<u64>> {
         self.record(&format!("admit_layout:{client_id}:{session}"));
-        *self.active_layout_admissions.lock().unwrap() += 1;
-        Box::pin(async { Ok(()) })
+        let admission_id = self
+            .next_layout_admission
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.layout_admission_ids
+            .lock()
+            .unwrap()
+            .insert((session.to_owned(), client_id.to_owned()), admission_id);
+        let active = self.layout_admission_ids.lock().unwrap().len();
+        *self.active_layout_admissions.lock().unwrap() = active;
+        Box::pin(async move { Ok(admission_id) })
     }
     fn release_layout<'a>(
         &'a self,
         _ctx: &'a super::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
+        admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record(&format!("release_layout:{client_id}:{session}"));
-        let mut admissions = self.active_layout_admissions.lock().unwrap();
-        *admissions = admissions.saturating_sub(1);
+        let key = (session.to_owned(), client_id.to_owned());
+        let mut current = self.layout_admission_ids.lock().unwrap();
+        if current.get(&key) == Some(&admission_id) {
+            current.remove(&key);
+            let mut admissions = self.active_layout_admissions.lock().unwrap();
+            *admissions = admissions.saturating_sub(1);
+        }
         Box::pin(async { Ok(()) })
     }
     fn detach<'a>(
@@ -2363,6 +2387,8 @@ async fn grpc_folder_assignment_requires_git_scope() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let req = |scope: &str, clear: bool, folder: Option<&str>| {
@@ -2409,6 +2435,8 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -2594,6 +2622,8 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bound = token_with_label(
@@ -2665,6 +2695,8 @@ async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2712,6 +2744,8 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2771,6 +2805,8 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -3081,6 +3117,8 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut request = tonic::Request::new(proto::MergeAddRequest {
@@ -3128,6 +3166,8 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut events_request = tonic::Request::new(proto::EventsRequest {
@@ -6578,6 +6618,8 @@ async fn grpc_bearer_scheme_is_case_insensitive() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let read = token(&r, "read");
@@ -6612,6 +6654,8 @@ async fn grpc_record_and_dispatch_status_audits_name_their_target() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     fn request<T>(token: &str, body: T) -> tonic::Request<T> {
@@ -7222,6 +7266,8 @@ fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     }
 }
@@ -7283,10 +7329,174 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
             .api
             .calls()
             .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1"))
+            .any(|c| c == "detach_attachment:c1:s1:1")
+            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1"))
         .await,
-        "idle attach stream did not detach its client and session: {:?}",
+        "idle attach stream did not detach and release layout admission: {:?}",
         r.api.calls()
+    );
+    let calls = r.api.calls();
+    let admitted = calls.iter().position(|c| c == "admit_layout:c1:s1").unwrap();
+    let attached = calls.iter().position(|c| c == "attach").unwrap();
+    let detached = calls
+        .iter()
+        .position(|c| c == "detach_attachment:c1:s1:1")
+        .unwrap();
+    let released = calls.iter().position(|c| c == "release_layout:c1:s1").unwrap();
+    assert!(admitted < attached && attached < detached && detached < released, "{calls:?}");
+}
+
+/// A gRPC request from a live Lead token refreshes its sliding expiry.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_token_use_slides_expiry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+    use thegn_core::control::{ScopeSet, TokenKind};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    let pairing_id = minted.row.pairing_id.clone();
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_token_ttl_secs = 3_600;
+    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", minted.token).parse().unwrap(),
+    );
+    grpc.list_sessions(request).await.unwrap();
+
+    let row = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_for_auth(&pairing_id, super::http::now_ms())
+        .unwrap()
+        .unwrap();
+    assert!(row.expires_at.unwrap() > now + 20_000);
+}
+
+/// A Lead listener confines ordinary bearer tokens on gRPC too.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_listener_confines_non_lead_tokens() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_listener = true;
+    let error = grpc
+        .open_session(grpc_request(
+            &r,
+            "write",
+            proto::OpenSessionRequest {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert!(r.api.calls().is_empty());
+}
+
+/// HTTP reports the poison-specific safe response, not a generic task panic.
+#[tokio::test]
+async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let db = r.db.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison control-store mutex for regression test");
+    });
+    assert!(poisoner.join().is_err());
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("control store is unavailable"),
+        "poison response was not the safe internal error: {body:?}"
+    );
+}
+
+/// gRPC reports a poisoned control-store mutex as an internal status.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_auth_returns_internal_error_when_store_mutex_is_poisoned() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let request = grpc_request(&r, "read", proto::ListSessionsRequest::default());
+    let db = r.db.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison control-store mutex for regression test");
+    });
+    assert!(poisoner.join().is_err());
+
+    let grpc = grpc_rig(&r);
+    let error = grpc.list_sessions(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+}
+
+/// A held store mutex does not block a current-thread gRPC executor.
+#[cfg(feature = "control-grpc")]
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_authenticated_route_waits_for_store_without_blocking_executor() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {bearer}").parse().unwrap(),
+    );
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+    });
+    let response = grpc_rig(&r).list_sessions(request).await.unwrap();
+    assert_eq!(response.into_inner().sessions.len(), 0);
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
     );
 }
 
@@ -7301,16 +7511,18 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
 
     let r = rig(false);
     let grpc = grpc_rig(&r);
+    let bearer = token(&r, "write");
     let request = || {
-        grpc_request(
-            &r,
-            "write",
-            proto::AttachRequest {
-                client_id: "c1".into(),
-                session: "s1".into(),
-                ..Default::default()
-            },
-        )
+        let mut request = tonic::Request::new(proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            ..Default::default()
+        });
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {bearer}").parse().unwrap(),
+        );
+        request
     };
     let mut old = grpc.attach(request()).await.unwrap().into_inner();
     assert!(old.next().await.is_some(), "old snapshot");
@@ -7321,8 +7533,18 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             .api
             .calls()
             .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1"))
+            .any(|c| c == "detach_attachment:c1:s1:1")
+            && r.api
+                .calls()
+                .iter()
+                .any(|c| c == "release_layout:c1:s1")
+            && *r.api.active_layout_admissions.lock().unwrap() == 1)
         .await
+    );
+    assert_eq!(
+        *r.api.active_layout_admissions.lock().unwrap(),
+        1,
+        "old stream cleanup must preserve the replacement's layout admission"
     );
 
     let delta = EventFrame::PaneDelta {
@@ -7344,6 +7566,37 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             .get(&("s1".into(), "c1".into())),
         Some(&2)
     );
+    drop(replacement);
+    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
+}
+
+/// Cancelling attach setup after admission releases that attempt's layout row.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_cancelled_attach_setup_releases_layout_admission() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    r.api
+        .hold_attach
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let grpc = Arc::new(grpc_rig(&r));
+    let request = grpc_request(
+        &r,
+        "write",
+        proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            ..Default::default()
+        },
+    );
+    let attach = tokio::spawn(async move { grpc.attach(request).await });
+    r.api.attach_started.notified().await;
+    assert_eq!(*r.api.active_layout_admissions.lock().unwrap(), 1);
+    attach.abort();
+    let _ = attach.await;
+    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
 }
 
 /// Dropping a gRPC event stream must release the broadcast receiver right

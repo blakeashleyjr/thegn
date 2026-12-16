@@ -36,6 +36,8 @@ use super::tombstone::Tombstone;
 const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
 const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
 const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+static NEXT_LAYOUT_ADMISSION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 /// How long `sessions.search` waits for one live actor to hand over its
 /// history. A wedged actor (full mailbox, stuck loop) is skipped and the reply
 /// is marked truncated, rather than holding the whole request open forever.
@@ -316,6 +318,9 @@ pub(crate) struct DaemonService {
     /// `(session, client)` -> authenticated pairing id. Client ids alone are
     /// not identities and never authorize a layout read or write.
     pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// `(session, client)` -> the admission generation currently owning the
+    /// layout row. A stale attach cleanup must not release a reconnect's row.
+    pub layout_admissions: Arc<Mutex<HashMap<(String, String), u64>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Serializes concurrent drain requests so every caller observes the same teardown.
@@ -483,6 +488,10 @@ impl DaemonService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(session, _), _| keep(session));
+        self.layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| keep(session));
         addressed_had_state
     }
 
@@ -518,7 +527,7 @@ impl DaemonService {
         ctx: &thegn_svc::control::auth::AuthCtx,
         client_id: &str,
         session: &str,
-    ) -> ControlResult<()> {
+    ) -> ControlResult<u64> {
         ctx.require(thegn_core::control::Scope::Write)?;
         if self.sweep_ended_layouts(session).await {
             return Err(Self::layout_error(LayoutError::Expired));
@@ -541,7 +550,13 @@ impl DaemonService {
             ));
         }
         owners.insert(key, ctx.pairing_id.clone());
-        Ok(())
+        let admission_id =
+            NEXT_LAYOUT_ADMISSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session.to_owned(), client_id.to_owned()), admission_id);
+        Ok(admission_id)
     }
 
     pub(crate) fn release_layout(
@@ -549,16 +564,22 @@ impl DaemonService {
         ctx: &thegn_svc::control::auth::AuthCtx,
         client_id: &str,
         session: &str,
+        admission_id: u64,
     ) {
         let mut owners = self
             .layout_owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if owners
-            .get(&(session.to_owned(), client_id.to_owned()))
-            .is_some_and(|owner| owner == &ctx.pairing_id)
+        let key = (session.to_owned(), client_id.to_owned());
+        let mut admissions = self
+            .layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners.get(&key).is_some_and(|owner| owner == &ctx.pairing_id)
+            && admissions.get(&key) == Some(&admission_id)
         {
-            owners.remove(&(session.to_owned(), client_id.to_owned()));
+            owners.remove(&key);
+            admissions.remove(&key);
         }
     }
 
@@ -3062,7 +3083,7 @@ impl ControlApi for DaemonService {
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
+    ) -> BoxFuture<'a, ControlResult<u64>> {
         Box::pin(self.admit_layout(ctx, client_id, session))
     }
 
@@ -3071,8 +3092,9 @@ impl ControlApi for DaemonService {
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
+        admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.release_layout(ctx, client_id, session);
+        self.release_layout(ctx, client_id, session, admission_id);
         Box::pin(async { Ok(()) })
     }
 
@@ -9988,6 +10010,7 @@ mod tests {
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
+            layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
             session_opens: std::sync::atomic::AtomicU64::new(0),
@@ -11734,6 +11757,39 @@ mod tests {
             !svc.shared_layouts.lock().unwrap().contains_key("ended"),
             "an ended session's snapshot is dropped"
         );
+    }
+
+    /// Releasing an older attach attempt cannot remove a same-pairing
+    /// reconnect's layout admission.
+    #[tokio::test]
+    async fn stale_layout_admission_release_preserves_replacement() {
+        let (svc, _rx) = service(0);
+        let ctx = thegn_svc::control::auth::AuthCtx {
+            pairing_id: "pair-1".into(),
+            label: "remote client".into(),
+            scopes: thegn_core::control::ScopeSet::parse("write"),
+            lead_confined: false,
+        };
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("alive".into(), shutdown_test_entry(msg_tx));
+
+        let old = svc.admit_layout(&ctx, "client", "alive").await.unwrap();
+        let replacement = svc.admit_layout(&ctx, "client", "alive").await.unwrap();
+        svc.release_layout(&ctx, "client", "alive", old);
+        assert!(svc.layout_admitted(&ctx, "alive"));
+        assert_eq!(
+            svc.layout_admissions
+                .lock()
+                .unwrap()
+                .get(&("alive".into(), "client".into())),
+            Some(&replacement)
+        );
+
+        svc.release_layout(&ctx, "client", "alive", replacement);
+        assert!(!svc.layout_admitted(&ctx, "alive"));
     }
 
     /// Hold the first layout map after the sweep has started. A registration

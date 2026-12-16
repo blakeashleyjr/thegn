@@ -718,6 +718,12 @@ a wildcard origin MUST be rejected at config validation.
   the scheme) over HTTP or gRPC
 - **THEN** the token is verified exactly as for `Authorization: Bearer <token>`
 
+#### Scenario: gRPC applies Lead listener confinement and expiry refresh
+
+- **WHEN** a caller authenticates with a bearer token over gRPC
+- **THEN** the listener's Lead confinement is applied and an active Lead token
+  slides its expiry using the configured Lead token TTL, as over HTTP
+
 #### Scenario: An allowed origin drives the API with its token
 
 - **WHEN** an operator lists a GUI's origin in `cors_origins` and the GUI
@@ -1671,6 +1677,9 @@ unless one is implemented with defined consistency semantics.
 The authenticated session-attach path SHALL continue to deliver an initial pane
 snapshot followed by live pane deltas using its attach-specific vocabulary;
 clarifying the generic observer contract MUST NOT remove or rename those frames.
+Each authenticated transport SHALL call `admit_layout` before attaching and
+release that admission after detaching, including when the stream ends or
+attachment fails.
 Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
 binary wire protocol. An attach stream SHALL send a successfully encoded and
 sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
@@ -1685,6 +1694,12 @@ waiting for another output chunk.
 - **WHEN** a client attaches to a live daemon-owned session
 - **THEN** it receives the current emulator snapshot and then pane deltas on the
   attach path, independent of generic observer filters
+
+#### Scenario: gRPC attach honors layout admission
+
+- **WHEN** a gRPC client attaches to a live session
+- **THEN** the API admits its layout before attaching and releases the admission
+  after the attachment is detached
 
 #### Scenario: A lagged subscriber recovers after output stops
 
@@ -1758,6 +1773,11 @@ ids or paths SHALL not create authority. Layout snapshots and updates SHALL
 carry the session identity, a daemon epoch, and a monotonic sequence. A changed
 registration, missing owner admission, unknown pane in a seed or submitted
 update, or stale epoch/sequence SHALL be rejected without changing the layout.
+HTTP and gRPC attach attempts SHALL acquire layout admission before attaching.
+Each admission SHALL have an attempt identity, and cleanup SHALL release only
+the identity acquired by that attempt so a stale reconnect cannot remove its
+replacement's authority. Cancelling gRPC attach setup after admission SHALL
+release that attempt's authority.
 
 #### Scenario: A stored layout remains editable after one pane exits
 
