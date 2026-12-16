@@ -545,6 +545,47 @@ fn malformed_candidate_is_refused_and_writes_nothing() {
 }
 
 #[test]
+fn claimed_candidate_write_compares_claim_generation_and_old_candidate() {
+    let db = Db::open_memory().unwrap();
+    db.put_worktree("feature", REPO, WORKTREE, "feature", None, None)
+        .unwrap();
+    bound(&db, OID_A);
+    let request = || MergeClaimRequest {
+        worktree: WORKTREE.into(),
+        branch: "feature".into(),
+        repo_root: REPO.into(),
+        target_branch: "main".into(),
+        location: String::new(),
+        expected_status: "queued".into(),
+        lease_until_ms: crate::util::now_ms() + 60_000,
+        owner_hint: Some("candidate-write-test".into()),
+    };
+    let stale = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let settled = db.settle_merge_claim_no_child(&stale).unwrap();
+    db.release_merge_claim(&settled).unwrap();
+    bound(&db, OID_B);
+    let current = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let current = db
+        .replace_merge_status_claimed(
+            &current,
+            "agent_running",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+
+    assert!(!db
+        .record_merge_candidate_claimed(&stale, &candidate(OID_A), OID_B)
+        .unwrap());
+    assert!(!db
+        .record_merge_candidate_claimed(&current, &candidate(OID_A), OID_A)
+        .unwrap());
+    assert!(db
+        .record_merge_candidate_claimed(&current, &candidate(OID_B), OID_A)
+        .unwrap());
+    assert_eq!(db.merge_candidate(WORKTREE).unwrap(), Some(candidate(OID_A)));
+}
+
+#[test]
 fn outcome_retry_and_claim_preserve_the_pair() {
     let db = Db::open_memory().unwrap();
     db.put_worktree("feature", REPO, WORKTREE, "feature", None, None)

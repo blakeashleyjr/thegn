@@ -138,10 +138,15 @@ verifies the new commits. Otherwise they refuse with the reason; use
   no saved target branch, it reports that refresh or record repair is needed
   instead of creating or overwriting a queue row.
 - A local queue row is bound to the branch tip recorded at enqueue. If the
-  branch moves or disappears before a fold, or a fixing agent leaves the
-  worktree off that branch, the row is held `agent_blocked` with an
-  `identity drift:` reason and no attempt spent. `thegn merge add` re-enqueues
-  it against the current tip.
+  branch moves or disappears before a fold or fixer dispatch, the row is held
+  `agent_blocked` with an `identity drift:` reason and no attempt spent. If a
+  fixer runs but exits with a replaced checkout or branch, its attempt remains
+  spent and the result is held. `thegn merge add` re-enqueues it against the
+  current tip. This also applies when a held branch fast-forwards outside the
+  fixer: `thegn merge retry` preserves the saved candidate pin, so use
+  `thegn merge add` to adopt the new tip. A fixer result is recorded only after
+  the original checkout identity and branch are verified, under the same
+  active drain claim and saved candidate.
   The row also records which repository and Git worktree registration the path
   belonged to; if the worktree is gone, now belongs to another repository, or
   has a different registration, the row is held the same way before any fold.

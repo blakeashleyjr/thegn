@@ -1385,6 +1385,39 @@ impl WorktreeAuxStore for Db {
         Ok(changed == 1)
     }
 
+    fn record_merge_candidate_claimed(
+        &self,
+        claim: &MergeClaim,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> Result<bool> {
+        let candidate = MergeCandidate {
+            branch_ref: expected.branch_ref.clone(),
+            candidate_oid: candidate_oid.to_owned(),
+        };
+        Self::validate_merge_candidate(&claim.branch, &candidate)?;
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        let now = util::now_ms();
+        let changed = tx.execute(
+            "UPDATE merge_queue SET candidate_oid=?1,updated_at=?2 \
+             WHERE worktree=?3 AND branch_ref=?4 AND candidate_oid=?5 \
+             AND claim_owner=?6 AND claim_generation=?7 AND claim_phase='claimed_no_child' \
+             AND claim_lease_until_ms>?8 AND status='agent_running'",
+            params![
+                candidate_oid,
+                util::now(),
+                claim.worktree,
+                expected.branch_ref,
+                expected.candidate_oid,
+                claim.owner_token,
+                claim.generation,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     fn observe_merge_outcome(&self, worktree: &str) -> Result<MergeOutcomeObservation> {
         let tx = self.conn().unchecked_transaction()?;
         let observed = merge_outcome_observation(&tx, worktree)?;
