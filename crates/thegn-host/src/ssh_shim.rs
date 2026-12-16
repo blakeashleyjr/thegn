@@ -8,7 +8,7 @@ use thegn_core::sandbox;
 /// at a user-owned, include-flattened copy materialized on the host. Enable
 /// the override only when a mount exposes that file at the exact path passed
 /// to `ssh -F`. Bwrap only, shared by pane launch and the embedded `agent`
-/// tab's tool sandbox. See [`sandbox::prepare_ssh_config`].
+/// tab's tool sandbox. See `sandbox::prepare_ssh_config`.
 pub(crate) fn apply(spec: &mut sandbox::SandboxSpec) {
     if spec.backend != sandbox::Backend::Bwrap || spec.env_overrides.contains_key("GIT_SSH_COMMAND")
     {

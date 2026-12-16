@@ -91,13 +91,12 @@ pub(crate) const SSH_NO_RUNTIME_MARKER: &str = "no container runtime found on th
 /// Guard a REMOTE placement that resolved to a bare `Backend::None`. A remote
 /// SSH placement has no container to hold the synced worktree, so degrading to
 /// `none` would ship a `cd <local-worktree>` to a bare remote shell (the
-/// "cd: can't cd to …" fallback). Bail with a [`SandboxHalt`] — unless the user
+/// "cd: can't cd to …" fallback). Bail with a `SandboxHalt` — unless the user
 /// asked for `none` explicitly (config, or the session `[h]` pin the caller maps
 /// to `configured = None`), or opted into `failover`. K8s/Provider `none` is
 /// legitimate (the placement itself is the boundary); an SSH env with a
 /// projection runs locally (`Local`) and never reaches here.
 ///
-/// [`SandboxHalt`]: crate::agent::SandboxHalt
 pub(crate) fn ssh_none_guard(
     spec: &thegn_core::sandbox::SandboxSpec,
     configured: thegn_core::config::SandboxBackend,
@@ -179,7 +178,7 @@ struct UntrackedSize {
     bytes: u64,
 }
 
-/// Refuse an untracked set over [`MAX_SYNC_FILES`] or [`MAX_SYNC_BYTES`],
+/// Refuse an untracked set over `MAX_SYNC_FILES` or `MAX_SYNC_BYTES`,
 /// naming the counts and the fix.
 fn untracked_budget(size: UntrackedSize) -> Result<(), String> {
     if size.files <= MAX_SYNC_FILES && size.bytes <= MAX_SYNC_BYTES {
@@ -540,7 +539,7 @@ pub(crate) struct RemoteSyncPlan {
 
 /// Degrade an unavailable strong OCI runtime and plan remote-OCI worktree
 /// materialization without contacting the remote host or changing mounts. The
-/// probe only runs for a local Linux placement (see [`probes_apply`]); a remote
+/// probe only runs for a local Linux placement (see `probes_apply`); a remote
 /// or macOS-local engine keeps the requested runtime. Runtime degradation must
 /// happen before sandbox gates because those gates inspect the effective runtime
 /// and capabilities.
@@ -561,7 +560,7 @@ pub(crate) fn plan_spec_before_ensure(
     )
 }
 
-/// [`plan_spec_before_ensure`] with the host OS and the runtime probes injected,
+/// `plan_spec_before_ensure` with the host OS and the runtime probes injected,
 /// so the "probe only the machine that runs the engine" rule is testable from
 /// any machine.
 fn plan_spec_before_ensure_with_host(
@@ -647,7 +646,7 @@ pub(crate) fn probes_apply(
     placement_is_local && os == thegn_core::sandbox_backend::HostOs::Linux
 }
 
-/// The keep-or-degrade probe half of [`plan_spec_before_ensure`]: when `spec`
+/// The keep-or-degrade probe half of `plan_spec_before_ensure`: when `spec`
 /// requests a strong OCI runtime (`runsc`/`krun`) that cannot run here — the
 /// runtime binary is absent, or (for libkrun) `/dev/kvm` cannot be opened
 /// read-write — clear it so the container falls back to the daemon default
