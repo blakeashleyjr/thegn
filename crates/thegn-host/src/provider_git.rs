@@ -463,6 +463,75 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
     Ok(boundaries)
 }
 
+/// Write a depth-1 pack of `tip`: the commit and every object of its tree, no
+/// history. The caller records `tip` itself as the shallow boundary. A full
+/// clone of a large repository bundles to more than a provider's upload limit
+/// (THE-3099: ~480 MB for thegn, over Sprites' 256 MiB file write); its tip
+/// tree is a few tens of MB. Streams git's output straight into `out`.
+fn tip_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<()> {
+    use std::process::Stdio;
+
+    let pack_file = std::fs::File::create(out)
+        .with_context(|| format!("create tip seed pack {}", out.display()))?;
+    let mut objects = thegn_core::util::git_cmd(worktree)
+        .args(["rev-list", "--objects", "-n", "1", tip])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("git rev-list: could not run git")?;
+    let listed = objects
+        .stdout
+        .take()
+        .context("git rev-list: missing stdout")?;
+    let pack = thegn_core::util::git_cmd(worktree)
+        .args(["pack-objects", "--stdout", "-q"])
+        .stdin(Stdio::from(listed))
+        .stdout(Stdio::from(pack_file))
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("git pack-objects: could not run git")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking provider-git path runs off the UI loop; both git children end when rev-list's output ends"
+    )]
+    let (listed, packed) = (objects.wait_with_output(), pack.wait_with_output());
+    let listed = listed.context("git rev-list: could not wait for git")?;
+    let packed = packed.context("git pack-objects: could not wait for git")?;
+    if !listed.status.success() {
+        anyhow::bail!(
+            "git rev-list --objects failed ({}): {}",
+            listed.status,
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&listed.stderr))
+        );
+    }
+    if !packed.status.success() {
+        anyhow::bail!(
+            "git pack-objects failed ({}): {}",
+            packed.status,
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&packed.stderr))
+        );
+    }
+    Ok(())
+}
+
+/// Whether the remote `workdir` has no git repository yet, so a depth-1 seed
+/// cannot overwrite commits made there. Re-seeding an existing repository keeps
+/// the bundle path, which only fast-forwards.
+fn remote_repo_absent(t: &dyn SeedTransport, workdir: &str) -> anyhow::Result<bool> {
+    let wd = thegn_core::util::sh_quote(workdir);
+    let script =
+        format!("if [ -e {wd}/.git ]; then echo TG-SEED-REPO; else echo TG-SEED-EMPTY; fi");
+    let (code, out) = t
+        .sh(&script)
+        .with_context(|| format!("check for an existing repository in {}", t.label()))?;
+    anyhow::ensure!(
+        code == 0,
+        "checking {workdir} for an existing repository failed (exit {code}): {}",
+        crate::provision_recover::stderr_gist(&out)
+    );
+    Ok(out.lines().any(|line| line.trim() == "TG-SEED-EMPTY"))
+}
+
 /// Read a local seed artifact (bundle or pack), sizing it on disk first so one
 /// over `cap` bytes is refused before any of it is loaded into memory.
 fn read_seed_artifact(path: &Path, cap: u64) -> anyhow::Result<Vec<u8>> {
@@ -610,7 +679,29 @@ pub(crate) fn seed_from_bundle(
         id,
         exec_env,
     };
-    seed_from_bundle_with(&t, worktree, workdir, branch)
+    // Provider sandboxes take a depth-1 seed into an empty workdir: a full
+    // bundle of a large repository exceeds the provider's upload limit.
+    seed_with_options(&t, worktree, workdir, branch, true)
+}
+
+/// [`seed_from_bundle_with`], optionally seeding an empty remote workdir with a
+/// depth-1 pack of the branch tip instead of a full-history bundle.
+pub(crate) fn seed_with_options(
+    t: &dyn SeedTransport,
+    worktree: &str,
+    workdir: &str,
+    branch: &str,
+    tip_seed: bool,
+) -> anyhow::Result<()> {
+    seed_from_bundle_with_reader(
+        t,
+        worktree,
+        workdir,
+        branch,
+        MAX_SEED_BUNDLE_BYTES,
+        tip_seed,
+        read_seed_artifact,
+    )
 }
 
 /// `seed_from_bundle` over any `SeedTransport`: bundle the local branch,
@@ -633,7 +724,7 @@ fn seed_from_bundle_with_cap(
     branch: &str,
     cap: u64,
 ) -> anyhow::Result<()> {
-    seed_from_bundle_with_reader(t, worktree, workdir, branch, cap, read_seed_artifact)
+    seed_from_bundle_with_reader(t, worktree, workdir, branch, cap, false, read_seed_artifact)
 }
 
 fn seed_from_bundle_with_reader(
@@ -642,6 +733,7 @@ fn seed_from_bundle_with_reader(
     workdir: &str,
     branch: &str,
     cap: u64,
+    tip_seed: bool,
     mut read_artifact: impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let mut tip = String::new();
@@ -657,9 +749,18 @@ fn seed_from_bundle_with_reader(
         } else {
             wt.join(shallow_path)
         };
-        if shallow_path.is_file() {
+        let shallow_seed = if shallow_path.is_file() {
             let pack = tmp.path().join("seed.pack");
             let boundaries = shallow_pack(wt, &tip, &pack)?;
+            Some((pack, boundaries))
+        } else if tip_seed && remote_repo_absent(t, workdir)? {
+            let pack = tmp.path().join("seed.pack");
+            tip_pack(wt, &tip, &pack)?;
+            Some((pack, format!("{tip}\n").into_bytes()))
+        } else {
+            None
+        };
+        if let Some((pack, boundaries)) = shallow_seed {
             let bytes = read_artifact(&pack, cap)?;
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
@@ -2300,6 +2401,7 @@ mod tests {
             "/workspace",
             "lane",
             0,
+            false,
             |path, cap| {
                 pack_size.set(std::fs::metadata(path)?.len());
                 super::read_seed_artifact_with(path, cap, |_| {
@@ -2331,6 +2433,77 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
             "third\n"
+        );
+    }
+
+    /// THE-3099: a full clone seeds an empty provider workdir with a depth-1
+    /// pack of the tip, not a full-history bundle; an existing remote
+    /// repository still takes the fast-forward-only bundle path.
+    #[test]
+    fn full_clone_tip_seed_sends_only_the_tip_and_keeps_existing_repos_on_bundles() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        git(&host, &["init", "-q", "-b", "lane"]);
+        git(&host, &["config", "user.name", "Seed Test"]);
+        git(&host, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n", "third\n"] {
+            std::fs::write(host.join("seed.txt"), content).unwrap();
+            git(&host, &["add", "seed.txt"]);
+            git(&host, &["commit", "-q", "-m", content.trim()]);
+        }
+        let tip = branch_tip(&host, "lane").unwrap();
+
+        let sandbox = root.path().join("sandbox");
+        super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&sandbox, &["rev-list", "--count", "HEAD"]), "1");
+        assert!(
+            git(&sandbox, &["rev-parse", "--is-shallow-repository"]).contains("true"),
+            "a tip seed marks the tip as the shallow boundary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
+            "third\n"
+        );
+        git(&sandbox, &["fsck", "--connectivity-only"]);
+
+        // A repository already in the workdir is never overwritten by a tip
+        // seed: a commit made there survives, and the bundle path refuses to
+        // move the branch backwards over it.
+        std::fs::write(sandbox.join("seed.txt"), "sandbox\n").unwrap();
+        git(
+            &sandbox,
+            &[
+                "-c",
+                "user.name=S",
+                "-c",
+                "user.email=s@example.invalid",
+                "commit",
+                "-qam",
+                "sandbox",
+            ],
+        );
+        let sandbox_head = git(&sandbox, &["rev-parse", "HEAD"]);
+        let reseed = super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        );
+        assert_eq!(
+            git(&sandbox, &["rev-parse", "HEAD"]),
+            sandbox_head,
+            "{reseed:?}"
         );
     }
 
