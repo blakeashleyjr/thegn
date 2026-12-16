@@ -196,6 +196,7 @@ fn push_mq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
 /// the normal resting state of a healthy pull request, and a permanently red
 /// statusbar teaches people to ignore it.
 pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
+    let glyphs = crate::caps::active_glyphs();
     let q = &model.panel.pr_queue;
     let blocked = q
         .iter()
@@ -219,20 +220,23 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Hue(Hue::Red),
-                format!(" {} {blocked} PR ", crate::caps::active_glyphs().flag),
+                format!(" {} {blocked} PR ", glyphs.flag),
             )],
         ));
     } else if working > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
-            vec![Seg::chip(Tok::Hue(Hue::Amber), format!(" ⧉ {working} PR "))],
+            vec![Seg::chip(
+                Tok::Hue(Hue::Amber),
+                format!(" {} {working} PR ", glyphs.pr_queue),
+            )],
         ));
     } else if idle > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Slot(crate::chrome::S::Dim),
-                format!(" ⧉ {idle} PR "),
+                format!(" {} {idle} PR ", glyphs.pr_queue),
             )],
         ));
     }
@@ -297,8 +301,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let segs = vec![Seg::chip(
         tone,
         format!(
-            " {provider_label} {:.0}% · {}{age} ",
-            w.used_percent, w.label
+            " {provider_label} {:.0}% {} {}{age} ",
+            w.used_percent,
+            crate::caps::active_glyphs().middot,
+            w.label
         ),
     )];
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
@@ -759,6 +765,64 @@ mod tests {
         let mut disabled = usage_model(&[("work", 50.0)]);
         disabled.usage_cfg.enabled = false;
         assert!(usage_chip(&disabled).is_none());
+    }
+
+    fn prq_row(status: &str) -> thegn_core::db::PrQueueRow {
+        thegn_core::db::PrQueueRow {
+            key: format!("/repo#{status}"),
+            repo_root: "/repo".into(),
+            number: 1,
+            worktree: Some("/w".into()),
+            branch: "feat".into(),
+            base_branch: "main".into(),
+            forge: "github".into(),
+            pr_url: None,
+            forge_host: None,
+            project: None,
+            checkout_gen: 0,
+            status: status.into(),
+            blocker: None,
+            detail: None,
+            agent_attempts: 0,
+            ci_rerun_head: None,
+            last_head_oid: None,
+            admission_refusal: None,
+            admission_refusal_head: None,
+            queued_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// `[theme] glyphs = "ascii"` promises 7-bit chrome. The PR-queue chip
+    /// hard-coded `⧉` and the usage gauge a literal `·`, so both painted
+    /// non-ASCII cells (tofu on the terminals the setting exists for).
+    #[test]
+    fn prq_and_usage_badges_are_ascii_under_the_ascii_glyph_set() {
+        use thegn_core::termcaps::UnicodeLevel;
+        crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+            for status in ["agent_running", "watching", "needs_human"] {
+                let mut model = FrameModel::default();
+                model.panel.pr_queue = vec![prq_row(status)];
+                let mut items = Vec::new();
+                push_prq_badge(&model, &mut items);
+                let text = chip_text(&items);
+                assert!(text.contains("1 PR"), "{status}: {text:?}");
+                assert!(text.is_ascii(), "{status}: {text:?}");
+            }
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "#");
+            let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
+            assert!(text.is_ascii(), "{text:?}");
+            assert!(text.contains("13%") && text.contains("5h"), "{text:?}");
+        });
+        // The unicode look is unchanged.
+        crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+            let mut model = FrameModel::default();
+            model.panel.pr_queue = vec![prq_row("watching")];
+            let mut items = Vec::new();
+            push_prq_badge(&model, &mut items);
+            assert_eq!(chip_text(&items), " \u{29c9} 1 PR ");
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "\u{29c9}");
+        });
     }
 
     #[test]

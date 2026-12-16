@@ -28,10 +28,44 @@ pub(crate) struct StageHoldFacts<'a> {
     pub callback_ok: bool,
 }
 
-pub(crate) fn stage_git_common_dir(worktree: &Path) -> Option<PathBuf> {
+pub(crate) fn stage_git_common_dir(worktree: &Path, mounts: &[Mount]) -> Option<PathBuf> {
     let common = thegn_core::util::git_common_dir(worktree);
     let common = std::fs::canonicalize(&common).unwrap_or(common);
-    (!common.starts_with(worktree)).then_some(common)
+    // Compare like with like: `common` is canonical, so a worktree reached
+    // through a symlink (`/tmp` on macOS, a symlinked `$HOME`) must be
+    // canonicalized too, or a main checkout's own `.git` looks external.
+    let canonical_worktree = match std::fs::canonicalize(worktree) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    };
+    let Some(canonical_worktree) = canonical_worktree else {
+        return Some(common);
+    };
+    let Ok(relative_common) = common.strip_prefix(&canonical_worktree) else {
+        return Some(common);
+    };
+
+    // Both spellings refer to the same host directory, but mounts are matched
+    // lexically. Score the spellings by the most specific mount that covers
+    // `.git/objects`, just as `classify_worker` does, so a canonical-path bind
+    // can override a writable worktree mount reached through an alias.
+    let alias_common = worktree.join(relative_common);
+    let mount_score = |candidate: &Path| {
+        let objects = candidate.join("objects");
+        mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| objects.starts_with(Path::new(&mount.dest)))
+            .map(|(index, mount)| (Path::new(&mount.dest).components().count(), index))
+            .max()
+    };
+    let canonical_score = mount_score(&common);
+    let alias_score = mount_score(&alias_common);
+    Some(if alias_score > canonical_score {
+        alias_common
+    } else {
+        common
+    })
 }
 
 pub(crate) fn stage_worker_hold(
@@ -234,6 +268,57 @@ mod tests {
     }
 
     #[test]
+    fn stage_worker_hold_honors_git_mounts_through_a_symlinked_checkout() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let fixture = thegn_core::testenv::symlinked_tempdir();
+        let worktree = fixture.path();
+        let canonical_worktree = fixture.real_path();
+        let git_dir = canonical_worktree.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::create_dir(git_dir.join("objects")).unwrap();
+
+        let worktree_mount = rw(&worktree.to_string_lossy(), false);
+        let canonical_git_mount = rw(&git_dir.to_string_lossy(), true);
+        let read_only_mounts = [worktree_mount.clone(), canonical_git_mount];
+        let common = stage_git_common_dir(worktree, &read_only_mounts)
+            .expect("main checkout Git dir should be classified");
+        let read_only_facts = StageHoldFacts {
+            backend: Backend::Bwrap,
+            local: true,
+            worktree,
+            mounts: &read_only_mounts,
+            git_common_dir: Some(&common),
+            provider_homes: &[],
+            callback_ok: true,
+        };
+        let hold =
+            linux_hold("plan", &read_only_facts).expect("read-only Git dir holds launch");
+        assert!(hold.0.contains("cannot-write-git-metadata"));
+
+        let alias_git_objects = worktree.join(".git/objects");
+        let writable_alias_git_mount = rw(&alias_git_objects.to_string_lossy(), false);
+        let writable_mounts = [
+            worktree_mount,
+            rw(&git_dir.to_string_lossy(), true),
+            writable_alias_git_mount,
+        ];
+        let common = stage_git_common_dir(worktree, &writable_mounts)
+            .expect("main checkout Git dir should be classified");
+        let writable_facts = StageHoldFacts {
+            backend: Backend::Bwrap,
+            local: true,
+            worktree,
+            mounts: &writable_mounts,
+            git_common_dir: Some(&common),
+            provider_homes: &[],
+            callback_ok: true,
+        };
+        assert!(linux_hold("plan", &writable_facts).is_none());
+    }
+
+    #[test]
     fn stage_git_common_dir_normalizes_a_linked_worktree() {
         let state = crate::testenv::IsolatedState::new();
         let repo = state.root().join("repo");
@@ -283,7 +368,8 @@ mod tests {
             ],
         );
 
-        let common = stage_git_common_dir(&worktree).expect("linked worktree has a common dir");
+        let common =
+            stage_git_common_dir(&worktree, &[]).expect("linked worktree has a common dir");
         assert!(
             !common
                 .components()

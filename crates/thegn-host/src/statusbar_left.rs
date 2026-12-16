@@ -42,6 +42,7 @@ pub fn left_layout(
         l.push(seg(Tok::Slot(S::Text), "  "));
     }
     let mut first = true;
+    let separator = crate::caps::active_glyphs().middot;
     for id in &model.bars.bottom_left {
         if id == HELP_ID {
             // The one affordance that must never be trimmed away: it is the
@@ -61,7 +62,7 @@ pub fn left_layout(
                 continue;
             };
             if !first {
-                l.push(seg(Tok::Slot(S::Ghost3), " \u{00b7} "));
+                l.push(seg(Tok::Slot(S::Ghost3), format!(" {separator} ")));
             }
             first = false;
             let off = seg_width(&l);
@@ -93,7 +94,7 @@ pub fn left_layout(
             continue;
         };
         if !first {
-            l.push(seg(Tok::Slot(S::Ghost3), " \u{00b7} "));
+            l.push(seg(Tok::Slot(S::Ghost3), format!(" {separator} ")));
         }
         first = false;
         let off = seg_width(&l);
@@ -302,6 +303,23 @@ mod tests {
             !left_item_spans(&m, rect(120))
                 .iter()
                 .any(|(id, _)| *id == BarItemId::Widget(DRAWER_ID.into()))
+        );
+    }
+
+    #[test]
+    fn drawer_and_status_separator_uses_the_ascii_glyph_set() {
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Ascii,
+            || {
+                let mut model = model_with(&["drawer", "status"]);
+                model.drawer_bar.occupant_count = 1;
+                model.status = "ready".into();
+                let (segs, _) = left_layout(&model, 80);
+                let text: String = segs.iter().map(|segment| segment.text.as_str()).collect();
+                assert!(text.contains("ready"), "status widget is visible: {text:?}");
+                assert!(text.contains(" - "), "separator uses active ASCII middot: {text:?}");
+                assert!(text.is_ascii(), "ASCII glyph mode paints ASCII: {text:?}");
+            },
         );
     }
 }
