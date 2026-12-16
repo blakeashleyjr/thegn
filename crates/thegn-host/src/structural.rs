@@ -11,7 +11,7 @@
 //! (the shared `thegn.slice` ceiling) and must run off the event loop — the
 //! search worker calls it from `spawn_blocking`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -38,33 +38,34 @@ pub struct AstGrep;
 
 impl AstGrep {
     /// The resolved vendor binary, or `None` when neither name is on PATH.
+    /// A `sg` that is shadow-utils' `newgrp` (the stock `/usr/bin/sg` on most
+    /// Linux distributions) is not ast-grep and never counts.
     fn binary() -> Option<String> {
-        thegn_core::util::which_path("ast-grep")
-            .map(|_| "ast-grep".to_string())
-            .or_else(|| thegn_core::util::which_path("sg").map(|_| "sg".to_string()))
+        let path = std::env::var_os("PATH")?;
+        resolve_binary(std::env::split_paths(&path))
     }
 
     /// Build the argv for a search/rewrite. `--json` (never `--update-all`), the
     /// pattern and rewrite passed as single argv elements (no shell), the
     /// worktree searched from `root` as cwd. Wrapped in the background cap.
     fn build_argv(bin: &str, spec: &StructuralSpec) -> Vec<String> {
+        // Values ride in `--flag=value` form: a separate argv element that
+        // starts with `-` (a `-$A` pattern or rewrite) is parsed by ast-grep's
+        // clap as an unknown flag instead of as the value.
         let mut argv = vec![
             bin.to_string(),
             "run".to_string(),
-            "--pattern".to_string(),
-            spec.pattern.clone(),
+            format!("--pattern={}", spec.pattern),
             "--json".to_string(),
         ];
         if !spec.lang.trim().is_empty() {
-            argv.push("--lang".to_string());
-            argv.push(spec.lang.clone());
+            argv.push(format!("--lang={}", spec.lang));
         }
         if let Some(rw) = &spec.rewrite {
             // `--rewrite` computes replacement text in the JSON; WITHOUT
             // `--update-all` ast-grep writes nothing. That omission is the
             // security contract — do not add a write flag here.
-            argv.push("--rewrite".to_string());
-            argv.push(rw.clone());
+            argv.push(format!("--rewrite={rw}"));
         }
         // Search the whole worktree (cwd = root).
         argv.push(".".to_string());
@@ -221,6 +222,40 @@ impl StructuralSearch for AstGrep {
     }
 }
 
+/// Whether the `sg` found at `path` is shadow-utils' `sg`, which is a link to
+/// `newgrp` (switch group), rather than ast-grep's short alias.
+fn is_shadow_sg(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|real| real.file_name().map(|name| name == "newgrp"))
+        .unwrap_or(false)
+}
+
+/// Resolve the preferred executable from PATH, continuing past shadow-utils'
+/// `sg`. Return the canonical path so a relative PATH entry is not reinterpreted
+/// after the caller changes the child process working directory.
+fn resolve_binary(paths: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    for name in ["ast-grep", "sg"] {
+        for dir in &paths {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if name == "sg" && is_shadow_sg(&resolved) {
+                continue;
+            }
+            if let Some(path) = resolved.to_str() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the configured structural provider, or `None` when the tier is
 /// disabled (`none`) or selects a reserved kind. The returned box is ready to
 /// call; whether the binary is present is discovered on first use (degrading to
@@ -326,11 +361,10 @@ mod tests {
         };
         let argv = AstGrep::build_argv("ast-grep", &spec);
         // The pattern and rewrite ride as single argv elements (no shell).
-        assert!(argv.contains(&"console.log($A)".to_string()));
-        assert!(argv.contains(&"logger.debug($A)".to_string()));
+        assert!(argv.contains(&"--pattern=console.log($A)".to_string()));
+        assert!(argv.contains(&"--rewrite=logger.debug($A)".to_string()));
         assert!(argv.contains(&"--json".to_string()));
-        assert!(argv.contains(&"--lang".to_string()));
-        assert!(argv.contains(&"ts".to_string()));
+        assert!(argv.contains(&"--lang=ts".to_string()));
         // The security contract: NEVER a write flag.
         assert!(!argv.iter().any(|a| a == "--update-all" || a == "-U"));
     }
@@ -343,9 +377,78 @@ mod tests {
             rewrite: None,
         };
         let argv = AstGrep::build_argv("sg", &spec);
-        assert!(!argv.contains(&"--lang".to_string()));
-        assert!(!argv.contains(&"--rewrite".to_string()));
+        assert!(!argv.iter().any(|a| a.starts_with("--lang")));
+        assert!(!argv.iter().any(|a| a.starts_with("--rewrite")));
         assert_eq!(argv.last().map(String::as_str), Some("."));
+    }
+
+    #[test]
+    fn hyphen_leading_pattern_and_rewrite_stay_attached_to_their_flags() {
+        // Regression: `--pattern` `-$A` as two elements made clap read `-$A`
+        // as an unknown flag, so a negation pattern or rewrite always failed.
+        let spec = StructuralSpec {
+            pattern: "-$A".into(),
+            lang: "ts".into(),
+            rewrite: Some("-U".into()),
+        };
+        let argv = AstGrep::build_argv("ast-grep", &spec);
+        assert!(argv.contains(&"--pattern=-$A".to_string()));
+        assert!(argv.contains(&"--rewrite=-U".to_string()));
+        assert!(!argv.iter().any(|a| a == "-$A" || a == "-U"));
+    }
+
+    #[test]
+    fn shadow_utils_sg_is_not_ast_grep() {
+        // Regression: the stock Linux `/usr/bin/sg -> newgrp` was taken for
+        // ast-grep, so the structural tier reported available and every run
+        // failed with a group-switch error instead of "not installed".
+        let dir = tempfile::tempdir().unwrap();
+        let newgrp = dir.path().join("newgrp");
+        std::fs::write(&newgrp, b"").unwrap();
+        let sg = dir.path().join("sg");
+        if crate::platform::symlink_file_for_test(&newgrp, &sg).is_err() {
+            return;
+        }
+        assert!(is_shadow_sg(&sg));
+
+        let real = dir.path().join("ast-grep");
+        std::fs::write(&real, b"").unwrap();
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&alias).unwrap();
+        let alias_sg = alias.join("sg");
+        crate::platform::symlink_file_for_test(&real, &alias_sg).unwrap();
+        assert!(!is_shadow_sg(&alias_sg));
+        assert!(!is_shadow_sg(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn binary_resolver_skips_shadow_sg_and_returns_the_later_alias_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let relative_dir = dir.path().strip_prefix(&cwd).unwrap();
+        let shadow_dir = relative_dir.join("shadow");
+        let alias_dir = relative_dir.join("alias");
+        std::fs::create_dir(&shadow_dir).unwrap();
+        std::fs::create_dir(&alias_dir).unwrap();
+        let newgrp = shadow_dir.join("newgrp");
+        std::fs::write(&newgrp, b"").unwrap();
+        crate::platform::symlink_file_for_test(
+            &cwd.join(&newgrp),
+            &shadow_dir.join("sg"),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_binary([shadow_dir.clone()]), None);
+
+        let ast_grep = alias_dir.join("ast-grep-bin");
+        std::fs::write(&ast_grep, b"").unwrap();
+        crate::platform::symlink_file_for_test(
+            &cwd.join(&ast_grep),
+            &alias_dir.join("sg"),
+        )
+        .unwrap();
+        let expected = std::fs::canonicalize(cwd.join(&alias_dir).join("sg")).unwrap();
+        assert_eq!(resolve_binary([shadow_dir, alias_dir]), expected.to_str().map(str::to_owned));
     }
 
     #[test]

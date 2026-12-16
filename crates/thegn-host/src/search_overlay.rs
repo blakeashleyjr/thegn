@@ -513,6 +513,10 @@ impl SearchReplaceOverlay {
         self.status = Some(status.into());
     }
 
+    pub fn set_structural_available(&mut self, available: bool) {
+        self.structural_available = available;
+    }
+
     pub fn is_structural(&self) -> bool {
         self.structural
     }

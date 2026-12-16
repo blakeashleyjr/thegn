@@ -489,6 +489,35 @@ mod tests {
     }
 
     #[test]
+    fn chosen_difft_path_with_a_space_runs_through_git() {
+        if !shell_available() {
+            return;
+        }
+        // Regression: git runs GIT_EXTERNAL_DIFF through `sh -c`, so an
+        // unquoted override path containing a space was split at the space
+        // and every structural render fell back.
+        let tools = tempfile::tempdir().unwrap();
+        let bin_dir = tools.path().join("My Tools");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let script = bin_dir.join("difft");
+        std::fs::write(&script, "#!/bin/sh\necho structural-ok\n").unwrap();
+        if !thegn_core::testenv::set_executable(&script).unwrap() {
+            return;
+        }
+        let mut cfg = Config::default();
+        cfg.managed_tools.insert(
+            thegn_core::difft::difft_tool().name.clone(),
+            thegn_core::managed_tool::ToolOverride {
+                path: script.to_string_lossy().into_owned(),
+                args: Vec::new(),
+            },
+        );
+        let difft = choose(&cfg, StructuralDiff::Difft).unwrap();
+        let lines = capture_with(&difft, Duration::from_secs(10)).unwrap();
+        assert_eq!(lines[0][0].text, "structural-ok");
+    }
+
+    #[test]
     fn dft_environment_clamps_width_and_sets_background() {
         let opts = CaptureOpts {
             width: 5,

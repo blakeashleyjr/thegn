@@ -126,7 +126,7 @@ pub(crate) fn draw_env_chips(
 
 #[cfg(test)]
 mod tests {
-    use super::{draw_env_chips, env_chips, env_cluster_width, runtime_sandbox_chips};
+    use super::{chip_cols, draw_env_chips, env_chips, env_cluster_width, runtime_sandbox_chips};
     use crate::chrome::FrameModel;
     use crate::compositor::Rect;
     use termwiz::surface::Surface;
@@ -262,5 +262,52 @@ mod tests {
         };
 
         assert_eq!(env_chips(&model), [status]);
+    }
+
+    #[test]
+    fn cluster_width_counts_display_cells_of_wide_chips() {
+        // Regression: the width was a char count while the pin strip and
+        // `draw_text` use display cells, so a wide-glyph chip under-reserved
+        // its columns and the last chip was clipped into the tab chips.
+        let status = "dc:.devcontainer/開発/devcontainer.json [ready]";
+        let model = FrameModel {
+            active_sandbox_backend: "devcontainer".into(),
+            active_placement_kind: Some("ssh".into()),
+            sidebar_rows: vec![crate::sidebar::SidebarRow {
+                folder_gone: false,
+                active: true,
+                devcontainer_status: Some(status.into()),
+                ..crate::sidebar::SidebarRow::base(
+                    crate::sidebar::RowKind::PipelineWorktree,
+                    3,
+                    "feature",
+                    "repo",
+                )
+            }],
+            ..FrameModel::default()
+        };
+        let cells = crate::seg::cells(status) + "[ssh]".len();
+        assert_eq!(cells, status.chars().count() + 2 + 5);
+        // Leading gap + the two chips + one joining space.
+        assert_eq!(env_cluster_width(&model), 1 + cells + 1);
+
+        let pins_start = 90;
+        let mut surface = Surface::new(100, 1);
+        let cluster_start = draw_env_chips(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 1,
+            },
+            pins_start,
+            &model,
+        );
+        let ssh_start = cluster_start + 1 + chip_cols(status) + 1;
+        let cells = surface.screen_cells();
+        assert!(cells[0][ssh_start - 1].str().trim().is_empty());
+        assert_eq!(cells[0][ssh_start].str(), "[");
+        assert_eq!(cells[0][ssh_start + 1].str(), "s");
     }
 }
