@@ -709,8 +709,9 @@ pending status with an error.
 
 ### Requirement: Doctor previews and removes stale worktree registry rows
 
-`thegn doctor` SHALL preview local worktree registry rows that belong to a
-repository not registered as a workspace in this instance, or whose checkout
+`thegn doctor` SHALL preview local worktree registry rows whose repository is
+not registered as a workspace in this instance and whose checkout is not under
+this instance's managed worktree directory, or whose checkout
 path is missing or is not a directory and whose repository's successful
 `git worktree list` omits it.
 `thegn doctor --fix` SHALL remove only the unchanged rows from that preview,

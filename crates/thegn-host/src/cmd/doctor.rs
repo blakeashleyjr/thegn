@@ -3000,12 +3000,12 @@ impl WorktreeCleanupReport {
         outln!("  state DB      {}", self.state_db);
         outln!("  stale rows    {}", self.candidates.len());
         for worktree in &self.candidates {
-            outln!("    {worktree}");
+            outln!("    {}", escape_path_display(worktree));
         }
         if self.mode == "applied" {
             outln!("  dropped       {}", self.dropped.len());
             for worktree in &self.dropped {
-                outln!("    {worktree}");
+                outln!("    {}", escape_path_display(worktree));
             }
         } else {
             outln!("  run `thegn doctor --fix` to remove proven-stale rows");
@@ -3017,11 +3017,19 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     use thegn_core::store::WorkspaceStore as _;
 
     if apply {
-        let path = Db::state_db_path();
+        let path = thegn_core::db::state_db_path();
         if !path.is_file() {
             return Ok(WorktreeCleanupReport {
                 mode: "applied",
                 state_db: "no database yet".into(),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            });
+        }
+        if thegn_core::db::on_disk_schema_version() != Some(thegn_core::db::SCHEMA_VERSION) {
+            return Ok(WorktreeCleanupReport {
+                mode: "unavailable",
+                state_db: "schema is not current".into(),
                 candidates: Vec::new(),
                 dropped: Vec::new(),
             });
@@ -3053,15 +3061,20 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 
     match doctor_db() {
-        DoctorDb::Ready(db) => Ok(WorktreeCleanupReport {
-            mode: "dry-run",
-            state_db: "ok".into(),
-            candidates: stale_worktree_rows(&db)?
-                .into_iter()
-                .map(|row| row.worktree)
-                .collect(),
-            dropped: Vec::new(),
-        }),
+        DoctorDb::Ready(db) => match stale_worktree_rows(&db) {
+            Ok(rows) => Ok(WorktreeCleanupReport {
+                mode: "dry-run",
+                state_db: "ok".into(),
+                candidates: rows.into_iter().map(|row| row.worktree).collect(),
+                dropped: Vec::new(),
+            }),
+            Err(error) => Ok(WorktreeCleanupReport {
+                mode: "unavailable",
+                state_db: format!("unavailable: {error:#}"),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            }),
+        },
         other => Ok(WorktreeCleanupReport {
             mode: "dry-run",
             state_db: other.describe(),
@@ -3083,14 +3096,21 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
     let mut git_lists = std::collections::HashMap::new();
     let mut stale = Vec::new();
 
+    let mut ambient_cache = std::collections::HashMap::new();
+    let config = thegn_core::config::Config::default();
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
-        if !row.location.is_empty() {
+        if crate::hydrate::row_is_remote_effective(
+            db, &config, &row.location, row.env_name.as_deref(), &row.repo_root, &mut ambient_cache,
+        ) {
             continue;
         }
-        if !row.repo_root.is_empty()
-            && !workspaces.contains(&cleanup_path_identity(&row.repo_root))
-        {
+        let legacy_local = row.location == "local";
+        let repo_registered = !row.repo_root.is_empty()
+            && workspaces.contains(&cleanup_path_identity(&row.repo_root));
+        let owned = cleanup_path_identity(&row.worktree)
+            .starts_with(cleanup_path_identity(&config.worktrees_dir));
+        if !repo_registered && !owned {
             stale.push(row);
             continue;
         }
@@ -3102,29 +3122,33 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
         if !checkout_missing {
             continue;
         }
-        if row.repo_root.is_empty() {
+        if row.repo_root.is_empty() || legacy_local {
             stale.push(row);
         } else {
             let root = row.repo_root.clone();
             let listed = git_lists.entry(root.clone()).or_insert_with(|| {
-                thegn_svc::git::GitBackend::worktrees(
-                    &thegn_svc::git::CliGit,
-                    std::path::Path::new(&root),
-                )
-                .ok()
+                local_git_worktrees(std::path::Path::new(&root)).ok()
             });
             if let Some(listed) = listed {
-                let path = lexical_cleanup_path(&row.worktree);
-                if !listed
-                    .iter()
-                    .any(|worktree| lexical_cleanup_path(&worktree.path) == path)
-                {
+                let path = cleanup_path_identity(&row.worktree);
+                if !listed.iter().any(|worktree| cleanup_path_identity(worktree) == path) {
                     stale.push(row);
                 }
             }
         }
     }
     Ok(stale)
+}
+
+fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
+    let output = thegn_core::util::git_cmd(root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()?;
+    anyhow::ensure!(output.status.success(), "git worktree list failed");
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
+        .collect())
 }
 
 fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
@@ -3142,9 +3166,20 @@ fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
 }
 
 fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
-    std::path::Path::new(path)
-        .canonicalize()
-        .unwrap_or_else(|_| lexical_cleanup_path(path))
+    let path = lexical_cleanup_path(path);
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut ancestor = path.as_path();
+    while !ancestor.as_os_str().is_empty() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let suffix = path.strip_prefix(ancestor).unwrap_or(std::path::Path::new(""));
+            return canonical.join(suffix);
+        }
+        let Some(parent) = ancestor.parent() else { break };
+        ancestor = parent;
+    }
+    path
 }
 
 #[cfg(test)]
@@ -3239,7 +3274,7 @@ mod worktree_cleanup_tests {
     }
 }
 
-/// The state DB as `thegn doctor` may see it: opened read-only, and only when
+/// The state DB as the read-only diagnostic path in `thegn doctor` may see it: opened read-only, and only when
 /// its schema is this build's. Doctor never creates, migrates or prunes it.
 enum DoctorDb {
     Ready(Db),
