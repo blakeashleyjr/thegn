@@ -8542,7 +8542,7 @@ async fn event_loop<T: Terminal>(
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
     let mut monitor: Option<crate::monitor::MonitorOverlay> = None;
-    let mut monitor_sampler = crate::monitor_sampler::MonitorSampler::new(waker.clone());
+    let mut client_caps = crate::client_caps::ClientCaps::new();
     let mut monitor_history = crate::monitor::history::MonitorHistory::new();
     // The agent-pipeline board. Its own slot beside the monitor rather than a
     // tab of it: a stage pipeline is not a hardware metric, it wants the whole
@@ -15097,13 +15097,15 @@ async fn event_loop<T: Terminal>(
             dirty |= crate::detail::cpu_attrib::refresh_open(&mut bar_detail, &model, &sctx);
         }
         // F7 ingests frames here; F6b reads the history later. Recycle to keep the pool bounded.
-        if let Some(frame) = monitor_sampler.take_latest() {
+        if let Some(perf) = client_caps.perf()
+            && let Some(frame) = perf.take_latest()
+        {
             loop_perf.tick(crate::perf::WakeSource::Stats);
             monitor_history.ingest_frame(&frame, crate::monitor::history::wall_now_ms());
             dirty |= monitor
                 .as_mut()
                 .is_some_and(|overlay| overlay.ingest_frame(&frame));
-            monitor_sampler.recycle(frame);
+            perf.recycle(frame);
         }
         // Hydration can clear process state while a Processes overlay remains
         // open (for example when config disables then re-enables sampling).
@@ -17763,7 +17765,13 @@ async fn event_loop<T: Terminal>(
             || crate::monitor_sampler::Demand::all(crate::monitor_sampler::base_ms_for(window)),
             |overlay| overlay.demand(crate::monitor_sampler::base_ms_for(window)),
         );
-        monitor_sampler.sync(sampler_mode, demand);
+        client_caps.sync_perf(
+            Some(&waker),
+            &current_config.client.scope,
+            thegn_core::client_scope::HostRelation::Same,
+            sampler_mode,
+            demand,
+        );
         // The expensive `stats --no-stream` + `system df` container enrichment
         // runs ONLY while a per-container-stats surface is visible: the monitor's
         // Containers tab, or the Sandbox panel section (its expanded stats). One

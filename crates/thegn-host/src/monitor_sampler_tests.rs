@@ -1,6 +1,7 @@
 use super::{
     Clock, Demand, Factory, MonitorSampler, Phase, Shared, SpawnInputs, base_ms_for, mode_for,
 };
+use crate::client_caps::ClientCaps;
 use std::{
     sync::{
         Arc, Mutex,
@@ -8,6 +9,10 @@ use std::{
     },
     thread::JoinHandle,
     time::{Duration, Instant},
+};
+use thegn_core::{
+    client_scope::HostRelation,
+    config::{ClientScopeConfig, Scope},
 };
 use thegn_metrics::collect::{
     self, Collector, CollectorId, CollectorSet, TickCtx,
@@ -143,6 +148,7 @@ impl Collector for FakeCollector {
 
 struct Harness {
     sampler: MonitorSampler,
+    inputs: SpawnInputs,
     clock: Arc<FakeClock>,
     samples: Arc<AtomicUsize>,
     sample_ticks: Arc<Mutex<Vec<u64>>>,
@@ -236,14 +242,16 @@ fn harness_with_options(
         })
     };
     let worker_clock: Arc<dyn Clock> = clock.clone();
-    let sampler = MonitorSampler::with_inputs(SpawnInputs {
+    let inputs = SpawnInputs {
         factory,
         clock: worker_clock,
         wake,
         spawn,
-    });
+    };
+    let sampler = MonitorSampler::with_inputs(inputs.clone());
     Harness {
         sampler,
+        inputs,
         clock,
         samples,
         sample_ticks,
@@ -360,6 +368,141 @@ fn hidden_and_paused_use_untimed_parks_then_open_samples() {
     wait_phase(&h, Phase::Waiting);
     wait_until(|| h.samples.load(Ordering::SeqCst) > 0);
     assert!(h.clock.timed.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn client_caps_drives_sampler_lifecycle_and_serializes_retirement() {
+    fn sync_caps(
+        caps: &mut ClientCaps,
+        scopes: &ClientScopeConfig,
+        relation: HostRelation,
+        mode: Mode,
+    ) {
+        caps.sync_perf(None, scopes, relation, mode, demand());
+        assert_eq!(caps.perf().is_some(), caps.has_perf());
+    }
+
+    fn wait_caps_phase(caps: &mut ClientCaps, phase: Phase) {
+        wait_until(|| caps.perf().is_some_and(|perf| perf.phase() == phase));
+    }
+
+    let local = ClientScopeConfig {
+        perf_monitor: Scope::Client,
+        ..ClientScopeConfig::default()
+    };
+    let hidden = harness(false, false);
+    let mut caps = ClientCaps::with_sampler_inputs(hidden.inputs.clone());
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Hidden);
+    assert!(!caps.has_perf());
+    assert_eq!(hidden.spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(hidden.samples.load(Ordering::SeqCst), 0);
+    assert_eq!(hidden.wakes.load(Ordering::SeqCst), 0);
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Paused);
+    assert!(!caps.has_perf());
+    assert_eq!(hidden.spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(hidden.wakes.load(Ordering::SeqCst), 0);
+
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Open);
+    wait_caps_phase(&mut caps, Phase::Waiting);
+    wait_until(|| hidden.samples.load(Ordering::SeqCst) > 0);
+    assert_eq!(hidden.spawns.load(Ordering::SeqCst), 1);
+
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Hidden);
+    wait_caps_phase(&mut caps, Phase::Parked);
+    let parked_samples = hidden.samples.load(Ordering::SeqCst);
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Open);
+    wait_until(|| hidden.samples.load(Ordering::SeqCst) > parked_samples);
+    assert_eq!(hidden.spawns.load(Ordering::SeqCst), 1);
+
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Hidden);
+    wait_caps_phase(&mut caps, Phase::Parked);
+    let wakes_before_retire = hidden.wakes.load(Ordering::SeqCst);
+    sync_caps(&mut caps, &local, HostRelation::Different, Mode::Closed);
+    wait_until(|| hidden.closes.load(Ordering::SeqCst) == 1);
+    wait_until(|| hidden.wakes.load(Ordering::SeqCst) > wakes_before_retire);
+    wait_until(|| {
+        sync_caps(&mut caps, &local, HostRelation::Different, Mode::Open);
+        hidden.spawns.load(Ordering::SeqCst) == 2
+    });
+    wait_caps_phase(&mut caps, Phase::Waiting);
+    assert_eq!(hidden.spawns.load(Ordering::SeqCst), 2);
+
+    for relation in [HostRelation::Same, HostRelation::Unknown] {
+        let both = ClientScopeConfig {
+            perf_monitor: Scope::Both,
+            ..ClientScopeConfig::default()
+        };
+        let h = harness(false, false);
+        let mut caps = ClientCaps::with_sampler_inputs(h.inputs.clone());
+        sync_caps(&mut caps, &both, relation, Mode::Hidden);
+        assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
+        sync_caps(&mut caps, &both, relation, Mode::Open);
+        wait_caps_phase(&mut caps, Phase::Waiting);
+        assert_eq!(h.spawns.load(Ordering::SeqCst), 1);
+        sync_caps(&mut caps, &both, relation, Mode::Closed);
+        wait_until(|| h.closes.load(Ordering::SeqCst) == 1);
+    }
+
+    let defaults = ClientScopeConfig::default();
+    let same_host = harness(false, false);
+    let mut same_caps = ClientCaps::with_sampler_inputs(same_host.inputs.clone());
+    sync_caps(&mut same_caps, &defaults, HostRelation::Same, Mode::Open);
+    wait_caps_phase(&mut same_caps, Phase::Waiting);
+    assert_eq!(same_host.spawns.load(Ordering::SeqCst), 1);
+    sync_caps(&mut same_caps, &defaults, HostRelation::Same, Mode::Closed);
+    wait_until(|| same_host.closes.load(Ordering::SeqCst) == 1);
+
+    let remote = harness(false, false);
+    let mut remote_caps = ClientCaps::with_sampler_inputs(remote.inputs.clone());
+    sync_caps(
+        &mut remote_caps,
+        &defaults,
+        HostRelation::Different,
+        Mode::Open,
+    );
+    assert!(!remote_caps.has_perf());
+    assert_eq!(remote.spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.wakes.load(Ordering::SeqCst), 0);
+
+    let gate = Arc::new(AtomicUsize::new(0));
+    let retiring = harness_with_gate(false, false, Some(Arc::clone(&gate)), false, false);
+    let mut retiring_caps = ClientCaps::with_sampler_inputs(retiring.inputs.clone());
+    sync_caps(
+        &mut retiring_caps,
+        &local,
+        HostRelation::Different,
+        Mode::Open,
+    );
+    wait_until(|| retiring.samples.load(Ordering::SeqCst) > 0);
+    let server = ClientScopeConfig::default();
+    sync_caps(
+        &mut retiring_caps,
+        &server,
+        HostRelation::Different,
+        Mode::Open,
+    );
+    assert!(!retiring_caps.has_perf());
+    assert!(retiring_caps.has_retiring_perf());
+    sync_caps(
+        &mut retiring_caps,
+        &local,
+        HostRelation::Different,
+        Mode::Open,
+    );
+    assert_eq!(retiring.spawns.load(Ordering::SeqCst), 1);
+    assert!(retiring_caps.has_retiring_perf());
+    gate.store(1, Ordering::SeqCst);
+    wait_until(|| retiring.closes.load(Ordering::SeqCst) == 1);
+    wait_until(|| {
+        sync_caps(
+            &mut retiring_caps,
+            &local,
+            HostRelation::Different,
+            Mode::Open,
+        );
+        retiring.spawns.load(Ordering::SeqCst) == 2
+    });
+    wait_caps_phase(&mut retiring_caps, Phase::Waiting);
 }
 
 #[test]
