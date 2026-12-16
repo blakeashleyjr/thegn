@@ -170,9 +170,7 @@ fn detail_fields(
     }
     let branch = detail_branch(row);
     if disp.detail_fields.is_empty() && disp.detail_fields_branch_fallback {
-        // The legacy `sidebar_detail_branch` toggle is an AND gate on the
-        // branch, including this fallback.
-        if echo.branch || !disp.detail_branch {
+        if echo.branch {
             return Vec::new();
         }
         return branch_field(row, branch, FieldId::Branch)
@@ -276,9 +274,7 @@ fn requested_fields(
                 id,
                 vec![seg(
                     Tok::Hue(theme::Hue::Amber),
-                    // The scan caps the count at `META_COUNT_CAP`; render the
-                    // cap as `999+` like commits and stash, not as exactly 999.
-                    format!("{}{}", disp.status_glyph(), count_text(count)),
+                    format!("{}{}", disp.status_glyph(), count),
                 )],
                 1,
             )],
@@ -916,70 +912,6 @@ mod tests {
         };
         let ids = ids_of(&r, &d, echo_all(true));
         assert_eq!(ids, vec![FieldId::Dirty]);
-    }
-
-    /// The dirty count arrives capped at `META_COUNT_CAP`; a 5000-file tree
-    /// must read `999+`, not exactly `999`.
-    #[test]
-    fn dirty_count_at_the_cap_renders_999_plus() {
-        let mut r = row();
-        r.branch_meta.as_mut().unwrap().dirty_files = Some(META_COUNT_CAP);
-        let d = SidebarDisplay {
-            detail_fields: vec![builtin(DetailField::Dirty)],
-            ..SidebarDisplay::default()
-        };
-        let fields = detail_fields(&r, &d, 2_000, TitleEcho::default());
-        let text: String = fields[0].segs.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(text, format!("{}999+", d.status_glyph()));
-    }
-
-    /// `sidebar_detail_branch = false` is an AND gate even on the empty-list
-    /// fallback (a gated `["branch"]` list resolves to empty).
-    #[test]
-    fn branch_gate_off_hides_the_empty_list_fallback() {
-        let r = row();
-        let d = SidebarDisplay {
-            detail_fields: Vec::new(),
-            detail_branch: false,
-            ..SidebarDisplay::default()
-        };
-        assert!(ids_of(&r, &d, TitleEcho::default()).is_empty());
-        assert!(!detail_has_content(&r, &d, TitleEcho::default()));
-        let on = SidebarDisplay {
-            detail_branch: true,
-            ..d
-        };
-        assert_eq!(ids_of(&r, &on, TitleEcho::default()), vec![FieldId::Branch]);
-    }
-
-    #[test]
-    fn from_ui_only_uses_branch_fallback_for_an_explicitly_empty_list() {
-        let row = row();
-        let gated_fields: thegn_core::config::UiConfig = toml::from_str(
-            "sidebar_detail_fields = [\"branch_stat\"]\nsidebar_detail_branch_stat = false",
-        )
-        .unwrap();
-        let gated = SidebarDisplay::from_ui(&gated_fields);
-        assert!(gated.detail_fields.is_empty());
-        assert!(!gated.detail_fields_branch_fallback);
-        assert!(ids_of(&row, &gated, TitleEcho::default()).is_empty());
-
-        let gated_pr: thegn_core::config::UiConfig = toml::from_str(
-            "sidebar_detail_fields = [\"pr\"]\nsidebar_detail_pr = false",
-        )
-        .unwrap();
-        let gated = SidebarDisplay::from_ui(&gated_pr);
-        assert!(gated.detail_fields.is_empty());
-        assert!(ids_of(&row, &gated, TitleEcho::default()).is_empty());
-
-        let empty: thegn_core::config::UiConfig =
-            toml::from_str("sidebar_detail_fields = []\nsidebar_detail_branch = true").unwrap();
-        let fallback = SidebarDisplay::from_ui(&empty);
-        assert!(fallback.detail_fields_branch_fallback);
-        assert_eq!(
-            ids_of(&row, &fallback, TitleEcho::default()),
-            vec![FieldId::Branch]
-        );
     }
 
     #[test]
