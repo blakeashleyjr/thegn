@@ -202,6 +202,25 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
+fn ignored_repo_keybind_warning_is_visible_in_status() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join(".thegn.toml"),
+        "[keybinds]\nfocus-down = \"Enter\"\n",
+    )
+    .unwrap();
+    let keymap = crate::keymap::default_keymap_for(
+        &thegn_core::config::Config::default(),
+        Some(root.path()),
+        None,
+    );
+
+    let status = keymap_status_summary(&keymap).expect("ignored binding has a status warning");
+    assert!(status.contains("focus-down"), "{status}");
+    assert!(status.contains("ignored unsafe repo keybind"), "{status}");
+}
+
+#[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
     let mut undersized = Surface::new(12, 6);
     assert!(render_minimum_size_frame(&mut undersized, 12, 6));

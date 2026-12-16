@@ -52,12 +52,27 @@ pub fn run_with_context(
     repo_root: Option<&std::path::Path>,
     slug: Option<&str>,
 ) -> Result<()> {
-    let layers = cfg.effective_keybinds(repo_root, slug);
+    let (layers, ignored) = effective_layers(cfg, repo_root, slug);
+    if !ignored.is_empty() {
+        thegn_core::msg::warn(&format!(
+            "{}: ignoring unsafe repo keybind(s): {}",
+            repo_root.map_or_else(|| "repo".to_string(), |root| root.display().to_string()),
+            ignored.join(", ")
+        ));
+    }
     match action {
         Action::List { zone, json } => list(cfg, &layers, zone.as_deref(), *json),
         Action::Validate => validate(cfg, &layers),
         Action::Hints { zone } => hints(cfg, &layers, zone),
     }
+}
+
+fn effective_layers(
+    cfg: &Config,
+    repo_root: Option<&std::path::Path>,
+    slug: Option<&str>,
+) -> (Vec<thegn_core::config::KeybindConfig>, Vec<String>) {
+    crate::keymap::resolve_keybind_layers(cfg, repo_root, slug)
 }
 
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
@@ -339,6 +354,30 @@ mod tests {
         )
         .is_ok());
         assert!(run_with_context(&cfg, &Action::Validate, None, Some("myrepo")).is_err());
+    }
+
+    #[test]
+    fn repo_rejected_chord_does_not_replace_the_cli_binding() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[keybinds]\nfocus-down = \"Enter\"\n",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("focus-down".into(), "Ctrl Alt j".into());
+
+        let (layers, ignored) = effective_layers(&cfg, Some(root.path()), None);
+        let rows = collect_with_layers(&cfg, &layers);
+        let row = rows
+            .iter()
+            .find(|row| row.id == "focus-down")
+            .expect("focus-down is listed");
+
+        assert_eq!(ignored, vec!["focus-down".to_string()]);
+        assert_eq!(row.chord, "Ctrl-Alt-j");
+        assert_ne!(row.chord, "Enter");
     }
 
     #[test]

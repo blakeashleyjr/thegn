@@ -7681,6 +7681,16 @@ impl Config {
         repo_root: Option<&std::path::Path>,
         slug: Option<&str>,
     ) -> Vec<KeybindConfig> {
+        self.effective_keybinds_with_repo_layer(repo_root, slug).0
+    }
+
+    /// The ordered keybind layers plus the index of the optional repo overlay
+    /// layer. The host uses the index to apply repo-only safety rules.
+    pub fn effective_keybinds_with_repo_layer(
+        &self,
+        repo_root: Option<&std::path::Path>,
+        slug: Option<&str>,
+    ) -> (Vec<KeybindConfig>, Option<usize>) {
         let mut layers = Vec::new();
         if let Some(p) = self.active_profile() {
             layers.push(p.keybinds.clone());
@@ -7689,13 +7699,15 @@ impl Config {
         if let Some(ws) = slug.and_then(|slug| self.workspace_overlay_for_key(slug).overlay()) {
             layers.push(ws.keybinds.clone());
         }
+        let mut repo_layer = None;
         if let Some(root) = repo_root
             && let Some(overlay) = load_repo_overlay(root)
             && !overlay.keybinds.is_empty()
         {
+            repo_layer = Some(layers.len());
             layers.push(overlay.keybinds);
         }
-        layers
+        (layers, repo_layer)
     }
 
     /// The effective notification config: the global `[notifications]` with the
