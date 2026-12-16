@@ -75,12 +75,7 @@ impl LayoutAdmissionGuard {
         if !self.released {
             if let Err(error) = self
                 .api
-                .release_layout(
-                    &self.ctx,
-                    &self.client_id,
-                    &self.session,
-                    self.admission_id,
-                )
+                .release_layout(&self.ctx, &self.client_id, &self.session, self.admission_id)
                 .await
             {
                 tracing::debug!(%error, "gRPC attach layout admission release failed");
@@ -170,7 +165,7 @@ impl GrpcControl {
     /// ...) for the record; handlers that have not threaded one pass `""`.
     // The Err IS the RPC's whole response; produced once per request.
     #[allow(clippy::result_large_err)]
-    fn checked_auth<T>(
+    async fn checked_auth<T>(
         &self,
         req: &Request<T>,
         verb: Verb,
@@ -253,20 +248,20 @@ impl GrpcControl {
     }
 
     #[allow(clippy::result_large_err)]
-    fn authed<T>(&self, req: &Request<T>, verb: Verb) -> Result<AuthCtx, Status> {
-        self.authed_target(req, verb, "")
+    async fn authed<T>(&self, req: &Request<T>, verb: Verb) -> Result<AuthCtx, Status> {
+        self.authed_target(req, verb, "").await
     }
 
     /// `authed` naming the acted-on resource in the audit record, for
     /// mutating verbs whose target is in the request body.
     #[allow(clippy::result_large_err)]
-    fn authed_target<T>(
+    async fn authed_target<T>(
         &self,
         req: &Request<T>,
         verb: Verb,
         target: &str,
     ) -> Result<AuthCtx, Status> {
-        let ctx = self.checked_auth(req, verb, target)?;
+        let ctx = self.checked_auth(req, verb, target).await?;
         if is_audited(verb) {
             grpc_audit(&ctx.pairing_id, &ctx.label, verb, target, AuditOutcome::Ok);
         }
@@ -274,8 +269,12 @@ impl GrpcControl {
     }
 
     #[allow(clippy::result_large_err)]
-    fn authed_merge_add<T>(&self, req: &Request<T>, worktree: &str) -> Result<AuthCtx, Status> {
-        let ctx = self.checked_auth(req, Verb::MergeAdd, "")?;
+    async fn authed_merge_add<T>(
+        &self,
+        req: &Request<T>,
+        worktree: &str,
+    ) -> Result<AuthCtx, Status> {
+        let ctx = self.checked_auth(req, Verb::MergeAdd, "").await?;
         if !thegn_core::control::route_to_host_token_allows_worktree(
             ctx.scopes, &ctx.label, worktree,
         ) {
@@ -450,7 +449,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::ListSessionsRequest>,
     ) -> Result<Response<proto::ListSessionsReply>, Status> {
-        self.authed(&req, Verb::ListSessions)?;
+        self.authed(&req, Verb::ListSessions).await?;
         let sessions = self.api.list_sessions().await.map_err(Status::from)?;
         Ok(Response::new(proto::ListSessionsReply {
             sessions: sessions.iter().map(info_to_proto).collect(),
@@ -461,7 +460,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SearchSessionsRequest>,
     ) -> Result<Response<proto::SessionSearchReply>, Status> {
-        self.authed(&req, Verb::SearchSessions)?;
+        self.authed(&req, Verb::SearchSessions).await?;
         let request = req.into_inner();
         let query = bounded_string(request.query, "query")?;
         if query.trim().is_empty() {
@@ -505,7 +504,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AttachRequest>,
     ) -> Result<Response<Self::AttachStream>, Status> {
-        let ctx = self.authed(&req, Verb::Attach)?;
+        let ctx = self.authed(&req, Verb::Attach).await?;
         let store = self.store.clone();
         let r = req.into_inner();
         let admission_id = self
@@ -592,7 +591,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::DetachRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::Detach)?;
+        self.authed(&req, Verb::Detach).await?;
         let r = req.into_inner();
         self.api
             .detach(&r.client_id, &r.session)
@@ -605,7 +604,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::OpenSessionRequest>,
     ) -> Result<Response<proto::SessionInfo>, Status> {
-        self.authed(&req, Verb::OpenSession)?;
+        self.authed(&req, Verb::OpenSession).await?;
         let r = req.into_inner();
         let spec = OpenSpec {
             argv: r.argv,
@@ -627,7 +626,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::ForkSessionRequest>,
     ) -> Result<Response<proto::SessionInfo>, Status> {
-        self.authed(&req, Verb::ForkSession)?;
+        self.authed(&req, Verb::ForkSession).await?;
         let r = req.into_inner();
         let info = self
             .api
@@ -650,7 +649,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SendInputRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::SendInput)?;
+        self.authed(&req, Verb::SendInput).await?;
         let r = req.into_inner();
         self.api
             .send_input(&r.session, r.bytes)
@@ -663,7 +662,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::ResizeRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::Resize)?;
+        self.authed(&req, Verb::Resize).await?;
         let r = req.into_inner();
         self.api
             .resize(
@@ -680,7 +679,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SnapshotRequest>,
     ) -> Result<Response<proto::Event>, Status> {
-        let ctx = self.authed(&req, Verb::Snapshot)?;
+        let ctx = self.authed(&req, Verb::Snapshot).await?;
         let r = req.into_inner();
         let mut frame = self.api.snapshot(&r.session).await.map_err(Status::from)?;
         // b155: a Lead-confined snapshot has credential shapes redacted, as
@@ -705,7 +704,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::KillSessionRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::KillSession)?;
+        self.authed(&req, Verb::KillSession).await?;
         let r = req.into_inner();
         self.api.kill(&r.session).await.map_err(Status::from)?;
         Ok(Response::new(proto::Empty {}))
@@ -715,7 +714,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::OpenWorktreeRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::OpenWorktree)?;
+        self.authed(&req, Verb::OpenWorktree).await?;
         let r = req.into_inner();
         self.api
             .open_worktree(&r.repo, (!r.branch.is_empty()).then_some(r.branch.as_str()))
@@ -728,7 +727,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::OpenEditorRequest>,
     ) -> Result<Response<proto::OpenEditorReply>, Status> {
-        self.authed(&req, Verb::OpenEditor)?;
+        self.authed(&req, Verb::OpenEditor).await?;
         let r = req.into_inner();
         let line = r
             .line
@@ -757,7 +756,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::ListWorktreesRequest>,
     ) -> Result<Response<proto::ListWorktreesReply>, Status> {
-        self.authed(&req, Verb::ListWorktrees)?;
+        self.authed(&req, Verb::ListWorktrees).await?;
         let worktrees = self.api.list_worktrees().await.map_err(Status::from)?;
         Ok(Response::new(proto::ListWorktreesReply {
             worktrees: worktrees
@@ -777,7 +776,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AssignWorktreeFolderRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::FolderAssign)?;
+        self.authed(&req, Verb::FolderAssign).await?;
         let req = req.into_inner();
         let req = super::FolderAssignReq {
             worktree: req.worktree,
@@ -793,7 +792,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::WaitRequest>,
     ) -> Result<Response<proto::WaitReply>, Status> {
-        self.authed(&req, Verb::Wait)?;
+        self.authed(&req, Verb::Wait).await?;
         let r = req.into_inner();
         let cond = wait_condition(&r.condition_kind, r.regex)?;
         let outcome = self
@@ -812,7 +811,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SplitRequest>,
     ) -> Result<Response<proto::SessionInfo>, Status> {
-        self.authed(&req, Verb::Split)?;
+        self.authed(&req, Verb::Split).await?;
         let r = req.into_inner();
         let dir = match r.dir.as_str() {
             "" | "right" => SplitDir::Right,
@@ -860,7 +859,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::PreviewFetchRequest>,
     ) -> Result<Response<proto::PreviewFetchReply>, Status> {
-        self.authed(&req, Verb::PreviewFetch)?;
+        self.authed(&req, Verb::PreviewFetch).await?;
         let r = req.into_inner();
         let reply = self
             .api
@@ -886,7 +885,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::GitStatusRequest>,
     ) -> Result<Response<proto::GitStatusReply>, Status> {
-        self.authed(&req, Verb::GitStatus)?;
+        self.authed(&req, Verb::GitStatus).await?;
         let r = req.into_inner();
         let files = self
             .api
@@ -908,7 +907,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::GitStageRequest>,
     ) -> Result<Response<proto::Empty>, Status> {
-        self.authed(&req, Verb::GitStage)?;
+        self.authed(&req, Verb::GitStage).await?;
         let r = req.into_inner();
         self.api
             .git_stage(&r.worktree, &r.paths)
@@ -921,7 +920,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::GitCommitRequest>,
     ) -> Result<Response<proto::GitCommitReply>, Status> {
-        self.authed(&req, Verb::GitCommit)?;
+        self.authed(&req, Verb::GitCommit).await?;
         let r = req.into_inner();
         let commit = self
             .api
@@ -935,7 +934,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::MergeListRequest>,
     ) -> Result<Response<proto::MergeListReply>, Status> {
-        self.authed(&req, Verb::MergeList)?;
+        self.authed(&req, Verb::MergeList).await?;
         let r = req.into_inner();
         let rows = self
             .api
@@ -950,7 +949,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::MergeAddRequest>,
     ) -> Result<Response<proto::MergeAddReply>, Status> {
-        self.authed_merge_add(&req, &req.get_ref().worktree)?;
+        self.authed_merge_add(&req, &req.get_ref().worktree).await?;
         let r = req.into_inner();
         let message = self
             .api
@@ -964,7 +963,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::MergeClearRequest>,
     ) -> Result<Response<proto::MergeClearReply>, Status> {
-        self.authed(&req, Verb::MergeClear)?;
+        self.authed(&req, Verb::MergeClear).await?;
         let r = req.into_inner();
         let cleared = self
             .api
@@ -980,7 +979,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::CalendarEventsRequest>,
     ) -> Result<Response<proto::CalendarEventsReply>, Status> {
-        self.authed(&req, Verb::CalendarEvents)?;
+        self.authed(&req, Verb::CalendarEvents).await?;
         let r = req.into_inner();
         let reply = self
             .api
@@ -1000,7 +999,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::CalendarClocksRequest>,
     ) -> Result<Response<proto::CalendarClocksReply>, Status> {
-        self.authed(&req, Verb::CalendarClocks)?;
+        self.authed(&req, Verb::CalendarClocks).await?;
         let clocks = self.api.calendar_clocks().await.map_err(Status::from)?;
         let clocks_json = serde_json::to_string(&clocks).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::CalendarClocksReply { clocks_json }))
@@ -1012,7 +1011,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::EventsRequest>,
     ) -> Result<Response<Self::EventsStream>, Status> {
-        let ctx = self.authed(&req, Verb::Events)?;
+        let ctx = self.authed(&req, Verb::Events).await?;
         let store = self.store.clone();
         let filter = observer_filter(req.into_inner()).map_err(|status| *status)?;
         let hello = frame_to_proto(&EventFrame::Hello(thegn_core::control_wire::Hello {
@@ -1092,7 +1091,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::LeaseStatusRequest>,
     ) -> Result<Response<proto::LeaseStatusReply>, Status> {
-        self.authed(&req, Verb::LeaseStatus)?;
+        self.authed(&req, Verb::LeaseStatus).await?;
         let rows = self.api.lease_status().await.map_err(Status::from)?;
         Ok(Response::new(proto::LeaseStatusReply {
             leases: rows
@@ -1112,7 +1111,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::PrStatusRequest>,
     ) -> Result<Response<proto::PrStatusReply>, Status> {
-        self.authed(&req, Verb::PrStatus)?;
+        self.authed(&req, Verb::PrStatus).await?;
         let rows = self.api.pr_status().await.map_err(Status::from)?;
         Ok(Response::new(proto::PrStatusReply {
             prs: rows
@@ -1135,7 +1134,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::McpProxyStatusRequest>,
     ) -> Result<Response<proto::McpProxyStatusReply>, Status> {
-        self.authed(&req, Verb::McpProxyStatus)?;
+        self.authed(&req, Verb::McpProxyStatus).await?;
         let status = self.api.mcp_proxy_status().await.map_err(Status::from)?;
         let status_json = serde_json::to_string(&status).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyStatusReply { status_json }))
@@ -1145,7 +1144,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::McpProxyReloadRequest>,
     ) -> Result<Response<proto::McpProxyReloadReply>, Status> {
-        self.authed(&req, Verb::McpProxyReload)?;
+        self.authed(&req, Verb::McpProxyReload).await?;
         let report = self.api.mcp_proxy_reload().await.map_err(Status::from)?;
         let report_json = serde_json::to_string(&report).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::McpProxyReloadReply { report_json }))
@@ -1155,7 +1154,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::IssuesListRequest>,
     ) -> Result<Response<proto::IssuesListReply>, Status> {
-        self.authed(&req, Verb::IssuesList)?;
+        self.authed(&req, Verb::IssuesList).await?;
         let request = req.into_inner();
         if request.cursor.as_deref() == Some("") {
             return Err(Status::invalid_argument("cursor must not be empty"));
@@ -1191,7 +1190,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::IssuesGetRequest>,
     ) -> Result<Response<proto::IssuesGetReply>, Status> {
-        self.authed(&req, Verb::IssuesGet)?;
+        self.authed(&req, Verb::IssuesGet).await?;
         let request = req.into_inner();
         crate::issue::validate_control_issue_id(&request.id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1212,7 +1211,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::IssuesUpdateRequest>,
     ) -> Result<Response<proto::IssuesUpdateReply>, Status> {
-        self.authed(&req, Verb::IssuesUpdate)?;
+        self.authed(&req, Verb::IssuesUpdate).await?;
         let request = req.into_inner();
         crate::issue::validate_control_issue_id(&request.id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1239,7 +1238,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::IssuesCommentRequest>,
     ) -> Result<Response<proto::IssuesCommentReply>, Status> {
-        self.authed(&req, Verb::IssuesComment)?;
+        self.authed(&req, Verb::IssuesComment).await?;
         let request = req.into_inner();
         crate::issue::validate_control_issue_id(&request.id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -1261,7 +1260,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::DispatchesListRequest>,
     ) -> Result<Response<proto::DispatchesListReply>, Status> {
-        self.authed(&req, Verb::DispatchesList)?;
+        self.authed(&req, Verb::DispatchesList).await?;
         let request = req.into_inner();
         let limit = if request.limit == 0 {
             thegn_core::db::Db::ROSTER_HISTORY_LIMIT
@@ -1293,7 +1292,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::DispatchesPutRequest>,
     ) -> Result<Response<proto::DispatchesPutReply>, Status> {
-        self.authed(&req, Verb::DispatchesPut)?;
+        self.authed(&req, Verb::DispatchesPut).await?;
         let request = req.into_inner();
         let row = self
             .api
@@ -1318,7 +1317,8 @@ impl Control for GrpcControl {
         req: Request<proto::DispatchesSetStatusRequest>,
     ) -> Result<Response<proto::DispatchesSetStatusReply>, Status> {
         let id = req.get_ref().id.to_string();
-        self.authed_target(&req, Verb::DispatchesSetStatus, &id)?;
+        self.authed_target(&req, Verb::DispatchesSetStatus, &id)
+            .await?;
         let request = req.into_inner();
         if request.status.is_empty() {
             return Err(Status::invalid_argument("status is required"));
@@ -1343,7 +1343,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::NotifyPushRequest>,
     ) -> Result<Response<proto::NotifyPushReply>, Status> {
-        self.authed(&req, Verb::NotifyPush)?;
+        self.authed(&req, Verb::NotifyPush).await?;
         let r = req.into_inner();
         let id = self
             .api
@@ -1367,7 +1367,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AutomationsListRequest>,
     ) -> Result<Response<proto::AutomationsListReply>, Status> {
-        self.authed(&req, Verb::AutomationsList)?;
+        self.authed(&req, Verb::AutomationsList).await?;
         let rules = self.api.automations_list().await.map_err(Status::from)?;
         let rules_json = serde_json::to_string(&rules).map_err(|_| response_encoding_error())?;
         Ok(Response::new(proto::AutomationsListReply { rules_json }))
@@ -1377,7 +1377,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AutomationsTestRequest>,
     ) -> Result<Response<proto::AutomationsTestReply>, Status> {
-        self.authed(&req, Verb::AutomationsTest)?;
+        self.authed(&req, Verb::AutomationsTest).await?;
         let request = req.into_inner();
         let event = serde_json::from_str(&request.event_json).map_err(|_| {
             Status::invalid_argument("event is invalid; check its fields and retry")
@@ -1402,7 +1402,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::ToolsRunRequest>,
     ) -> Result<Response<proto::SessionInfo>, Status> {
-        self.authed(&req, Verb::ToolsRun)?;
+        self.authed(&req, Verb::ToolsRun).await?;
         let request = req.into_inner();
         let session = self
             .api
@@ -1433,7 +1433,8 @@ impl Control for GrpcControl {
         } else {
             ""
         };
-        self.authed_target(&req, Verb::RecordSession, target)?;
+        self.authed_target(&req, Verb::RecordSession, target)
+            .await?;
         let request = req.into_inner();
         let session = bounded_string(request.session, "session")?;
         let spec = match bounded_string(request.op, "op")?.as_str() {
@@ -1466,7 +1467,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::AgentSessionsRequest>,
     ) -> Result<Response<proto::AgentSessionsReply>, Status> {
-        self.authed(&req, Verb::AgentSessions)?;
+        self.authed(&req, Verb::AgentSessions).await?;
         let request = req.into_inner();
         let worktree = bounded_string(request.worktree, "worktree")?;
         let harness = bounded_string(request.harness, "harness")?;
@@ -1494,7 +1495,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::WorktreesCreateRequest>,
     ) -> Result<Response<proto::WorktreeInfo>, Status> {
-        self.authed(&req, Verb::WorktreeCreate)?;
+        self.authed(&req, Verb::WorktreeCreate).await?;
         let request = req.into_inner();
         let created = self
             .api
@@ -1516,7 +1517,7 @@ impl Control for GrpcControl {
     }
 
     async fn me(&self, req: Request<proto::MeRequest>) -> Result<Response<proto::MeReply>, Status> {
-        let ctx = self.authed(&req, Verb::Me)?;
+        let ctx = self.authed(&req, Verb::Me).await?;
         Ok(Response::new(proto::MeReply {
             pairing_id: ctx.pairing_id.clone(),
             label: ctx.label.clone(),
