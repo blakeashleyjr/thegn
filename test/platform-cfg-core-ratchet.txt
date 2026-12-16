@@ -89,6 +89,3 @@ completion/sources.rs
 # lifecycle commands to prove the bounded runner times out and reaps. No
 # production cfg.
 placement.rs
-# log_trace.rs: TEST-ONLY `#[cfg(unix)]` permission and rotation fixtures
-# (THE-3493-S1) exercise Unix mode bits, FIFO rejection, and inode replacement.
-log_trace.rs

@@ -19,7 +19,7 @@ use crate::diagnostics;
 use crate::theme;
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,37 +123,28 @@ pub fn over_cap(size_bytes: u64, cap_mb: u64) -> bool {
 /// if it exceeds `cap_mb` MiB. Best-effort and one-generation — used to bound
 /// the otherwise-uncapped `thegn-stderr.log` and `audit.log` across restarts.
 pub fn rotate_if_over(path: &Path, cap_mb: u64) {
-    if cap_mb == 0 {
-        return;
+    if let Ok(meta) = std::fs::metadata(path)
+        && over_cap(meta.len(), cap_mb)
+    {
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = std::fs::rename(path, PathBuf::from(rotated)); // best-effort: rotation is advisory: a failed rotate just keeps appending
     }
-    let max_bytes = cap_mb.saturating_mul(1024 * 1024);
-    let _ = crate::fsperm::rotate_owner_only_file_if_over(path, max_bytes);
 }
 
 pub fn audit(event: &str) {
     let dir = crate::util::thegn_dir();
     let audit_log = dir.join("audit.log");
-    audit_to_path(&audit_log, event);
-}
-
-fn audit_to_path(audit_log: &Path, event: &str) {
-    if let Ok(mut file) = open_log_append(audit_log) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit_log)
+    {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let event = crate::log_redact::redact_text(event);
         let _ = writeln!(file, "[{now}] {event}"); // best-effort: sink write: logging must never panic on its own I/O
     }
-}
-
-fn open_log_append(path: &Path) -> io::Result<File> {
-    if let (Some(parent), Some(name)) = (
-        path.parent(),
-        path.file_name().and_then(|name| name.to_str()),
-    ) && let Ok(private) = crate::fsperm::open_private_dir(parent)
-    {
-        return private.open_or_create_regular_nofollow_append(name);
-    }
-    crate::fsperm::open_owner_only_append(path)
 }
 
 /// Initialize tracing. Fails silently if called twice (e.g., e2e tests).
@@ -920,13 +911,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BridgeFileSink {
 impl FileSink {
     fn open(cfg: &LogConfig, name: &str) -> io::Result<FileSink> {
         let dir = cfg.dir_path();
-        let file = if cfg.dir.trim().is_empty() {
-            crate::fsperm::open_default_log_append(name)?
-        } else {
-            std::fs::create_dir_all(&dir)?;
-            open_log_append(&dir.join(name))?
-        };
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(name);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(FileSink(Arc::new(Mutex::new(Rotating {
             path,
@@ -949,7 +936,10 @@ impl Rotating {
             }
         }
         let _ = std::fs::rename(&self.path, self.numbered(1)); // best-effort: rotation is advisory: a failed rotate just keeps appending
-        self.file = open_log_append(&self.path)?;
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         self.size = 0;
         Ok(())
     }
@@ -1027,108 +1017,6 @@ mod tests {
         d
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn tracing_log_is_private_on_create_and_reopen_without_changing_configured_parent() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = LogConfig {
-            file: true,
-            dir: dir.to_string_lossy().into_owned(),
-            ..LogConfig::default()
-        };
-        let path = dir.join("trace.log");
-
-        let mut sink = FileSink::open(&cfg, "trace.log").unwrap();
-        sink.write_all(b"fresh record\n").unwrap();
-        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        drop(sink);
-        let mut sink = FileSink::open(&cfg, "trace.log").unwrap();
-        sink.write_all(b"reopened record\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "fresh record\nreopened record\n"
-        );
-        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-        assert_eq!(crate::fsperm::mode_bits(dir).unwrap(), Some(0o755));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn audit_log_is_private_on_create_and_reopen_and_appends_records() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let path = dir.join("audit.log");
-        audit_to_path(&path, "fresh audit record");
-        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        audit_to_path(&path, "reopened audit record");
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(contents.contains("fresh audit record"), "{contents}");
-        assert!(contents.contains("reopened audit record"), "{contents}");
-        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn startup_rotation_secures_loose_read_only_audit_log_then_writer_appends() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let path = dir.join("audit.log");
-        let contents = b"old audit record\n".repeat(120_000);
-        std::fs::write(&path, &contents).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-
-        rotate_if_over(&path, 1);
-
-        assert_eq!(
-            std::fs::read(path.with_file_name("audit.log.1")).unwrap(),
-            contents
-        );
-        assert_eq!(
-            crate::fsperm::mode_bits(&path.with_file_name("audit.log.1")).unwrap(),
-            Some(0o600)
-        );
-        audit_to_path(&path, "new audit record");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "new audit record\n"
-        );
-        assert_eq!(crate::fsperm::mode_bits(&path).unwrap(), Some(0o600));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn startup_rotation_skips_a_replaced_source_entry() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("audit.log");
-        let rotated = temp.path().join("audit.log.1");
-        let replacement = temp.path().join("replacement.tmp");
-        std::fs::write(&path, vec![b'x'; 2 * 1024 * 1024]).unwrap();
-        std::fs::write(&rotated, b"keep prior generation\n").unwrap();
-
-        let did_rotate =
-            crate::fsperm::rotate_owner_only_file_if_over_with_for_test(&path, 1024 * 1024, || {
-                std::fs::write(&replacement, b"replacement entry\n").unwrap();
-                std::fs::rename(&replacement, &path).unwrap();
-            })
-            .unwrap();
-
-        assert!(!did_rotate);
-        assert_eq!(std::fs::read(&path).unwrap(), b"replacement entry\n");
-        assert_eq!(std::fs::read(&rotated).unwrap(), b"keep prior generation\n");
-    }
-
     #[test]
     fn oversized_write_into_empty_file_does_not_rotate() {
         // THE-3391: one event larger than the cap must not rename the empty
@@ -1169,8 +1057,7 @@ mod tests {
 
     #[test]
     fn bridge_trace_needs_an_absolute_path_and_a_level() {
-        let temp = tempfile::tempdir().unwrap();
-        let absolute = temp.path().join("bridge.trace");
+        let absolute = tmp("bridge-target").join("bridge.trace");
         let absolute = absolute.to_string_lossy().into_owned();
         assert_eq!(bridge_trace_target(None, true), None);
         assert_eq!(bridge_trace_target(Some("trace.log"), true), None);
@@ -1184,18 +1071,12 @@ mod tests {
 
     #[test]
     fn bridge_file_sink_is_private_append_only_and_no_follow() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        crate::fsperm::restrict_dir_to_owner(dir).unwrap();
+        let dir = tmp("bridge-sink");
+        crate::fsperm::restrict_dir_to_owner(&dir).unwrap();
         let path = dir.join("trace.log");
         {
             let mut sink = BridgeFileSink::open(&path).unwrap();
             sink.write_all(b"first\n").unwrap();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         {
             let mut sink = BridgeFileSink::open(&path).unwrap();
@@ -1217,8 +1098,7 @@ mod tests {
 
     #[test]
     fn file_sink_writes_and_rotates() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
+        let dir = tmp("rot");
         let cfg = LogConfig {
             file: true,
             dir: dir.to_string_lossy().into_owned(),
@@ -1228,35 +1108,17 @@ mod tests {
         };
         let mut sink = FileSink::open(&cfg, "t.log").unwrap();
         // Shrink the cap so we don't write a megabyte in a test.
-        sink.0.lock().unwrap().cap_bytes = 20;
-        for index in 0..10 {
-            writeln!(sink, "record-{index:02}").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 64;
+        for _ in 0..10 {
+            sink.write_all(b"0123456789ABCDEF0123456789\n").unwrap();
         }
         sink.flush().unwrap();
         // Active file + at least one rotated file exist.
         assert!(dir.join("t.log").exists());
         assert!(dir.join("t.log.1").exists());
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                crate::fsperm::mode_bits(&dir.join("t.log")).unwrap(),
-                Some(0o600)
-            );
-            assert_eq!(
-                crate::fsperm::mode_bits(&dir.join("t.log.1")).unwrap(),
-                Some(0o600)
-            );
-            assert_eq!(
-                std::fs::read(dir.join("t.log.1")).unwrap(),
-                b"record-06\nrecord-07\n"
-            );
-            assert_eq!(
-                std::fs::read(dir.join("t.log")).unwrap(),
-                b"record-08\nrecord-09\n"
-            );
-        }
         // Never keep more than max_files rotations.
         assert!(!dir.join("t.log.4").exists());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
     #[test]

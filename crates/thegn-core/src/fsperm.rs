@@ -759,139 +759,6 @@ pub fn owned_by_current_user(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Restrict an already-open regular file owned by this user to owner-only
-/// permissions. Applying permissions through the handle avoids a second path
-/// lookup after the caller has opened the log.
-pub fn restrict_open_file_to_owner(file: &std::fs::File) -> std::io::Result<()> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || !owned_by_current_user(&metadata) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "log file is not a regular file owned by the current user",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        let mut permissions = metadata.permissions();
-        use std::os::unix::fs::PermissionsExt as _;
-        permissions.set_mode(0o600);
-        file.set_permissions(permissions)
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(())
-    }
-}
-
-/// Open an append log without following a Unix leaf symlink, creating it with
-/// owner-only permissions and tightening an existing owned regular file.
-pub fn open_owner_only_append(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    restrict_open_file_to_owner(&file)?;
-    Ok(file)
-}
-
-/// Open one append log beneath the default private diagnostics directory.
-pub fn open_default_log_append(name: &str) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        let state_home = crate::util::xdg_state_home();
-        std::fs::create_dir_all(&state_home)?;
-        let pinned = ensure_private_dir_beneath(&state_home, Path::new("thegn/logs"))?;
-        pinned.open_or_create_regular_nofollow_append(name)
-    }
-    #[cfg(not(unix))]
-    {
-        let dir = crate::util::xdg_state_home().join("thegn/logs");
-        std::fs::create_dir_all(&dir)?;
-        open_owner_only_append(&dir.join(name))
-    }
-}
-
-/// Restrict an oversized owned regular file and rotate it to the adjacent
-/// `.1` generation when its size exceeds `max_bytes`.
-pub fn rotate_owner_only_file_if_over(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
-    rotate_owner_only_file_if_over_with(path, max_bytes, || {})
-}
-
-#[cfg(test)]
-pub(crate) fn rotate_owner_only_file_if_over_with_for_test(
-    path: &Path,
-    max_bytes: u64,
-    before_verify: impl FnOnce(),
-) -> std::io::Result<bool> {
-    rotate_owner_only_file_if_over_with_inner(path, max_bytes, before_verify)
-}
-
-fn rotate_owner_only_file_if_over_with(
-    path: &Path,
-    max_bytes: u64,
-    before_verify: impl FnOnce(),
-) -> std::io::Result<bool> {
-    rotate_owner_only_file_if_over_with_inner(path, max_bytes, before_verify)
-}
-
-fn rotate_owner_only_file_if_over_with_inner(
-    path: &Path,
-    max_bytes: u64,
-    before_verify: impl FnOnce(),
-) -> std::io::Result<bool> {
-    #[cfg(unix)]
-    {
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
-        })?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "log path has no file name",
-                )
-            })?;
-        let parent_dir = open_rooted_dir(parent)?;
-        // This read-only, nonblocking open permits fchmod of an owned 0444
-        // log and cannot hang if the entry is a FIFO.
-        let file = open_regular_file_nofollow(path)?;
-        restrict_open_file_to_owner(&file)?;
-        let open_meta = file.metadata()?;
-        if open_meta.len() <= max_bytes {
-            return Ok(false);
-        }
-        before_verify();
-        if !parent_dir.child_is_same_file(name, &file)? {
-            return Ok(false);
-        }
-        let mut rotated = name.to_owned();
-        rotated.push_str(".1");
-        parent_dir.rename_child(name, &rotated)?;
-        Ok(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = before_verify;
-        let metadata = std::fs::metadata(path)?;
-        if metadata.len() <= max_bytes {
-            return Ok(false);
-        }
-        let mut rotated = path.as_os_str().to_os_string();
-        rotated.push(".1");
-        std::fs::rename(path, PathBuf::from(rotated))?;
-        Ok(true)
-    }
-}
-
 /// How a daemon-registry endpoint path relates to the current user (THE-246).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointSocket {
@@ -1242,8 +1109,7 @@ impl PrivateDir {
                 Mode::from_bits_truncate(0o600),
             )
             .map_err(nix_io_error)?;
-            let file = std::fs::File::from(fd);
-            Ok(file)
+            Ok(std::fs::File::from(fd))
         }
         #[cfg(not(unix))]
         {
@@ -1734,7 +1600,7 @@ impl PrivateDir {
             use nix::sys::stat::{SFlag, fstat};
             let mut flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
             if append {
-                flags |= OFlag::O_APPEND | OFlag::O_NONBLOCK;
+                flags |= OFlag::O_APPEND;
             }
             // APFS can fail one of two racing O_CREAT opens of the same new
             // name with ENOENT (macOS: two threads creating one lock or log
@@ -1780,11 +1646,7 @@ impl PrivateDir {
                     "private directory entry is owned by another user",
                 ));
             }
-            let file = std::fs::File::from(fd);
-            if append {
-                restrict_open_file_to_owner(&file)?;
-            }
-            Ok(file)
+            Ok(std::fs::File::from(fd))
         }
         #[cfg(not(unix))]
         {
@@ -2446,32 +2308,6 @@ impl RootedDir {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
-        }
-    }
-
-    /// Whether a child entry still identifies the inode held by `file`.
-    /// Unix checks the entry relative to this pinned directory immediately
-    /// before a caller performs an anchored rename.
-    pub fn child_is_same_file(&self, name: &str, file: &std::fs::File) -> std::io::Result<bool> {
-        let name_path = single_component(name)?;
-        #[cfg(unix)]
-        {
-            use nix::fcntl::AtFlags;
-            use nix::sys::stat::fstatat;
-            use std::os::unix::fs::MetadataExt as _;
-
-            let expected = file.metadata()?;
-            let entry = match fstatat(&self.fd, name_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(entry) => entry,
-                Err(nix::errno::Errno::ENOENT) => return Ok(false),
-                Err(error) => return Err(nix_io_error(error)),
-            };
-            Ok((entry.st_dev as u64, entry.st_ino as u64) == (expected.dev(), expected.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (name_path, file);
-            Ok(false)
         }
     }
 
@@ -4228,21 +4064,6 @@ mod tests {
         let error = open_regular_file_nofollow(&fifo).unwrap_err();
         assert!(error.to_string().contains("FIFO"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn owner_only_append_rejects_fifo_without_waiting_for_a_reader() {
-        let temp = tempfile::tempdir().unwrap();
-        let fifo = temp.path().join("trace.log");
-        nix::unistd::mkfifo(
-            &fifo,
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-        )
-        .unwrap();
-
-        let error = open_owner_only_append(&fifo).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
