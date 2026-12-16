@@ -118,17 +118,22 @@ impl StartCell {
     /// lookup coalesced behind a slow initializer must not keep its admission
     /// permit (and its thread) until the initialize timeout.
     fn wait(self: &Arc<Self>, cancel: Option<&CancelToken>) -> Result<Arc<LspClient>, LspError> {
-        if let Some(cancel) = cancel {
-            let cell = Arc::downgrade(self);
-            cancel.on_cancel(move || {
-                if let Some(cell) = cell.upgrade() {
-                    // Taking the result lock orders this wake after the
-                    // waiter's cancellation check, so it cannot be lost.
-                    let _result = cell.result.lock();
-                    cell.ready.notify_all();
-                }
-            })?;
-        }
+        // Held for the whole wait: dropping the registration unregisters the
+        // wake-up callback.
+        let _cancel_registration = match cancel {
+            Some(cancel) => {
+                let cell = Arc::downgrade(self);
+                Some(cancel.on_cancel(move || {
+                    if let Some(cell) = cell.upgrade() {
+                        // Taking the result lock orders this wake after the
+                        // waiter's cancellation check, so it cannot be lost.
+                        let _result = cell.result.lock();
+                        cell.ready.notify_all();
+                    }
+                })?)
+            }
+            None => None,
+        };
         #[cfg(test)]
         self.waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -671,12 +676,7 @@ impl LspInner {
                     generation,
                 },
             );
-            (
-                cell,
-                generation,
-                previous_failures,
-                restart_backoff,
-            )
+            (cell, generation, previous_failures, restart_backoff)
         };
         if let Some(client) = stale_client.client.take() {
             teardown_off_loop(vec![client]);
@@ -2940,13 +2940,18 @@ mod tests {
         }
         assert_eq!(inner.admission.in_flight(root), 1);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while waiting_cell.waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+        while waiting_cell
+            .waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
             && Instant::now() < deadline
         {
             std::thread::yield_now();
         }
         assert_eq!(
-            waiting_cell.waiters.load(std::sync::atomic::Ordering::SeqCst),
+            waiting_cell
+                .waiters
+                .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
         let cancel_thread = std::thread::spawn(move || cancel.cancel());
@@ -3164,23 +3169,30 @@ mod tests {
                 );
             }
         }
-        assert!(inner
-            .client_with(Path::new("/negative"), "installed", fake_client)
-            .is_ok());
+        assert!(
+            inner
+                .client_with(Path::new("/negative"), "installed", fake_client)
+                .is_ok()
+        );
 
         let (other, _rx) = enabled_inner();
         {
             let mut state = other.clients.lock().unwrap();
             for index in 0..limits::MAX_ROOTS {
                 state.map.insert(
-                    (PathBuf::from(format!("/missing-root/{index}")), "missing".into()),
+                    (
+                        PathBuf::from(format!("/missing-root/{index}")),
+                        "missing".into(),
+                    ),
                     ClientSlot::Unavailable,
                 );
             }
         }
-        assert!(other
-            .client_with(Path::new("/installed-root"), "installed", fake_client)
-            .is_ok());
+        assert!(
+            other
+                .client_with(Path::new("/installed-root"), "installed", fake_client)
+                .is_ok()
+        );
     }
 
     #[test]
