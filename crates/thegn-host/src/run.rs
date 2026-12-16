@@ -12130,7 +12130,11 @@ async fn event_loop<T: Terminal>(
                             active: session.active,
                         };
                         let previous_id = session.id.clone();
-                        session.apply_workspace_switch(&request.target, prepared.clone());
+                        session.apply_workspace_switch(
+                            &request.target,
+                            prepared,
+                            &current_config,
+                        );
                         if let Some(group) = request.group.as_deref() {
                             if let Some(reason) =
                                 crate::handlers::worktree_delete::pending_delete_refusal(

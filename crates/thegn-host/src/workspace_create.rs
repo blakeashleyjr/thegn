@@ -2328,9 +2328,14 @@ Receiving objects: 100% (10/10)\rdone.\n";
         let initialized = fixture_git(&repo, &["init"]);
         assert!(initialized.status.success());
 
-        let outcome =
-            seed_workspace_create(&db, &repo, "label", &thegn_core::config::Config::default())
-                .unwrap();
+        let outcome = seed_workspace_create(
+            &db,
+            &repo,
+            "label",
+            &thegn_core::config::Config::default(),
+            None,
+        )
+        .unwrap();
         let crate::workspace_switch_prep::CreateOutcome::Repo {
             root,
             prepared,

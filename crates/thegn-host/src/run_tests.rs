@@ -2729,7 +2729,11 @@ fn palette_worktree_switch_persists_active_tab_for_target_workspace() {
         &thegn_core::config::Config::default(),
     )
     .unwrap();
-    session.apply_workspace_switch("/tmp/repo-b", prepared);
+    session.apply_workspace_switch(
+        "/tmp/repo-b",
+        prepared,
+        &thegn_core::config::Config::default(),
+    );
     assert!(session.land_on_group("repo-b/feature-x"));
 
     assert_eq!(session.id, "/tmp/repo-b");

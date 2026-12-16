@@ -178,6 +178,13 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 - **WHEN** the user closes a daemon-backed pane or its tab in the compositor
 - **THEN** the daemon session and its child process are killed, and no relay lease is opened
 
+#### Scenario: Cold restore cleans up pruned daemon sessions only after acceptance
+
+- **WHEN** a cold workspace restore prunes a daemon-backed group and the host accepts the prepared result
+- **THEN** the pruned group's daemon sessions are stopped after the workspace layout is installed
+- **WHEN** the host discards the prepared result because another workspace was selected or the target is already open
+- **THEN** the pruned group's daemon sessions remain running
+
 #### Scenario: Quit detaches center-tree panes
 
 - **WHEN** the user quits the compositor while daemon-backed center-tree panes are running
