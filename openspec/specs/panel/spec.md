@@ -482,6 +482,11 @@ MUST NOT render as a zero-line edit.
 - **WHEN** the new gitlink object is unavailable locally
 - **THEN** the panel shows old and new pointers and no network operation occurs
 
+#### Scenario: Submodule paths with spaces remain intact
+
+- **WHEN** recursive submodule status reports a path containing spaces
+- **THEN** the panel retains the full path while ignoring optional describe metadata
+
 ### Requirement: Panel staging treats gitlinks atomically
 
 The staging UI SHALL offer whole-entry stage/unstage/restore for a submodule

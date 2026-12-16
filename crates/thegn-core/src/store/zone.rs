@@ -44,6 +44,10 @@ pub trait ZoneStore {
     /// unassigns every member).
     fn delete_zone(&self, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome>;
 
+    /// Delete the zone currently identified by its name under the same write
+    /// lock as the deletion.
+    fn delete_zone_by_name(&self, name: &str, force: bool) -> Result<ZoneDeleteOutcome>;
+
     /// All zones with member counts, ordered by name.
     fn list_zones(&self) -> Result<Vec<ZoneRow>>;
 
