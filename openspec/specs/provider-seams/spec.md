@@ -23,6 +23,31 @@ their existing headers and behavior.
 - **WHEN** an environment sets `api_version = 2`
 - **THEN** its provider sends `Sprites-Api-Version: 2026-12-01`
 
+#### Scenario: Sprites 2 lifecycle uses the documented core contract
+
+- **WHEN** an environment creates, lists, or destroys a Sprites 2 sprite
+- **THEN** create explicitly starts the sprite, confirms `backend = "sprites_2"`, list parses the paged `sprites` envelope, and delete confirms absence after an accepted response
+
+#### Scenario: Sprites 2 one-shot exec has a bounded server timeout
+
+- **WHEN** the provider runs a one-shot command on Sprites 2
+- **THEN** it sends `argv`, `dir`, `env`, and a `timeout_ms` no greater than 600000, bounds streamed output, and returns the final exit status
+
+#### Scenario: Sprites 2 rate limits preserve the advertised delay
+
+- **WHEN** a Sprites 2 operation receives HTTP 429 with `Retry-After`
+- **THEN** it does not retry before that delay and returns a typed rate-limit error carrying the delay when the caller owns retry or the wait exceeds its budget
+
+#### Scenario: Sprites 2 unavailable operations fail before HTTP
+
+- **WHEN** an operation requires `fs/read`, `fs/list`, `fs/delete`, `/proxy`, or the unsupported memory policy
+- **THEN** the provider returns a typed error naming the operation as unavailable on Sprites 2 yet and sends no request to that endpoint
+
+#### Scenario: Doctor reports selected API reachability
+
+- **WHEN** `thegn doctor` reports a Sprites environment
+- **THEN** text and JSON include its selected API generation and a bounded read-only reachability result that distinguishes unresolved credentials, rejected credentials or version, and network failure without revealing the token
+
 ### Requirement: Provider seams share one vocabulary
 
 `thegn-core` SHALL provide a pure `seam` module (no tokio/termwiz dependency) defining the vocabulary every provider seam uses: a `BoxFuture` alias, an `ErrorClass` classification (`Unsupported`, `NotInstalled`, `NotConfigured`, `Auth`, `Transient`, `NotFound`, `RateLimited`, `Other`), a `SeamError` trait exposing `class()` and a constructor `unsupported(op)`, an `Availability` state (`Ready`, `Degraded`, `Unavailable`), a `ProbeReport` record, a `Probe` trait, and a `Kind` trait (`ALL`, `as_str`, `is_reserved`). Every seam trait SHALL be object-safe: a seam is **sync** (plain `&self` methods) when every implementation is process-bound or wraps its own async client and its callers run on blocking threads (git, forge, sandbox, editor); it is **async** (`BoxFuture` methods) only when a native async client is the primary path and callers are async (control API, issues, calendar, media, remote providers). No seam trait or impl SHALL carry `#[allow(async_fn_in_trait)]`, and provider dispatch SHALL go through trait objects (`Box<dyn T>` / `&dyn T` accessors), never a hand-written per-method delegation enum.

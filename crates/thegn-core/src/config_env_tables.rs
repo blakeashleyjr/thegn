@@ -1237,7 +1237,6 @@ mod tests {
             "unset".into(),
             crate::config::EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -1267,13 +1266,11 @@ mod tests {
     #[test]
     fn new_vercel_keys_make_the_provider_table_non_default() {
         let creds = EnvProviderConfig {
-            api_version: None,
             model_credentials: ModelCredentials::Upload,
             ..Default::default()
         };
         assert!(!creds.is_default());
         let hosts = EnvProviderConfig {
-            api_version: None,
             interactive_host_suffixes: vec!["vercel.run".into()],
             ..Default::default()
         };

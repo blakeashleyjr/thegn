@@ -118,6 +118,7 @@ impl SpritesProvider {
             .client
             .post(url)
             .bearer_auth(&self.token)
+            .headers(self.request_headers())
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
@@ -208,6 +209,7 @@ impl SpritesProvider {
             .client
             .get(url)
             .bearer_auth(&self.token)
+            .headers(self.request_headers())
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await

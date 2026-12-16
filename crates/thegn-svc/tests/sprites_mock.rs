@@ -36,12 +36,7 @@ impl ProviderFiles for UploadProbe {
         Box::pin(async { Err(anyhow!("unused")) })
     }
 
-    fn write<'a>(
-        &'a self,
-        _: &'a str,
-        path: &'a str,
-        _: &'a [u8],
-    ) -> BoxFuture<'a, Result<()>> {
+    fn write<'a>(&'a self, _: &'a str, path: &'a str, _: &'a [u8]) -> BoxFuture<'a, Result<()>> {
         let writes = Arc::clone(&self.writes);
         let path = path.to_string();
         Box::pin(async move {
@@ -74,7 +69,10 @@ fn upload_dir_refuses_a_non_utf8_name_before_writing() {
     let error = rt()
         .block_on(probe.upload_dir("id", temp.path(), "/w"))
         .unwrap_err();
-    assert!(format!("{error:#}").contains("not valid UTF-8"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("not valid UTF-8"),
+        "{error:#}"
+    );
     assert!(probe.writes.lock().unwrap().is_empty());
 }
 
@@ -183,9 +181,8 @@ fn start_reset_delete_mock() -> (String, Arc<Mutex<usize>>) {
             } else {
                 "404 Not Found"
             };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
+            let head =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = writer.write_all(head.as_bytes());
             let _ = writer.flush();
         }
@@ -540,10 +537,17 @@ fn create_refused_at_concurrent_cap_without_api_call() {
 
     assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
     assert_eq!(*posts.lock().unwrap(), 0, "refused before POST /sprites");
-    assert_eq!(*requests.lock().unwrap(), 0, "refused before any HTTP request");
+    assert_eq!(
+        *requests.lock().unwrap(),
+        0,
+        "refused before any HTTP request"
+    );
     let ledger_view = thegn_svc::sprites::ledger::owned_at(ledger.path(), &scope()).unwrap();
     assert!(
-        !ledger_view.recorded.iter().any(|record| record.name == "newone"),
+        !ledger_view
+            .recorded
+            .iter()
+            .any(|record| record.name == "newone"),
         "refusal must not leave a reservation"
     );
 }
@@ -700,13 +704,10 @@ fn destroy_retries_a_transient_transport_error_on_delete() {
         2,
         "the reset first request and successful retry both reached the server"
     );
-    assert!(thegn_svc::sprites::ledger::prove_owned_at(
-        ledger.path(),
-        &scope(),
-        "tgtest1",
-        &[],
-    )
-    .is_err());
+    assert!(
+        thegn_svc::sprites::ledger::prove_owned_at(ledger.path(), &scope(), "tgtest1", &[],)
+            .is_err()
+    );
 }
 
 #[test]
@@ -958,6 +959,160 @@ fn fs_delete_sends_the_documented_json_body() {
         delete.path.contains("recursive=true"),
         "query recursive missing: {}",
         delete.path
+    );
+}
+
+#[test]
+fn sprites_api_generation_is_asserted_on_wire_and_v1_keeps_its_headers() {
+    let mock = start_mock();
+    let p = SpritesProvider::new(&mock.base_url, "tok", "unused").with_api_version(2);
+    rt().block_on(p.list()).unwrap();
+    let requests = mock.recorded.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.sprites_api_version.as_deref() == Some("2026-12-01")),
+        "every Sprites 2 request carries the wire header: {requests:?}"
+    );
+    drop(requests);
+
+    let mock = start_mock();
+    let p = SpritesProvider::new(&mock.base_url, "tok", "unused");
+    rt().block_on(p.list()).unwrap();
+    let requests = mock.recorded.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.sprites_api_version.is_none()),
+        "Sprites 1 requests keep their existing headers: {requests:?}"
+    );
+}
+
+#[test]
+fn sprites2_core_create_exec_and_write_use_the_versioned_contract() {
+    let mock = start_mock();
+    let (provider, _ledger) = scoped(&mock.base_url, "tgtest1");
+    let provider = provider.with_api_version(2);
+    assert_eq!(rt().block_on(provider.create()).unwrap().id, "tgtest1");
+    let (code, output) = rt()
+        .block_on(provider.run_exec(
+            "tgtest1",
+            &["printf".into(), "hello".into()],
+            Some("/workspace"),
+            &[("MODE".into(), "test".into())],
+        ))
+        .unwrap();
+    assert_eq!(code, 7);
+    assert_eq!(output, "v2 output\n");
+    rt().block_on(provider.write_exec("tgtest1", "/workspace/run", b"script"))
+        .unwrap();
+    rt().block_on(
+        provider
+            .with_destroy_confirm(Duration::from_secs(1), Duration::from_millis(1))
+            .destroy("tgtest1"),
+    )
+    .unwrap();
+
+    let requests = mock.recorded.lock().unwrap();
+    let create = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/v1/sprites")
+        .unwrap();
+    let create_body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(create_body["start"], true);
+    let exec = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/v1/sprites/tgtest1/exec")
+        .unwrap();
+    let exec_body: serde_json::Value = serde_json::from_slice(&exec.body).unwrap();
+    assert_eq!(exec_body["argv"], serde_json::json!(["printf", "hello"]));
+    assert_eq!(exec_body["dir"], "/workspace");
+    assert_eq!(exec_body["env"]["MODE"], "test");
+    assert!(
+        exec_body["timeout_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms <= 600_000)
+    );
+    let write = requests
+        .iter()
+        .find(|request| request.method == "PUT" && request.path.contains("/fs/write"))
+        .unwrap();
+    assert!(write.path.contains("mode=0755"), "{}", write.path);
+    assert!(write.path.contains("mkdirParents=true"), "{}", write.path);
+    assert!(!write.path.contains("mkdir=true"), "{}", write.path);
+    assert!(
+        requests
+            .iter()
+            .any(|request| { request.method == "DELETE" && request.path == "/v1/sprites/tgtest1" })
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.sprites_api_version.as_deref() == Some("2026-12-01")),
+        "all v2 core requests carry the version header: {requests:?}"
+    );
+}
+
+#[test]
+fn sprites2_missing_operations_are_typed_and_send_no_request() {
+    let mock = start_mock();
+    let p = SpritesProvider::new(&mock.base_url, "tok", "unused").with_api_version(2);
+    let errors = [
+        rt().block_on(p.read("tgtest1", "/tmp/file")).unwrap_err(),
+        rt().block_on(p.list_dir("tgtest1", "/")).unwrap_err(),
+        rt().block_on(p.delete("tgtest1", "/tmp/file")).unwrap_err(),
+        rt().block_on(p.open_proxy("tgtest1", "127.0.0.1", 22))
+            .unwrap_err(),
+    ];
+    for error in errors {
+        let unsupported = error.downcast_ref::<thegn_svc::provider::SpritesUnsupportedError>();
+        assert!(
+            unsupported.is_some(),
+            "expected typed unsupported error: {error:#}"
+        );
+        assert!(error.to_string().contains("not available on Sprites 2 yet"));
+    }
+    assert!(
+        mock.recorded.lock().unwrap().is_empty(),
+        "no missing endpoint is requested"
+    );
+}
+
+#[test]
+fn sprites2_list_rate_limit_returns_retry_after_without_retrying() {
+    use std::io::{BufRead, BufReader};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        recorded.lock().unwrap().push(line);
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or_default() == 0 || header.trim().is_empty() {
+                break;
+            }
+        }
+        stream
+            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let p = SpritesProvider::new(&base, "tok", "unused").with_api_version(2);
+    let error = rt().block_on(p.list()).unwrap_err();
+    let rate = error
+        .downcast_ref::<thegn_svc::provider::SpritesRateLimitError>()
+        .unwrap();
+    assert_eq!(rate.retry_after, Duration::from_secs(9));
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the client did not retry before Retry-After"
     );
 }
 

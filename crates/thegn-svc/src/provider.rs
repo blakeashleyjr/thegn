@@ -168,6 +168,61 @@ impl fmt::Display for ProviderHttpStatusError {
 
 impl StdError for ProviderHttpStatusError {}
 
+/// A Sprites 2 endpoint or policy that is not available in the selected API.
+#[derive(Debug)]
+pub struct SpritesUnsupportedError {
+    pub operation: &'static str,
+}
+
+impl fmt::Display for SpritesUnsupportedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "sprites: {0} is not available on Sprites 2 yet",
+            self.operation
+        )
+    }
+}
+
+impl StdError for SpritesUnsupportedError {}
+
+/// A Sprites 2 rate limit that the current operation cannot safely wait out.
+#[derive(Debug)]
+pub struct SpritesRateLimitError {
+    pub retry_after: Duration,
+    operation: &'static str,
+}
+
+impl fmt::Display for SpritesRateLimitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "sprites: {} rate limited; retry after {} seconds",
+            self.operation,
+            self.retry_after.as_secs()
+        )
+    }
+}
+
+impl StdError for SpritesRateLimitError {}
+
+fn sprites_rate_limit(
+    response: &reqwest::Response,
+    operation: &'static str,
+) -> SpritesRateLimitError {
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(1));
+    SpritesRateLimitError {
+        retry_after,
+        operation,
+    }
+}
+
 #[path = "provider_sessions.rs"]
 mod sessions;
 pub use sessions::ExecSessionState;
@@ -981,6 +1036,11 @@ impl SpritesProvider {
         self.memory_limit_mb
     }
 
+    /// The selected Sprites API generation.
+    pub fn api_version(&self) -> u8 {
+        self.api_version
+    }
+
     fn ledger_dir(&self) -> std::path::PathBuf {
         self.ledger_dir
             .clone()
@@ -994,7 +1054,15 @@ impl SpritesProvider {
             base: self.base()?,
             token: &self.token,
             name: &self.name,
+            api_version: self.api_version,
         })
+    }
+
+    pub(crate) fn require_sprites1(&self, operation: &'static str) -> Result<()> {
+        if self.api_version == 2 {
+            return Err(SpritesUnsupportedError { operation }.into());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -1076,6 +1144,14 @@ impl SpritesProvider {
     /// The create body — sprites are named by the caller.
     fn create_body(name: &str) -> serde_json::Value {
         serde_json::json!({ "name": name, "url_settings": { "auth": "sprite" } })
+    }
+
+    fn create_body_for_version(name: &str, api_version: u8) -> serde_json::Value {
+        let mut body = Self::create_body(name);
+        if api_version == 2 {
+            body["start"] = serde_json::Value::Bool(true);
+        }
+        body
     }
 
     /// Pull a sprite name from a create/list element (`{ "name": … }`, tolerating
@@ -1175,6 +1251,9 @@ impl SpritesProvider {
                     if status == reqwest::StatusCode::UNAUTHORIZED {
                         return Err(lifecycle_status_error("sprites", operation, status));
                     }
+                    if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        return Err(anyhow::Error::new(sprites_rate_limit(&resp, "list")));
+                    }
                     last = Some(status.to_string());
                     if !transient_status(status) {
                         break;
@@ -1255,7 +1334,7 @@ impl SpritesProvider {
                     self.client
                         .get(self.sprite_name_url(id)?)
                         .bearer_auth(&self.token)
-                .headers(self.request_headers())
+                        .headers(self.request_headers())
                         .timeout(CONTROL_TIMEOUT)
                         .send(),
                 ),
@@ -1393,7 +1472,7 @@ impl SpritesProvider {
                     .client
                     .get(self.sprite_name_url(id)?)
                     .bearer_auth(&self.token)
-                .headers(self.request_headers())
+                    .headers(self.request_headers())
                     .timeout(CONTROL_TIMEOUT)
                     .send()
                     .await
@@ -1459,6 +1538,9 @@ impl SpritesProvider {
                 }
             };
             let status = resp.status();
+            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(anyhow::Error::new(sprites_rate_limit(&resp, "delete")));
+            }
             // 404 = already gone — idempotent teardown.
             if status == reqwest::StatusCode::NOT_FOUND {
                 if let Some(account) = custody_account.as_deref() {
@@ -1535,6 +1617,12 @@ fn checked_exec_session(session: &str) -> Result<&str> {
 impl RemoteProvider for SpritesProvider {
     fn create<'a>(&'a self) -> BoxFuture<'a, Result<SandboxHandle>> {
         Box::pin(async move {
+            if self.memory_limit_mb > 0 && self.api_version == 2 {
+                return Err(SpritesUnsupportedError {
+                    operation: "memory policy",
+                }
+                .into());
+            }
             // Ownership first: a sprite is never created without a ledger
             // record, so a missing scope refuses before any request.
             let scope = self.scope.clone().ok_or_else(|| {
@@ -1597,9 +1685,13 @@ impl RemoteProvider for SpritesProvider {
                     .client
                     .post(self.sprites_url()?)
                     .bearer_auth(&self.token)
-                .headers(self.request_headers())
-                    .timeout(CONTROL_TIMEOUT)
-                    .json(&Self::create_body(&self.name))
+                    .headers(self.request_headers())
+                    .timeout(if self.api_version == 2 {
+                        Duration::from_secs(600)
+                    } else {
+                        CONTROL_TIMEOUT
+                    })
+                    .json(&Self::create_body_for_version(&self.name, self.api_version))
                     .send()
                     .await
                 {
@@ -1607,6 +1699,20 @@ impl RemoteProvider for SpritesProvider {
                         let status = resp.status();
                         if status.is_success() {
                             let body = response_json(resp, "sprites", "POST /sprites").await?;
+                            if self.api_version == 2
+                                && body
+                                    .get("backend")
+                                    .or_else(|| {
+                                        body.get("sprite").and_then(|sprite| sprite.get("backend"))
+                                    })
+                                    .and_then(serde_json::Value::as_str)
+                                    != Some("sprites_2")
+                            {
+                                self.forget_record(&dir, &self.name).await;
+                                return Err(anyhow!(
+                                    "sprites: create did not confirm backend sprites_2; refusing a Sprites 1 result"
+                                ));
+                            }
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
@@ -1634,6 +1740,13 @@ impl RemoteProvider for SpritesProvider {
                             }
                             self.forget_record(&dir, &self.name).await;
                             return Err(error);
+                        }
+                        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            let rate_limit = sprites_rate_limit(&resp, "create");
+                            if !ambiguous {
+                                self.forget_record(&dir, &self.name).await;
+                            }
+                            return Err(anyhow::Error::new(rate_limit));
                         }
                         if status == reqwest::StatusCode::CONFLICT {
                             if prior {
@@ -3289,6 +3402,11 @@ impl SpritesProvider {
     /// once the in-guest fs service is up. Bounded by construction: each probe is
     /// itself capped by [`CONTROL_TIMEOUT`], and the loop stops at `budget`.
     async fn wait_ready(&self, id: &str, budget: std::time::Duration) -> Result<()> {
+        if self.api_version == 2 {
+            // Sprites 2 create waits for the Sprite to be running. The old
+            // filesystem readiness probe does not exist in that API.
+            return Ok(());
+        }
         // Adaptive: a cold sprite usually answers within a few seconds, so probe
         // quickly at first (250 ms) and back off to 1 s for a slow boot.
         const PROBE_BACKOFF_START: std::time::Duration = std::time::Duration::from_millis(250);
@@ -3333,27 +3451,38 @@ impl SpritesProvider {
             data.len() <= FILE_TRANSFER_BODY_LIMIT,
             "sprites file write exceeded the {FILE_TRANSFER_BODY_LIMIT}-byte limit"
         );
-        let resp = self
+        let request = self
             .client
             .put(self.fs_op_url(id, "write")?)
             .bearer_auth(&self.token)
-                .headers(self.request_headers())
-            .timeout(FILE_TRANSFER_TIMEOUT)
-            .query(&[
+            .headers(self.request_headers())
+            .timeout(FILE_TRANSFER_TIMEOUT);
+        let request = if self.api_version == 2 {
+            request.query(&[
                 ("path", path),
                 ("workingDir", "/"),
                 ("mode", mode),
-                // The published parameter (openapi PUT /v1/sprites/{name}/fs/write).
-                ("mkdir", "true"),
-                // Kept: the live API created nested parents with it (agent_configs.rs:1702).
                 ("mkdirParents", "true"),
             ])
+        } else {
+            request.query(&[
+                ("path", path),
+                ("workingDir", "/"),
+                ("mode", mode),
+                ("mkdir", "true"),
+                ("mkdirParents", "true"),
+            ])
+        };
+        let resp = request
             .header("Content-Type", "application/octet-stream")
             .body(data.to_vec())
             .send()
             .await
             .map_err(|error| redacted_transport_error("sprites", "PUT /fs/write", &error))?;
         let status = resp.status();
+        if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(anyhow::Error::new(sprites_rate_limit(&resp, "fs/write")));
+        }
         if status.is_success() {
             Ok(())
         } else {
@@ -3403,12 +3532,13 @@ impl SpritesProvider {
 impl SpritesProvider {
     /// `GET /fs/read`, streaming the body and refusing it past `limit` bytes.
     async fn fs_read_capped(&self, id: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
+        self.require_sprites1("fs/read")?;
         let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
         let resp = self
             .client
             .get(self.fs_op_url(id, "read")?)
             .bearer_auth(&self.token)
-                .headers(self.request_headers())
+            .headers(self.request_headers())
             .timeout(FILE_TRANSFER_TIMEOUT)
             .query(&[("path", path), ("workingDir", "/")])
             .send()
@@ -3475,6 +3605,7 @@ impl ProviderFiles for SpritesProvider {
 
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
         Box::pin(async move {
+            self.require_sprites1("fs/list")?;
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
@@ -3496,6 +3627,7 @@ impl ProviderFiles for SpritesProvider {
 
     fn delete<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.require_sprites1("fs/delete")?;
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
@@ -4700,6 +4832,9 @@ impl SpritesProvider {
         env: &[(String, String)],
         deadline: Duration,
     ) -> Result<(i32, String)> {
+        if self.api_version == 2 {
+            return self.run_exec_http_v2(id, argv, cwd, env, deadline).await;
+        }
         let spec = ExecSpec {
             argv: argv.to_vec(),
             tty: false,
@@ -4760,6 +4895,108 @@ impl SpritesProvider {
         Ok((code, append_stderr_tail(output, code, &stderr)))
     }
 
+    async fn run_exec_http_v2(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        deadline: Duration,
+    ) -> Result<(i32, String)> {
+        anyhow::ensure!(!argv.is_empty(), "sprites: exec argv must not be empty");
+        let id = checked_sprite_name(id)?;
+        let timeout_ms = deadline.as_millis().clamp(1, 600_000) as u64;
+        let mut body = serde_json::json!({
+            "argv": argv,
+            "env": env
+                .iter()
+                .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+            "timeout_ms": timeout_ms,
+            "max_output_bytes": 1_048_576,
+        });
+        if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+            body["dir"] = serde_json::Value::String(cwd.to_string());
+        }
+        let url = format!("{}/sprites/{id}/exec", self.base()?);
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .headers(self.request_headers())
+            .timeout(Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(10)))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| redacted_transport_error("sprites", "POST /exec", &error))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(anyhow::Error::new(sprites_rate_limit(&response, "exec")));
+        }
+        if !response.status().is_success() {
+            return Err(lifecycle_status_error(
+                "sprites",
+                "POST /exec",
+                response.status(),
+            ));
+        }
+        const EXEC_RESPONSE_LIMIT: usize = 20 * 1024 * 1024;
+        let bytes = response_bytes(response, "sprites", "POST /exec", EXEC_RESPONSE_LIMIT).await?;
+        let mut output = Vec::new();
+        let mut dropped = 0usize;
+        let mut saw_stream = false;
+        let mut exit_status = None;
+        for line in bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let event: serde_json::Value =
+                serde_json::from_slice(line).context("sprites: invalid Sprites 2 exec event")?;
+            match event.get("type").and_then(serde_json::Value::as_str) {
+                Some("stdout" | "stderr") => {
+                    saw_stream = true;
+                    if let Some(data) = event.get("data").and_then(serde_json::Value::as_str) {
+                        let available =
+                            crate::vps::ssh_shim::EXEC_OUTPUT_CAP.saturating_sub(output.len());
+                        let bytes = data.as_bytes();
+                        let kept = available.min(bytes.len());
+                        output.extend_from_slice(&bytes[..kept]);
+                        dropped = dropped.saturating_add(bytes.len() - kept);
+                    }
+                }
+                Some("exec") => {
+                    exit_status = event
+                        .get("exit_status")
+                        .and_then(serde_json::Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok());
+                    if !saw_stream {
+                        for key in ["stdout", "stderr"] {
+                            if let Some(data) = event.get(key).and_then(serde_json::Value::as_str) {
+                                let available = crate::vps::ssh_shim::EXEC_OUTPUT_CAP
+                                    .saturating_sub(output.len());
+                                let bytes = data.as_bytes();
+                                let kept = available.min(bytes.len());
+                                output.extend_from_slice(&bytes[..kept]);
+                                dropped = dropped.saturating_add(bytes.len() - kept);
+                            }
+                        }
+                    }
+                }
+                Some("error") => {
+                    let message = event
+                        .pointer("/error/message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("exec failed");
+                    anyhow::bail!("sprites: Sprites 2 exec failed: {message}");
+                }
+                _ => {}
+            }
+        }
+        let code = exit_status
+            .ok_or_else(|| anyhow!("sprites: exec stream ended without an exit status"))?;
+        let output = crate::vps::ssh_shim::render_capped_output(&output, dropped);
+        Ok((code, output))
+    }
+
     /// Run the WSS handshake (bearer auth) and spawn the bridge task. `tty`
     /// selects the wire framing: raw (PTY) vs 1-byte stream-id prefixes (non-PTY).
     async fn start_session(
@@ -4803,6 +5040,14 @@ impl SpritesProvider {
                 .into_client_request()
                 .context("sprites: build exec ws request")?;
             req.headers_mut().insert("Authorization", auth.clone());
+            if self.api_version == 2 {
+                req.headers_mut().insert(
+                    "Sprites-Api-Version",
+                    "2026-12-01"
+                        .parse()
+                        .context("sprites: API version header")?,
+                );
+            }
             let Some(attempt_timeout) =
                 next_connect_wait(start.elapsed(), CONNECT_BUDGET, ATTEMPT_TIMEOUT)
             else {
@@ -4875,6 +5120,7 @@ impl SpritesProvider {
     /// WSS endpoint (bearer auth + a `{host,port}` init frame, then a transparent
     /// byte relay). Used to tunnel an `ssh` connection to an in-sandbox `sshd`.
     pub async fn open_proxy(&self, id: &str, host: &str, port: u16) -> Result<ProxyStream> {
+        self.require_sprites1("/proxy")?;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let url = proxy_ws_url(self.base()?, id)?;
         let mut req = url
@@ -6414,7 +6660,8 @@ mod tests {
             .with_api_version(2)
             .request_headers();
         assert_eq!(
-            v2.get("sprites-api-version").and_then(|value| value.to_str().ok()),
+            v2.get("sprites-api-version")
+                .and_then(|value| value.to_str().ok()),
             Some("2026-12-01")
         );
     }

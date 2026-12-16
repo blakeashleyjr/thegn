@@ -5920,6 +5920,11 @@ fn provider_cache_report(cfg: &Config) {
             outln!("               {warning}");
         }
         if is_sprites(p) {
+            outln!(
+                "               API: Sprites {} · reachability: {}",
+                p.api_version.unwrap_or(1),
+                sprites_api_reachability(p)
+            );
             let ledger = sprites_ledger_counts(&thegn_svc::vps::registry::list());
             for line in sprites_report_lines(p, bridge.is_some(), ledger) {
                 outln!("               {line}");
@@ -5975,6 +5980,41 @@ fn is_sprites(pc: &thegn_core::config::EnvProviderConfig) -> bool {
         EnvProviderKind::of(pc.provider.trim()),
         EnvProviderKind::Sprites
     )
+}
+
+fn sprites_api_reachability(pc: &thegn_core::config::EnvProviderConfig) -> &'static str {
+    let provider = match crate::provider_factory::provider_for_inventory(pc) {
+        Ok(provider) => provider,
+        Err(error) if error.contains("could not be resolved") => return "token unresolved",
+        Err(_) => return "configuration unavailable",
+    };
+    match crate::agent::block_on_provider(|| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), provider.list())
+            .await
+            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))?
+    }) {
+        Ok(Ok(_)) => "reachable",
+        Ok(Err(error)) => {
+            if error
+                .downcast_ref::<thegn_svc::provider::SpritesRateLimitError>()
+                .is_some()
+            {
+                return "reachable (rate limited)";
+            }
+            let error = format!("{error:#}").to_ascii_lowercase();
+            if error.contains("401")
+                || error.contains("403")
+                || error.contains("authentication expired")
+            {
+                "token rejected"
+            } else if error.contains("409") || error.contains("400") {
+                "API version rejected"
+            } else {
+                "network failure"
+            }
+        }
+        Err(_) => "network failure",
+    }
 }
 
 /// `(recorded, creating)` over the local ledger (no network): sprites records.
@@ -6362,6 +6402,8 @@ fn provider_cache_json_with(
             });
             entry["sprites_memory_limit_mb"] = serde_json::json!(sprites_memory_limit_mb(p));
             entry["sprites_hold_ceiling_secs"] = serde_json::json!(sprites_hold_ceiling_secs(p));
+            entry["sprites_api_version"] = serde_json::json!(p.api_version.unwrap_or(1));
+            entry["sprites_api_reachability"] = serde_json::json!(sprites_api_reachability(p));
         }
         map.insert(name.clone(), entry);
     }
@@ -9835,7 +9877,6 @@ mod tests {
     fn sprites_report_lines_cover_bridge_ledger_memory_and_hold() {
         use thegn_core::config::EnvProviderConfig;
         let mut pc = EnvProviderConfig {
-            api_version: None,
             provider: "sprites".into(),
             ..Default::default()
         };
@@ -9855,12 +9896,12 @@ mod tests {
     #[test]
     fn sprites_doctor_json_keys_only_for_sprites_envs() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["SPRITES_TOKEN"]);
         let mut cfg = Config::default();
         cfg.env.insert(
             "sprites".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "sprites".into(),
                     min_ram_gb: 2,
                     ..Default::default()
@@ -9872,7 +9913,6 @@ mod tests {
             "vps".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "hetzner".into(),
                     ..Default::default()
                 },
@@ -9882,16 +9922,79 @@ mod tests {
         let v = provider_cache_json(&cfg);
         assert_eq!(v["sprites"]["sprites_memory_limit_mb"], 2048);
         assert_eq!(v["sprites"]["sprites_hold_ceiling_secs"], 4 * 3600);
+        assert_eq!(v["sprites"]["sprites_api_version"], 1);
+        assert_eq!(v["sprites"]["sprites_api_reachability"], "token unresolved");
         assert!(v["sprites"]["sprites_ledger"]["recorded"].is_u64());
         assert!(v["vps"].get("sprites_ledger").is_none());
         assert!(v["vps"].get("sprites_hold_ceiling_secs").is_none());
     }
 
     #[test]
+    fn sprites_doctor_probes_the_selected_version_without_exposing_the_token() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::config::{EnvConfig, EnvProviderConfig};
+
+        let _state =
+            crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "secret-test-token")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let server_observed = Arc::clone(&observed);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sprites-api-version:")
+                {
+                    *server_observed.lock().unwrap() = Some(line.trim().to_string());
+                }
+            }
+            let body = r#"{"sprites":[],"has_more":false,"next_continuation_token":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                provider: EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: format!("http://{address}/v1"),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = provider_cache_json(&cfg);
+        assert_eq!(report["sprites"]["sprites_api_version"], 2);
+        assert_eq!(report["sprites"]["sprites_api_reachability"], "reachable");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some("Sprites-Api-Version: 2026-12-01")
+        );
+        assert!(!report.to_string().contains("secret-test-token"));
+    }
+
+    #[test]
     fn sprite_cli_required_only_for_sprites_pinned_to_cli_exec() {
         use thegn_core::config::{EnvProviderConfig, ProviderExecMode};
         let pc = |provider: &str, exec: ProviderExecMode| EnvProviderConfig {
-            api_version: None,
             provider: provider.into(),
             exec,
             ..Default::default()
@@ -9904,7 +10007,6 @@ mod tests {
         assert!(!sprite_cli_required(&pc("fly", ProviderExecMode::Cli)));
         // The default exec mode (`auto`) never demands the vendor CLI.
         assert!(!sprite_cli_required(&EnvProviderConfig {
-            api_version: None,
             provider: "sprites".into(),
             ..Default::default()
         }));
@@ -9916,7 +10018,6 @@ mod tests {
         let cli = vec!["sprite".to_string(), "exec".into(), "{id}".into()];
         let pc = |provider: &str, exec: ProviderExecMode, exec_cmd: bool, interactive: bool| {
             EnvProviderConfig {
-            api_version: None,
                 provider: provider.into(),
                 exec,
                 exec_command: if exec_cmd { cli.clone() } else { Vec::new() },
@@ -9949,9 +10050,7 @@ mod tests {
     }
 
     fn vercel_pc(token_ref: &str) -> thegn_core::config::EnvProviderConfig {
-            api_version: None,
         thegn_core::config::EnvProviderConfig {
-            api_version: None,
             provider: "vercel".into(),
             api_key_env: token_ref.into(),
             team_id: "team_abc".into(),
@@ -11703,7 +11802,6 @@ args = ["--verbose"]
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
-            api_version: None,
                         provider: provider.into(),
                         ..Default::default()
                     },
@@ -11766,7 +11864,6 @@ args = ["--verbose"]
             EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "claude-cloud".into(),
                     ..Default::default()
                 },
@@ -11794,7 +11891,6 @@ args = ["--verbose"]
             "sprites".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "sprites".into(),
                     host_cache: true,
                     ..Default::default()
@@ -11810,7 +11906,6 @@ args = ["--verbose"]
             "vps".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "hetzner".into(),
                     ..Default::default()
                 },
@@ -11836,7 +11931,6 @@ args = ["--verbose"]
         // env_devshell falls back to the global default when no override is set.
         let plain = EnvConfig {
             provider: EnvProviderConfig {
-            api_version: None,
                 provider: "fly".into(),
                 ..Default::default()
             },
@@ -11861,7 +11955,6 @@ args = ["--verbose"]
                     "sprites".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
-            api_version: None,
                             provider: "sprites".into(),
                             host_cache: true,
                             ..Default::default()
@@ -11873,7 +11966,6 @@ args = ["--verbose"]
                     "vercel".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
-            api_version: None,
                             provider: "vercel".into(),
                             host_cache: true,
                             ..Default::default()
@@ -11885,7 +11977,6 @@ args = ["--verbose"]
                     "vps".to_string(),
                     EnvConfig {
                         provider: EnvProviderConfig {
-            api_version: None,
                             provider: "hetzner".into(),
                             ..Default::default()
                         },
@@ -12027,7 +12118,6 @@ args = ["--verbose"]
                         "sprites".to_string(),
                         EnvConfig {
                             provider: EnvProviderConfig {
-            api_version: None,
                                 provider: "sprites".into(),
                                 host_cache,
                                 ..Default::default()
@@ -12137,7 +12227,6 @@ args = ["--verbose"]
             "daytona".into(),
             EnvConfig {
                 provider: EnvProviderConfig {
-            api_version: None,
                     provider: "daytona".into(),
                     ..Default::default()
                 },
@@ -12220,7 +12309,6 @@ args = ["--verbose"]
         let env_for = |provider: &str| EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
-            api_version: None,
                 provider: provider.into(),
                 ..Default::default()
             },
@@ -12939,7 +13027,6 @@ args = ["--verbose"]
         // A JWT-shaped (OIDC) fixture token.
         let token = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnLXNlY3JldC1ib2R5";
         let pc = EnvProviderConfig {
-            api_version: None,
             provider: "vercel".into(),
             model_credentials: ModelCredentials::Upload,
             ..Default::default()
