@@ -2056,17 +2056,31 @@ impl WorktreeAuxStore for Db {
         let mut stmt = self.conn().prepare(
             r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
                       result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,
-                      enqueue_common_dir,enqueue_admin_dir
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], |row| {
             let queue_row = merge_queue_row(row)?;
-            let common_dir = row.get::<_, Option<String>>(12)?;
-            let admin_dir = row.get::<_, Option<String>>(13)?;
-            let identity = match (common_dir, admin_dir) {
-                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
+            let identity = match (
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+            ) {
+                (
+                    Some(common_dir),
+                    Some(admin_dir),
+                    Some(worktree_root_identity),
+                    Some(common_dir_identity),
+                    Some(admin_dir_identity),
+                ) => Some(MergeEnqueueIdentity {
                     common_dir,
+                    common_dir_identity,
                     admin_dir,
+                    admin_dir_identity,
+                    worktree_root_identity,
                 }),
                 _ => None,
             };

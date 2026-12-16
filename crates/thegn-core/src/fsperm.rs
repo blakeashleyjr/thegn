@@ -851,9 +851,15 @@ fn rotate_owner_only_file_if_over_with_inner(
         let parent = path.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
         })?;
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no file name")
-        })?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log path has no file name",
+                )
+            })?;
         let parent_dir = open_rooted_dir(parent)?;
         // This read-only, nonblocking open permits fchmod of an owned 0444
         // log and cannot hang if the entry is a FIFO.
@@ -1109,9 +1115,7 @@ impl PrivateDir {
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            same_file::Handle::from_file(std::fs::File::from(
-                self.fd.as_fd().try_clone_to_owned()?,
-            ))
+            same_file::Handle::from_file(std::fs::File::from(self.fd.as_fd().try_clone_to_owned()?))
         }
         #[cfg(not(unix))]
         {
@@ -1728,10 +1732,7 @@ impl PrivateDir {
         {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{SFlag, fstat};
-            let mut flags = OFlag::O_RDWR
-                | OFlag::O_CREAT
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_CLOEXEC;
+            let mut flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
             if append {
                 flags |= OFlag::O_APPEND | OFlag::O_NONBLOCK;
             }
@@ -2990,6 +2991,23 @@ impl RootedDir {
                 return Ok(false);
             }
             Ok(std::fs::canonicalize(path)? == std::fs::canonicalize(&self.path)?)
+        }
+    }
+
+    /// Rename one child over another relative to the held directory handle.
+    /// The destination is replaced atomically and no path component is
+    /// resolved outside this directory.
+    pub fn rename_child(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from_path = single_component(from)?;
+        let to_path = single_component(to)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::renameat;
+            renameat(&self.fd, from_path, &self.fd, to_path).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            rename_replace(&self.path.join(from_path), &self.path.join(to_path))
         }
     }
 
