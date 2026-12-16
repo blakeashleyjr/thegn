@@ -2056,6 +2056,8 @@ async fn run(
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
+            lead_listener: false,
+            lead_token_ttl_secs: lead_token_ttl_secs(cfg),
             server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
         };
         let app = thegn_svc::control::http::router(state)
@@ -2123,6 +2125,8 @@ async fn run(
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
                 local_admin: false,
                 daemon_euid: None,
+                lead_listener: false,
+                lead_token_ttl_secs: lead_token_ttl_secs(cfg),
                 server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
             };
             let tcp_app = thegn_svc::control::http::router(tcp_state).merge(

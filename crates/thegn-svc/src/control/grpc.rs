@@ -45,6 +45,10 @@ pub struct GrpcControl {
     /// Daemon EUID captured with the listener; compared to accepted-stream
     /// credentials before implicit admin is granted.
     pub daemon_euid: Option<u32>,
+    /// This listener confines every authenticated caller to the Lead surface.
+    pub lead_listener: bool,
+    /// `[lead] token_ttl_secs`: active Lead tokens slide their expiry.
+    pub lead_token_ttl_secs: u64,
     pub server_label: String,
 }
 
@@ -137,15 +141,21 @@ impl GrpcControl {
                 grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
                 return Err(Status::unauthenticated("missing bearer token"));
             };
-            let store = self.store.lock().expect("control store lock");
-            match auth::verify(&*store, &token, now_ms()) {
-                Some(ctx) => ctx,
-                None => {
-                    drop(store);
-                    grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
-                    return Err(Status::unauthenticated("invalid or revoked token"));
-                }
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| Status::internal("control store is unavailable"))?;
+            let now = now_ms();
+            let Some(ctx) = auth::verify(&*store, &token, now) else {
+                drop(store);
+                grpc_audit("", "", verb, target, AuditOutcome::Unauthorized);
+                return Err(Status::unauthenticated("invalid or revoked token"));
+            };
+            let ctx = ctx.on_listener(self.lead_listener);
+            if ctx.lead_confined && self.lead_token_ttl_secs > 0 {
+                auth::slide_lead_expiry(&*store, &ctx, now, self.lead_token_ttl_secs);
             }
+            ctx
         };
         if let Err(e) = ctx.require(required_scope(verb)) {
             grpc_audit(
@@ -436,12 +446,16 @@ impl Control for GrpcControl {
         let ctx = self.authed(&req, Verb::Attach)?;
         let store = self.store.clone();
         let r = req.into_inner();
+        self.api
+            .admit_layout(&ctx, &r.client_id, &r.session)
+            .await
+            .map_err(Status::from)?;
         let kind = if r.observer {
             AttachKind::Observer
         } else {
             AttachKind::Interactive
         };
-        let reply = self
+        let reply = match self
             .api
             .attach(
                 &r.client_id,
@@ -454,7 +468,19 @@ impl Control for GrpcControl {
                 true,
             )
             .await
-            .map_err(Status::from)?;
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Err(release_error) = self
+                    .api
+                    .release_layout(&ctx, &r.client_id, &r.session)
+                    .await
+                {
+                    tracing::debug!(%release_error, "gRPC attach layout admission release failed");
+                }
+                return Err(Status::from(error));
+            }
+        };
         let snapshot = frame_to_proto(&reply.snapshot);
         let attachment_id = reply.attachment_id;
         let mut frames = reply.frames;
@@ -498,6 +524,9 @@ impl Control for GrpcControl {
             let _ = api
                 .detach_attachment(&r.client_id, &r.session, attachment_id)
                 .await; // best-effort: nothing to report to a closed stream
+            if let Err(error) = api.release_layout(&ctx, &r.client_id, &r.session).await {
+                tracing::debug!(%error, "gRPC attach layout admission release failed");
+            }
         });
         Ok(Response::new(stream))
     }

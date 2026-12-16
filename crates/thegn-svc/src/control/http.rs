@@ -484,20 +484,27 @@ pub(super) async fn authed_shaped(
         let store = Arc::clone(&state.store);
         let lead_listener = state.lead_listener;
         let lead_token_ttl_secs = state.lead_token_ttl_secs;
-        let verified = tokio::task::spawn_blocking(move || {
-            let store = store.lock().expect("control store lock");
+        let verified = tokio::task::spawn_blocking(move || -> Result<Option<AuthCtx>, ()> {
+            let store = store.lock().map_err(|_| ())?;
             let now = now_ms();
-            auth::verify(&*store, &token, now).map(|ctx| {
+            Ok(auth::verify(&*store, &token, now).map(|ctx| {
                 let ctx = ctx.on_listener(lead_listener);
                 if ctx.lead_confined && lead_token_ttl_secs > 0 {
                     auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
                 }
                 ctx
-            })
+            }))
         })
         .await;
         let verified = match verified {
-            Ok(verified) => verified,
+            Ok(Ok(verified)) => verified,
+            Ok(Err(())) => {
+                return Err(error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ControlErrorCode::Internal,
+                    "control store is unavailable",
+                ));
+            }
             Err(join) => {
                 return Err(error_json(
                     StatusCode::INTERNAL_SERVER_ERROR,

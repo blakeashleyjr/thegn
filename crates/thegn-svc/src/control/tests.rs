@@ -2363,6 +2363,8 @@ async fn grpc_folder_assignment_requires_git_scope() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let req = |scope: &str, clear: bool, folder: Option<&str>| {
@@ -2409,6 +2411,8 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -2594,6 +2598,8 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bound = token_with_label(
@@ -2665,6 +2671,8 @@ async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2712,6 +2720,8 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2771,6 +2781,8 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -3081,6 +3093,8 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut request = tonic::Request::new(proto::MergeAddRequest {
@@ -3128,6 +3142,8 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut events_request = tonic::Request::new(proto::EventsRequest {
@@ -5797,10 +5813,15 @@ fn agent_open_body() -> serde_json::Value {
 /// is never called.
 #[tokio::test]
 async fn lead_confined_raw_open_is_refused_audited_and_never_dispatched() {
+    use thegn_core::store::ControlStore;
+
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let pairing_id = auth::verify(&*r.db.lock().unwrap(), &lead, super::http::now_ms())
+        .unwrap()
+        .pairing_id;
 
     let (status, body) = post_json(
         &r,
@@ -5827,6 +5848,8 @@ async fn lead_confined_raw_open_is_refused_audited_and_never_dispatched() {
         .filter(|m| {
             m.get("capability").map(String::as_str) == Some("sessions.open")
                 && m.get("outcome").map(String::as_str) == Some("lead_confined")
+                && m.get("label").map(String::as_str) == Some(LEAD_LABEL)
+                && m.get("pairing_id").map(String::as_str) == Some(pairing_id.as_str())
         })
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 2, "{recs:?}");
@@ -6578,6 +6601,8 @@ async fn grpc_bearer_scheme_is_case_insensitive() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let read = token(&r, "read");
@@ -6612,6 +6637,8 @@ async fn grpc_record_and_dispatch_status_audits_name_their_target() {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     fn request<T>(token: &str, body: T) -> tonic::Request<T> {
@@ -7222,6 +7249,8 @@ fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     }
 }
@@ -7283,11 +7312,110 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
             .api
             .calls()
             .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1"))
+            .any(|c| c == "detach_attachment:c1:s1:1")
+            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1"))
         .await,
-        "idle attach stream did not detach its client and session: {:?}",
+        "idle attach stream did not detach and release layout admission: {:?}",
         r.api.calls()
     );
+    let calls = r.api.calls();
+    let admitted = calls.iter().position(|c| c == "admit_layout:c1:s1").unwrap();
+    let attached = calls.iter().position(|c| c == "attach").unwrap();
+    let detached = calls
+        .iter()
+        .position(|c| c == "detach_attachment:c1:s1:1")
+        .unwrap();
+    let released = calls.iter().position(|c| c == "release_layout:c1:s1").unwrap();
+    assert!(admitted < attached && attached < detached && detached < released, "{calls:?}");
+}
+
+/// A gRPC request from a live Lead token refreshes its sliding expiry.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_token_use_slides_expiry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+    use thegn_core::control::{ScopeSet, TokenKind};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    let pairing_id = minted.row.pairing_id.clone();
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_token_ttl_secs = 3_600;
+    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", minted.token).parse().unwrap(),
+    );
+    grpc.list_sessions(request).await.unwrap();
+
+    let row = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_for_auth(&pairing_id, super::http::now_ms())
+        .unwrap()
+        .unwrap();
+    assert!(row.expires_at.unwrap() > now + 20_000);
+}
+
+/// A Lead listener confines ordinary bearer tokens on gRPC too.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_listener_confines_non_lead_tokens() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_listener = true;
+    let error = grpc
+        .open_session(grpc_request(
+            &r,
+            "write",
+            proto::OpenSessionRequest {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert!(r.api.calls().is_empty());
+}
+
+/// A poisoned control-store mutex becomes an internal error in both adapters.
+#[tokio::test]
+#[cfg(feature = "control-grpc")]
+async fn control_auth_returns_internal_error_when_store_mutex_is_poisoned() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let request = grpc_request(&r, "read", proto::ListSessionsRequest::default());
+    let db = r.db.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison control-store mutex for regression test");
+    });
+    assert!(poisoner.join().is_err());
+
+    let http = call(&r, "GET", "/v1/sessions", Some(&bearer)).await;
+    assert_eq!(http, StatusCode::INTERNAL_SERVER_ERROR);
+    let grpc = grpc_rig(&r);
+    let error = grpc.list_sessions(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
 }
 
 /// Replacing a client's old frame sender wakes its producer, but cleanup must
