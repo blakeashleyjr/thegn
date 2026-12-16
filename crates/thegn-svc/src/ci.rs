@@ -5466,6 +5466,35 @@ esac
         );
     }
 
+    fn decoded_ssh_payloads(command: &Command) -> Vec<String> {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let decoded = command
+            .get_args()
+            .filter_map(|arg| {
+                let wrapper = arg.to_string_lossy();
+                let payload = wrapper
+                    .strip_prefix(PREFIX)?
+                    .split_once(" | base64 -d 2>/dev/null)")?
+                    .0;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .expect("decode SSH script");
+                Some(String::from_utf8(bytes).expect("SSH script is UTF-8"))
+            })
+            .collect::<Vec<_>>();
+        if decoded.is_empty() {
+            vec![command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")]
+        } else {
+            decoded
+        }
+    }
+
     #[test]
     fn gitlab_authority_is_pinned_in_argv_for_ssh_remote_worktrees() {
         let client = GitlabCi {
@@ -5489,9 +5518,11 @@ esac
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(args.contains("--hostname=gitlab.example.test"), "{args}");
+        let decoded = decoded_ssh_payloads(&command).join("\n");
+        assert!(decoded.contains("--hostname=gitlab.example.test"), "{decoded}");
         assert!(!args.contains("GITLAB_TOKEN"), "{args}");
         assert!(!args.contains("fixture-secret-token"), "{args}");
+        assert!(!decoded.contains("fixture-secret-token"), "{decoded}");
     }
 
     #[test]
@@ -6746,6 +6777,7 @@ esac
                             .map(|arg| arg.to_string_lossy().into_owned())
                             .collect::<Vec<_>>()
                             .join(" ");
+                        let decoded = decoded_ssh_payloads(&command).join("\n");
                         let debug = format!("{command:?}");
                         let env = command
                             .get_envs()
@@ -6781,8 +6813,8 @@ esac
                         assert_eq!(host, Some(gitlab_remote.host.as_str()));
                         if loc.is_remote() {
                             assert!(
-                                text.contains(&format!("--hostname={}", gitlab_remote.host)),
-                                "{location_name}/{mode_name}: {text}"
+                                decoded.contains(&format!("--hostname={}", gitlab_remote.host)),
+                                "{location_name}/{mode_name}: {decoded}"
                             );
                             assert!(
                                 !text.contains(SECRET),
@@ -6793,6 +6825,10 @@ esac
                                 "{location_name}/{mode_name}: {text}"
                             );
                             assert!(!has_token_key);
+                            assert!(
+                                !decoded.contains(SECRET) && !decoded.contains(AMBIENT),
+                                "{location_name}/{mode_name}: {decoded}"
+                            );
                         } else if token_in_local {
                             assert_eq!(token, Some(SECRET));
                         } else {

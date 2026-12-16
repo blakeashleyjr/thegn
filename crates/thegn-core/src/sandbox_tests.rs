@@ -1,6 +1,26 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+fn decode_ssh_remote_command(command: &str) -> String {
+    use base64::Engine as _;
+
+    const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+    let payload = command
+        .strip_prefix(PREFIX)
+        .and_then(|command| {
+            command
+                .split_once(" | base64 -d 2>/dev/null)")
+                .map(|(payload, _)| payload)
+        })
+        .expect("fixed SSH wrapper");
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("decode SSH command"),
+    )
+    .expect("SSH command is UTF-8")
+}
+
 #[test]
 fn transportless_build_refuses_before_any_provisioning_runner_call() {
     let placements = [
@@ -911,10 +931,10 @@ fn compose_target_selects_runtime_connection_and_placement() {
     );
     let routed_up = target.control_argv(&local_up);
     assert!(routed_up.first().is_some_and(|arg| arg == "ssh"));
+    let decoded = decode_ssh_remote_command(routed_up.last().unwrap());
     assert!(
-        routed_up
-            .last()
-            .is_some_and(|arg| arg.contains("docker compose"))
+        decoded.contains("docker compose"),
+        "{decoded}"
     );
 }
 
@@ -2047,7 +2067,7 @@ fn mosh_wraps_backend_over_ssh() {
     assert!(argv.iter().any(|a| a.contains("-p 2222")));
     assert!(argv.contains(&"user@box".to_string()));
     // The remote sh body re-runs the podman exec.
-    assert!(argv.last().unwrap().contains("podman exec"));
+    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("podman exec"));
 }
 
 #[test]
@@ -2063,7 +2083,7 @@ fn ssh_transport_uses_tty() {
     let argv = enter_argv(&s, "claude").expect("valid volume names");
     assert_eq!(argv[0], "ssh");
     assert!(argv.contains(&"-t".to_string()));
-    assert!(argv.last().unwrap().contains("bwrap"));
+    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("bwrap"));
 }
 
 #[test]
@@ -2097,13 +2117,15 @@ fn bwrap_local_keeps_host_matching_env_off_argv() {
     ));
     let entered = enter_argv_guarded(&s, "true").expect("valid volume names");
     let remote = entered.argv().join(" ");
+    let decoded = decode_ssh_remote_command(entered.argv().last().unwrap());
     let path_value = std::env::var("PATH").unwrap();
     assert!(!remote.contains("--setenv PATH"), "remote argv: {remote}");
     assert!(
         !remote.contains(&path_value),
         "remote argv leaked PATH: {remote}"
     );
-    assert!(remote.contains("--setenv THEGN_SANDBOX 1"), "{remote}");
+    assert!(!decoded.contains(&path_value), "decoded command leaked PATH: {decoded}");
+    assert!(decoded.contains("--setenv THEGN_SANDBOX 1"), "{decoded}");
     let warning = entered
         .omitted_secrets_warning()
         .expect("omitted remote secret should warn");
@@ -3503,7 +3525,7 @@ fn remote_none_bare_shell_cds_and_moshes() {
         argv[4], "mosh",
         "mosh argv rides the fallback wrapper: {argv:?}"
     );
-    let body = argv.last().unwrap();
+    let body = decode_ssh_remote_command(&format!("/bin/sh -c '{}'", argv.last().unwrap()));
     assert!(body.contains("cd /wt/feat"));
     assert!(body.contains("exec ${SHELL:-/bin/sh} -l"));
 }
@@ -5181,16 +5203,18 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let j = argv.join(" ");
+    let decoded = decode_ssh_remote_command(argv.last().unwrap());
     assert!(!j.contains("ghp_secret"), "remote argv leaked secret: {j}");
-    assert!(j.contains("--env-file /dev/stdin"), "stdin env-file: {j}");
+    assert!(!decoded.contains("ghp_secret"), "decoded command leaked secret: {decoded}");
+    assert!(decoded.contains("--env-file /dev/stdin"), "stdin env-file: {decoded}");
     assert_eq!(
-        j.matches("--env-file").count(),
+        decoded.matches("--env-file").count(),
         1,
-        "one remote env-file: {j}"
+        "one remote env-file: {decoded}"
     );
     assert!(
-        j.contains("-e THEGN_SANDBOX=1"),
-        "synthetic env inline: {j}"
+        decoded.contains("-e THEGN_SANDBOX=1"),
+        "synthetic env inline: {decoded}"
     );
     let input = String::from_utf8(input.expect("SSH host secret stdin")).unwrap();
     assert_eq!(input, "GH_TOKEN=ghp_secret\n");
@@ -5561,8 +5585,14 @@ fn remote_oci_create_keeps_canary_out_of_live_process_argv() {
         stderr.contains("/dev/stdin"),
         "ps must print the live create argv: {stderr}"
     );
+    use base64::Engine as _;
+    let encoded_canary = base64::engine::general_purpose::STANDARD
+        .encode("live-process-canary");
     assert!(
-        !stderr.contains("live-process-canary") && !stderr.contains("[REDACTED]"),
+        stderr.contains("ssh")
+            && !stderr.contains("live-process-canary")
+            && !stderr.contains(&encoded_canary)
+            && !stderr.contains("[REDACTED]"),
         "secret appeared in live process argv: {stderr}"
     );
 }
@@ -9931,8 +9961,8 @@ fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
         .last()
         .and_then(|arg| arg.to_str())
         .expect("SSH command has a UTF-8 remote command");
-
-    assert!(remote_command.contains(" && sh -c "), "{remote_command}");
+    let decoded = decode_ssh_remote_command(remote_command);
+    assert!(decoded.contains(" && sh -c "), "{decoded}");
 }
 
 #[cfg(unix)]

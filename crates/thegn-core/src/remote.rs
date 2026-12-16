@@ -332,7 +332,7 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
     argv.push(ssh.host.clone());
-    argv.push("printf %s \"$HOME\"".into());
+    argv.push(ssh_remote_command("printf %s \"$HOME\""));
     let out = Command::new(&argv[0])
         .args(&argv[1..])
         .output()
@@ -349,6 +349,47 @@ pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     } else {
         Ok(s)
     }
+}
+
+/// Encode a remote script as data so ssh's remote login shell never parses its
+/// contents. The wrapper uses only shell syntax stable across common login
+/// shells; `/bin/sh` then interprets the decoded script.
+pub fn ssh_remote_command(script: &str) -> String {
+    let body = ssh_remote_command_body(script);
+    format!("/bin/sh -c '{body}'")
+}
+
+/// The POSIX shell body used by the SSH wrapper. Kept separate so mosh can
+/// pass `/bin/sh`, `-c`, and the body as distinct server arguments.
+pub(crate) fn ssh_remote_command_body(script: &str) -> String {
+    let payload = base64_encode(script.as_bytes());
+    format!(
+        "if decoded=$(printf %s {payload} | base64 -d 2>/dev/null); then :; \
+         elif decoded=$(printf %s {payload} | base64 -D 2>/dev/null); then :; \
+         else exit 1; fi; eval \"$decoded\""
+    )
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        encoded.push(TABLE[usize::from(first >> 2)] as char);
+        encoded.push(
+            TABLE[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))] as char,
+        );
+        encoded.push(match second {
+            Some(second) => {
+                TABLE[usize::from(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6))] as char
+            }
+            None => '=',
+        });
+        encoded.push(third.map_or('=', |third| TABLE[usize::from(third & 0x3f)] as char));
+    }
+    encoded
 }
 
 fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
@@ -605,8 +646,8 @@ impl GitLoc {
     }
 
     /// Build an interactive terminal process projection for this location.
-    /// Remote commands use ssh's interactive authentication mode and a single
-    /// quoted remote shell command. Providers have no interactive prefix in
+    /// Remote commands use ssh's interactive authentication mode and the fixed
+    /// login-shell-safe wrapper. Providers have no interactive prefix in
     /// their persisted location record and must fail closed.
     pub fn interactive_argv(
         &self,
@@ -641,7 +682,11 @@ impl GitLoc {
                 argv.push("-t".into());
                 argv.push(host.to_string());
                 argv.push("--".into());
-                argv.push(util::sh_join(&["/bin/sh".into(), "-lc".into(), remote]));
+                argv.push(ssh_remote_command(&util::sh_join(&[
+                    "/bin/sh".into(),
+                    "-lc".into(),
+                    remote,
+                ])));
                 Ok((argv, None))
             }
             GitLoc::Provider { .. } => Err(
@@ -883,7 +928,7 @@ impl GitLoc {
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
         argv.push(ssh.host.clone());
-        argv.push(remote_cmd);
+        argv.push(ssh_remote_command(&remote_cmd));
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -1838,6 +1883,25 @@ fn tagged_git_path_read_result(
 mod tests {
     use super::*;
 
+    fn decode_ssh_wrapper(command: &str) -> String {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let payload = command
+            .strip_prefix(PREFIX)
+            .and_then(|body| {
+                body.split_once(" | base64 -d 2>/dev/null)")
+                    .map(|parts| parts.0)
+            })
+            .expect("fixed SSH wrapper");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH script"),
+        )
+        .expect("SSH script is UTF-8")
+    }
+
     use crate::sandbox_backend::HostOs;
 
     fn short_run() -> PathBuf {
@@ -2550,7 +2614,7 @@ mod tests {
             "-t".into(),
             "dev@example.test".into(),
             "--".into(),
-            util::sh_join(&[
+            ssh_remote_command(&util::sh_join(&[
                 "/bin/sh".into(),
                 "-lc".into(),
                 format!(
@@ -2562,7 +2626,7 @@ mod tests {
                         .join(" "),
                     util::sh_quote("/srv/work tree/it's-here")
                 ),
-            ]),
+            ])),
         ]);
         assert_eq!(argv, expected);
         assert!(!argv.contains(&"BatchMode=yes".into()));
@@ -2969,11 +3033,102 @@ mod tests {
         assert_eq!(argv[0], "ssh");
         assert!(argv.iter().any(|a| a == "-p"));
         assert!(argv.iter().any(|a| a == "user@box"));
-        assert!(
-            argv.last()
-                .unwrap()
-                .contains("git -C /remote/wt status --short")
+        assert_eq!(
+            argv.last().unwrap(),
+            &ssh_remote_command("git -C /remote/wt status --short")
         );
+    }
+
+    #[test]
+    fn base64_encoding_is_padded_and_ascii_only() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert!(ssh_remote_command("\\';touch /tmp/pwn;#")
+            .bytes()
+            .all(|byte| byte.is_ascii()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_remote_command_keeps_hostile_values_data_under_fish() {
+        let Some(fish) = util::which_path("fish") else {
+            return;
+        };
+        let value = "\\';touch /tmp/pwn;#";
+        let script = format!("printf '%s' {}", util::sh_quote(value));
+        let output = Command::new(&fish)
+            .arg("-c")
+            .arg(ssh_remote_command(&script))
+            .output()
+            .expect("run wrapper through fish");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.as_slice(), value.as_bytes());
+
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new(&fish)
+            .arg("-c")
+            .arg(ssh_remote_command("cat"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn wrapper that reads stdin");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(b"stdin remains available")
+            .expect("write wrapper stdin");
+        let output = child.wait_with_output().expect("wait for fish wrapper");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.as_slice(), b"stdin remains available");
+
+        let output = Command::new(&fish)
+            .arg("-c")
+            .arg(ssh_remote_command("exit 23"))
+            .output()
+            .expect("run wrapper that returns a nonzero status");
+        assert_eq!(output.status.code(), Some(23));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_remote_command_rejects_partial_output_from_failed_decoders() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(shell) = util::which_path("sh") else {
+            return;
+        };
+        let temp = tempfile::tempdir().expect("create decoder fixture");
+        let sentinel = temp.path().join("must-not-exist");
+        let fake_decoder = temp.path().join("base64");
+        let partial = format!(":; touch {}", sentinel.display());
+        std::fs::write(
+            &fake_decoder,
+            format!(
+                "#!/bin/sh\nprintf '%s' {}\nexit 1\n",
+                util::sh_quote(&partial)
+            ),
+        )
+            .expect("write failing decoder");
+        let mut permissions = std::fs::metadata(&fake_decoder)
+            .expect("read decoder metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_decoder, permissions).expect("make decoder executable");
+
+        let script = format!("printf 'decoded script ran'; touch {}", sentinel.display());
+        let output = Command::new(shell)
+            .arg("-c")
+            .arg(ssh_remote_command(&script))
+            .env("PATH", temp.path())
+            .output()
+            .expect("run wrapper with failing decoder");
+        assert!(!output.status.success());
+        assert!(!sentinel.exists(), "partial decoder output must not be evaluated");
+        assert!(output.stdout.is_empty());
     }
 
     #[test]
@@ -3078,9 +3233,10 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        let decoded = decode_ssh_wrapper(&last);
         assert!(
-            last.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
-            "{last}"
+            decoded.starts_with("env GIT_EDITOR=: X='a b' git -C /r/wt rebase -i"),
+            "{decoded}"
         );
 
         let local = GitLoc::from_db("/wt/x", None);
@@ -3128,7 +3284,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(last.contains("cd /r/wt && gh pr view"));
+        assert_eq!(last, ssh_remote_command("cd /r/wt && gh pr view"));
     }
 
     #[test]
