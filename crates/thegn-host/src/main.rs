@@ -1289,6 +1289,25 @@ fn user_error_message(error: &anyhow::Error) -> String {
         .to_string()
 }
 
+const GENERIC_USER_ERROR: &str =
+    "The command could not complete. Check the command options and current daemon state, then retry.";
+
+fn write_startup_error_log(error: &anyhow::Error, path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return false;
+    };
+    crate::platform::restrict_file_owner_only(path);
+    let chain = thegn_core::log_redact::redact_text(&format!("{error:#}"));
+    std::io::Write::write_all(&mut file, format!("startup error:\n{chain}\n").as_bytes())
+        .is_ok()
+}
+
 fn main() -> std::process::ExitCode {
     thegn_svc::install_ring_crypto_provider();
     match run_main() {
@@ -1314,7 +1333,22 @@ fn main() -> std::process::ExitCode {
                 // crash to report: exit cleanly.
                 return std::process::ExitCode::from(cmd::EXIT_OK as u8);
             }
-            thegn_core::msg::error(&user_error_message(&error));
+            let message = user_error_message(&error);
+            if message == GENERIC_USER_ERROR {
+                let log_path = thegn_core::util::xdg_state_home()
+                    .join("thegn/logs/thegn-stderr.log");
+                let chain = thegn_core::log_redact::redact_text(&format!("{error:#}"));
+                if std::env::var_os("THEGN_LOG").is_some() {
+                    thegn_core::msg::write_stderr_line(&thegn_core::msg::terminal_safe(
+                        &format!("thegn startup error details:\n{chain}"),
+                    ));
+                }
+                let path_hint = format!(" Diagnostic details: {:?}", log_path);
+                thegn_core::msg::error(&format!("{message}{path_hint}"));
+                write_startup_error_log(&error, &log_path);
+            } else {
+                thegn_core::msg::error(&message);
+            }
             std::process::ExitCode::from(code as u8)
         }
     }
@@ -1336,6 +1370,20 @@ mod user_error_tests {
         assert!(!message.contains("rusqlite"));
         assert!(!message.contains("SENTINEL_TOKEN"));
         assert!(!message.contains("/home/foreign-user"));
+    }
+
+    #[test]
+    fn unclassified_error_chain_is_redacted_and_written_to_stderr_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/thegn-stderr.log");
+        let error = anyhow::anyhow!("request failed: TOKEN=live-secret\ncaused by: disk is full");
+
+        assert!(super::write_startup_error_log(&error, &path));
+
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(contents.contains("request failed"));
+        assert!(contents.contains("disk is full"));
+        assert!(!contents.contains("live-secret"));
     }
 
     #[test]

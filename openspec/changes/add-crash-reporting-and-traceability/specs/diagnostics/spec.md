@@ -125,8 +125,9 @@ target — and nothing else — regardless of `THEGN_LOG`. This layer MUST
 perform no file or terminal I/O until a crash report or debug bundle is
 requested, MUST add no polling or wake source, and sub-WARN callsites MUST
 impose only a cached-interest check. File and stderr log sinks SHALL remain
-opt-in exactly as today (`THEGN_LOG` / `[log]`): unset means no sink is
-installed and no log file is written.
+opt-in exactly as today (`THEGN_LOG` / `[log]`): unset means no tracing sink is
+installed and no tracing log file is written. An unclassified startup error
+record is the exception described below.
 
 #### Scenario: No sink and no I/O when logging is off
 
@@ -139,6 +140,27 @@ installed and no log file is written.
 - **WHEN** warnings were emitted before a panic in a session with no log
   sink
 - **THEN** the crash report contains those warnings from the ring tail
+
+### Requirement: Unclassified startup failures leave a redacted diagnostic
+
+When startup returns an unclassified error, thegn SHALL append its full error
+chain to `thegn-stderr.log` in the state log directory, even when tracing
+logs are disabled. The chain MUST pass through the standard text redactor
+before persistence. The generic terminal message SHALL continue to hide the
+internal error details and SHALL name the log path. When `THEGN_LOG` is set,
+the same redacted chain SHALL also be printed to stderr.
+
+#### Scenario: Startup fails before the compositor opens stderr capture
+
+- **WHEN** startup fails with an unclassified error before the compositor
+  redirects stderr and `THEGN_LOG` is unset
+- **THEN** the full redacted error chain is appended to `thegn-stderr.log` and
+  the terminal shows the generic message with the log path
+
+#### Scenario: THEGN_LOG exposes an unclassified startup failure
+
+- **WHEN** startup fails with an unclassified error and `THEGN_LOG` is set
+- **THEN** the redacted error chain is written to the log file and stderr
 
 ### Requirement: Log lines carry process and run identity
 
