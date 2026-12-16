@@ -3595,78 +3595,94 @@ fn tab_strip_keeps_long_agent_titles_and_active_chip_visible() {
 
 #[test]
 fn strip_lists_all_tabs_wide() {
-    for count in [1, 5, 30] {
+    let cases = [
+        (1, 40, vec!["1"]),
+        (1, 80, vec!["1"]),
+        (1, 120, vec!["1"]),
+        (5, 40, vec!["1", "2", "3", "4", "5"]),
+        (5, 80, vec!["1", "2", "3", "4", "5"]),
+        (5, 120, vec!["1", "2", "3", "4", "5"]),
+        (
+            30,
+            40,
+            vec!["‹23", "24", "25", "26", "27", "28", "29", "30"],
+        ),
+        (
+            30,
+            80,
+            vec![
+                "‹15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+                "27", "28", "29", "30",
+            ],
+        ),
+        (
+            30,
+            120,
+            vec![
+                "‹6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18",
+                "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+            ],
+        ),
+    ];
+    for (count, cols, expected_chips) in cases {
         let model = FrameModel {
             tabs: (0..count).map(|index| (index + 1).to_string()).collect(),
             active_tab: count - 1,
             ..FrameModel::default()
         };
-        for cols in [40usize, 80, 120] {
-            let strip = Rect {
-                x: 0,
-                y: 0,
-                cols,
-                rows: 1,
-            };
-            let mut surface = Surface::new(cols, 1);
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        let preset = theme::preset("light").expect("shipped theme preset");
+        with_test_palette(preset.clone(), || {
             draw_center_tabs(&mut surface, strip, &model);
             let row = lines(&surface).remove(0);
-            let chips = strip_chip_layout(&model, strip);
-            let rendered_tabs: Vec<_> = chips
-                .iter()
-                .filter_map(|chip| chip.tab_index)
-                .collect();
-            let announced_hidden: usize = chips
-                .iter()
-                .filter(|chip| chip.tab_index.is_none())
-                .map(|chip| {
-                    chip.text
-                        .strip_prefix('‹')
-                        .or_else(|| chip.text.strip_prefix('+'))
-                        .or_else(|| chip.text.strip_suffix('›'))
-                        .expect("overflow controls carry their hidden-tab count")
-                        .parse::<usize>()
-                        .expect("overflow controls carry a numeric count")
-                })
-                .sum();
+            let mut expected_row = " ".to_string();
+            for (index, chip) in expected_chips.iter().enumerate() {
+                if index > 0 {
+                    expected_row.push(' ');
+                }
+                if chip.starts_with('‹') || chip.starts_with('+') {
+                    expected_row.push_str(chip);
+                } else {
+                    expected_row.push(' ');
+                    expected_row.push_str(chip);
+                    expected_row.push(' ');
+                }
+            }
+            expected_row.push_str(&" ".repeat(cols.saturating_sub(expected_row.chars().count())));
+            assert_eq!(row, expected_row, "{count} tabs at {cols} cols");
 
-            assert!(rendered_tabs.windows(2).all(|pair| pair[0] < pair[1]));
-            assert!(rendered_tabs.contains(&model.active_tab));
-            assert_eq!(announced_hidden, count - rendered_tabs.len());
-            assert!(chips.iter().all(|chip| {
-                row.chars()
-                    .skip(chip.x)
-                    .take(chip.width)
-                    .collect::<String>()
-                    == if chip.tab_index.is_some() && chip.padded {
-                        format!(" {} ", chip.text)
-                    } else {
-                        chip.text.clone()
-                    }
-            }));
-            assert!(chips
-                .last()
-                .is_none_or(|chip| chip.x + chip.width <= cols));
-            let active = chips
+            let active = expected_chips.last().unwrap();
+            assert!(
+                row.contains(*active),
+                "focused tab {active:?} missing from {row:?}"
+            );
+            let chips = strip_chip_layout(&model, strip);
+            let active_chip = chips
                 .iter()
                 .find(|chip| chip.tab_index == Some(model.active_tab))
                 .expect("the active tab is always painted");
             let active_bg =
                 theme_color(&theme::blend_over(&focus_rgb(), &panel_rgb(), 0.28));
+            let inactive_chip = chips.iter().find(|chip| {
+                chip.tab_index.is_some_and(|index| index != model.active_tab)
+            });
             let cells = surface.screen_cells();
-            for cell in cells[0].iter().skip(active.x).take(active.width) {
+            for cell in cells[0].iter().skip(active_chip.x).take(active_chip.width) {
                 assert_eq!(cell.attrs().background(), active_bg);
             }
-
-            if count <= 5 && cols == 120 {
-                assert_eq!(rendered_tabs, (0..count).collect::<Vec<_>>());
-                for chip in &chips {
-                    if let Some(index) = chip.tab_index {
-                        assert_eq!(chip.text, model.tabs[index]);
-                    }
+            if let Some(inactive) = inactive_chip {
+                let inactive_bg = theme_color(slot_rgb(&preset, S::Panel));
+                for cell in cells[0].iter().skip(inactive.x).take(inactive.width) {
+                    assert_eq!(cell.attrs().background(), inactive_bg);
                 }
             }
-        }
+        });
     }
 }
 
@@ -3680,15 +3696,24 @@ fn strip_overflow_shows_plus_n() {
     let strip = Rect {
         x: 0,
         y: 0,
-        cols: 18,
+        cols: 12,
         rows: 1,
     };
     let chips = strip_chip_layout(&model, strip);
     let mut surface = Surface::new(strip.cols, strip.rows);
     draw_center_tabs(&mut surface, strip, &model);
 
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is painted");
     assert!(chips.iter().any(|chip| chip.text == "+29"));
-    assert!(lines(&surface)[0].contains("+29"));
+    let row = lines(&surface).remove(0);
+    assert!(row.contains("+29"));
+    assert!(
+        row.contains(active.text.as_str()),
+        "focused chip missing from {row:?}"
+    );
 }
 
 #[test]
@@ -3708,6 +3733,13 @@ fn focused_tab_never_dropped_when_narrow() {
     assert!(chips
         .iter()
         .any(|chip| chip.tab_index == Some(model.active_tab)));
+    let mut surface = Surface::new(strip.cols, strip.rows);
+    draw_center_tabs(&mut surface, strip, &model);
+    let active = chips
+        .iter()
+        .find(|chip| chip.tab_index == Some(model.active_tab))
+        .expect("the focused tab is laid out");
+    assert!(lines(&surface)[0].contains(active.text.as_str()));
 }
 
 #[test]
@@ -3719,57 +3751,35 @@ fn strip_repaints_after_tab_added() {
         rows: 1,
     };
     let mut surface = Surface::new(strip.cols, strip.rows);
-    let mut model = FrameModel {
-        tabs: vec!["shell".into()],
-        active_tab: 0,
-        ..FrameModel::default()
+    let mut session = crate::session::Session {
+        id: "frame-refresh".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "app/home",
+            crate::session::GroupKind::Home,
+            "/tmp/app",
+        )],
+        active: 0,
     };
+    let mut model = FrameModel::default();
+    let mut sidebar = crate::run::SidebarState::default();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
     draw_center_tabs(&mut surface, strip, &model);
     let initial = lines(&surface).remove(0);
 
-    model.tabs.push("agent task".into());
-    model.active_tab = 1;
+    session.active_group_mut().unwrap().add_tab();
+    session.active_tab_mut().unwrap().title = "agent task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
     draw_center_tabs(&mut surface, strip, &model);
     let added = lines(&surface).remove(0);
     assert_ne!(initial, added);
     assert!(added.contains("agent task"), "{added:?}");
 
-    model.tabs[1] = "renamed task".into();
+    session.active_tab_mut().unwrap().title = "renamed task".into();
+    crate::handlers::switch::refresh_tab_model(&mut model, &session, &mut sidebar);
     draw_center_tabs(&mut surface, strip, &model);
     let renamed = lines(&surface).remove(0);
     assert_ne!(added, renamed);
     assert!(renamed.contains("renamed task"), "{renamed:?}");
-}
-
-#[test]
-fn strip_includes_agent_opened_tab() {
-    let model = FrameModel {
-        tabs: vec![
-            "agent opened".into(),
-            "agent resumed".into(),
-            "agent forked".into(),
-        ],
-        active_tab: 2,
-        ..FrameModel::default()
-    };
-    let strip = Rect {
-        x: 0,
-        y: 0,
-        cols: 120,
-        rows: 1,
-    };
-    let chips = strip_chip_layout(&model, strip);
-    let mut surface = Surface::new(strip.cols, strip.rows);
-    draw_center_tabs(&mut surface, strip, &model);
-    let row = lines(&surface).remove(0);
-
-    assert_eq!(
-        chips.iter().filter_map(|chip| chip.tab_index).collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
-    for title in &model.tabs {
-        assert!(row.contains(title), "tab {title:?} missing from {row:?}");
-    }
 }
 
 #[test]
