@@ -1,8 +1,8 @@
 //! `thegn list` — inventory of managed worktrees, reconciled against git.
 
 use anyhow::Result;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::models::WorktreeView;
@@ -23,6 +23,10 @@ fn age_label(created_at: i64) -> String {
     }
 }
 
+fn count_as_i64(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
 fn merge_gone_listing(out: &mut Vec<WorktreeView>, mut gone: WorktreeView) {
     if let Some(listed) = out.iter_mut().find(|listed| listed.path == gone.path) {
         listed.folder_gone = true;
@@ -30,6 +34,24 @@ fn merge_gone_listing(out: &mut Vec<WorktreeView>, mut gone: WorktreeView) {
         gone.folder_gone = true;
         out.push(gone);
     }
+}
+
+fn read_git_listings(
+    repos: &[String],
+    mut read: impl FnMut(&Path) -> Option<Vec<(String, Option<String>)>>,
+) -> HashMap<String, Option<HashMap<PathBuf, Option<String>>>> {
+    repos
+        .iter()
+        .map(|repo_path| {
+            let listed = read(Path::new(repo_path)).map(|worktrees| {
+                worktrees
+                    .into_iter()
+                    .map(|(path, branch)| (PathBuf::from(path), branch))
+                    .collect()
+            });
+            (repo_path.clone(), listed)
+        })
+        .collect()
 }
 
 /// All thegn-managed worktrees across known repos, with live git status.
@@ -46,50 +68,96 @@ pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>
         .map(|w| (w.repo_path, w.name))
         .collect();
 
-    let mut repos = db.known_repos()?;
-    repos.sort();
-    repos.dedup();
-
-    let mut out = Vec::new();
-    for repo_path in repos {
-        let name = sessions
-            .get(&repo_path)
-            .cloned()
-            .unwrap_or_else(|| repo::repo_name_from_path(Path::new(&repo_path)));
-        let Some(worktrees) = util::worktree_branches(Path::new(&repo_path)) else {
-            continue;
-        };
-        for (wt_path, wt_branch) in worktrees {
-            let wt_branch = wt_branch.as_deref().unwrap_or("");
-            if wt_path != repo_path && is_managed(&wt_path, wt_branch, cfg) {
-                out.push(view(
-                    &wt_path,
-                    wt_branch,
-                    &name,
-                    &repo_path,
-                    &meta,
-                ));
-            }
-        }
-    }
     let mut ambient_cache = HashMap::new();
-    let mut git_cache = HashMap::new();
-    for row in registry {
-        let is_remote = crate::hydrate::row_is_remote_effective(
+    let mut local_registry_repos = HashSet::new();
+    let mut remote_registry_repos = HashSet::new();
+    let mut remote_registry_paths = HashSet::new();
+    for row in &registry {
+        if crate::hydrate::row_is_remote_effective(
             db,
             cfg,
             &row.location,
             row.env_name.as_deref(),
             &row.repo_root,
             &mut ambient_cache,
-        );
-        if is_remote {
+        ) {
+            remote_registry_repos.insert(row.repo_root.clone());
+            remote_registry_paths.insert(row.worktree.clone());
+        } else {
+            local_registry_repos.insert(row.repo_root.clone());
+        }
+    }
+    let session_repos: HashSet<_> = sessions.keys().map(String::as_str).collect();
+    let recent_repos: HashSet<_> = db.recent_repos(i64::MAX)?.into_iter().collect();
+
+    let mut repos = db.known_repos()?;
+    repos.retain(|repo| {
+        !remote_registry_repos.contains(repo.as_str())
+            || local_registry_repos.contains(repo)
+            || session_repos.contains(repo.as_str())
+            || recent_repos.contains(repo)
+    });
+    repos.sort();
+    repos.dedup();
+
+    // One worktree listing serves both the display rows and gone-folder
+    // reconciliation. `None` means Git could not prove membership; preserve
+    // the existing fail-safe and treat that registry row as still listed.
+    let git_listings = read_git_listings(&repos, util::worktree_branches);
+    let backend = thegn_svc::git::backend_for(cfg.git.backend);
+
+    let mut out = Vec::new();
+    for repo_path in &repos {
+        let name = sessions
+            .get(repo_path)
+            .cloned()
+            .unwrap_or_else(|| repo::repo_name_from_path(Path::new(repo_path)));
+        let Some(worktrees) = git_listings.get(repo_path).and_then(Option::as_ref) else {
+            continue;
+        };
+        let base = match thegn_core::worktree::default_branch_checked(Path::new(repo_path)) {
+            Ok(branch) => Some(branch),
+            Err(why) => {
+                tracing::warn!(
+                    target: "thegn::list",
+                    repo = %repo_path,
+                    "could not read default branch for worktree counts: {why}"
+                );
+                None
+            }
+        };
+        for (path, branch) in worktrees {
+            let wt_path = path.to_string_lossy().into_owned();
+            let wt_branch = branch.as_deref().unwrap_or("");
+            if !remote_registry_paths.contains(&wt_path)
+                && wt_path != repo_path.as_str()
+                && is_managed(&wt_path, wt_branch, cfg)
+            {
+                out.push(view(
+                    &wt_path,
+                    wt_branch,
+                    &name,
+                    repo_path.as_str(),
+                    base.as_deref(),
+                    backend.as_ref(),
+                    &meta,
+                ));
+            }
+        }
+    }
+    for row in registry {
+        if remote_registry_paths.contains(&row.worktree)
+            || !local_registry_repos.contains(&row.repo_root)
+        {
             continue;
         }
         let checkout_present = crate::hydrate::checkout_present(&row.worktree, &row.repo_root);
         let path_exists = Path::new(&row.worktree).try_exists().unwrap_or(true);
-        let git_listed =
-            crate::hydrate::row_is_git_listed(&row.repo_root, &row.worktree, &mut git_cache);
+        let git_listed = git_listings
+            .get(&row.repo_root)
+            .and_then(Option::as_ref)
+            .map(|paths| paths.contains_key(Path::new(&row.worktree)))
+            .unwrap_or(true);
         if !crate::hydrate::is_folder_gone(false, checkout_present, path_exists, git_listed) {
             continue;
         }
@@ -102,6 +170,8 @@ pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>
             &row.branch,
             &workspace,
             &row.repo_root,
+            None,
+            backend.as_ref(),
             &meta,
         );
         merge_gone_listing(&mut out, gone);
@@ -114,6 +184,8 @@ fn view(
     branch: &str,
     workspace: &str,
     repo_path: &str,
+    base: Option<&str>,
+    backend: &dyn thegn_svc::git::GitBackend,
     meta: &HashMap<String, (i64, String)>,
 ) -> WorktreeView {
     let p = Path::new(path);
@@ -122,20 +194,27 @@ fn view(
     let mut ahead = 0;
     let mut behind = 0;
     if exists {
-        let reads = crate::git_handle::get().glyph_reads(&thegn_core::remote::GitLoc::Local(
-            p.to_path_buf(),
-        ));
-        match &reads.meta {
-            Ok(metadata) => {
-                dirty = i64::from(metadata.dirty_files.unwrap_or_default());
-                ahead = i64::from(metadata.ahead_base.unwrap_or_default());
-                behind = i64::from(metadata.behind_base.unwrap_or_default());
-            }
+        let loc = thegn_core::remote::GitLoc::Local(p.to_path_buf());
+        match backend.status_count(&loc) {
+            Ok(count) => dirty = count_as_i64(count),
             Err(why) => tracing::warn!(
                 target: "thegn::list",
                 path = %p.display(),
-                "could not read worktree status and ahead/behind counts: {why}"
+                "could not read worktree status: {why}"
             ),
+        }
+        if let Some(base) = base {
+            match backend.ahead_behind_from_base(&loc, base) {
+                Ok((ahead_count, behind_count)) => {
+                    ahead = count_as_i64(ahead_count);
+                    behind = count_as_i64(behind_count);
+                }
+                Err(why) => tracing::warn!(
+                    target: "thegn::list",
+                    path = %p.display(),
+                    "could not read worktree ahead/behind counts: {why}"
+                ),
+            }
         }
     }
     let (created_at, agent) = meta.get(path).cloned().unwrap_or((0, String::new()));
@@ -264,6 +343,81 @@ mod tests {
     }
 
     #[test]
+    fn list_count_projection_does_not_cap_counts_above_sidebar_limit() {
+        assert_eq!(super::count_as_i64(1_001), 1_001);
+    }
+
+    #[test]
+    fn repo_listing_is_read_once_and_index_reconciles_live_and_missing_rows() {
+        let repos = vec!["/repo".to_string()];
+        let mut reads = 0;
+        let listings = super::read_git_listings(&repos, |_| {
+            reads += 1;
+            Some(vec![
+                (
+                    "/repo/.worktrees/live".to_string(),
+                    Some("live".to_string()),
+                ),
+                (
+                    "/repo/.worktrees/missing".to_string(),
+                    Some("missing".to_string()),
+                ),
+            ])
+        });
+
+        let paths = listings.get("/repo").and_then(Option::as_ref).unwrap();
+        assert!(paths.contains_key(Path::new("/repo/.worktrees/live")));
+        assert!(!paths.contains_key(Path::new("/repo/.worktrees/gone")));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn list_uses_configured_cli_backend_and_skips_remote_checkout() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let repo = dir.path().join("repo");
+        let worktrees = repo.join(".worktrees");
+        std::fs::create_dir_all(&worktrees).expect("create worktree directory");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("seed"), "seed\n").expect("write seed file");
+        git(&repo, &["add", "seed"]);
+        git(&repo, &["commit", "-q", "-m", "seed"]);
+        let local = worktrees.join("local").to_string_lossy().into_owned();
+        let remote = worktrees.join("remote").to_string_lossy().into_owned();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "local", &local, "main"],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "remote", &remote, "main"],
+        );
+
+        let root = repo.to_str().expect("repo path is UTF-8");
+        let db = thegn_core::db::Db::open_memory().expect("open in-memory DB");
+        use thegn_core::store::WorkspaceStore;
+        db.put_workspace(root, "repo", "repo")
+            .expect("register repo");
+        db.put_worktree("repo/local", root, &local, "local", None, None)
+            .expect("register local checkout");
+        db.put_worktree(
+            "repo/remote",
+            root,
+            &remote,
+            "remote",
+            Some("remote-placement"),
+            None,
+        )
+        .expect("register remote checkout");
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.git.backend = thegn_core::config::GitBackendKind::Cli;
+        let rows = super::collect_with_db(&cfg, &db).expect("collect worktree list");
+
+        assert!(rows.iter().any(|row| row.path == local));
+        assert!(rows.iter().all(|row| row.path != remote));
+    }
+
+    #[test]
     fn gone_registry_projection_marks_existing_git_listing_once() {
         let view = |folder_gone| WorktreeView {
             workspace: "repo".into(),
@@ -309,20 +463,21 @@ mod tests {
     }
 
     #[test]
-    fn list_view_reads_status_and_branch_counts_from_git_backend() {
+    fn list_view_reads_uncapped_status_and_base_counts_from_selected_backend() {
         let dir = tempfile::tempdir().expect("temporary repo");
         git(dir.path(), &["init", "-q", "-b", "main"]);
         std::fs::write(dir.path().join("fixture"), "first\n").expect("write fixture");
         git(dir.path(), &["add", "fixture"]);
         git(dir.path(), &["commit", "-q", "-m", "initial"]);
-        std::fs::write(dir.path().join("untracked"), "content\n")
-            .expect("write untracked file");
+        std::fs::write(dir.path().join("untracked"), "content\n").expect("write untracked file");
 
         let row = super::view(
             dir.path().to_str().expect("fixture path is UTF-8"),
             "main",
             "repo",
             dir.path().to_str().expect("fixture path is UTF-8"),
+            Some("main"),
+            thegn_svc::git::backend_for(thegn_core::config::GitBackendKind::Gix).as_ref(),
             &std::collections::HashMap::new(),
         );
 
@@ -331,4 +486,107 @@ mod tests {
         assert_eq!(row.behind, 0);
     }
 
+    #[test]
+    fn list_view_keeps_status_when_commit_metadata_is_unavailable() {
+        let dir = tempfile::tempdir().expect("temporary repo");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("untracked"), "content\n").expect("write untracked file");
+
+        let backend = thegn_svc::git::backend_for(thegn_core::config::GitBackendKind::Gix);
+        let row = super::view(
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            "main",
+            "repo",
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            None,
+            backend.as_ref(),
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(row.dirty, 1);
+        assert_eq!(row.ahead, 0);
+        assert_eq!(row.behind, 0);
+    }
+
+    #[test]
+    fn list_view_does_not_cap_large_dirty_counts() {
+        let dir = tempfile::tempdir().expect("temporary repo");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        for index in 0..1_001 {
+            std::fs::write(dir.path().join(format!("untracked-{index}")), "content\n")
+                .expect("write untracked file");
+        }
+
+        let backend = thegn_svc::git::backend_for(thegn_core::config::GitBackendKind::Gix);
+        let row = super::view(
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            "main",
+            "repo",
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            None,
+            backend.as_ref(),
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(row.dirty, 1_001);
+    }
+
+    #[test]
+    fn list_view_counts_detached_head_against_repo_base() {
+        let dir = tempfile::tempdir().expect("temporary repo");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("first"), "first\n").expect("write first commit");
+        git(dir.path(), &["add", "first"]);
+        git(dir.path(), &["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.path().join("second"), "second\n").expect("write second commit");
+        git(dir.path(), &["add", "second"]);
+        git(dir.path(), &["commit", "-q", "-m", "second"]);
+        git(dir.path(), &["checkout", "-q", "--detach", "HEAD~1"]);
+
+        let backend = thegn_svc::git::backend_for(thegn_core::config::GitBackendKind::Gix);
+        let row = super::view(
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            "HEAD",
+            "repo",
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            Some("main"),
+            backend.as_ref(),
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(row.ahead, 0);
+        assert_eq!(row.behind, 1);
+    }
+
+    #[test]
+    fn list_view_preserves_nonzero_ahead_and_behind_counts() {
+        let dir = tempfile::tempdir().expect("temporary repo");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("first"), "first\n").expect("write first commit");
+        git(dir.path(), &["add", "first"]);
+        git(dir.path(), &["commit", "-q", "-m", "first"]);
+        git(dir.path(), &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(dir.path().join("topic"), "topic\n").expect("write topic commit");
+        git(dir.path(), &["add", "topic"]);
+        git(dir.path(), &["commit", "-q", "-m", "topic"]);
+        git(dir.path(), &["checkout", "-q", "main"]);
+        std::fs::write(dir.path().join("main"), "main\n").expect("write main commit");
+        git(dir.path(), &["add", "main"]);
+        git(dir.path(), &["commit", "-q", "-m", "main"]);
+        git(dir.path(), &["checkout", "-q", "topic"]);
+
+        let backend = thegn_svc::git::backend_for(thegn_core::config::GitBackendKind::Gix);
+        let row = super::view(
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            "topic",
+            "repo",
+            dir.path().to_str().expect("fixture path is UTF-8"),
+            Some("main"),
+            backend.as_ref(),
+            &std::collections::HashMap::new(),
+        );
+
+        assert_eq!(row.ahead, 1);
+        assert_eq!(row.behind, 1);
+    }
 }

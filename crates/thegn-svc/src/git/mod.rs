@@ -421,6 +421,11 @@ pub fn parse_unified_hunks(diff: &str, max_lines: usize) -> Vec<Hunk> {
 /// Reads go native (gix) for local locs; writes and remote stay CLI.
 pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>>;
+    /// Exact number of changed paths, for list surfaces that display an
+    /// uncapped count. Native backends should avoid materializing file rows.
+    fn status_count(&self, loc: &GitLoc) -> Result<usize> {
+        Ok(self.status(loc)?.len())
+    }
     fn dirty_and_count(&self, loc: &GitLoc, cap: u32) -> Result<(bool, Option<u32>)> {
         let status = self.status(loc)?;
         let count = branch_meta::dirty_count(status.len(), cap).unwrap_or_default();
@@ -453,6 +458,27 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// branch. `None` when the branch has no configured upstream (or HEAD is
     /// detached) — the sidebar simply omits the ↑/↓ glyphs in that case.
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>>;
+    /// Counts relative to an explicitly selected base, including detached
+    /// HEADs. The pair is `(ahead, behind)`.
+    fn ahead_behind_from_base(&self, loc: &GitLoc, base: &str) -> Result<(usize, usize)> {
+        let output = loc.git_text(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...HEAD"),
+        ])?;
+        let mut counts = output.split_whitespace();
+        let behind = counts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid git rev-list count output"))?
+            .parse::<usize>()?;
+        let ahead = counts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid git rev-list count output"))?
+            .parse::<usize>()?;
+        anyhow::ensure!(counts.next().is_none(), "invalid git rev-list count output");
+        Ok((ahead, behind))
+    }
 
     /// The sidebar glyph's reads — dirty / ahead-behind / current-branch plus
     /// the two `--numstat` diffs — as one unit, each field independently
@@ -3305,7 +3331,9 @@ impl thegn_core::seam::Probe for GixGit {
             ),
         };
         thegn_core::seam::ProbeReport::new("git", "gix", availability)
-            .note("native reads: is_dirty, current_branch, branches, ahead_behind")
+            .note(
+                "native reads: status counts, base counts, is_dirty, current_branch, branches, ahead_behind",
+            )
             .note("writes + everything else: `git` CLI fallback")
     }
 }
@@ -3488,6 +3516,65 @@ impl GitBackend for GixGit {
         let ahead = count_excluding(head_id.detach(), upstream_id.detach())?;
         let behind = count_excluding(upstream_id.detach(), head_id.detach())?;
         Ok(Some((ahead, behind)))
+    }
+
+    fn status_count(&self, loc: &GitLoc) -> Result<usize> {
+        if loc.is_remote() {
+            return self.fallback.status_count(loc);
+        }
+        let (repo, mut status_route) = native_diff::discover_for_routed_status(loc.path())?;
+        let status = read_budget::budgeted_status(&repo).context("gix status")?;
+        with_read_deadline(git_read_timeout(), |interrupt| {
+            let iter = status
+                .should_interrupt_owned(interrupt.clone())
+                .into_iter(Vec::<gix::bstr::BString>::new())
+                .context("gix status iter")?;
+            let mut seen = std::collections::HashSet::<gix::bstr::BString>::new();
+            for item in iter {
+                let item = item.context("gix status item")?;
+                if status_route
+                    .as_mut()
+                    .map_or(Ok(true), |route| route.keep(&item))?
+                {
+                    seen.insert(item.location().to_owned());
+                }
+            }
+            if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("gix status exceeded the git read timeout");
+            }
+            Ok(seen.len())
+        })
+    }
+
+    fn ahead_behind_from_base(&self, loc: &GitLoc, base: &str) -> Result<(usize, usize)> {
+        if loc.is_remote() {
+            return self.fallback.ahead_behind_from_base(loc, base);
+        }
+        let repo = gix::discover(loc.path()).context("gix discover")?;
+        let head = repo.head_id().context("gix head id")?.detach();
+        let base = repo
+            .rev_parse_single(base)
+            .context("gix resolve list base")?
+            .detach();
+        if head == base {
+            return Ok((0, 0));
+        }
+        let count_excluding = |tip: gix::ObjectId, hidden: gix::ObjectId| -> Result<usize> {
+            let walk = repo
+                .rev_walk([tip])
+                .with_hidden([hidden])
+                .all()
+                .context("gix rev_walk")?;
+            let mut count = 0usize;
+            for info in walk {
+                info.map_err(|e| anyhow::anyhow!("gix rev_walk item: {e}"))?;
+                count += 1;
+            }
+            Ok(count)
+        };
+        let ahead = count_excluding(head, base)?;
+        let behind = count_excluding(base, head)?;
+        Ok((ahead, behind))
     }
 
     /// Native line counts, CLI on anything gix can't serve. A remote loc has no

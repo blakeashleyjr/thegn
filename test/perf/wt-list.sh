@@ -13,6 +13,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/fixture.sh disable=SC1091
 source "$HERE/lib/fixture.sh"
+# shellcheck source=test/lib/pty.sh disable=SC1091
+source "$HERE/../lib/pty.sh"
 
 BIN="${TG_PERF_BIN:-target/release/thegn}"
 while [ "$#" -gt 0 ]; do
