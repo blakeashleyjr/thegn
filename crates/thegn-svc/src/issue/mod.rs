@@ -215,6 +215,16 @@ pub struct IssuePage {
     pub next_cursor: Option<String>,
 }
 
+/// A resolved account that can be addressed without relying on a provider's
+/// display label. `provider` and `account` are the router's canonical routing
+/// keys; `display_account` is the label shown to users and cache consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueAccountIdentity {
+    pub provider: String,
+    pub account: String,
+    pub display_account: String,
+}
+
 impl IssueError {
     /// Construct the typed error returned by an absent optional operation.
     pub fn unsupported(op: &'static str) -> Self {
@@ -802,6 +812,155 @@ impl IssueRouter {
 
     pub fn is_configured(&self) -> bool {
         !self.inner.is_empty()
+    }
+
+    /// Enumerate resolved provider/account identities in stable router order.
+    pub fn list_accounts(&self) -> Vec<IssueAccountIdentity> {
+        self.inner
+            .iter()
+            .map(|backend| IssueAccountIdentity {
+                provider: backend.inner.provider_id().to_owned(),
+                account: backend.account.clone(),
+                display_account: backend.display_account.clone(),
+            })
+            .collect()
+    }
+
+    /// Read one account's issue page. Account selection is exact on the
+    /// canonical provider and account keys; display labels are never routing
+    /// identities. Backends without native paging are adapted by slicing a
+    /// complete legacy list using a router-owned offset continuation.
+    pub async fn list_account_page(
+        &self,
+        identity: &IssueAccountIdentity,
+        filter: &IssueFilter,
+        limit: usize,
+        continuation: Option<&str>,
+    ) -> Result<IssuePage, IssueError> {
+        thegn_core::issue::IssueRef::new(
+            identity.provider.clone(),
+            identity.account.clone(),
+            format!("{}:page", identity.provider),
+        )
+        .map_err(|error| IssueError::Parse(format!("invalid issue account identity: {error}")))?;
+        if limit == 0 {
+            return Err(IssueError::Policy("issue page limit must be positive"));
+        }
+        let backend = self
+            .inner
+            .iter()
+            .find(|backend| {
+                backend.inner.provider_id() == identity.provider
+                    && backend.account == identity.account
+            })
+            .ok_or_else(|| IssueError::UnknownAccount {
+                provider: identity.provider.clone(),
+                account: identity.account.clone(),
+            })?;
+        if (filter.team.is_some() || !filter.labels.is_empty())
+            && backend.inner.provider_id() != "linear"
+        {
+            return Err(IssueError::unsupported(
+                "team and label filters for non-Linear providers",
+            ));
+        }
+
+        let mut page_filter = filter.clone();
+        page_filter.limit = limit;
+        page_filter.cursor = None;
+        match backend
+            .inner
+            .list_issues_page(&page_filter, continuation)
+            .await
+        {
+            Ok(page) => Self::validate_account_page(page, backend),
+            Err(IssueError::Unsupported("issue list pagination")) => {
+                self.list_legacy_account_page(backend, filter, limit, continuation)
+                    .await
+            }
+            Err(IssueError::PartialList { issues, reason }) => {
+                let (valid, _) = validate_account_page_issues(
+                    issues,
+                    &backend.account,
+                    backend.inner.provider_id(),
+                );
+                Err(IssueError::PartialList {
+                    issues: stamp_issues(valid, &backend.account),
+                    reason,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn validate_account_page(
+        mut page: IssuePage,
+        backend: &AccountBackend,
+    ) -> Result<IssuePage, IssueError> {
+        let provider = backend.inner.provider_id();
+        let (valid, dropped) =
+            validate_account_page_issues(page.issues, &backend.account, provider);
+        if dropped {
+            return Err(IssueError::PartialList {
+                issues: stamp_issues(valid, &backend.account),
+                reason: "tracker rows failed identity validation",
+            });
+        }
+        page.issues = stamp_issues(valid, &backend.account);
+        Ok(page)
+    }
+
+    async fn list_legacy_account_page(
+        &self,
+        backend: &AccountBackend,
+        filter: &IssueFilter,
+        limit: usize,
+        continuation: Option<&str>,
+    ) -> Result<IssuePage, IssueError> {
+        let offset = match continuation {
+            None => 0,
+            Some(cursor) => cursor
+                .strip_prefix("legacy-offset:")
+                .and_then(|offset| offset.parse::<usize>().ok())
+                .filter(|offset| *offset > 0)
+                .ok_or_else(|| IssueError::Parse("invalid legacy issue continuation".into()))?,
+        };
+        let mut full_filter = filter.clone();
+        full_filter.limit = 0;
+        full_filter.cursor = None;
+        let issues = match backend.inner.list_issues(&full_filter).await {
+            Ok(issues) => issues,
+            Err(IssueError::PartialList { issues, reason }) => {
+                let (valid, _) = validate_account_page_issues(
+                    issues,
+                    &backend.account,
+                    backend.inner.provider_id(),
+                );
+                return Err(IssueError::PartialList {
+                    issues: stamp_issues(valid, &backend.account),
+                    reason,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let (valid, dropped) =
+            validate_account_page_issues(issues, &backend.account, backend.inner.provider_id());
+        if dropped {
+            return Err(IssueError::PartialList {
+                issues: stamp_issues(valid, &backend.account),
+                reason: "tracker rows failed identity validation",
+            });
+        }
+        let end = offset.saturating_add(limit).min(valid.len());
+        if offset > valid.len() {
+            return Err(IssueError::Parse("legacy issue continuation is out of range".into()));
+        }
+        let page = valid[offset..end].to_vec();
+        let next_cursor = (end < valid.len()).then(|| format!("legacy-offset:{end}"));
+        Ok(IssuePage {
+            issues: stamp_issues(page, &backend.account),
+            next_cursor,
+        })
     }
 
     /// Locate the backend owning an id. Provider namespaces are matched by
@@ -1501,6 +1660,40 @@ fn validate_issues(issues: Vec<Issue>, account: &str, provider: &str) -> (Vec<Is
                 dropped = true;
                 tracing::warn!(account, provider, error = %error, "issue identity rejected");
                 false
+            }
+        })
+        .collect();
+    (valid, dropped)
+}
+
+/// Validate rows at the account-page boundary, where the selected backend is
+/// also authoritative for the provider namespace.
+fn validate_account_page_issues(
+    issues: Vec<Issue>,
+    account: &str,
+    provider: &str,
+) -> (Vec<Issue>, bool) {
+    let mut dropped = false;
+    let valid = issues
+        .into_iter()
+        .filter(|issue| {
+            if issue.provider != provider {
+                dropped = true;
+                tracing::warn!(
+                    account,
+                    provider,
+                    returned_provider = %issue.provider,
+                    "issue provider identity rejected"
+                );
+                return false;
+            }
+            match validate_issue_identity(issue) {
+                Ok(()) => true,
+                Err(error) => {
+                    dropped = true;
+                    tracing::warn!(account, provider, error = %error, "issue identity rejected");
+                    false
+                }
             }
         })
         .collect();
@@ -2375,6 +2568,168 @@ mod tests {
                 .unwrap();
         }
         router
+    }
+
+    #[test]
+    fn account_pages_keep_same_provider_accounts_distinct_and_page_legacy_lists() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for (account, label, issues) in [
+            (
+                "workspace-a",
+                "Workspace A",
+                vec![fixed_issue("shared"), fixed_issue("a-only")],
+            ),
+            (
+                "workspace-b",
+                "Workspace B",
+                vec![fixed_issue("shared"), fixed_issue("b-only")],
+            ),
+        ] {
+            router
+                .push_backend_with_display_account(
+                    account.into(),
+                    label.into(),
+                    Box::new(FixedBackend {
+                        id: "linear".into(),
+                        issues,
+                    }),
+                )
+                .unwrap();
+        }
+        let accounts = router.list_accounts();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].provider, "linear");
+        assert_eq!(accounts[0].account, "workspace-a");
+        assert_eq!(accounts[0].display_account, "Workspace A");
+        assert_eq!(accounts[1].account, "workspace-b");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first = runtime
+            .block_on(router.list_account_page(&accounts[1], &IssueFilter::default(), 1, None))
+            .unwrap();
+        assert_eq!(first.issues.len(), 1);
+        assert_eq!(first.issues[0].id, "linear:shared");
+        assert_eq!(first.issues[0].account.as_deref(), Some("workspace-b"));
+        let second = runtime
+            .block_on(router.list_account_page(
+                &accounts[1],
+                &IssueFilter::default(),
+                1,
+                first.next_cursor.as_deref(),
+            ))
+            .unwrap();
+        assert_eq!(second.issues[0].id, "linear:b-only");
+        assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn account_page_reads_keep_input_order_when_completions_interleave() {
+        let router = ordering_router();
+        let accounts = router.list_accounts();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pages = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(
+                    router.list_account_page(
+                        &accounts[0],
+                        &IssueFilter::default(),
+                        10,
+                        None,
+                    ),
+                    router.list_account_page(
+                        &accounts[1],
+                        &IssueFilter::default(),
+                        10,
+                        None,
+                    ),
+                )
+            })
+            .await
+        })
+        .expect("the later account must finish first and release account A");
+        let first = pages.0.unwrap();
+        let second = pages.1.unwrap();
+        assert_eq!(first.issues[0].account.as_deref(), Some("A"));
+        assert_eq!(second.issues[0].account.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn account_page_rejects_unknown_identity_and_unsupported_account_scope() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend(
+                "jira-account".into(),
+                Box::new(FixedBackend {
+                    id: "jira".into(),
+                    issues: vec![Issue {
+                        id: "jira:ONE-1".into(),
+                        number: "ONE-1".into(),
+                        provider: "jira".into(),
+                        url: "https://example.com/ONE-1".into(),
+                        ..Default::default()
+                    }],
+                }),
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut identity = router.list_accounts().remove(0);
+        identity.account = "missing-account".into();
+        assert!(matches!(
+            runtime.block_on(router.list_account_page(
+                &identity,
+                &IssueFilter::default(),
+                5,
+                None,
+            )),
+            Err(IssueError::UnknownAccount { .. })
+        ));
+
+        let identity = router.list_accounts().remove(0);
+        assert!(matches!(
+            runtime.block_on(router.list_account_page(
+                &identity,
+                &IssueFilter {
+                    team: Some("TEAM".into()),
+                    ..Default::default()
+                },
+                5,
+                None,
+            )),
+            Err(IssueError::Unsupported("team and label filters for non-Linear providers"))
+        ));
+    }
+
+    #[test]
+    fn legacy_account_page_preserves_typed_provider_failures() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend("partial-account".into(), Box::new(PartialListBackend))
+            .unwrap();
+        let identity = router.list_accounts().remove(0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(router.list_account_page(
+                &identity,
+                &IssueFilter::default(),
+                10,
+                None,
+            )),
+            Err(IssueError::PartialList { issues, .. })
+                if issues.len() == 1
+                    && issues[0].account.as_deref() == Some("partial-account")
+        ));
     }
 
     impl IssueBackend for BarrierBackend {
