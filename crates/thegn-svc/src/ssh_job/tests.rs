@@ -193,9 +193,15 @@ fn the_ssh_argv_carries_the_jump_host_and_the_quoted_script() {
     assert_eq!(argv[host + 1], "--");
     let remote = &argv[host + 2];
     assert_eq!(argv.len(), host + 3, "the remote command is one word");
-    assert!(
-        remote.starts_with("sh -c 'echo $1' thegn-ssh-job 'it'\\''s'"),
-        "{remote}"
+    assert_eq!(
+        remote,
+        &thegn_core::remote::ssh_remote_command(&thegn_core::util::sh_join(&[
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo $1".to_owned(),
+            "thegn-ssh-job".to_owned(),
+            "it's".to_owned(),
+        ]))
     );
 }
 

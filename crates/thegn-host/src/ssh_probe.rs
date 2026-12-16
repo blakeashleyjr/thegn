@@ -324,6 +324,26 @@ mod tests {
     use super::*;
     use thegn_core::placement::TransportKind;
 
+    fn decoded_remote_command(command: &str) -> String {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let payload = command
+            .strip_prefix(PREFIX)
+            .and_then(|command| {
+                command
+                    .split_once(" | base64 -d 2>/dev/null)")
+                    .map(|(payload, _)| payload)
+            })
+            .expect("fixed SSH wrapper");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH command"),
+        )
+        .expect("SSH command is UTF-8")
+    }
+
     fn ssh() -> SshPlacement {
         SshPlacement::plain("test-host".into(), 22, false, TransportKind::Ssh)
     }
@@ -333,8 +353,9 @@ mod tests {
         let status = probe_with(&ssh(), Some("/srv/worktree"), |argv, timeout| {
             assert_eq!(timeout, PROBE_TIMEOUT);
             assert_eq!(argv[0], "ssh");
-            assert!(argv.iter().any(|arg| arg.contains("dtach")));
-            assert!(argv.iter().any(|arg| arg.contains("mosh-server")));
+            let script = decoded_remote_command(argv.last().expect("SSH command"));
+            assert!(script.contains("dtach"), "{script}");
+            assert!(script.contains("mosh-server"), "{script}");
             Some((
                 SshProbeResult::Reachable,
                 format!("{PROBE_MARKER} DTACH=1 MOSH=0"),
@@ -355,10 +376,7 @@ mod tests {
             ("DTACH=0 MOSH=0", false, false),
         ] {
             let status = probe_with(&ssh(), None, |argv, _| {
-                // OpenSSH joins arguments after the host into one remote command.
-                // control_argv quotes the whole `sh -lc <script>` invocation so
-                // that joining and reparsing preserves the script as one argument.
-                let remote_command = argv.last().expect("quoted remote command");
+                let remote_command = decoded_remote_command(argv.last().expect("SSH command"));
                 assert!(remote_command.contains("/bin/sh"), "{remote_command}");
                 assert!(remote_command.contains("-lc"), "{remote_command}");
                 assert!(
