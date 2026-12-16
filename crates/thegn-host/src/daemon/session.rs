@@ -170,6 +170,8 @@ pub(crate) struct SessionMeta {
     pub id: String,
     pub worktree: Option<String>,
     pub program: String,
+    /// Set only after the daemon validates a configured `AgentLaunch`.
+    pub agent_launch: bool,
     pub cwd: Option<String>,
     pub created_at_ms: i64,
     /// The PTY child's pid, exposed in listings so a same-host compositor can
@@ -368,10 +370,11 @@ impl SessionActor {
         tombs: Arc<tokio::sync::Mutex<Graveyard<Tombstone>>>,
         db: super::service::SharedDb,
         cfg: Arc<Config>,
+        agent_launch: bool,
         fork_handoff: Option<std::path::PathBuf>,
         daemon_id: String,
     ) -> Self {
-        let has_agent = is_agent_program(&meta.program, &cfg);
+        let has_agent = agent_launch || is_agent_program(&meta.program, &cfg);
         if has_agent && let Ok(mut live) = live.lock() {
             live.agent = true;
             live.agent_state = Some(PaneAgentState::Idle);
@@ -1705,9 +1708,7 @@ pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
         || cfg
             .agents
             .iter()
-            .any(|a| {
-                a.name == program || crate::pane::agent_program_name(&a.command, &a.name) == program
-            })
+            .any(|a| crate::pane::agent_program_name(&a.command, &a.name) == program)
 }
 
 pub(crate) fn state_str(s: PaneAgentState) -> &'static str {
@@ -1902,6 +1903,7 @@ mod tests {
             id: id.into(),
             worktree: Some("/wt/a".into()),
             program: program.into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
@@ -2011,6 +2013,7 @@ mod tests {
             tombs.clone(),
             db.clone(),
             Arc::new(cfg),
+            false,
             None,
             "test-daemon".into(),
         );
