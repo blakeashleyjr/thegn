@@ -1489,7 +1489,7 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
     let remaining = MAX_DIAGNOSTICS.saturating_sub(diagnostics.len());
     let full_line_budget = MAX_LINE.min(remaining);
     let mut complete = heading.clone();
-    let mut complete_fits = complete.len() + 1 <= full_line_budget;
+    let mut complete_fits = complete.len() < full_line_budget;
     for landed in &plan.landed {
         let item = format!(" {}={}", landed.branch.name, landed.branch.tip);
         let sanitized: String = item.chars().filter(|c| diagnostic_char(*c)).collect();
@@ -1524,7 +1524,7 @@ fn record_gate_sources(diagnostics: &mut String, base: &str, plan: &FoldPlan) {
         }
         line.push_str(&sanitized);
     }
-    if truncated && line.len() + source_marker.len() + 1 <= line_budget {
+    if truncated && line.len() + source_marker.len() < line_budget {
         line.push_str(source_marker);
     }
     line.push('\n');
@@ -1688,9 +1688,8 @@ pub fn fold_active_repo(cfg: &thegn_core::config::Config, any_path: &Path) -> Re
     // Resolved here (off the loop — this runs inside spawn_fold's blocking task)
     // because the per-repo `[merge_queue]` layer needs the repo root.
     let mq = &cfg.repo_merge_queue(&repo_root);
-    let db = Db::open().context(
-        "merge queue database unavailable during preparation; integration held",
-    )?;
+    let db = Db::open()
+        .context("merge queue database unavailable during preparation; integration held")?;
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     if let Some(message) = crate::merge_ops::target_guard_for_mode(&db, &repo_root, push_mode)? {
         anyhow::bail!("{message}");
@@ -1741,7 +1740,8 @@ pub fn hold_unenqueued(cands: &mut Candidates, enqueued: &HashSet<String>) -> Ve
 /// re-enter through `thegn merge retry`, which is the explicit "I fixed it, try
 /// again" gesture, rather than by being silently retried forever.
 pub fn enqueued_worktrees(db: &Db, target_branch: &str) -> Result<HashSet<String>> {
-    Ok(db.list_merge_queue()?
+    Ok(db
+        .list_merge_queue()?
         .into_iter()
         .filter(|r| r.status == "queued" && r.target_branch == target_branch)
         .map(|r| r.worktree)

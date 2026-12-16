@@ -739,6 +739,7 @@ fn client_caps_defers_replacement_until_retiring_worker_exits() {
     let drain_gate = Arc::new(AtomicUsize::new(0));
     let h = harness_with_gate(false, false, Some(Arc::clone(&drain_gate)), false, false);
     let spawns = Arc::clone(&h.spawns);
+    let closes = Arc::clone(&h.closes);
     let samples = Arc::clone(&h.samples);
     let wakes = Arc::clone(&h.wakes);
     let mut caps = crate::client_caps::ClientCaps::with_test_sampler(h.sampler);
@@ -751,7 +752,11 @@ fn client_caps_defers_replacement_until_retiring_worker_exits() {
     caps.sync_perf(&config, HostRelation::Different, Mode::Open, demand);
     config.client.scope.perf_monitor = Scope::Client;
     caps.sync_perf(&config, HostRelation::Same, Mode::Open, demand);
-    assert_eq!(spawns.load(Ordering::SeqCst), 1, "replacement waits for old worker");
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        1,
+        "replacement waits for old worker"
+    );
 
     drain_gate.store(1, Ordering::SeqCst);
     wait_until(|| wakes.load(Ordering::SeqCst) > 0);

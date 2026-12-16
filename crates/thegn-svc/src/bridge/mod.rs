@@ -3062,7 +3062,7 @@ fn output_bounded_cancellable(
     let stdout_capture = Arc::new(Mutex::new(CapturedOutput::default()));
     let stderr_capture = Arc::new(Mutex::new(CapturedOutput::default()));
     let output_exhausted = Arc::new(AtomicBool::new(false));
-    let mut cleanup_deadline = None;
+    let cleanup_deadline: Instant;
     let stdout_state = stdout_capture.clone();
     let stdout_exhausted = output_exhausted.clone();
     let stdout_done = done_tx.clone();
@@ -3127,7 +3127,7 @@ fn output_bounded_cancellable(
                     ExecStopCause::Completed
                 };
                 let deadline = Instant::now() + CANCELLABLE_CLEANUP_BOUND;
-                cleanup_deadline = Some(deadline);
+                cleanup_deadline = deadline;
                 crate::plugin::proc::kill_group(pid);
                 let status = child.wait().context("reap completed bridge child")?;
                 wait_bridge_process_group(pid, deadline)?;
@@ -3137,7 +3137,6 @@ fn output_bounded_cancellable(
             Err(error) => {
                 // waitid can report ECHILD after ownership was lost. Never
                 // signal a numeric process-group id in that state.
-                let deadline = Instant::now() + CANCELLABLE_CLEANUP_BOUND;
                 let _ = child.kill();
                 if let Err(wait_error) = child.wait() {
                     tracing::warn!(%wait_error, "could not reap bridge child after waitid failure");
@@ -3168,14 +3167,14 @@ fn output_bounded_cancellable(
             };
             if leader_exited {
                 let deadline = Instant::now() + CANCELLABLE_CLEANUP_BOUND;
-                cleanup_deadline = Some(deadline);
+                cleanup_deadline = deadline;
                 crate::plugin::proc::kill_group(pid);
                 let status = child.wait().context("reap completed bridge child")?;
                 wait_bridge_process_group(pid, deadline)?;
                 break (Some(status), ExecStopCause::Completed);
             }
             let deadline = Instant::now() + CANCELLABLE_CLEANUP_BOUND;
-            cleanup_deadline = Some(deadline);
+            cleanup_deadline = deadline;
             crate::plugin::proc::kill_group(pid);
             let status = child
                 .wait()
@@ -3191,8 +3190,7 @@ fn output_bounded_cancellable(
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    let relay_deadline =
-        cleanup_deadline.unwrap_or_else(|| Instant::now() + CANCELLABLE_CLEANUP_BOUND);
+    let relay_deadline = cleanup_deadline;
     let mut readers_remaining = 2;
     while readers_remaining > 0 {
         let remaining = relay_deadline.saturating_duration_since(Instant::now());

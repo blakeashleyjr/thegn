@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use thegn_core::testenv::{git_config_env, state_env_all};
-struct Fixture {
+pub(super) struct Fixture {
     daemon: Child,
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -42,9 +42,7 @@ impl Fixture {
         }
         let ssh_log = root.join("ssh-log");
         let dtach_log = root.join("dtach-log");
-        let ssh = format!(
-            "#!/bin/sh\ni=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i+1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\nhost=0\nfor arg do if [ \"$host\" = 1 ]; then [ \"$arg\" = -- ] || remote=\"${{remote:+$remote }}$arg\"; fi; [ \"$arg\" = example-host ] && host=1; done\n[ \"$host\" = 1 ] || exit 91\nHOME=$SSH_REMOTE_HOME\nPATH=$SSH_REMOTE_PATH\nDTACH_LOG=$SSH_DTACH_LOG\nTMPDIR=$SSH_REMOTE_TMP\nexport HOME PATH DTACH_LOG TMPDIR\neval \"$remote\"\n"
-        );
+        let ssh = "#!/bin/sh\ni=0\nwhile ! mkdir \"$SSH_LOG.call.$i\" 2>/dev/null; do i=$((i+1)); done\nprintf '%s\\0' \"$@\" > \"$SSH_LOG.call.$i/argv\"\nhost=0\nfor arg do if [ \"$host\" = 1 ]; then [ \"$arg\" = -- ] || remote=\"${{remote:+$remote }}$arg\"; fi; [ \"$arg\" = example-host ] && host=1; done\n[ \"$host\" = 1 ] || exit 91\nHOME=$SSH_REMOTE_HOME\nPATH=$SSH_REMOTE_PATH\nDTACH_LOG=$SSH_DTACH_LOG\nTMPDIR=$SSH_REMOTE_TMP\nexport HOME PATH DTACH_LOG TMPDIR\neval \"$remote\"\n";
         let reject = "#!/bin/sh\necho unexpected transport invocation >&2\nexit 91\n";
         for (dir, name, script) in [
             (&bin, "ssh", ssh.as_str()),
