@@ -6604,7 +6604,7 @@ fn spawn_test_discovery(
 /// Load cached test state; `detect` runs the `detect_test_task` FS scan only when
 /// needed (D2: the per-switch caller passes `false` to keep that scan off the loop).
 struct TestCacheWiring<'a> {
-    tx: &'a tokio_mpsc::UnboundedSender<(String, u64, Option<crate::panel::TestCache>)>,
+    tx: &'a tokio_mpsc::UnboundedSender<run_test_cache::TestCacheLoadMessage>,
     waker: &'a TerminalWaker,
 }
 
@@ -6613,11 +6613,12 @@ fn sync_tests_for_worktree(
     worktree: &std::path::Path,
     cfg: &thegn_core::config::Config,
     detect: bool,
+    retry_dropped: bool,
     cache_load: &mut run_test_cache::TestCacheLoad,
     wiring: TestCacheWiring<'_>,
 ) {
     let key = worktree.to_string_lossy();
-    if cache_load.begin_sync(&key) {
+    if cache_load.begin_sync(&key, retry_dropped) {
         run_test_cache::spawn_test_cache_load(cache_load, &key, wiring.tx, wiring.waker);
     }
     if detect && ui.tests.task.is_none() {
@@ -8182,7 +8183,7 @@ async fn event_loop<T: Terminal>(
     let (test_discovery_tx, mut test_discovery_rx) =
         tokio_mpsc::unbounded_channel::<crate::task::DiscoveryOutcome>();
     let (test_cache_tx, mut test_cache_rx) =
-        tokio_mpsc::unbounded_channel::<(String, u64, Option<crate::panel::TestCache>)>();
+        tokio_mpsc::unbounded_channel::<run_test_cache::TestCacheLoadMessage>();
     let (palette_db_tx, mut palette_db_rx) =
         tokio_mpsc::unbounded_channel::<run_palette_db::PaletteDbResult>();
     let mut palette_db_cache = run_palette_db::PaletteDbCache::default();
@@ -12651,33 +12652,36 @@ async fn event_loop<T: Terminal>(
                     dir,
                 } => {
                     if let Some(provider_info) = thegn_core::account::provider(&provider) {
-                        let login_line = format!(
-                            "{}={} {}\n",
+                        let login_line = run_pending_db::account_login_line(
                             provider_info.home_env,
-                            test_shell_quote(&dir),
-                            provider_info
-                                .login_argv
-                                .iter()
-                                .map(|arg| test_shell_quote(arg))
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            &dir,
+                            provider_info.login_argv,
                         );
-                        let queued = panes.table.get_mut(&pane).is_some_and(|target| {
-                            target.write_input(login_line.as_bytes()).is_ok()
-                        });
-                        model.status = match run_pending_db::account_add_drain_status(
-                            panes.table.contains_key(&pane),
-                            queued,
-                        ) {
-                            run_pending_db::AccountAddDrainStatus::LoginQueued => {
-                                format!("Logging into {provider}:{name} — finish in the terminal")
+                        model.status = if let Some(login_line) = login_line {
+                            let queued = panes
+                                .table
+                                .get_mut(&pane)
+                                .is_some_and(|target| {
+                                    target.write_input(login_line.as_bytes()).is_ok()
+                                });
+                            match run_pending_db::account_add_drain_status(
+                                panes.table.contains_key(&pane),
+                                queued,
+                            ) {
+                                run_pending_db::AccountAddDrainStatus::LoginQueued => {
+                                    format!("Logging into {provider}:{name} — finish in the terminal")
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneNotReading => {
+                                    "pane isn't reading input — command dropped".into()
+                                }
+                                run_pending_db::AccountAddDrainStatus::PaneClosed => {
+                                    run_pending_db::account_gone_pane_status(&provider, &name)
+                                }
                             }
-                            run_pending_db::AccountAddDrainStatus::PaneNotReading => {
-                                "pane isn't reading input — command dropped".into()
-                            }
-                            run_pending_db::AccountAddDrainStatus::PaneClosed => {
-                                run_pending_db::account_gone_pane_status(&provider, &name)
-                            }
+                        } else {
+                            format!(
+                                "Account {provider}:{name} added; auto-login skipped because its path contains terminal control bytes"
+                            )
                         };
                         dirty = true;
                     }
@@ -12952,6 +12956,7 @@ async fn event_loop<T: Terminal>(
                         panel_ui.tests.merge_discovered(&d.nodes);
                         panel_ui.tests.summary.error = None;
                     }
+                    test_cache_load.mark_live_update(&d.worktree);
                     persist_tests_for_worktree(&panel_ui, &d.worktree);
                     dirty = true;
                 }
@@ -13333,6 +13338,7 @@ async fn event_loop<T: Terminal>(
                 run_test_cache::OutcomeDisposition::Apply => {
                     panel_ui.tests.last_output =
                         Some((outcome.worktree.clone(), outcome.stdout_stderr.clone()));
+                    test_cache_load.mark_live_update(&outcome.worktree);
                     panel_ui.tests.running = false;
                     panel_ui.tests.summary.running = false;
                     panel_ui.tests.task = Some(outcome.task.clone());
@@ -21328,6 +21334,7 @@ async fn event_loop<T: Terminal>(
                                         &wt,
                                         keymap.config(),
                                         true,
+                                        true,
                                         &mut test_cache_load,
                                         TestCacheWiring {
                                             tx: &test_cache_tx,
@@ -26500,6 +26507,7 @@ async fn event_loop<T: Terminal>(
                                     &wt,
                                     keymap.config(),
                                     true,
+                                    true,
                                     &mut test_cache_load,
                                     TestCacheWiring {
                                         tx: &test_cache_tx,
@@ -27738,6 +27746,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,
@@ -27776,6 +27785,7 @@ async fn event_loop<T: Terminal>(
                                 &wt,
                                 keymap.config(),
                                 true,
+                                false,
                                 &mut test_cache_load,
                                 TestCacheWiring {
                                     tx: &test_cache_tx,

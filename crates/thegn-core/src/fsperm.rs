@@ -977,6 +977,21 @@ pub struct PrivateDir {
 const PRIVATE_TEMP_PREFIX: &str = ".secret.tmp-";
 
 impl PrivateDir {
+    /// Capture the identity of the directory held by this handle.
+    pub(crate) fn identity_handle(&self) -> std::io::Result<same_file::Handle> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            same_file::Handle::from_file(std::fs::File::from(
+                self.fd.as_fd().try_clone_to_owned()?,
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            same_file::Handle::from_path(&self.path)
+        }
+    }
+
     /// Return the path used to open this directory. The held handle remains
     /// authoritative if that path is later renamed or replaced.
     pub fn path(&self) -> &Path {
