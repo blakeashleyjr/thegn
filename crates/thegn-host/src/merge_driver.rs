@@ -573,9 +573,6 @@ pub(crate) fn drive_queue(
                 land_verified(cfg, repo_root, branch, location, verified_tip.as_deref())
             },
             floor: |worktree: &str| {
-                if let Some(reason) = crate::agent_run::headless_unsupported() {
-                    return crate::agent_run::AgentDispatch::InfraHold(reason);
-                }
                 let Some(branch) = worktree_branches.get(worktree) else {
                     return crate::agent_run::AgentDispatch::InfraHold(
                         thegn_core::merge_identity_drift::worktree_drift_detail(
@@ -2917,6 +2914,11 @@ mod tests {
             let code =
                 thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform;
             for task_kind in ["merge conflict", "gate failure"] {
+                let runner_calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                let runner_calls_hook = runner_calls.clone();
+                super::typed_read_tests::set_fixer_dispatch_test_hook(move || {
+                    runner_calls_hook.set(runner_calls_hook.get() + 1);
+                });
                 let (_fixture, root, feat_wt) = if task_kind == "merge conflict" {
                     conflicting_repo("unsupported-agent-conflict")
                 } else {
@@ -2929,6 +2931,7 @@ mod tests {
                 if task_kind == "gate failure" {
                     queue_cfg.gate_command = "false".into();
                 }
+                let mut progress_statuses = Vec::new();
                 let unsupported = crate::agent_run::force_headless_unsupported();
                 let outcome = drive_queue(
                     &queue_cfg,
@@ -2936,7 +2939,7 @@ mod tests {
                     &root,
                     &db,
                     vec![queued],
-                    |_| {},
+                    |step| progress_statuses.push(step.status.to_owned()),
                 );
                 drop(unsupported);
 
@@ -2951,6 +2954,11 @@ mod tests {
                     );
                 }
                 assert!(!sentinel.exists(), "{task_kind} runner was invoked");
+                assert_eq!(runner_calls.get(), 0, "{task_kind} reached the runner boundary");
+                assert!(
+                    !progress_statuses.contains(&MqStatus::AgentRunning.as_str().to_owned()),
+                    "{task_kind} progress reported agent_running: {progress_statuses:?}"
+                );
                 let row = db.list_merge_queue().unwrap().remove(0);
                 assert_eq!(row.status, MqStatus::AgentBlocked.as_str(), "{task_kind}");
                 assert_eq!(row.agent_attempts, 0, "{task_kind}");

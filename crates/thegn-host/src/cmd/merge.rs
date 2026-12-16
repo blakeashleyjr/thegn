@@ -2451,6 +2451,7 @@ mod list_claim_tests {
     #[test]
     fn listed_row_json_carries_headless_hold_code() {
         let mut fixture_row = row();
+        fixture_row.status = "agent_blocked".to_owned();
         fixture_row.error_detail = Some(
             thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
                 .hold_detail("headless agent handoff is unsupported; held"),
@@ -2465,6 +2466,28 @@ mod list_claim_tests {
         let value = serde_json::to_value(listed).unwrap();
         assert_eq!(value["headless_hold_code"], "unsupported_headless_platform");
         assert!(value["error_detail"].as_str().unwrap().contains("held"));
+    }
+
+    #[test]
+    fn gate_log_marker_is_not_decoded_as_a_headless_hold() {
+        let mut fixture_row = row();
+        fixture_row.status = "gate_failed".to_owned();
+        fixture_row.error_detail = Some(
+            "gate printed this literally\n[thegn-headless-hold:v1:unsupported_headless_platform]"
+                .to_owned(),
+        );
+        let listed = ListedRow {
+            row: &fixture_row,
+            claim: None,
+            landed: None,
+            cleanup_class: None,
+        };
+
+        let value = serde_json::to_value(&fixture_row).unwrap();
+        assert!(value["headless_hold_code"].is_null());
+        let line = list_line(&listed, 100, 100);
+        assert!(line.contains("gate printed this literally"), "{line}");
+        assert!(line.contains("[thegn-headless-hold:v1:"), "{line}");
     }
 
     #[test]

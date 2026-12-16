@@ -1415,8 +1415,11 @@ pub struct MergeQueueRow {
 }
 
 impl MergeQueueRow {
-    /// The typed headless capability reason encoded in this row's hold detail, if any.
+    /// The typed headless capability reason encoded in a trusted agent hold, if any.
     pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if self.status != "agent_blocked" {
+            return None;
+        }
         self.error_detail
             .as_deref()
             .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail)
@@ -1428,8 +1431,7 @@ impl MergeQueueRow {
             self.headless_hold_code()?;
             detail
                 .lines()
-                .filter(|line| !line.starts_with("[thegn-headless-hold:v1:"))
-                .next()
+                .find(|line| !line.starts_with("[thegn-headless-hold:v1:"))
         })
     }
 
