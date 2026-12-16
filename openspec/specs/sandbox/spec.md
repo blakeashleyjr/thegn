@@ -726,6 +726,36 @@ launch proceeds. Remote placements SHALL NOT create local placeholders.
   remains untouched, and a later launch can retry creation if the destination
   is absent
 
+### Requirement: Host CPU ceilings use bounded systemd quotas
+
+Linux automatic aggregate CPU ceilings SHALL count online processors first,
+then `/proc/cpuinfo`, and use the sysfs `possible` hotplug mask only when those
+sources are unavailable or invalid. CPU values SHALL preserve systemd's
+hundredth-percent quota precision and SHALL omit values outside the parser's
+supported range. Scope usability probes SHALL have a deadline and expiring
+verdicts; control-plane launch requests SHALL use only a fresh cached verdict
+and SHALL return promptly while a probe is cold or in flight.
+
+#### Scenario: `online` is invalid and `possible` includes hotplug slots
+
+- **WHEN** Linux `online` is unreadable or invalid, `cpuinfo` lists four
+  processors, and `possible` lists 64 slots
+- **THEN** the aggregate automatic ceiling is based on the four processors
+
+#### Scenario: Fractional CPU limits fit systemd's supported precision
+
+- **WHEN** a pane or aggregate CPU limit is configured as `0.004` cores
+- **THEN** the emitted systemd quota is `0.4%`
+- **AND** inputs outside systemd's supported range are omitted
+
+#### Scenario: A control request arrives while the scope probe is cold
+
+- **WHEN** a control-plane launch request arrives before or during the bounded
+  user-manager probe
+- **THEN** it uses a fresh cached verdict if available, otherwise it returns
+  promptly using the soft or uncapped fallback
+- **AND** later blocking callers can refresh the verdict after the cache expires
+
 ### Requirement: Sealed profiles hide the host HOME
 
 The `sealed` and `sealed-tunnel` profiles SHALL NOT expose the ambient host
